@@ -6,6 +6,9 @@ pub const MAX_BLOCK_WAITERS: u64 = 16384u64
 /// Hard cap on distinct keys a single blocking command may watch simultaneously (Never-OOM).
 pub const MAX_BLOCK_KEYS_PER_WAITER: u64 = 1024u64
 
+/// Minimum deque length before lazy tombstone compaction triggers once dead ratio exceeds 50%.
+priv const BLK_COMPACT_MIN_LEN: u64 = 16u64
+
 /// Blocking pop/move operation parked in `BlockQueue`.
 @derive(Eq, Show)
 pub enum BlockOp {
@@ -38,11 +41,20 @@ pub struct BlockWakeup {
     pub matched_key: Vec<u8>
 }
 
+/// Per-key FIFO waiter deque paired with an exact `live_count` for O(1) lazy tombstone removal
+/// and amortized O(1) geometric compaction when dead tombstones exceed 50%.
+priv struct BlkKeyQueue {
+    live_count: u64
+    ids: std.VecDeque<u64>
+}
+
 /// Bounded FIFO waiter queue supporting multi-key blocking commands, timeouts, and disconnect cleanup.
+/// `waiters` is the authoritative source of truth; per-key deques prune dead IDs lazily and compact
+/// only when dead ratio exceeds 50% (O(keys_for_waiter) amortized instead of O(N^2)).
 pub struct BlockQueue {
     priv next_id: u64
     priv waiters: Map<u64, BlockWaiter>
-    priv by_key: Map<Vec<u8>, std.VecDeque<u64>>
+    priv by_key: Map<Vec<u8>, BlkKeyQueue>
     priv by_conn: Map<u64, Vec<u64>>
 }
 
@@ -51,33 +63,45 @@ pub fn BlockQueue.new() -> BlockQueue {
     BlockQueue {
         next_id: 1u64,
         waiters: Map.new<u64, BlockWaiter>(),
-        by_key: Map.new<Vec<u8>, std.VecDeque<u64>>(),
+        by_key: Map.new<Vec<u8>, BlkKeyQueue>(),
         by_conn: Map.new<u64, Vec<u64>>(),
     }
 }
 
-/// Removes `wid` from `dq` in place while preserving FIFO order of all remaining waiter IDs.
-priv fn blk_deque_remove_id(mut dq: std.VecDeque<u64>, wid: u64) {
-    let n = dq.len()
+/// Compacts `kq.ids` in place, preserving FIFO order of live IDs present in `waiters`.
+priv fn blk_compact_key_queue(mut kq: BlkKeyQueue, waiters: Map<u64, BlockWaiter>) {
+    let n = kq.ids.len()
     for _ in 0u64..n {
-        if dq.pop_front() is .Some(id) {
-            if id != wid {
-                dq.push_back(id)
+        if kq.ids.pop_front() is .Some(id) {
+            if waiters.contains(id) {
+                kq.ids.push_back(id)
             }
         }
     }
 }
 
-/// Removes `wid` from `by_key[key]`, deleting the key entry when its waiter deque empties.
-priv fn blk_by_key_remove(mut by_key: Map<Vec<u8>, std.VecDeque<u64>>, key: [u8], wid: u64) {
+/// Records a dead waiter removal against `by_key[key]` in O(1) amortized:
+/// deletes `key` immediately when `live_count` hits 0, or compacts `ids` only when dead > 50%.
+priv fn blk_by_key_mark_dead(
+    mut by_key: Map<Vec<u8>, BlkKeyQueue>,
+    waiters: Map<u64, BlockWaiter>,
+    key: [u8],
+) {
     let .Some(idx) = by_key.index_of_slice_opt(key) else {
         return
     }
-    by_key.with_value_mut(idx) { mut dq =>
-        blk_deque_remove_id(mut dq, wid)
+    let remove_key: bool = false
+    by_key.with_value_mut(idx) { mut kq =>
+        if kq.live_count > 0u64 {
+            kq.live_count -= 1u64
+        }
+        if kq.live_count == 0u64 {
+            remove_key = true
+        } else if kq.ids.len() >= BLK_COMPACT_MIN_LEN && kq.ids.len() > kq.live_count * 2u64 {
+            blk_compact_key_queue(mut kq, waiters)
+        }
     }
-    let now_empty = by_key.values_view()[idx].is_empty()
-    if now_empty {
+    if remove_key {
         let _ = by_key.remove(std.slice.to_vec(key))
     }
 }
@@ -91,7 +115,11 @@ priv fn blk_by_conn_remove(mut by_conn: Map<u64, Vec<u64>>, conn_id: u64, wid: u
         let i: u64 = 0u64
         while i < ids.len() {
             if ids[i] == wid {
-                let _ = ids.try_remove(i)
+                let last = ids.len() - 1u64
+                if i != last {
+                    ids.swap(i, last)
+                }
+                let _ = ids.try_pop()
                 break
             }
             i += 1u64
@@ -101,6 +129,64 @@ priv fn blk_by_conn_remove(mut by_conn: Map<u64, Vec<u64>>, conn_id: u64, wid: u
     if now_empty {
         let _ = by_conn.remove(conn_id)
     }
+}
+
+/// Appends `wid` to `by_key[k]`, compacting stale tombstones first when dead ratio exceeds 50%.
+priv fn blk_by_key_push(
+    mut by_key: Map<Vec<u8>, BlkKeyQueue>,
+    waiters: Map<u64, BlockWaiter>,
+    k: [u8],
+    wid: u64,
+) {
+    if by_key.index_of_slice_opt(k) is .Some(idx) {
+        by_key.with_value_mut(idx) { mut kq =>
+            if kq.ids.len() >= BLK_COMPACT_MIN_LEN && kq.ids.len() > kq.live_count * 2u64 {
+                blk_compact_key_queue(mut kq, waiters)
+            }
+            kq.ids.push_back(wid)
+            kq.live_count += 1u64
+        }
+    } else {
+        let dq = std.VecDeque.new<u64>()
+        dq.push_back(wid)
+        by_key.insert(std.slice.to_vec(k), BlkKeyQueue { live_count: 1u64, ids: move dq })
+    }
+}
+
+/// Lazily pops the oldest live `waiter_id` from `by_key[key]`, discarding dead tombstones and
+/// deleting the key entry immediately once `live_count` hits 0.
+priv fn blk_by_key_pop_live(
+    mut by_key: Map<Vec<u8>, BlkKeyQueue>,
+    waiters: Map<u64, BlockWaiter>,
+    key: [u8],
+) -> Option<u64> {
+    let .Some(idx) = by_key.index_of_slice_opt(key) else {
+        return .None
+    }
+    let chosen_wid: u64 = 0u64
+    let found: bool = false
+    let remove_key: bool = false
+    by_key.with_value_mut(idx) { mut kq =>
+        while !found {
+            let .Some(wid) = kq.ids.pop_front() else {
+                break
+            }
+            if waiters.contains(wid) {
+                chosen_wid = wid
+                found = true
+                if kq.live_count > 0u64 {
+                    kq.live_count -= 1u64
+                }
+            }
+        }
+        if kq.live_count == 0u64 || kq.ids.is_empty() {
+            remove_key = true
+        }
+    }
+    if remove_key {
+        let _ = by_key.remove(std.slice.to_vec(key))
+    }
+    if found { .Some(chosen_wid) } else { .None }
 }
 
 /// Enqueues `w` across all unique keys in `w.keys`.
@@ -113,7 +199,7 @@ pub fn BlockQueue.enqueue(mut q: BlockQueue, move w: BlockWaiter) -> bool {
         return false
     }
 
-    // Deduplicate watched keys while preserving order so multi-key cleanup never leaves stale IDs.
+    // Deduplicate watched keys while preserving order so multi-key cleanup never leaves stale counts.
     let dedup_keys: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(w.keys.len())
     let seen: Set<Vec<u8>> = Set.new<Vec<u8>>()
     for i in 0u64..w.keys.len() {
@@ -128,14 +214,7 @@ pub fn BlockQueue.enqueue(mut q: BlockQueue, move w: BlockWaiter) -> bool {
     let cid = w.conn_id
 
     for i in 0u64..dedup_keys.len() {
-        let k = dedup_keys[i].view_of()
-        if q.by_key.index_of_slice_opt(k) is .Some(idx) {
-            q.by_key.with_value_mut(idx) { mut dq => dq.push_back(wid) }
-        } else {
-            let dq = std.VecDeque.new<u64>()
-            dq.push_back(wid)
-            q.by_key.insert(std.slice.to_vec(k), move dq)
-        }
+        blk_by_key_push(mut q.by_key, q.waiters, dedup_keys[i].view_of(), wid)
     }
 
     if q.by_conn.index_of_opt(cid) is .Some(cidx) {
@@ -158,35 +237,11 @@ pub fn BlockQueue.enqueue(mut q: BlockQueue, move w: BlockWaiter) -> bool {
     true
 }
 
-/// Pops the oldest waiter listening on `key` (FIFO fairness) and unregisters it from ALL other keys
-/// it was simultaneously waiting on. Returns `.None` if no live waiter is listening on `key`.
+/// Pops the oldest live waiter listening on `key` (FIFO fairness), lazily discarding tombstones,
+/// and marks it dead across all other keys it was simultaneously waiting on in O(keys_for_waiter).
+/// Returns `.None` if no live waiter is listening on `key`.
 pub fn BlockQueue.pop_waiter_for_key(mut q: BlockQueue, key: [u8]) -> Option<BlockWakeup> {
-    let .Some(idx) = q.by_key.index_of_slice_opt(key) else {
-        return .None
-    }
-
-    let chosen_wid: u64 = 0u64
-    let found: bool = false
-    while !found {
-        let popped: Option<u64> = .None
-        q.by_key.with_value_mut(idx) { mut dq =>
-            popped = dq.pop_front()
-        }
-        let .Some(wid) = popped else {
-            break
-        }
-        if q.waiters.contains(wid) {
-            chosen_wid = wid
-            found = true
-        }
-    }
-
-    let key_empty = q.by_key.values_view()[idx].is_empty()
-    if key_empty {
-        let _ = q.by_key.remove(std.slice.to_vec(key))
-    }
-
-    if !found {
+    let .Some(chosen_wid) = blk_by_key_pop_live(mut q.by_key, q.waiters, key) else {
         return .None
     }
 
@@ -197,7 +252,7 @@ pub fn BlockQueue.pop_waiter_for_key(mut q: BlockQueue, key: [u8]) -> Option<Blo
     for i in 0u64..w.keys.len() {
         let other = w.keys[i].view_of()
         if !std.bytes.eq(other, key) {
-            blk_by_key_remove(mut q.by_key, other, chosen_wid)
+            blk_by_key_mark_dead(mut q.by_key, q.waiters, other)
         }
     }
 
@@ -211,7 +266,7 @@ pub fn BlockQueue.pop_waiter_for_key(mut q: BlockQueue, key: [u8]) -> Option<Blo
 }
 
 /// Removes every waiter whose `deadline_ms != 0u64 && now_ms >= deadline_ms`, cleaning up all
-/// per-key and per-connection indexes and appending `(conn_id, seq, resp3)` to `out`.
+/// per-key and per-connection indexes in O(total_expired_keys) amortized and appending `(conn_id, seq, resp3)` to `out`.
 pub fn BlockQueue.collect_expired(
     mut q: BlockQueue,
     now_ms: u64,
@@ -233,13 +288,13 @@ pub fn BlockQueue.collect_expired(
             out.push((w.conn_id, w.seq, w.resp3))
             blk_by_conn_remove(mut q.by_conn, w.conn_id, wid)
             for ki in 0u64..w.keys.len() {
-                blk_by_key_remove(mut q.by_key, w.keys[ki].view_of(), wid)
+                blk_by_key_mark_dead(mut q.by_key, q.waiters, w.keys[ki].view_of())
             }
         }
     }
 }
 
-/// Removes all parked blocking waiters belonging to disconnected `conn_id`.
+/// Removes all parked blocking waiters belonging to disconnected `conn_id` in O(keys_for_this_conn) amortized.
 pub fn BlockQueue.on_disconnect(mut q: BlockQueue, conn_id: u64) {
     let .Some(wids) = q.by_conn.remove(conn_id) else {
         return
@@ -248,7 +303,7 @@ pub fn BlockQueue.on_disconnect(mut q: BlockQueue, conn_id: u64) {
         let wid = wids[i]
         if q.waiters.remove(wid) is .Some(w) {
             for ki in 0u64..w.keys.len() {
-                blk_by_key_remove(mut q.by_key, w.keys[ki].view_of(), wid)
+                blk_by_key_mark_dead(mut q.by_key, q.waiters, w.keys[ki].view_of())
             }
         }
     }

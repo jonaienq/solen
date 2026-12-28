@@ -3,6 +3,9 @@ namespace aorta
 /// Maximum per-item byte length representable in a T1 `u16` length header.
 priv const CV_MAX_PACKED_ITEM_LEN: u64 = 65535u64
 
+/// Never-OOM cap on random samples returned by negative-count `SRANDMEMBER` / `HRANDFIELD` (`CVE-2026-111279`).
+pub const MAX_RAND_SAMPLES: u64 = 65_536u64
+
 priv fn cv_sub_u64(a: u64, b: u64) -> u64 {
     if a >= b { a - b } else { 0u64 }
 }
@@ -440,10 +443,10 @@ priv fn hash_write_all_resp(
     }
 }
 
-/// Sets `field = val` (clearing any prior per-field TTL).
+/// Sets `field = val` at `now_ms` (clearing any prior per-field TTL).
 /// Returns `true` if newly added (or overwriting an expired field), `false` if updating a live field.
 /// Atomically upgrades from T1 `Packed` to T2 `Full` when exceeding `T1_MAX_ELEMS` or `T1_MAX_BLOB_BYTES`.
-pub fn HashVal.set(
+pub fn HashVal.set_at(
     mut h: HashVal,
     move field: Vec<u8>,
     move val: Vec<u8>,
@@ -666,10 +669,143 @@ pub fn HashVal.del(mut h: HashVal, field: [u8], now_ms: u64) -> bool {
     }
 }
 
-/// Valkey 9 `HEXPIRE`: sets absolute millisecond expiry `expire_at_ms` on `field`.
-/// Returns `1` if expiry was set, `0` if `expire_at_ms` immediately expired the field,
-/// or `-2` if `field` does not exist (or was already expired at `now_ms`).
-pub fn HashVal.hexpire(mut h: HashVal, field: [u8], expire_at_ms: u64, now_ms: u64) -> i64 {
+/// Optional condition modifier for `HEXPIRE` / `HPEXPIRE` / `HEXPIREAT` / `HPEXPIREAT`.
+@derive(Copy, Eq, Show)
+pub enum HExpireCond {
+    None,
+    Nx,
+    Xx,
+    Gt,
+    Lt,
+}
+
+/// Expiration directive for `HashVal.set_ex` (`HSETEX`).
+@derive(Copy, Eq, Show)
+pub enum HSetTtl {
+    Clear,
+    SetAt { expire_at_ms: u64 },
+    Keep,
+}
+
+/// Expiration directive for `HashVal.hgetex_field` / `HashVal.hgetex_fields` (`HGETEX`).
+@derive(Copy, Eq, Show)
+pub enum HGetExTtl {
+    Keep,
+    Persist,
+    SetAt { expire_at_ms: u64 },
+}
+
+priv fn hv_expire_cond_allows(cond: HExpireCond, cur_exp_ms: u64, new_exp_ms: u64) -> bool {
+    match cond {
+        .None => true,
+        .Nx => cur_exp_ms == NO_EXPIRE,
+        .Xx => cur_exp_ms != NO_EXPIRE,
+        .Gt => cur_exp_ms != NO_EXPIRE && new_exp_ms > cur_exp_ms,
+        .Lt => cur_exp_ms == NO_EXPIRE || new_exp_ms < cur_exp_ms,
+    }
+}
+
+/// Returns the active `expire_at_ms` of `field` if it is live and has a TTL, else `NO_EXPIRE`.
+priv fn hv_live_expire_at(h: HashVal, field: [u8], now_ms: u64) -> u64 {
+    match h {
+        .Packed { blob, .. } => {
+            let .Some(found) = hv_packed_find(blob.view_of(), field) else { return NO_EXPIRE }
+            let exp = found.2
+            if exp == NO_EXPIRE || now_ms >= exp { NO_EXPIRE } else { exp }
+        },
+        .Full { entries, .. } => {
+            let .Some(idx) = entries.index_of_slice_opt(field) else { return NO_EXPIRE }
+            let exp = entries.values_view()[idx].expire_at_ms
+            if exp == NO_EXPIRE || now_ms >= exp { NO_EXPIRE } else { exp }
+        },
+    }
+}
+
+/// Returns `true` if `field` exists in `h` and has not expired at `now_ms`.
+pub fn HashVal.exists_live(h: HashVal, field: [u8], now_ms: u64) -> bool {
+    match h {
+        .Packed { blob, .. } => {
+            let .Some(found) = hv_packed_find(blob.view_of(), field) else { return false }
+            !hv_is_expired(found.2, now_ms)
+        },
+        .Full { entries, .. } => {
+            let .Some(idx) = entries.index_of_slice_opt(field) else { return false }
+            !hv_is_expired(entries.values_view()[idx].expire_at_ms, now_ms)
+        },
+    }
+}
+
+/// Sets `field = val` (clearing any prior per-field TTL).
+/// Returns `true` if newly added (or overwriting an expired field), `false` if updating a live field.
+pub fn HashVal.set(
+    mut h: HashVal,
+    move field: Vec<u8>,
+    move val: Vec<u8>,
+    now_ms: u64,
+) -> bool {
+    HashVal.set_at(mut h, move field, move val, now_ms)
+}
+
+/// Sets `field = val` only if `field` is absent or expired at `now_ms` (`HSETNX` semantics).
+/// Inserts with `expire_at_ms = NO_EXPIRE` and returns `true`; otherwise leaves `h` unchanged and returns `false`.
+pub fn HashVal.set_nx_at(
+    mut h: HashVal,
+    move field: Vec<u8>,
+    move val: Vec<u8>,
+    now_ms: u64,
+) -> bool {
+    if HashVal.exists_live(h, field.view_of(), now_ms) {
+        return false
+    }
+    let _ = HashVal.set(mut h, move field, move val, now_ms)
+    true
+}
+
+/// Sets `field = val` with an explicit `HSetTtl` directive (`HSETEX` semantics: `Clear`, `SetAt`, or `Keep`).
+/// Returns `true` if `field` was absent or expired before this call, `false` if updating a live field.
+pub fn HashVal.set_ex(
+    mut h: HashVal,
+    move field: Vec<u8>,
+    move val: Vec<u8>,
+    ttl: HSetTtl,
+    now_ms: u64,
+) -> bool {
+    match ttl {
+        .Clear => HashVal.set(mut h, move field, move val, now_ms),
+        .Keep => {
+            let keep_exp = hv_live_expire_at(h, field.view_of(), now_ms)
+            if keep_exp == NO_EXPIRE {
+                return HashVal.set(mut h, move field, move val, now_ms)
+            }
+            let added = HashVal.set_slice(mut h, field.view_of(), val.view_of(), now_ms)
+            let _ = HashVal.hexpire_field(mut h, field.view_of(), keep_exp, HExpireCond.None, now_ms)
+            added
+        },
+        .SetAt { expire_at_ms } => {
+            if expire_at_ms <= now_ms {
+                let was_live = HashVal.del(mut h, field.view_of(), now_ms)
+                return !was_live
+            }
+            let added = HashVal.set_slice(mut h, field.view_of(), val.view_of(), now_ms)
+            let _ = HashVal.hexpire_field(mut h, field.view_of(), expire_at_ms, HExpireCond.None, now_ms)
+            added
+        },
+    }
+}
+
+/// Valkey 9 / Redis 7.4 `HEXPIRE` / `HPEXPIRE` / `HEXPIREAT` / `HPEXPIREAT` with condition support.
+/// Return codes:
+/// - `-2`: field does not exist (or was already expired at `now_ms`).
+/// - `0`: condition (`NX`/`XX`/`GT`/`LT`) was not met.
+/// - `1`: expiration updated to `expire_at_ms`.
+/// - `2`: field deleted immediately because `expire_at_ms <= now_ms` (e.g. `HEXPIRE key 0` or past timestamp).
+pub fn HashVal.hexpire_field(
+    mut h: HashVal,
+    field: [u8],
+    expire_at_ms: u64,
+    cond: HExpireCond,
+    now_ms: u64,
+) -> i64 {
     let cur = std.mem.replace(mut h, HashVal.Packed { count: 0u64, blob: [] })
     match move cur {
         .Packed { count, blob } => {
@@ -683,8 +819,7 @@ pub fn HashVal.hexpire(mut h: HashVal, field: [u8], expire_at_ms: u64, now_ms: u
             let rec_end = found.1
             let cur_exp = found.2
             let already_expired = hv_is_expired(cur_exp, now_ms)
-            let immediate_expire = !already_expired && hv_is_expired(expire_at_ms, now_ms)
-            if already_expired || immediate_expire {
+            if already_expired {
                 let old_len = buf.len()
                 let new_blob: Vec<u8> = Vec.with_capacity_u8(old_len - (rec_end - rec_start))
                 if rec_start > 0u64 {
@@ -695,7 +830,24 @@ pub fn HashVal.hexpire(mut h: HashVal, field: [u8], expire_at_ms: u64, now_ms: u
                 }
                 let next_count = if count > 0u64 { count - 1u64 } else { 0u64 }
                 h = HashVal.Packed { count: next_count, blob: move new_blob }
-                return if already_expired { -2i64 } else { 0i64 }
+                return -2i64
+            }
+            if !hv_expire_cond_allows(cond, cur_exp, expire_at_ms) {
+                h = HashVal.Packed { count, blob: move buf }
+                return 0i64
+            }
+            if expire_at_ms <= now_ms {
+                let old_len = buf.len()
+                let new_blob: Vec<u8> = Vec.with_capacity_u8(old_len - (rec_end - rec_start))
+                if rec_start > 0u64 {
+                    new_blob.push_bytes(buf.view_of()[0u64..rec_start])
+                }
+                if rec_end < old_len {
+                    new_blob.push_bytes(buf.view_of()[rec_end..old_len])
+                }
+                let next_count = if count > 0u64 { count - 1u64 } else { 0u64 }
+                h = HashVal.Packed { count: next_count, blob: move new_blob }
+                return 2i64
             }
             buf.put_u64_le(rec_start, expire_at_ms)
             h = HashVal.Packed { count, blob: move buf }
@@ -719,14 +871,18 @@ pub fn HashVal.hexpire(mut h: HashVal, field: [u8], expire_at_ms: u64, now_ms: u
                 h = HashVal.Full { entries: move m, payload_bytes: pb }
                 return -2i64
             }
-            if hv_is_expired(expire_at_ms, now_ms) {
+            if !hv_expire_cond_allows(cond, cur_exp, expire_at_ms) {
+                h = HashVal.Full { entries: move m, payload_bytes: pb }
+                return 0i64
+            }
+            if expire_at_ms <= now_ms {
                 let flen = field.len()
                 let k = std.slice.to_vec(field)
                 if m.remove(k) is .Some(fv) {
                     pb = cv_sub_u64(pb, flen + fv.val.len())
                 }
                 h = HashVal.Full { entries: move m, payload_bytes: pb }
-                return 0i64
+                return 2i64
             }
             m.with_value_mut(idx) { mut fv => fv.expire_at_ms = expire_at_ms }
             h = HashVal.Full { entries: move m, payload_bytes: pb }
@@ -735,8 +891,97 @@ pub fn HashVal.hexpire(mut h: HashVal, field: [u8], expire_at_ms: u64, now_ms: u
     }
 }
 
+/// Alias for `HashVal.hexpire_field` with explicit condition (`HExpireCond`).
+pub fn HashVal.hexpire_at(
+    mut h: HashVal,
+    field: [u8],
+    expire_at_ms: u64,
+    cond: HExpireCond,
+    now_ms: u64,
+) -> i64 {
+    HashVal.hexpire_field(mut h, field, expire_at_ms, cond, now_ms)
+}
+
+/// Valkey 9 `HEXPIRE`: sets absolute millisecond expiry `expire_at_ms` on `field` unconditionally.
+/// Returns `1` if expiry was set, `2` if `expire_at_ms <= now_ms` immediately deleted the field,
+/// or `-2` if `field` does not exist (or was already expired at `now_ms`).
+pub fn HashVal.hexpire(mut h: HashVal, field: [u8], expire_at_ms: u64, now_ms: u64) -> i64 {
+    HashVal.hexpire_at(mut h, field, expire_at_ms, HExpireCond.None, now_ms)
+}
+
+/// Valkey 9 `HPERSIST`: removes any expiration on `field`.
+/// Returns `-2` if missing/expired, `-1` if persistent (no TTL), or `1` if TTL was removed.
+pub fn HashVal.hpersist_field(mut h: HashVal, field: [u8], now_ms: u64) -> i64 {
+    let cur = std.mem.replace(mut h, HashVal.Packed { count: 0u64, blob: [] })
+    match move cur {
+        .Packed { count, blob } => {
+            let buf = move blob
+            let found_opt = hv_packed_find(buf.view_of(), field)
+            let .Some(found) = found_opt else {
+                h = HashVal.Packed { count, blob: move buf }
+                return -2i64
+            }
+            let rec_start = found.0
+            let rec_end = found.1
+            let cur_exp = found.2
+            if hv_is_expired(cur_exp, now_ms) {
+                let old_len = buf.len()
+                let new_blob: Vec<u8> = Vec.with_capacity_u8(old_len - (rec_end - rec_start))
+                if rec_start > 0u64 {
+                    new_blob.push_bytes(buf.view_of()[0u64..rec_start])
+                }
+                if rec_end < old_len {
+                    new_blob.push_bytes(buf.view_of()[rec_end..old_len])
+                }
+                let next_count = if count > 0u64 { count - 1u64 } else { 0u64 }
+                h = HashVal.Packed { count: next_count, blob: move new_blob }
+                return -2i64
+            }
+            if cur_exp == NO_EXPIRE {
+                h = HashVal.Packed { count, blob: move buf }
+                return -1i64
+            }
+            buf.put_u64_le(rec_start, NO_EXPIRE)
+            h = HashVal.Packed { count, blob: move buf }
+            1i64
+        },
+        .Full { entries, payload_bytes } => {
+            let m = move entries
+            let pb = payload_bytes
+            let idx_opt = m.index_of_slice_opt(field)
+            let .Some(idx) = idx_opt else {
+                h = HashVal.Full { entries: move m, payload_bytes: pb }
+                return -2i64
+            }
+            let cur_exp = m.values_view()[idx].expire_at_ms
+            if hv_is_expired(cur_exp, now_ms) {
+                let flen = field.len()
+                let k = std.slice.to_vec(field)
+                if m.remove(k) is .Some(fv) {
+                    pb = cv_sub_u64(pb, flen + fv.val.len())
+                }
+                h = HashVal.Full { entries: move m, payload_bytes: pb }
+                return -2i64
+            }
+            if cur_exp == NO_EXPIRE {
+                h = HashVal.Full { entries: move m, payload_bytes: pb }
+                return -1i64
+            }
+            m.with_value_mut(idx) { mut fv => fv.expire_at_ms = NO_EXPIRE }
+            h = HashVal.Full { entries: move m, payload_bytes: pb }
+            1i64
+        },
+    }
+}
+
+/// Valkey 9 `HPTTL`: returns `-2` if missing/expired, `-1` if no expiry, or `>= 0` ms remaining.
+pub fn HashVal.hpttl_field(h: HashVal, field: [u8], now_ms: u64) -> i64 {
+    HashVal.hpttl(h, field, now_ms)
+}
+
 /// Valkey 9 `HPTTL`: returns `-2` if missing/expired, `-1` if no expiry, or `>= 0` ms remaining.
 pub fn HashVal.hpttl(h: HashVal, field: [u8], now_ms: u64) -> i64 {
+    let max_i64_u = (std.i64.MAX).to_u64()
     match h {
         .Packed { blob, .. } => {
             let .Some(found) = hv_packed_find(blob.view_of(), field) else { return -2i64 }
@@ -747,7 +992,8 @@ pub fn HashVal.hpttl(h: HashVal, field: [u8], now_ms: u64) -> i64 {
             if now_ms >= exp {
                 return -2i64
             }
-            (exp - now_ms).to_i64()
+            let rem = exp - now_ms
+            if rem > max_i64_u { std.i64.MAX } else { rem.to_i64() }
         },
         .Full { entries, .. } => {
             let .Some(idx) = entries.index_of_slice_opt(field) else { return -2i64 }
@@ -758,9 +1004,300 @@ pub fn HashVal.hpttl(h: HashVal, field: [u8], now_ms: u64) -> i64 {
             if now_ms >= exp {
                 return -2i64
             }
-            (exp - now_ms).to_i64()
+            let rem = exp - now_ms
+            if rem > max_i64_u { std.i64.MAX } else { rem.to_i64() }
         },
     }
+}
+
+/// Atomically reads and removes a single live `field` from `h` (returning `.None` if missing or expired).
+pub fn HashVal.hgetdel_field(mut h: HashVal, field: [u8], now_ms: u64) -> Option<Vec<u8>> {
+    let cur = std.mem.replace(mut h, HashVal.Packed { count: 0u64, blob: [] })
+    match move cur {
+        .Packed { count, blob } => {
+            let found_opt = hv_packed_find(blob.view_of(), field)
+            let .Some(found) = found_opt else {
+                h = HashVal.Packed { count, blob: move blob }
+                return .None
+            }
+            let rec_start = found.0
+            let rec_end = found.1
+            let was_live = !hv_is_expired(found.2, now_ms)
+            let val_opt: Option<Vec<u8>> = if was_live {
+                .Some(std.slice.to_vec(blob.view_of()[found.3..found.4]))
+            } else {
+                .None
+            }
+            let old_len = blob.len()
+            let new_blob: Vec<u8> = Vec.with_capacity_u8(old_len - (rec_end - rec_start))
+            if rec_start > 0u64 {
+                new_blob.push_bytes(blob.view_of()[0u64..rec_start])
+            }
+            if rec_end < old_len {
+                new_blob.push_bytes(blob.view_of()[rec_end..old_len])
+            }
+            let next_count = if count > 0u64 { count - 1u64 } else { 0u64 }
+            h = HashVal.Packed { count: next_count, blob: move new_blob }
+            val_opt
+        },
+        .Full { entries, payload_bytes } => {
+            let m = move entries
+            let pb = payload_bytes
+            if !(m.index_of_slice_opt(field) is .Some(_)) {
+                h = HashVal.Full { entries: move m, payload_bytes: pb }
+                return .None
+            }
+            let flen = field.len()
+            let k = std.slice.to_vec(field)
+            let removed = m.remove(k)
+            let val_opt: Option<Vec<u8>> = match move removed {
+                .Some(fv) => {
+                    pb = cv_sub_u64(pb, flen + fv.val.len())
+                    if hv_is_expired(fv.expire_at_ms, now_ms) {
+                        .None
+                    } else {
+                        .Some(move fv.val)
+                    }
+                },
+                .None => .None,
+            }
+            h = HashVal.Full { entries: move m, payload_bytes: pb }
+            val_opt
+        },
+    }
+}
+
+/// Redis 8 / Valkey 9 `HGETDEL`: atomically reads & removes each live field in `fields`.
+pub fn HashVal.hgetdel_fields(
+    mut h: HashVal,
+    fields: [Vec<u8>],
+    now_ms: u64,
+) -> Vec<Option<Vec<u8>>> {
+    let out: Vec<Option<Vec<u8>>> = Vec.with_capacity<Option<Vec<u8>>>(fields.len())
+    for i in 0u64..fields.len() {
+        out.push(HashVal.hgetdel_field(mut h, fields[i].view_of(), now_ms))
+    }
+    out
+}
+
+/// Redis 8 / Valkey 9 `HGETEX` for a single field: reads its live value and applies `ttl`.
+pub fn HashVal.hgetex_field(
+    mut h: HashVal,
+    field: [u8],
+    ttl: HGetExTtl,
+    now_ms: u64,
+) -> Option<Vec<u8>> {
+    let .Some(val) = HashVal.get(h, field, now_ms) else { return .None }
+    match ttl {
+        .Keep => {},
+        .Persist => {
+            let _ = HashVal.hpersist_field(mut h, field, now_ms)
+        },
+        .SetAt { expire_at_ms } => {
+            let _ = HashVal.hexpire_field(mut h, field, expire_at_ms, HExpireCond.None, now_ms)
+        },
+    }
+    .Some(move val)
+}
+
+/// Redis 8 / Valkey 9 `HGETEX`: reads live values for `fields` and applies `ttl` to each live field.
+pub fn HashVal.hgetex_fields(
+    mut h: HashVal,
+    fields: [Vec<u8>],
+    ttl: HGetExTtl,
+    now_ms: u64,
+) -> Vec<Option<Vec<u8>>> {
+    let out: Vec<Option<Vec<u8>>> = Vec.with_capacity<Option<Vec<u8>>>(fields.len())
+    for i in 0u64..fields.len() {
+        out.push(HashVal.hgetex_field(mut h, fields[i].view_of(), ttl, now_ms))
+    }
+    out
+}
+
+/// Removes all expired fields at `now_ms`, returning the number of expired fields purged.
+pub fn HashVal.prune_expired(mut h: HashVal, now_ms: u64) -> u64 {
+    let cur = std.mem.replace(mut h, HashVal.Packed { count: 0u64, blob: [] })
+    match move cur {
+        .Packed { count, blob } => {
+            if count == 0u64 {
+                h = HashVal.Packed { count: 0u64, blob: move blob }
+                return 0u64
+            }
+            let b = blob.view_of()
+            let n = b.len()
+            let expired: u64 = 0u64
+            let kept_bytes: u64 = 0u64
+            let off: u64 = 0u64
+            while off + 10u64 <= n {
+                let exp = std.bytes.load_u64_le(b, off)
+                let flen = std.bytes.load_u16_le(b, off + 8u64).to_u64()
+                let f_end = off + 10u64 + flen
+                if f_end + 2u64 > n {
+                    break
+                }
+                let vlen = std.bytes.load_u16_le(b, f_end).to_u64()
+                let v_end = f_end + 2u64 + vlen
+                if v_end > n {
+                    break
+                }
+                if hv_is_expired(exp, now_ms) {
+                    expired += 1u64
+                } else {
+                    kept_bytes += v_end - off
+                }
+                off = v_end
+            }
+            if expired == 0u64 {
+                h = HashVal.Packed { count, blob: move blob }
+                return 0u64
+            }
+            let new_blob: Vec<u8> = Vec.with_capacity_u8(kept_bytes)
+            let kept: u64 = 0u64
+            let pos: u64 = 0u64
+            while pos + 10u64 <= n {
+                let exp = std.bytes.load_u64_le(b, pos)
+                let flen = std.bytes.load_u16_le(b, pos + 8u64).to_u64()
+                let f_end = pos + 10u64 + flen
+                if f_end + 2u64 > n {
+                    break
+                }
+                let vlen = std.bytes.load_u16_le(b, f_end).to_u64()
+                let v_end = f_end + 2u64 + vlen
+                if v_end > n {
+                    break
+                }
+                if !hv_is_expired(exp, now_ms) {
+                    new_blob.push_bytes(b[pos..v_end])
+                    kept += 1u64
+                }
+                pos = v_end
+            }
+            h = HashVal.Packed { count: kept, blob: move new_blob }
+            expired
+        },
+        .Full { entries, payload_bytes } => {
+            let m = move entries
+            let pb = payload_bytes
+            let stale: Vec<Vec<u8>> = []
+            let keys = m.keys_view()
+            let vals = m.values_view()
+            for i in 0u64..keys.len() {
+                if hv_is_expired(vals[i].expire_at_ms, now_ms) {
+                    stale.push(keys[i].clone())
+                }
+            }
+            if stale.is_empty() {
+                h = HashVal.Full { entries: move m, payload_bytes: pb }
+                return 0u64
+            }
+            let removed: u64 = 0u64
+            for i in 0u64..stale.len() {
+                let flen = stale[i].len()
+                if m.remove(stale[i]) is .Some(fv) {
+                    pb = cv_sub_u64(pb, flen + fv.val.len())
+                    removed += 1u64
+                }
+            }
+            h = HashVal.Full { entries: move m, payload_bytes: pb }
+            removed
+        },
+    }
+}
+
+/// Returns `true` if `h` has zero live (non-expired) fields at `now_ms` (short-circuits on first live field).
+pub fn HashVal.is_effectively_empty(h: HashVal, now_ms: u64) -> bool {
+    match h {
+        .Packed { count, blob } => {
+            if count == 0u64 {
+                return true
+            }
+            let b = blob.view_of()
+            let n = b.len()
+            let off: u64 = 0u64
+            while off + 10u64 <= n {
+                let exp = std.bytes.load_u64_le(b, off)
+                let flen = std.bytes.load_u16_le(b, off + 8u64).to_u64()
+                let f_end = off + 10u64 + flen
+                if f_end + 2u64 > n {
+                    break
+                }
+                let vlen = std.bytes.load_u16_le(b, f_end).to_u64()
+                let v_end = f_end + 2u64 + vlen
+                if v_end > n {
+                    break
+                }
+                if !hv_is_expired(exp, now_ms) {
+                    return false
+                }
+                off = v_end
+            }
+            true
+        },
+        .Full { entries, .. } => {
+            let vals = entries.values_view()
+            for i in 0u64..vals.len() {
+                if !hv_is_expired(vals[i].expire_at_ms, now_ms) {
+                    return false
+                }
+            }
+            true
+        },
+    }
+}
+
+/// Redis `HRANDFIELD`: samples live `(field, val)` pairs deterministically using `seed`.
+/// - `count == 0`: returns empty.
+/// - `count > 0`: up to `min(count, live_len)` distinct pairs.
+/// - `count < 0`: `|count|` pairs sampled with replacement, safely capped by `MAX_RAND_SAMPLES` and `MAX_RESP_BULK_BYTES`.
+pub fn HashVal.hrandfield(
+    h: HashVal,
+    count: i64,
+    now_ms: u64,
+    seed: u64,
+) -> Vec<(Vec<u8>, Vec<u8>)> {
+    if count == 0i64 {
+        return []
+    }
+    let pairs = HashVal.get_all(h, now_ms)
+    let n = pairs.len()
+    if n == 0u64 {
+        return []
+    }
+    let rng = seed
+    if count > 0i64 {
+        let want_raw = count.to_u64()
+        let want = if want_raw < n { want_raw } else { n }
+        for i in 0u64..want {
+            let r = sv_prng_next(mut rng)
+            let j = i + (r % (n - i))
+            if i != j {
+                pairs.swap(i, j)
+            }
+        }
+        while pairs.len() > want {
+            let _ = pairs.try_pop()
+        }
+        return pairs
+    }
+
+    let abs_want = if count == std.i64.MIN {
+        MAX_RAND_SAMPLES
+    } else {
+        (-count).to_u64()
+    }
+    let want = if abs_want > MAX_RAND_SAMPLES { MAX_RAND_SAMPLES } else { abs_want }
+    let out: Vec<(Vec<u8>, Vec<u8>)> = Vec.with_capacity<(Vec<u8>, Vec<u8>)>(want)
+    let copied_bytes: u64 = 0u64
+    for _ in 0u64..want {
+        let idx = sv_prng_next(mut rng) % n
+        let pair_bytes = pairs[idx].0.len() + pairs[idx].1.len()
+        if !out.is_empty() && copied_bytes + pair_bytes > MAX_RESP_BULK_BYTES {
+            break
+        }
+        copied_bytes += pair_bytes
+        out.push((pairs[idx].0.clone(), pairs[idx].1.clone()))
+    }
+    out
 }
 
 /// Returns all live `(field, val)` pairs at `now_ms`.
@@ -808,7 +1345,7 @@ pub fn HashVal.get_all(h: HashVal, now_ms: u64) -> Vec<(Vec<u8>, Vec<u8>)> {
 
 /// Redis `HINCRBY`: increments integer value stored at `field` by `delta` (starting from 0 if missing/expired),
 /// preserving any live per-field TTL. Fails closed on non-integer or `i64` overflow without mutating `h`.
-pub fn HashVal.hincrby(mut h: HashVal, field: [u8], delta: i64, now_ms: u64) -> Result<i64, str> {
+pub fn HashVal.hincrby_at(mut h: HashVal, field: [u8], delta: i64, now_ms: u64) -> Result<i64, str> {
     let cur = std.mem.replace(mut h, HashVal.Packed { count: 0u64, blob: [] })
     match move cur {
         .Packed { count, blob } => {
@@ -898,13 +1435,18 @@ pub fn HashVal.hincrby(mut h: HashVal, field: [u8], delta: i64, now_ms: u64) -> 
     }
 }
 
+/// Redis `HINCRBY`: increments integer value stored at `field` by `delta` at `now_ms`.
+pub fn HashVal.hincrby(mut h: HashVal, field: [u8], delta: i64, now_ms: u64) -> Result<i64, str> {
+    HashVal.hincrby_at(mut h, field, delta, now_ms)
+}
+
 /// Redis `HINCRBYFLOAT`: increments float value stored at `field` by `delta` (starting from 0.0 if missing/expired),
 /// preserving any live per-field TTL. Fails closed on non-float, NaN, or Infinity without mutating `h`.
-pub fn HashVal.hincrbyfloat(mut h: HashVal, field: [u8], delta: f64, now_ms: u64) -> Result<f64, str> {
+pub fn HashVal.hincrbyfloat_at(mut h: HashVal, field: [u8], delta: f64, now_ms: u64) -> Result<f64, str> {
     if !std.f64.is_finite(delta) {
         return .Err("ERR increment would produce NaN or Infinity")
     }
-    let old_ttl = HashVal.hpttl(h, field, now_ms)
+    let old_exp = hv_live_expire_at(h, field, now_ms)
     let cur = match HashVal.get(h, field, now_ms) {
         .None => 0.0f64,
         .Some(raw) => {
@@ -921,13 +1463,14 @@ pub fn HashVal.hincrbyfloat(mut h: HashVal, field: [u8], delta: f64, now_ms: u64
     let next = if raw_next == 0.0f64 { 0.0f64 } else { raw_next }
     let encoded = cv_f64_to_vec(next)
     let _ = HashVal.set_slice(mut h, field, encoded.view_of(), now_ms)
-    if old_ttl >= 0i64 {
-        let _ = HashVal.hexpire(mut h, field, now_ms + old_ttl.to_u64(), now_ms)
+    if old_exp != NO_EXPIRE {
+        let _ = HashVal.hexpire_field(mut h, field, old_exp, HExpireCond.None, now_ms)
     }
     .Ok(next)
 }
 
 /// Cursor-paginated scan returning `(next_cursor, pairs)` of live `(field, val)` pairs (`0` terminates).
+/// Scans directly from `cursor` without cloning the whole table.
 pub fn HashVal.hscan(
     h: HashVal,
     cursor: u64,
@@ -935,20 +1478,60 @@ pub fn HashVal.hscan(
     now_ms: u64,
 ) -> (u64, Vec<(Vec<u8>, Vec<u8>)>) {
     let step = if count == 0u64 { 10u64 } else { count }
-    let all = HashVal.get_all(h, now_ms)
-    let n = all.len()
-    if cursor >= n {
-        return (0u64, [])
+    match h {
+        .Packed { count: cnt, blob } => {
+            if cursor >= cnt {
+                return (0u64, [])
+            }
+            let out: Vec<(Vec<u8>, Vec<u8>)> = Vec.with_capacity<(Vec<u8>, Vec<u8>)>(if step < cnt { step } else { cnt })
+            let b = blob.view_of()
+            let n = b.len()
+            let off: u64 = 0u64
+            let idx: u64 = 0u64
+            while off + 10u64 <= n && out.len() < step {
+                let exp = std.bytes.load_u64_le(b, off)
+                let flen = std.bytes.load_u16_le(b, off + 8u64).to_u64()
+                let f_start = off + 10u64
+                let f_end = f_start + flen
+                if f_end + 2u64 > n {
+                    break
+                }
+                let vlen = std.bytes.load_u16_le(b, f_end).to_u64()
+                let v_start = f_end + 2u64
+                let v_end = v_start + vlen
+                if v_end > n {
+                    break
+                }
+                if idx >= cursor && !hv_is_expired(exp, now_ms) {
+                    out.push((std.slice.to_vec(b[f_start..f_end]), std.slice.to_vec(b[v_start..v_end])))
+                }
+                idx += 1u64
+                off = v_end
+            }
+            let next_cursor = if idx >= cnt || off + 10u64 > n { 0u64 } else { idx }
+            (next_cursor, move out)
+        },
+        .Full { entries, .. } => {
+            let keys = entries.keys_view()
+            let vals = entries.values_view()
+            let total = keys.len()
+            if cursor >= total {
+                return (0u64, [])
+            }
+            let rem = total - cursor
+            let cap = if step < rem { step } else { rem }
+            let out: Vec<(Vec<u8>, Vec<u8>)> = Vec.with_capacity<(Vec<u8>, Vec<u8>)>(cap)
+            let pos = cursor
+            while pos < total && out.len() < step {
+                if !hv_is_expired(vals[pos].expire_at_ms, now_ms) {
+                    out.push((keys[pos].clone(), vals[pos].val.clone()))
+                }
+                pos += 1u64
+            }
+            let next_cursor = if pos >= total { 0u64 } else { pos }
+            (next_cursor, move out)
+        },
     }
-    let rem = n - cursor
-    let take = if step < rem { step } else { rem }
-    let end = cursor + take
-    let out: Vec<(Vec<u8>, Vec<u8>)> = Vec.with_capacity<(Vec<u8>, Vec<u8>)>(take)
-    for i in cursor..end {
-        out.push((all[i].0.clone(), all[i].1.clone()))
-    }
-    let next_cursor = if end >= n { 0u64 } else { end }
-    (next_cursor, move out)
 }
 
 /// Approximate memory usage in bytes (O(1)).
@@ -1404,11 +1987,15 @@ pub fn SetVal.spop(mut s: SetVal, count: u64, seed: u64) -> Vec<Vec<u8>> {
 }
 
 /// Returns pseudo-random members from `s` without removing them:
+/// - `count == 0`: returns empty.
 /// - `count > 0`: up to `min(count, len)` distinct members.
-/// - `count < 0`: `|count|` members sampled with replacement (duplicates allowed).
+/// - `count < 0`: `|count|` members sampled with replacement, safely capped by `MAX_RAND_SAMPLES` and `MAX_RESP_BULK_BYTES`.
 pub fn SetVal.srandmember(s: SetVal, count: i64, seed: u64) -> Vec<Vec<u8>> {
+    if count == 0i64 {
+        return []
+    }
     let total = SetVal.len(s)
-    if count == 0i64 || total == 0u64 {
+    if total == 0u64 {
         return []
     }
     let members = SetVal.members(s)
@@ -1424,44 +2011,202 @@ pub fn SetVal.srandmember(s: SetVal, count: i64, seed: u64) -> Vec<Vec<u8>> {
                 members.swap(i, j)
             }
         }
-        let out: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(want)
-        for i in 0u64..want {
-            out.push(members[i].clone())
+        while members.len() > want {
+            let _ = members.try_pop()
         }
-        return out
+        return members
     }
 
     let abs_want = if count == std.i64.MIN {
-        MAX_RESP_ARRAY_LEN
+        MAX_RAND_SAMPLES
     } else {
         (-count).to_u64()
     }
-    let want = if abs_want > MAX_RESP_ARRAY_LEN { MAX_RESP_ARRAY_LEN } else { abs_want }
+    let want = if abs_want > MAX_RAND_SAMPLES { MAX_RAND_SAMPLES } else { abs_want }
     let out: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(want)
+    let copied_bytes: u64 = 0u64
     for _ in 0u64..want {
         let idx = sv_prng_next(mut rng) % n
+        let mlen = members[idx].len()
+        if !out.is_empty() && copied_bytes + mlen > MAX_RESP_BULK_BYTES {
+            break
+        }
+        copied_bytes += mlen
         out.push(members[idx].clone())
     }
     out
 }
 
+/// Checks membership for multiple `members` in `s` (`SMISMEMBER`).
+pub fn SetVal.smismember(s: SetVal, members: [Vec<u8>]) -> Vec<bool> {
+    let out: Vec<bool> = Vec.with_capacity<bool>(members.len())
+    for i in 0u64..members.len() {
+        out.push(SetVal.contains(s, members[i].view_of()))
+    }
+    out
+}
+
 /// Cursor-paginated scan returning `(next_cursor, batch)` of members (`0` terminates).
+/// Slices directly from `cursor` without cloning the whole set.
 pub fn SetVal.sscan(s: SetVal, cursor: u64, count: u64) -> (u64, Vec<Vec<u8>>) {
     let step = if count == 0u64 { 10u64 } else { count }
-    let all = SetVal.members(s)
-    let n = all.len()
-    if cursor >= n {
-        return (0u64, [])
+    match s {
+        .IntSet { items } => {
+            let n = items.len()
+            if cursor >= n {
+                return (0u64, [])
+            }
+            let rem = n - cursor
+            let take = if step < rem { step } else { rem }
+            let end = cursor + take
+            let out: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(take)
+            for i in cursor..end {
+                out.push(cv_i64_to_vec(items[i]))
+            }
+            let next_cursor = if end >= n { 0u64 } else { end }
+            (next_cursor, move out)
+        },
+        .Packed { count: cnt, blob } => {
+            if cursor >= cnt {
+                return (0u64, [])
+            }
+            let rem = cnt - cursor
+            let take = if step < rem { step } else { rem }
+            let end = cursor + take
+            let out: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(take)
+            let b = blob.view_of()
+            let n = b.len()
+            let off: u64 = 0u64
+            let idx: u64 = 0u64
+            while off + 2u64 <= n && idx < end {
+                let mlen = std.bytes.load_u16_le(b, off).to_u64()
+                let m_start = off + 2u64
+                let m_end = m_start + mlen
+                if m_end > n {
+                    break
+                }
+                if idx >= cursor {
+                    out.push(std.slice.to_vec(b[m_start..m_end]))
+                }
+                idx += 1u64
+                off = m_end
+            }
+            let next_cursor = if end >= cnt { 0u64 } else { end }
+            (next_cursor, move out)
+        },
+        .Full { items, .. } => {
+            let view = items.items_view()
+            let n = view.len()
+            if cursor >= n {
+                return (0u64, [])
+            }
+            let rem = n - cursor
+            let take = if step < rem { step } else { rem }
+            let end = cursor + take
+            let out: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(take)
+            for i in cursor..end {
+                out.push(view[i].clone())
+            }
+            let next_cursor = if end >= n { 0u64 } else { end }
+            (next_cursor, move out)
+        },
     }
-    let rem = n - cursor
-    let take = if step < rem { step } else { rem }
-    let end = cursor + take
-    let out: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(take)
-    for i in cursor..end {
-        out.push(all[i].clone())
+}
+
+/// Counts the cardinality of the intersection of `sets` (`SINTERCARD`), stopping early once
+/// `limit > 0 && count >= limit`, without cloning any output elements.
+pub fn set_inter_card(sets: [SetVal], limit: u64) -> u64 {
+    if sets.is_empty() {
+        return 0u64
     }
-    let next_cursor = if end >= n { 0u64 } else { end }
-    (next_cursor, move out)
+    let min_idx: u64 = 0u64
+    let min_len = SetVal.len(sets[0u64])
+    if min_len == 0u64 {
+        return 0u64
+    }
+    for i in 1u64..sets.len() {
+        let slen = SetVal.len(sets[i])
+        if slen == 0u64 {
+            return 0u64
+        }
+        if slen < min_len {
+            min_len = slen
+            min_idx = i
+        }
+    }
+    if sets.len() == 1u64 {
+        return if limit > 0u64 && min_len > limit { limit } else { min_len }
+    }
+
+    let matched: u64 = 0u64
+    match sets[min_idx] {
+        .IntSet { items } => {
+            let scratch: Vec<u8> = Vec.with_capacity_u8(20u64)
+            for i in 0u64..items.len() {
+                scratch.clear()
+                scratch.push_i64(items[i])
+                let in_all = for k in 0u64..sets.len() {
+                    if k != min_idx && !SetVal.contains(sets[k], scratch.view_of()) {
+                        break false
+                    }
+                } else {
+                    true
+                }
+                if in_all {
+                    matched += 1u64
+                    if limit > 0u64 && matched >= limit {
+                        return matched
+                    }
+                }
+            }
+        },
+        .Packed { blob, .. } => {
+            let b = blob.view_of()
+            let n = b.len()
+            let off: u64 = 0u64
+            while off + 2u64 <= n {
+                let mlen = std.bytes.load_u16_le(b, off).to_u64()
+                let m_start = off + 2u64
+                let m_end = m_start + mlen
+                if m_end > n {
+                    break
+                }
+                let in_all = for k in 0u64..sets.len() {
+                    if k != min_idx && !SetVal.contains(sets[k], b[m_start..m_end]) {
+                        break false
+                    }
+                } else {
+                    true
+                }
+                if in_all {
+                    matched += 1u64
+                    if limit > 0u64 && matched >= limit {
+                        return matched
+                    }
+                }
+                off = m_end
+            }
+        },
+        .Full { items, .. } => {
+            let view = items.items_view()
+            for i in 0u64..view.len() {
+                let in_all = for k in 0u64..sets.len() {
+                    if k != min_idx && !SetVal.contains(sets[k], view[i].view_of()) {
+                        break false
+                    }
+                } else {
+                    true
+                }
+                if in_all {
+                    matched += 1u64
+                    if limit > 0u64 && matched >= limit {
+                        return matched
+                    }
+                }
+            }
+        },
+    }
+    matched
 }
 
 /// Returns the deduplicated union of all members across `sets` (`SUNION`).
@@ -2163,6 +2908,148 @@ pub fn ListVal.lset(mut l: ListVal, idx: i64, move elem: Vec<u8>) -> Result<(), 
     }
 }
 
+/// Redis/Valkey `LPOS key element [RANK rank] [COUNT num-matches] [MAXLEN len]`.
+/// - `rank > 0`: 1-based match offset from head; `rank < 0`: 1-based match offset from tail (returning 0-based head indices in tail-to-head order); `rank == 0`: returns empty.
+/// - `count_opt`: `.None` returns at most 1 match; `.Some(0)` returns all matches; `.Some(k)` returns up to `k` matches.
+/// - `maxlen`: `0` scans entire list; `> 0` stops after comparing `maxlen` elements.
+pub fn ListVal.lpos(
+    l: ListVal,
+    elem: [u8],
+    rank: i64,
+    count_opt: Option<u64>,
+    maxlen: u64,
+) -> Vec<u64> {
+    let total = ListVal.len(l)
+    if total == 0u64 || rank == 0i64 {
+        return []
+    }
+    let from_tail = rank < 0i64
+    let rank_abs: u64 = if rank > 0i64 {
+        rank.to_u64()
+    } else if rank == std.i64.MIN {
+        (std.i64.MAX).to_u64() + 1u64
+    } else {
+        (-rank).to_u64()
+    }
+    let skip_matches = rank_abs - 1u64
+    let unlimited = false
+    let max_matches: u64 = 1u64
+    match count_opt {
+        .None => {
+            max_matches = 1u64
+        },
+        .Some(c) => {
+            if c == 0u64 {
+                unlimited = true
+            } else {
+                max_matches = c
+            }
+        },
+    }
+
+    let out: Vec<u64> = []
+    let skipped: u64 = 0u64
+    let compared: u64 = 0u64
+
+    match l {
+        .Packed { count, blob } => {
+            let b = blob.view_of()
+            let bn = b.len()
+            if !from_tail {
+                let off: u64 = 0u64
+                let idx: u64 = 0u64
+                while off + 2u64 <= bn {
+                    if maxlen > 0u64 && compared >= maxlen {
+                        break
+                    }
+                    let elen = std.bytes.load_u16_le(b, off).to_u64()
+                    let e_start = off + 2u64
+                    let e_end = e_start + elen
+                    if e_end > bn {
+                        break
+                    }
+                    compared += 1u64
+                    if std.bytes.eq(b[e_start..e_end], elem) {
+                        if skipped < skip_matches {
+                            skipped += 1u64
+                        } else {
+                            out.push(idx)
+                            if !unlimited && out.len() >= max_matches {
+                                break
+                            }
+                        }
+                    }
+                    idx += 1u64
+                    off = e_end
+                }
+                return out
+            }
+
+            let spans: Vec<(u64, u64)> = Vec.with_capacity<(u64, u64)>(count)
+            let off: u64 = 0u64
+            while off + 2u64 <= bn {
+                let elen = std.bytes.load_u16_le(b, off).to_u64()
+                let e_start = off + 2u64
+                let e_end = e_start + elen
+                if e_end > bn {
+                    break
+                }
+                spans.push((e_start, e_end))
+                off = e_end
+            }
+            if spans.is_empty() {
+                return out
+            }
+            let idx = spans.len() - 1u64
+            loop {
+                if maxlen > 0u64 && compared >= maxlen {
+                    break
+                }
+                compared += 1u64
+                let sp = spans[idx]
+                if std.bytes.eq(b[sp.0..sp.1], elem) {
+                    if skipped < skip_matches {
+                        skipped += 1u64
+                    } else {
+                        out.push(idx)
+                        if !unlimited && out.len() >= max_matches {
+                            break
+                        }
+                    }
+                }
+                if idx == 0u64 {
+                    break
+                }
+                idx -= 1u64
+            }
+            out
+        },
+        .QuickList { items, .. } => {
+            let n = items.len()
+            for step in 0u64..n {
+                if maxlen > 0u64 && compared >= maxlen {
+                    break
+                }
+                let idx = if from_tail { (n - 1u64) - step } else { step }
+                compared += 1u64
+                if items.get(idx) is .Some(v) {
+                    if std.bytes.eq(v.view_of(), elem) {
+                        if skipped < skip_matches {
+                            skipped += 1u64
+                        } else {
+                            out.push(idx)
+                            if !unlimited && out.len() >= max_matches {
+                                break
+                            }
+                        }
+                    }
+                }
+            }
+            out
+        },
+    }
+}
+
 /// Approximate memory usage in bytes (O(1)).
 pub fn ListVal.approx_bytes(l: ListVal) -> u64 {
     match l {
@@ -2488,40 +3375,6 @@ priv fn zset_write_range_resp(
     }
 }
 
-/// Returns all `(member, score)` pairs with `min_s <= score <= max_s` in ascending order.
-pub fn ZSetVal.range_by_score(z: ZSetVal, min_s: f64, max_s: f64) -> Vec<(Vec<u8>, f64)> {
-    match z {
-        .Packed { blob, .. } => {
-            if std.f64.is_nan(min_s) || std.f64.is_nan(max_s) || min_s > max_s {
-                return []
-            }
-            let out: Vec<(Vec<u8>, f64)> = []
-            let b = blob.view_of()
-            let n = b.len()
-            let off: u64 = 0u64
-            while off + 10u64 <= n {
-                let bits = std.bytes.load_u64_le(b, off)
-                let sc = std.f64.from_bits(bits)
-                let mlen = std.bytes.load_u16_le(b, off + 8u64).to_u64()
-                let m_start = off + 10u64
-                let m_end = m_start + mlen
-                if m_end > n {
-                    break
-                }
-                if sc > max_s {
-                    break
-                }
-                if sc >= min_s {
-                    out.push((std.slice.to_vec(b[m_start..m_end]), sc))
-                }
-                off = m_end
-            }
-            out
-        },
-        .Tree { tree } => BTreeZSet.range_by_score(tree, min_s, max_s),
-    }
-}
-
 /// Reads up to `want` leading records from a packed sorted ZSET blob, returning `(entries, bytes_consumed)`.
 priv fn zv_packed_take_front(b: [u8], want: u64) -> (Vec<(Vec<u8>, f64)>, u64) {
     let out: Vec<(Vec<u8>, f64)> = Vec.with_capacity<(Vec<u8>, f64)>(want)
@@ -2627,85 +3480,6 @@ pub fn ZSetVal.zpopmax(mut z: ZSetVal, count: u64) -> Vec<(Vec<u8>, f64)> {
     }
 }
 
-/// Counts members whose score lies in inclusive `[min_s, max_s]`.
-pub fn ZSetVal.zcount(z: ZSetVal, min_s: f64, max_s: f64) -> u64 {
-    match z {
-        .Packed { blob, .. } => {
-            if std.f64.is_nan(min_s) || std.f64.is_nan(max_s) || min_s > max_s {
-                return 0u64
-            }
-            let total: u64 = 0u64
-            let b = blob.view_of()
-            let n = b.len()
-            let off: u64 = 0u64
-            while off + 10u64 <= n {
-                let bits = std.bytes.load_u64_le(b, off)
-                let sc = std.f64.from_bits(bits)
-                let mlen = std.bytes.load_u16_le(b, off + 8u64).to_u64()
-                let m_end = off + 10u64 + mlen
-                if m_end > n {
-                    break
-                }
-                if sc > max_s {
-                    break
-                }
-                if sc >= min_s {
-                    total += 1u64
-                }
-                off = m_end
-            }
-            total
-        },
-        .Tree { tree } => BTreeZSet.zcount(tree, min_s, max_s),
-    }
-}
-
-/// Removes all members with score in inclusive `[min_s, max_s]`, returning the number removed.
-pub fn ZSetVal.zremrangebyscore(mut z: ZSetVal, min_s: f64, max_s: f64) -> u64 {
-    if std.f64.is_nan(min_s) || std.f64.is_nan(max_s) || min_s > max_s {
-        return 0u64
-    }
-    let cur = std.mem.replace(mut z, ZSetVal.Packed { count: 0u64, blob: [] })
-    match move cur {
-        .Packed { count: cnt, blob } => {
-            let b = blob.view_of()
-            let n = b.len()
-            let new_blob: Vec<u8> = Vec.with_capacity_u8(n)
-            let removed: u64 = 0u64
-            let kept: u64 = 0u64
-            let off: u64 = 0u64
-            while off + 10u64 <= n {
-                let bits = std.bytes.load_u64_le(b, off)
-                let sc = std.f64.from_bits(bits)
-                let mlen = std.bytes.load_u16_le(b, off + 8u64).to_u64()
-                let m_end = off + 10u64 + mlen
-                if m_end > n {
-                    break
-                }
-                if sc >= min_s && sc <= max_s {
-                    removed += 1u64
-                } else {
-                    new_blob.push_bytes(b[off..m_end])
-                    kept += 1u64
-                }
-                off = m_end
-            }
-            if removed == 0u64 {
-                z = ZSetVal.Packed { count: cnt, blob: move blob }
-            } else {
-                z = ZSetVal.Packed { count: kept, blob: move new_blob }
-            }
-            removed
-        },
-        .Tree { tree } => {
-            let t = move tree
-            let removed = BTreeZSet.zremrangebyscore(mut t, min_s, max_s)
-            z = ZSetVal.Tree { tree: move t }
-            removed
-        },
-    }
-}
-
 /// Removes all members within inclusive rank range `[start..=stop]` (supporting negative indices),
 /// returning the number removed.
 pub fn ZSetVal.zremrangebyrank(mut z: ZSetVal, start: i64, stop: i64) -> u64 {
@@ -2765,6 +3539,662 @@ pub fn ZSetVal.zscan(z: ZSetVal, cursor: u64, count: u64) -> (u64, Vec<(Vec<u8>,
     let batch = ZSetVal.range(z, cursor.to_i64(), (end - 1u64).to_i64(), false)
     let next_cursor = if end >= total { 0u64 } else { end }
     (next_cursor, move batch)
+}
+
+/// Returns the 0-based descending rank (`ZREVRANK`) of `member`, or `.None` if absent.
+pub fn ZSetVal.rev_rank(z: ZSetVal, member: [u8]) -> Option<u64> {
+    match z {
+        .Packed { count, blob } => {
+            let .Some(found) = zv_packed_find(blob.view_of(), member) else { return .None }
+            .Some((count - 1u64) - found.0)
+        },
+        .Tree { tree } => BTreeZSet.rev_rank(tree, member),
+    }
+}
+
+/// Returns `(member, score)` pairs within `[min_b, max_b]` in `dir` order with `LIMIT offset count`.
+/// Supports inclusive, exclusive `(score`, `-inf`, and `+inf` bounds.
+/// `count == .None` returns all remaining matches; `count == .Some(0)` returns empty.
+pub fn ZSetVal.range_by_score_ext(
+    z: ZSetVal,
+    min_b: ScoreBound,
+    max_b: ScoreBound,
+    dir: ZRangeDir,
+    offset: u64,
+    count: Option<u64>,
+) -> Vec<(Vec<u8>, f64)> {
+    match z {
+        .Packed { count: cnt, blob } => {
+            if cnt == 0u64 || zset_score_bounds_empty(min_b, max_b) {
+                return []
+            }
+            let has_limit = false
+            let limit: u64 = 0u64
+            if count is .Some(lim) {
+                if lim == 0u64 {
+                    return []
+                }
+                has_limit = true
+                limit = lim
+            }
+            let b = blob.view_of()
+            let n = b.len()
+            if dir is .Asc {
+                let out: Vec<(Vec<u8>, f64)> = []
+                let skipped: u64 = 0u64
+                let off: u64 = 0u64
+                while off + 10u64 <= n {
+                    let bits = std.bytes.load_u64_le(b, off)
+                    let sc = std.f64.from_bits(bits)
+                    let mlen = std.bytes.load_u16_le(b, off + 8u64).to_u64()
+                    let m_start = off + 10u64
+                    let m_end = m_start + mlen
+                    if m_end > n {
+                        break
+                    }
+                    if !zset_score_meets_max(sc, max_b) {
+                        break
+                    }
+                    if zset_score_meets_min(sc, min_b) {
+                        if skipped < offset {
+                            skipped += 1u64
+                        } else {
+                            out.push((std.slice.to_vec(b[m_start..m_end]), sc))
+                            if has_limit && out.len() >= limit {
+                                break
+                            }
+                        }
+                    }
+                    off = m_end
+                }
+                return out
+            }
+
+            let spans: Vec<(u64, u64, f64)> = []
+            let off: u64 = 0u64
+            while off + 10u64 <= n {
+                let bits = std.bytes.load_u64_le(b, off)
+                let sc = std.f64.from_bits(bits)
+                let mlen = std.bytes.load_u16_le(b, off + 8u64).to_u64()
+                let m_start = off + 10u64
+                let m_end = m_start + mlen
+                if m_end > n {
+                    break
+                }
+                if !zset_score_meets_max(sc, max_b) {
+                    break
+                }
+                if zset_score_meets_min(sc, min_b) {
+                    spans.push((m_start, m_end, sc))
+                }
+                off = m_end
+            }
+            let out: Vec<(Vec<u8>, f64)> = []
+            if spans.is_empty() || offset >= spans.len() {
+                return out
+            }
+            let idx = (spans.len() - 1u64) - offset
+            loop {
+                let sp = spans[idx]
+                out.push((std.slice.to_vec(b[sp.0..sp.1]), sp.2))
+                if has_limit && out.len() >= limit {
+                    break
+                }
+                if idx == 0u64 {
+                    break
+                }
+                idx -= 1u64
+            }
+            out
+        },
+        .Tree { tree } => BTreeZSet.range_by_score_ext(tree, min_b, max_b, dir, offset, count),
+    }
+}
+
+/// Counts members whose score satisfies both `min_b` and `max_b` (inclusive/exclusive/`-inf`/`+inf`).
+pub fn ZSetVal.zcount_bounds(z: ZSetVal, min_b: ScoreBound, max_b: ScoreBound) -> u64 {
+    match z {
+        .Packed { count: cnt, blob } => {
+            if cnt == 0u64 || zset_score_bounds_empty(min_b, max_b) {
+                return 0u64
+            }
+            let total: u64 = 0u64
+            let b = blob.view_of()
+            let n = b.len()
+            let off: u64 = 0u64
+            while off + 10u64 <= n {
+                let bits = std.bytes.load_u64_le(b, off)
+                let sc = std.f64.from_bits(bits)
+                let mlen = std.bytes.load_u16_le(b, off + 8u64).to_u64()
+                let m_end = off + 10u64 + mlen
+                if m_end > n {
+                    break
+                }
+                if !zset_score_meets_max(sc, max_b) {
+                    break
+                }
+                if zset_score_meets_min(sc, min_b) {
+                    total += 1u64
+                }
+                off = m_end
+            }
+            total
+        },
+        .Tree { tree } => BTreeZSet.zcount_bounds(tree, min_b, max_b),
+    }
+}
+
+/// Removes all members whose score satisfies both `min_b` and `max_b`, returning the count removed.
+pub fn ZSetVal.zremrangebyscore_bounds(
+    mut z: ZSetVal,
+    min_b: ScoreBound,
+    max_b: ScoreBound,
+) -> u64 {
+    if zset_score_bounds_empty(min_b, max_b) {
+        return 0u64
+    }
+    let cur = std.mem.replace(mut z, ZSetVal.Packed { count: 0u64, blob: [] })
+    match move cur {
+        .Packed { count: cnt, blob } => {
+            let b = blob.view_of()
+            let n = b.len()
+            let new_blob: Vec<u8> = Vec.with_capacity_u8(n)
+            let removed: u64 = 0u64
+            let kept: u64 = 0u64
+            let off: u64 = 0u64
+            while off + 10u64 <= n {
+                let bits = std.bytes.load_u64_le(b, off)
+                let sc = std.f64.from_bits(bits)
+                let mlen = std.bytes.load_u16_le(b, off + 8u64).to_u64()
+                let m_end = off + 10u64 + mlen
+                if m_end > n {
+                    break
+                }
+                if zset_score_meets_min(sc, min_b) && zset_score_meets_max(sc, max_b) {
+                    removed += 1u64
+                } else {
+                    new_blob.push_bytes(b[off..m_end])
+                    kept += 1u64
+                }
+                off = m_end
+            }
+            if removed == 0u64 {
+                z = ZSetVal.Packed { count: cnt, blob: move blob }
+            } else {
+                z = ZSetVal.Packed { count: kept, blob: move new_blob }
+            }
+            removed
+        },
+        .Tree { tree } => {
+            let t = move tree
+            let removed = BTreeZSet.zremrangebyscore_bounds(mut t, min_b, max_b)
+            z = ZSetVal.Tree { tree: move t }
+            removed
+        },
+    }
+}
+
+/// Returns members matching lexicographical range `[min_b, max_b]` in `dir` order with `LIMIT offset count`.
+pub fn ZSetVal.range_by_lex(
+    z: ZSetVal,
+    min_b: LexBound,
+    max_b: LexBound,
+    dir: ZRangeDir,
+    offset: u64,
+    count: Option<u64>,
+) -> Vec<Vec<u8>> {
+    match z {
+        .Packed { count: cnt, blob } => {
+            if cnt == 0u64 || zset_lex_bounds_empty(min_b, max_b) {
+                return []
+            }
+            let has_limit = false
+            let limit: u64 = 0u64
+            if count is .Some(lim) {
+                if lim == 0u64 {
+                    return []
+                }
+                has_limit = true
+                limit = lim
+            }
+            let b = blob.view_of()
+            let n = b.len()
+            if dir is .Asc {
+                let out: Vec<Vec<u8>> = []
+                let skipped: u64 = 0u64
+                let off: u64 = 0u64
+                while off + 10u64 <= n {
+                    let mlen = std.bytes.load_u16_le(b, off + 8u64).to_u64()
+                    let m_start = off + 10u64
+                    let m_end = m_start + mlen
+                    if m_end > n {
+                        break
+                    }
+                    let mem = b[m_start..m_end]
+                    if zset_lex_meets_min(mem, min_b) && zset_lex_meets_max(mem, max_b) {
+                        if skipped < offset {
+                            skipped += 1u64
+                        } else {
+                            out.push(std.slice.to_vec(mem))
+                            if has_limit && out.len() >= limit {
+                                break
+                            }
+                        }
+                    }
+                    off = m_end
+                }
+                return out
+            }
+
+            let spans: Vec<(u64, u64)> = []
+            let off: u64 = 0u64
+            while off + 10u64 <= n {
+                let mlen = std.bytes.load_u16_le(b, off + 8u64).to_u64()
+                let m_start = off + 10u64
+                let m_end = m_start + mlen
+                if m_end > n {
+                    break
+                }
+                let mem = b[m_start..m_end]
+                if zset_lex_meets_min(mem, min_b) && zset_lex_meets_max(mem, max_b) {
+                    spans.push((m_start, m_end))
+                }
+                off = m_end
+            }
+            let out: Vec<Vec<u8>> = []
+            if spans.is_empty() || offset >= spans.len() {
+                return out
+            }
+            let idx = (spans.len() - 1u64) - offset
+            loop {
+                let sp = spans[idx]
+                out.push(std.slice.to_vec(b[sp.0..sp.1]))
+                if has_limit && out.len() >= limit {
+                    break
+                }
+                if idx == 0u64 {
+                    break
+                }
+                idx -= 1u64
+            }
+            out
+        },
+        .Tree { tree } => BTreeZSet.range_by_lex(tree, min_b, max_b, dir, offset, count),
+    }
+}
+
+/// Counts members matching lexicographical range `[min_b, max_b]` (`ZLEXCOUNT`).
+pub fn ZSetVal.lex_count(z: ZSetVal, min_b: LexBound, max_b: LexBound) -> u64 {
+    match z {
+        .Packed { count: cnt, blob } => {
+            if cnt == 0u64 || zset_lex_bounds_empty(min_b, max_b) {
+                return 0u64
+            }
+            let total: u64 = 0u64
+            let b = blob.view_of()
+            let n = b.len()
+            let off: u64 = 0u64
+            while off + 10u64 <= n {
+                let mlen = std.bytes.load_u16_le(b, off + 8u64).to_u64()
+                let m_start = off + 10u64
+                let m_end = m_start + mlen
+                if m_end > n {
+                    break
+                }
+                let mem = b[m_start..m_end]
+                if zset_lex_meets_min(mem, min_b) && zset_lex_meets_max(mem, max_b) {
+                    total += 1u64
+                }
+                off = m_end
+            }
+            total
+        },
+        .Tree { tree } => BTreeZSet.lex_count(tree, min_b, max_b),
+    }
+}
+
+/// Removes all members matching lexicographical range `[min_b, max_b]` (`ZREMRANGEBYLEX`),
+/// returning the count removed.
+pub fn ZSetVal.rem_range_by_lex(mut z: ZSetVal, min_b: LexBound, max_b: LexBound) -> u64 {
+    if zset_lex_bounds_empty(min_b, max_b) {
+        return 0u64
+    }
+    let cur = std.mem.replace(mut z, ZSetVal.Packed { count: 0u64, blob: [] })
+    match move cur {
+        .Packed { count: cnt, blob } => {
+            let b = blob.view_of()
+            let n = b.len()
+            let new_blob: Vec<u8> = Vec.with_capacity_u8(n)
+            let removed: u64 = 0u64
+            let kept: u64 = 0u64
+            let off: u64 = 0u64
+            while off + 10u64 <= n {
+                let mlen = std.bytes.load_u16_le(b, off + 8u64).to_u64()
+                let m_start = off + 10u64
+                let m_end = m_start + mlen
+                if m_end > n {
+                    break
+                }
+                let mem = b[m_start..m_end]
+                if zset_lex_meets_min(mem, min_b) && zset_lex_meets_max(mem, max_b) {
+                    removed += 1u64
+                } else {
+                    new_blob.push_bytes(b[off..m_end])
+                    kept += 1u64
+                }
+                off = m_end
+            }
+            if removed == 0u64 {
+                z = ZSetVal.Packed { count: cnt, blob: move blob }
+            } else {
+                z = ZSetVal.Packed { count: kept, blob: move new_blob }
+            }
+            removed
+        },
+        .Tree { tree } => {
+            let t = move tree
+            let removed = BTreeZSet.rem_range_by_lex(mut t, min_b, max_b)
+            z = ZSetVal.Tree { tree: move t }
+            removed
+        },
+    }
+}
+
+/// Multiplies `score * weight` following Redis/Valkey rules (`0.0 * inf` -> `0.0`, `-0.0` -> `+0.0`).
+priv fn zv_weighted_score(score: f64, weight: f64) -> f64 {
+    let prod = score * weight
+    if std.f64.is_nan(prod) {
+        0.0f64
+    } else {
+        btree_normalize_score(prod)
+    }
+}
+
+/// Aggregates two weighted scores following Redis/Valkey rules (`+inf + (-inf)` -> `0.0`).
+priv fn zv_agg_score(acc: f64, val: f64, agg: ZAggregate) -> f64 {
+    match agg {
+        .Sum => {
+            let s = acc + val
+            if std.f64.is_nan(s) { 0.0f64 } else { btree_normalize_score(s) }
+        },
+        .Min => btree_normalize_score(if val < acc { val } else { acc }),
+        .Max => btree_normalize_score(if val > acc { val } else { acc }),
+    }
+}
+
+/// Computes the weighted union of `sets` (`ZUNION` / `ZUNIONSTORE`) with `SUM`/`MIN`/`MAX` aggregation.
+/// Missing entries in `weights` default to `1.0`. Normalizes `0.0 * inf` and `NaN` sums to `0.0`.
+pub fn zset_union(sets: [ZSetVal], weights: [f64], agg: ZAggregate) -> ZSetVal {
+    if sets.is_empty() {
+        return ZSetVal.new()
+    }
+    let acc: Map<Vec<u8>, f64> = Map.new()
+    for i in 0u64..sets.len() {
+        let w = if i < weights.len() { weights[i] } else { 1.0f64 }
+        match sets[i] {
+            .Packed { blob, .. } => {
+                let b = blob.view_of()
+                let n = b.len()
+                let off: u64 = 0u64
+                while off + 10u64 <= n {
+                    let bits = std.bytes.load_u64_le(b, off)
+                    let sc = std.f64.from_bits(bits)
+                    let mlen = std.bytes.load_u16_le(b, off + 8u64).to_u64()
+                    let m_start = off + 10u64
+                    let m_end = m_start + mlen
+                    if m_end > n {
+                        break
+                    }
+                    let mem = b[m_start..m_end]
+                    let ws = zv_weighted_score(sc, w)
+                    if acc.index_of_slice_opt(mem) is .Some(idx) {
+                        let next = zv_agg_score(acc.values_view()[idx], ws, agg)
+                        acc.with_value_mut(idx) { mut v => v = next }
+                    } else {
+                        acc.insert(std.slice.to_vec(mem), ws)
+                    }
+                    off = m_end
+                }
+            },
+            .Tree { tree } => {
+                let leaves = btree_leaves_view(tree)
+                for li in 0u64..leaves.len() {
+                    let entries = leaves[li].entries.view_of()
+                    for ei in 0u64..entries.len() {
+                        let mem = entries[ei].member.view_of()
+                        let ws = zv_weighted_score(entries[ei].score, w)
+                        if acc.index_of_slice_opt(mem) is .Some(idx) {
+                            let next = zv_agg_score(acc.values_view()[idx], ws, agg)
+                            acc.with_value_mut(idx) { mut v => v = next }
+                        } else {
+                            acc.insert(std.slice.to_vec(mem), ws)
+                        }
+                    }
+                }
+            },
+        }
+    }
+
+    let out = ZSetVal.new()
+    let keys = acc.keys_view()
+    let vals = acc.values_view()
+    for i in 0u64..keys.len() {
+        let _ = out.add(vals[i], keys[i].clone())
+    }
+    out
+}
+
+priv fn zv_inter_aggregate_member(
+    sets: [ZSetVal],
+    weights: [f64],
+    agg: ZAggregate,
+    min_idx: u64,
+    member: [u8],
+) -> Option<f64> {
+    for k in 0u64..sets.len() {
+        if k != min_idx && !(ZSetVal.score(sets[k], member) is .Some(_)) {
+            return .None
+        }
+    }
+    let s0 = ZSetVal.score(sets[0u64], member) ?? 0.0f64
+    let w0 = if 0u64 < weights.len() { weights[0u64] } else { 1.0f64 }
+    let acc = zv_weighted_score(s0, w0)
+    for k in 1u64..sets.len() {
+        let sk = ZSetVal.score(sets[k], member) ?? 0.0f64
+        let wk = if k < weights.len() { weights[k] } else { 1.0f64 }
+        acc = zv_agg_score(acc, zv_weighted_score(sk, wk), agg)
+    }
+    .Some(acc)
+}
+
+/// Computes the weighted intersection of `sets` (`ZINTER` / `ZINTERSTORE`) with `SUM`/`MIN`/`MAX` aggregation.
+/// Missing entries in `weights` default to `1.0`. Normalizes `0.0 * inf` and `NaN` sums to `0.0`.
+pub fn zset_inter(sets: [ZSetVal], weights: [f64], agg: ZAggregate) -> ZSetVal {
+    if sets.is_empty() {
+        return ZSetVal.new()
+    }
+    let min_idx: u64 = 0u64
+    let min_len = ZSetVal.len(sets[0u64])
+    if min_len == 0u64 {
+        return ZSetVal.new()
+    }
+    for i in 1u64..sets.len() {
+        let slen = ZSetVal.len(sets[i])
+        if slen == 0u64 {
+            return ZSetVal.new()
+        }
+        if slen < min_len {
+            min_len = slen
+            min_idx = i
+        }
+    }
+
+    let out = ZSetVal.new()
+    match sets[min_idx] {
+        .Packed { blob, .. } => {
+            let b = blob.view_of()
+            let n = b.len()
+            let off: u64 = 0u64
+            while off + 10u64 <= n {
+                let mlen = std.bytes.load_u16_le(b, off + 8u64).to_u64()
+                let m_start = off + 10u64
+                let m_end = m_start + mlen
+                if m_end > n {
+                    break
+                }
+                let mem = b[m_start..m_end]
+                if zv_inter_aggregate_member(sets, weights, agg, min_idx, mem) is .Some(sc) {
+                    let _ = out.add(sc, std.slice.to_vec(mem))
+                }
+                off = m_end
+            }
+        },
+        .Tree { tree } => {
+            let members = btree_members_view(tree)
+            for i in 0u64..members.len() {
+                let mem = members[i].view_of()
+                if zv_inter_aggregate_member(sets, weights, agg, min_idx, mem) is .Some(sc) {
+                    let _ = out.add(sc, members[i].clone())
+                }
+            }
+        },
+    }
+    out
+}
+
+/// Counts intersection cardinality across `sets` (`ZINTERCARD`), stopping early once
+/// `limit > 0 && count >= limit`, without cloning output members.
+pub fn zset_inter_card(sets: [ZSetVal], limit: u64) -> u64 {
+    if sets.is_empty() {
+        return 0u64
+    }
+    let min_idx: u64 = 0u64
+    let min_len = ZSetVal.len(sets[0u64])
+    if min_len == 0u64 {
+        return 0u64
+    }
+    for i in 1u64..sets.len() {
+        let slen = ZSetVal.len(sets[i])
+        if slen == 0u64 {
+            return 0u64
+        }
+        if slen < min_len {
+            min_len = slen
+            min_idx = i
+        }
+    }
+    if sets.len() == 1u64 {
+        return if limit > 0u64 && min_len > limit { limit } else { min_len }
+    }
+
+    let matched: u64 = 0u64
+    match sets[min_idx] {
+        .Packed { blob, .. } => {
+            let b = blob.view_of()
+            let n = b.len()
+            let off: u64 = 0u64
+            while off + 10u64 <= n {
+                let mlen = std.bytes.load_u16_le(b, off + 8u64).to_u64()
+                let m_start = off + 10u64
+                let m_end = m_start + mlen
+                if m_end > n {
+                    break
+                }
+                let mem = b[m_start..m_end]
+                let in_all = for k in 0u64..sets.len() {
+                    if k != min_idx && !(ZSetVal.score(sets[k], mem) is .Some(_)) {
+                        break false
+                    }
+                } else {
+                    true
+                }
+                if in_all {
+                    matched += 1u64
+                    if limit > 0u64 && matched >= limit {
+                        return matched
+                    }
+                }
+                off = m_end
+            }
+        },
+        .Tree { tree } => {
+            let members = btree_members_view(tree)
+            for i in 0u64..members.len() {
+                let mem = members[i].view_of()
+                let in_all = for k in 0u64..sets.len() {
+                    if k != min_idx && !(ZSetVal.score(sets[k], mem) is .Some(_)) {
+                        break false
+                    }
+                } else {
+                    true
+                }
+                if in_all {
+                    matched += 1u64
+                    if limit > 0u64 && matched >= limit {
+                        return matched
+                    }
+                }
+            }
+        },
+    }
+    matched
+}
+
+/// Computes the set difference `first \ union(others)` (`ZDIFF` / `ZDIFFSTORE`), preserving scores from `first`.
+pub fn zset_diff(first: ZSetVal, others: [ZSetVal]) -> ZSetVal {
+    if ZSetVal.len(first) == 0u64 {
+        return ZSetVal.new()
+    }
+    let out = ZSetVal.new()
+    match first {
+        .Packed { blob, .. } => {
+            let b = blob.view_of()
+            let n = b.len()
+            let off: u64 = 0u64
+            while off + 10u64 <= n {
+                let bits = std.bytes.load_u64_le(b, off)
+                let sc = std.f64.from_bits(bits)
+                let mlen = std.bytes.load_u16_le(b, off + 8u64).to_u64()
+                let m_start = off + 10u64
+                let m_end = m_start + mlen
+                if m_end > n {
+                    break
+                }
+                let mem = b[m_start..m_end]
+                let excluded = for k in 0u64..others.len() {
+                    if ZSetVal.score(others[k], mem) is .Some(_) {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if !excluded {
+                    let _ = out.add(sc, std.slice.to_vec(mem))
+                }
+                off = m_end
+            }
+        },
+        .Tree { tree } => {
+            let leaves = btree_leaves_view(tree)
+            for li in 0u64..leaves.len() {
+                let entries = leaves[li].entries.view_of()
+                for ei in 0u64..entries.len() {
+                    let mem = entries[ei].member.view_of()
+                    let excluded = for k in 0u64..others.len() {
+                        if ZSetVal.score(others[k], mem) is .Some(_) {
+                            break true
+                        }
+                    } else {
+                        false
+                    }
+                    if !excluded {
+                        let _ = out.add(entries[ei].score, entries[ei].member.clone())
+                    }
+                }
+            }
+        },
+    }
+    out
 }
 
 /// Approximate memory usage in bytes.
@@ -2864,10 +4294,16 @@ pub fn CompactVal.incr_by(mut v: CompactVal, delta: i64) -> i64 fails { KvError 
 }
 
 /// Appends `extra` bytes to a string/int value and returns the new byte length.
-/// Fails `KvError.WrongType` on collection variants without modifying `v`.
+/// Fails `KvError.WrongType` on collection variants and `KvError.OutOfMemory` if the resulting
+/// length would exceed `MAX_RESP_BULK_BYTES` (64 MiB), without modifying `v`.
 pub fn CompactVal.append_bytes(mut v: CompactVal, extra: [u8]) -> u64 fails { KvError } {
     if !(v is .Int { .. }) && !(v is .Str { .. }) {
         fail KvError.WrongType
+    }
+    let cur_len = CompactVal.strlen(v)?
+    let add_len = extra.len()
+    if add_len > MAX_RESP_BULK_BYTES || cur_len > MAX_RESP_BULK_BYTES - add_len {
+        fail KvError.OutOfMemory
     }
     let cur = std.mem.replace(mut v, CompactVal.Str { bytes: [] })
     match move cur {

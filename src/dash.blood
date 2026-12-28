@@ -15,8 +15,21 @@ pub const DASH_SLOTS: u64 = 16u64
 /// Hard ceiling on extendible directory depth to bound directory memory on adversarial collisions.
 priv const DASH_MAX_GLOBAL_DEPTH: u8 = 20u8
 
+/// Sentinel `seg_idx` identifying entries stored in `DashTable.overflow_buckets` when a colliding
+/// bucket chain reaches `DASH_MAX_GLOBAL_DEPTH` or cannot be separated by splitting.
+pub const DASH_OVERFLOW_SEG: u64 = std.u64.MAX
+
+/// Hard cap on overflow buckets (4,096 * 16 = 65,536 colliding keys) to guarantee Never-OOM fail-closed behavior.
+priv const DASH_MAX_OVERFLOW_BUCKETS: u64 = 4096u64
+
 /// Base metadata overhead charged per live entry in `approx_bytes`.
 priv const DASH_ENTRY_OVERHEAD_BYTES: u64 = 48u64
+
+/// Typed error returned by `DashTable.put_checked` when even the bounded overflow chain is exhausted.
+@derive(Copy, Eq, Show)
+pub enum DashError {
+    OverflowFull,
+}
 
 /// Fixed 16-slot bucket with SIMD fingerprint header, 1-bit SIEVE visited mask, and MVCC version stamp.
 pub struct DashBucket<V> {
@@ -40,6 +53,9 @@ pub struct DashSegment<V> {
 pub struct DashTable<V> {
     priv dir: Vec<u64>
     pub segments: Vec<DashSegment<V>>
+    pub overflow_buckets: Vec<DashBucket<V>>
+    priv overflow_len: u64
+    priv hash_seed: u64
     priv global_depth: u8
     pub len: u64
     pub approx_bytes: u64
@@ -60,6 +76,14 @@ priv fn dash_empty_meta() -> EntryMeta {
 
 priv fn dash_sub_u64(a: u64, b: u64) -> u64 {
     if a > b { a - b } else { 0u64 }
+}
+
+priv fn dash_effective_hash(key: [u8], caller_hash: u64, seed: u64) -> u64 {
+    if seed == 0u64 {
+        caller_hash
+    } else {
+        mix_hash_seed(hash_key_seeded(key, seed), caller_hash)
+    }
 }
 
 priv fn dash_hash_fp(hash: u64) -> u8 {
@@ -225,12 +249,123 @@ priv fn dash_insert_into_bucket_raw<V>(
 
 /// Advances bucket MVCC version monotonically without silently crossing an active snapshot boundary.
 priv fn dash_bump_bucket_version<V>(mut t: DashTable<V>, seg_idx: u64, bucket_idx: u64) {
+    if seg_idx == DASH_OVERFLOW_SEG {
+        if bucket_idx >= t.overflow_buckets.len() {
+            return
+        }
+        let ver = t.overflow_buckets[bucket_idx].version
+        if t.snapshot_version == 0u64 || ver >= t.snapshot_version {
+            let next_ver = ver + 1u64
+            t.overflow_buckets[bucket_idx].version = next_ver
+            if next_ver > t.max_bucket_version {
+                t.max_bucket_version = next_ver
+            }
+        }
+        return
+    }
     let ver = t.segments[seg_idx].buckets[bucket_idx].version
     if t.snapshot_version == 0u64 || ver >= t.snapshot_version {
         let next_ver = ver + 1u64
         t.segments[seg_idx].buckets[bucket_idx].version = next_ver
         if next_ver > t.max_bucket_version {
             t.max_bucket_version = next_ver
+        }
+    }
+}
+
+/// Returns `true` if splitting `seg` (within `DASH_MAX_GLOBAL_DEPTH`) can separate at least one
+/// entry in `home`, `neighbor`, or stash `64..68` from `eff_hash`. Prevents futile 2^20 directory
+/// doubling when an attacker forces identical hashes (or identical top-20 bits).
+@overflow(wrap)
+priv fn dash_can_split_separate<V>(seg: DashSegment<V>, eff_hash: u64) -> bool {
+    let old_depth = seg.local_depth
+    if old_depth >= DASH_MAX_GLOBAL_DEPTH {
+        return false
+    }
+    let hb = dash_home_bucket(eff_hash)
+    let nb = dash_neighbor_bucket(hb)
+    let diff_mask: u64 = 0u64
+    let probe_buckets: [u64; 6] = [hb, nb, 64u64, 65u64, 66u64, 67u64]
+    for pi in 0u64..6u64 {
+        let bi = probe_buckets[pi]
+        let m: u32 = seg.buckets[bi].occupied.to_u32()
+        while m != 0u32 {
+            let slot = std.u32.trailing_zeros(m).to_u64()
+            m = m & (m - 1u32)
+            if slot < DASH_SLOTS {
+                diff_mask = diff_mask | (seg.buckets[bi].hashes[slot] ^ eff_hash)
+            }
+        }
+    }
+    let width = (DASH_MAX_GLOBAL_DEPTH - old_depth).to_u64()
+    let rem_mask = (1u64 << width) - 1u64
+    let shift = 64u64 - DASH_MAX_GLOBAL_DEPTH.to_u64()
+    ((diff_mask >> shift) & rem_mask) != 0u64
+}
+
+/// Inserts an entry into `t.overflow_buckets` when a colliding bucket cannot accept it in the
+/// primary segment directory. Fails closed with `DashError.OverflowFull` only above 65,536 overflow keys.
+@overflow(wrap)
+priv fn dash_put_overflow<V>(
+    mut t: DashTable<V>,
+    move key: Vec<u8>,
+    eff_hash: u64,
+    meta: EntryMeta,
+    move val: V,
+    val_bytes: u64,
+) -> Result<(), DashError> {
+    let key_len = key.len()
+    for bi in 0u64..t.overflow_buckets.len() {
+        if dash_first_free_slot(t.overflow_buckets[bi].occupied) is .Some(slot) {
+            dash_insert_into_bucket_raw<V>(
+                mut t.overflow_buckets[bi],
+                slot,
+                move key,
+                eff_hash,
+                meta,
+                move val,
+                false,
+            )
+            t.overflow_len += 1u64
+            t.len += 1u64
+            t.approx_bytes += DASH_ENTRY_OVERHEAD_BYTES + key_len + val_bytes
+            dash_bump_bucket_version<V>(mut t, DASH_OVERFLOW_SEG, bi)
+            return .Ok(())
+        }
+    }
+    if t.overflow_buckets.len() >= DASH_MAX_OVERFLOW_BUCKETS {
+        return .Err(DashError.OverflowFull)
+    }
+    let nb = dash_new_bucket<V>()
+    if t.snapshot_version == 0u64 {
+        nb.version = t.max_bucket_version
+    }
+    let bi = t.overflow_buckets.len()
+    t.overflow_buckets.push(move nb)
+    dash_insert_into_bucket_raw<V>(
+        mut t.overflow_buckets[bi],
+        0u64,
+        move key,
+        eff_hash,
+        meta,
+        move val,
+        false,
+    )
+    t.overflow_len += 1u64
+    t.len += 1u64
+    t.approx_bytes += DASH_ENTRY_OVERHEAD_BYTES + key_len + val_bytes
+    dash_bump_bucket_version<V>(mut t, DASH_OVERFLOW_SEG, bi)
+    .Ok(())
+}
+
+/// Trims trailing empty buckets from `t.overflow_buckets` to reclaim memory after deletions.
+priv fn dash_trim_overflow_buckets<V>(mut t: DashTable<V>) {
+    while !t.overflow_buckets.is_empty() {
+        let last = t.overflow_buckets.len() - 1u64
+        if t.overflow_buckets[last].occupied == 0u16 {
+            let _ = t.overflow_buckets.try_pop()
+        } else {
+            break
         }
     }
 }
@@ -312,7 +447,7 @@ priv fn dash_split_segment<V>(mut t: DashTable<V>, seg_idx: u64, trigger_hash: u
     // Phase 1: Redistribute regular buckets 0..64 into the same bucket index of seg0/seg1.
     for bi in 0u64..DASH_BUCKETS {
         let occ = t.segments[seg_idx].buckets[bi].occupied
-        let vis = t.segments[seg_idx].buckets[bi].visited
+        let vis = t.segments[seg_idx].buckets[bi].visited & occ
         let m: u32 = occ.to_u32()
         while m != 0u32 {
             let slot = std.u32.trailing_zeros(m).to_u64()
@@ -346,7 +481,7 @@ priv fn dash_split_segment<V>(mut t: DashTable<V>, seg_idx: u64, trigger_hash: u
         let src_ver = t.segments[seg_idx].buckets[bi].version
         let src_snapped = snap_ver == 0u64 || src_ver >= snap_ver
         let occ = t.segments[seg_idx].buckets[bi].occupied
-        let vis = t.segments[seg_idx].buckets[bi].visited
+        let vis = t.segments[seg_idx].buckets[bi].visited & occ
         let m: u32 = occ.to_u32()
         while m != 0u32 {
             let slot = std.u32.trailing_zeros(m).to_u64()
@@ -369,6 +504,13 @@ priv fn dash_split_segment<V>(mut t: DashTable<V>, seg_idx: u64, trigger_hash: u
                 dash_place_stash_entry<V>(mut seg1, bi, src_ver, src_snapped, snap_ver, move k, h, meta, move v, was_vis)
             }
         }
+    }
+
+    // Ensure child buckets never carry stale visited bits outside occupied slots (Dragonfly #8881)
+    // and retain authoritative propagated MVCC epochs (Dragonfly #8157).
+    for bi in 0u64..DASH_TOTAL_BUCKETS {
+        seg0.buckets[bi].visited = seg0.buckets[bi].visited & seg0.buckets[bi].occupied
+        seg1.buckets[bi].visited = seg1.buckets[bi].visited & seg1.buckets[bi].occupied
     }
 
     // Install seg0 at seg_idx (without requiring V: std.Storable) and append seg1.
@@ -451,12 +593,22 @@ priv fn dash_normalize_hand<V>(mut t: DashTable<V>) {
 
 /// Creates a fresh empty `DashTable<V>` initialized with one root segment.
 pub fn DashTable.new<V>() -> DashTable<V> {
+    DashTable.new_seeded<V>(0u64)
+}
+
+/// Creates a fresh empty `DashTable<V>` with an explicit per-table HashDoS secret `seed`.
+/// When `seed != 0`, every key is mixed with `seed` for directory, bucket, and fingerprint placement
+/// while leaving `slot_of_key` (CRC16) 100% deterministic.
+pub fn DashTable.new_seeded<V>(seed: u64) -> DashTable<V> {
     let dir: Vec<u64> = [0u64]
     let segments: Vec<DashSegment<V>> = Vec.with_capacity<DashSegment<V>>(4u64)
     segments.push(dash_new_segment<V>(0u8))
     DashTable<V> {
         dir,
         segments,
+        overflow_buckets: [],
+        overflow_len: 0u64,
+        hash_seed: seed,
         global_depth: 0u8,
         len: 0u64,
         approx_bytes: 0u64,
@@ -466,6 +618,96 @@ pub fn DashTable.new<V>() -> DashTable<V> {
         hand_bucket: 0u64,
         hand_slot: 0u64,
     }
+}
+
+/// Creates a fresh empty `DashTable<V>` seeded from OS CSPRNG (`std.sys.Random`) for HashDoS resistance.
+priv fn dash_table_new_random<V>() -> DashTable<V> needs { std.sys.Random } {
+    let seed: u64 = try {
+        let raw = std.sys.Random.bytes(8u64)?
+        if raw.len() >= 8u64 {
+            let s = std.bytes.load_u64_le(raw.view_of(), 0u64)
+            if s == 0u64 { 0x9e37_79b9_7f4a_7c15u64 } else { s }
+        } else {
+            0x9e37_79b9_7f4a_7c15u64
+        }
+    } catch {
+        std.os.Errno { .. } => 0x9e37_79b9_7f4a_7c15u64,
+    }
+    DashTable.new_seeded<V>(seed)
+}
+
+/// Returns the per-table HashDoS seed (`0` means raw caller hash placement).
+priv fn dash_table_hash_seed<V>(t: DashTable<V>) -> u64 {
+    t.hash_seed
+}
+
+/// Installs a new per-table HashDoS `seed`. O(1) when the table is empty; if entries are already
+/// present, safely re-indexes every live entry (including overflow buckets) under `seed`.
+@overflow(wrap)
+pub fn DashTable.reseed<V>(mut t: DashTable<V>, seed: u64) {
+    if t.hash_seed == seed {
+        return
+    }
+    if t.len == 0u64 {
+        t.hash_seed = seed
+        return
+    }
+    let saved_bytes = t.approx_bytes
+    let items: Vec<(Vec<u8>, EntryMeta, V, bool)> = Vec.with_capacity<(Vec<u8>, EntryMeta, V, bool)>(t.len)
+    for si in 0u64..t.segments.len() {
+        for bi in 0u64..DASH_TOTAL_BUCKETS {
+            let occ = t.segments[si].buckets[bi].occupied
+            let vis = t.segments[si].buckets[bi].visited & occ
+            let m: u32 = occ.to_u32()
+            while m != 0u32 {
+                let slot = std.u32.trailing_zeros(m).to_u64()
+                m = m & (m - 1u32)
+                if slot < DASH_SLOTS {
+                    let bit: u16 = 1u16 << slot.to_u16()
+                    let was_vis = (vis & bit) != 0u16
+                    let meta = t.segments[si].buckets[bi].metas[slot]
+                    let k = std.mem.take(mut t.segments[si].buckets[bi].keys[slot])
+                    let v_opt = dash_swap_opt_slot<V>(mut t.segments[si].buckets[bi].vals, slot, Option<V>.None)
+                    if v_opt is .Some(v) {
+                        items.push((move k, meta, move v, was_vis))
+                    }
+                }
+            }
+        }
+    }
+    for obi in 0u64..t.overflow_buckets.len() {
+        let occ = t.overflow_buckets[obi].occupied
+        let vis = t.overflow_buckets[obi].visited & occ
+        let m: u32 = occ.to_u32()
+        while m != 0u32 {
+            let slot = std.u32.trailing_zeros(m).to_u64()
+            m = m & (m - 1u32)
+            if slot < DASH_SLOTS {
+                let bit: u16 = 1u16 << slot.to_u16()
+                let was_vis = (vis & bit) != 0u16
+                let meta = t.overflow_buckets[obi].metas[slot]
+                let k = std.mem.take(mut t.overflow_buckets[obi].keys[slot])
+                let v_opt = dash_swap_opt_slot<V>(mut t.overflow_buckets[obi].vals, slot, Option<V>.None)
+                if v_opt is .Some(v) {
+                    items.push((move k, meta, move v, was_vis))
+                }
+            }
+        }
+    }
+    t.clear()
+    t.hash_seed = seed
+    for item in move items {
+        let (k, meta, v, was_vis) = item
+        let kh = hash_key(k.view_of())
+        let k_touch: Vec<u8> = if was_vis { k.clone() } else { [] }
+        let _ = t.put(move k, kh, meta, move v, 0u64)
+        if was_vis {
+            if t.locate(k_touch.view_of(), kh) is .Some(loc) {
+                t.touch(loc.0, loc.1, loc.2)
+            }
+        }
+    }
+    t.approx_bytes = saved_bytes
 }
 
 /// Number of live keys stored in `t`.
@@ -478,6 +720,16 @@ pub fn DashTable.is_empty<V>(t: DashTable<V>) -> bool {
     t.len == 0u64
 }
 
+/// Number of live keys currently held in `overflow_buckets` (0 under normal unattacked workloads).
+priv fn dash_table_overflow_len<V>(t: DashTable<V>) -> u64 {
+    t.overflow_len
+}
+
+/// Number of allocated overflow buckets.
+priv fn dash_table_overflow_bucket_count<V>(t: DashTable<V>) -> u64 {
+    t.overflow_buckets.len()
+}
+
 /// Approximate live memory footprint tracked across keys, values, and bucket entry overhead.
 pub fn DashTable.memory_bytes<V>(t: DashTable<V>) -> u64 {
     t.approx_bytes
@@ -488,33 +740,41 @@ pub fn DashTable.segment_count<V>(t: DashTable<V>) -> u64 {
     t.segments.len()
 }
 
-/// Locates `key` with precomputed 64-bit `hash` via SIMD probing across `home`, `neighbor`, and stash `64..68`.
-/// Returns `(seg_idx, bucket_idx, slot_idx)` on hit.
+/// Locates `key` with precomputed 64-bit `hash` via SIMD probing across `home`, `neighbor`,
+/// stash `64..68`, and (when non-empty) `overflow_buckets`.
+/// Returns `(seg_idx, bucket_idx, slot_idx)` on hit (`seg_idx == DASH_OVERFLOW_SEG` for overflow hits).
 @overflow(wrap)
 pub fn DashTable.locate<V>(t: DashTable<V>, key: [u8], hash: u64) -> Option<(u64, u64, u64)> {
     if t.len == 0u64 || t.dir.is_empty() {
         return .None
     }
-    let di = dash_dir_index(hash, t.global_depth)
-    if di >= t.dir.len() {
-        return .None
+    let eff_hash = dash_effective_hash(key, hash, t.hash_seed)
+    let di = dash_dir_index(eff_hash, t.global_depth)
+    if di < t.dir.len() {
+        let seg_idx = t.dir[di]
+        if seg_idx < t.segments.len() {
+            let fp = dash_hash_fp(eff_hash)
+            let hb = dash_home_bucket(eff_hash)
+            if dash_find_in_bucket<V>(t.segments[seg_idx].buckets[hb], key, eff_hash, fp) is .Some(slot) {
+                return .Some((seg_idx, hb, slot))
+            }
+            let nb = dash_neighbor_bucket(hb)
+            if dash_find_in_bucket<V>(t.segments[seg_idx].buckets[nb], key, eff_hash, fp) is .Some(slot) {
+                return .Some((seg_idx, nb, slot))
+            }
+            for sb in DASH_BUCKETS..DASH_TOTAL_BUCKETS {
+                if dash_find_in_bucket<V>(t.segments[seg_idx].buckets[sb], key, eff_hash, fp) is .Some(slot) {
+                    return .Some((seg_idx, sb, slot))
+                }
+            }
+        }
     }
-    let seg_idx = t.dir[di]
-    if seg_idx >= t.segments.len() {
-        return .None
-    }
-    let fp = dash_hash_fp(hash)
-    let hb = dash_home_bucket(hash)
-    if dash_find_in_bucket<V>(t.segments[seg_idx].buckets[hb], key, hash, fp) is .Some(slot) {
-        return .Some((seg_idx, hb, slot))
-    }
-    let nb = dash_neighbor_bucket(hb)
-    if dash_find_in_bucket<V>(t.segments[seg_idx].buckets[nb], key, hash, fp) is .Some(slot) {
-        return .Some((seg_idx, nb, slot))
-    }
-    for sb in DASH_BUCKETS..DASH_TOTAL_BUCKETS {
-        if dash_find_in_bucket<V>(t.segments[seg_idx].buckets[sb], key, hash, fp) is .Some(slot) {
-            return .Some((seg_idx, sb, slot))
+    if t.overflow_len > 0u64 {
+        let fp = dash_hash_fp(eff_hash)
+        for bi in 0u64..t.overflow_buckets.len() {
+            if dash_find_in_bucket<V>(t.overflow_buckets[bi], key, eff_hash, fp) is .Some(slot) {
+                return .Some((DASH_OVERFLOW_SEG, bi, slot))
+            }
         }
     }
     .None
@@ -523,11 +783,22 @@ pub fn DashTable.locate<V>(t: DashTable<V>, key: [u8], hash: u64) -> Option<(u64
 /// Sets the 1-bit SIEVE `visited` flag for `(seg_idx, bucket_idx, slot_idx)` with zero pointer chasing.
 @overflow(wrap)
 pub fn DashTable.touch<V>(mut t: DashTable<V>, seg_idx: u64, bucket_idx: u64, slot_idx: u64) {
-    if seg_idx >= t.segments.len() || bucket_idx >= DASH_TOTAL_BUCKETS || slot_idx >= DASH_SLOTS {
+    if slot_idx >= DASH_SLOTS {
         return
     }
     let bit: u16 = 1u16 << slot_idx.to_u16()
-    t.segments[seg_idx].buckets[bucket_idx].visited = t.segments[seg_idx].buckets[bucket_idx].visited | bit
+    if seg_idx == DASH_OVERFLOW_SEG {
+        if bucket_idx < t.overflow_buckets.len() && (t.overflow_buckets[bucket_idx].occupied & bit) != 0u16 {
+            t.overflow_buckets[bucket_idx].visited = t.overflow_buckets[bucket_idx].visited | bit
+        }
+        return
+    }
+    if seg_idx >= t.segments.len() || bucket_idx >= DASH_TOTAL_BUCKETS {
+        return
+    }
+    if (t.segments[seg_idx].buckets[bucket_idx].occupied & bit) != 0u16 {
+        t.segments[seg_idx].buckets[bucket_idx].visited = t.segments[seg_idx].buckets[bucket_idx].visited | bit
+    }
 }
 
 /// Returns the `EntryMeta` stored at `(seg_idx, bucket_idx, slot_idx)`.
@@ -537,7 +808,16 @@ pub fn DashTable.get_at_meta<V>(
     bucket_idx: u64,
     slot_idx: u64,
 ) -> EntryMeta {
-    if seg_idx >= t.segments.len() || bucket_idx >= DASH_TOTAL_BUCKETS || slot_idx >= DASH_SLOTS {
+    if slot_idx >= DASH_SLOTS {
+        return dash_empty_meta()
+    }
+    if seg_idx == DASH_OVERFLOW_SEG {
+        if bucket_idx >= t.overflow_buckets.len() {
+            return dash_empty_meta()
+        }
+        return t.overflow_buckets[bucket_idx].metas[slot_idx]
+    }
+    if seg_idx >= t.segments.len() || bucket_idx >= DASH_TOTAL_BUCKETS {
         return dash_empty_meta()
     }
     t.segments[seg_idx].buckets[bucket_idx].metas[slot_idx]
@@ -551,7 +831,18 @@ pub fn DashTable.set_at_meta<V>(
     slot_idx: u64,
     meta: EntryMeta,
 ) {
-    if seg_idx >= t.segments.len() || bucket_idx >= DASH_TOTAL_BUCKETS || slot_idx >= DASH_SLOTS {
+    if slot_idx >= DASH_SLOTS {
+        return
+    }
+    if seg_idx == DASH_OVERFLOW_SEG {
+        if bucket_idx >= t.overflow_buckets.len() {
+            return
+        }
+        t.overflow_buckets[bucket_idx].metas[slot_idx] = meta
+        dash_bump_bucket_version<V>(mut t, seg_idx, bucket_idx)
+        return
+    }
+    if seg_idx >= t.segments.len() || bucket_idx >= DASH_TOTAL_BUCKETS {
         return
     }
     t.segments[seg_idx].buckets[bucket_idx].metas[slot_idx] = meta
@@ -565,7 +856,19 @@ pub fn DashTable.get_at_val<V>(
     bucket_idx: u64,
     slot_idx: u64,
 ) -> Option<view V> from { t } {
-    if seg_idx >= t.segments.len() || bucket_idx >= DASH_TOTAL_BUCKETS || slot_idx >= DASH_SLOTS {
+    if slot_idx >= DASH_SLOTS {
+        return .None
+    }
+    if seg_idx == DASH_OVERFLOW_SEG {
+        if bucket_idx >= t.overflow_buckets.len() {
+            return .None
+        }
+        return match t.overflow_buckets[bucket_idx].vals[slot_idx] {
+            .Some(v) => .Some(v),
+            .None => .None,
+        }
+    }
+    if seg_idx >= t.segments.len() || bucket_idx >= DASH_TOTAL_BUCKETS {
         return .None
     }
     match t.segments[seg_idx].buckets[bucket_idx].vals[slot_idx] {
@@ -582,7 +885,16 @@ pub fn DashTable.take_at_val<V>(
     bucket_idx: u64,
     slot_idx: u64,
 ) -> Option<V> {
-    if seg_idx >= t.segments.len() || bucket_idx >= DASH_TOTAL_BUCKETS || slot_idx >= DASH_SLOTS {
+    if slot_idx >= DASH_SLOTS {
+        return .None
+    }
+    if seg_idx == DASH_OVERFLOW_SEG {
+        if bucket_idx >= t.overflow_buckets.len() {
+            return .None
+        }
+        return dash_swap_opt_slot<V>(mut t.overflow_buckets[bucket_idx].vals, slot_idx, Option<V>.None)
+    }
+    if seg_idx >= t.segments.len() || bucket_idx >= DASH_TOTAL_BUCKETS {
         return .None
     }
     dash_swap_opt_slot<V>(mut t.segments[seg_idx].buckets[bucket_idx].vals, slot_idx, Option<V>.None)
@@ -598,7 +910,19 @@ pub fn DashTable.put_at_val<V>(
     old_bytes: u64,
     new_bytes: u64,
 ) {
-    if seg_idx >= t.segments.len() || bucket_idx >= DASH_TOTAL_BUCKETS || slot_idx >= DASH_SLOTS {
+    if slot_idx >= DASH_SLOTS {
+        return
+    }
+    if seg_idx == DASH_OVERFLOW_SEG {
+        if bucket_idx >= t.overflow_buckets.len() {
+            return
+        }
+        let _ = dash_swap_opt_slot<V>(mut t.overflow_buckets[bucket_idx].vals, slot_idx, .Some(move val))
+        t.approx_bytes = dash_sub_u64(t.approx_bytes, old_bytes) + new_bytes
+        dash_bump_bucket_version<V>(mut t, seg_idx, bucket_idx)
+        return
+    }
+    if seg_idx >= t.segments.len() || bucket_idx >= DASH_TOTAL_BUCKETS {
         return
     }
     let _ = dash_swap_opt_slot<V>(mut t.segments[seg_idx].buckets[bucket_idx].vals, slot_idx, .Some(move val))
@@ -606,8 +930,85 @@ pub fn DashTable.put_at_val<V>(
     dash_bump_bucket_version<V>(mut t, seg_idx, bucket_idx)
 }
 
+/// Inserts a new `(key, meta, val)` entry or overwrites an existing key in place, returning a
+/// fail-closed `Result<Option<V>, DashError>` so extreme collision chains never drop keys silently.
+@overflow(wrap)
+pub fn DashTable.put_checked<V>(
+    mut t: DashTable<V>,
+    move key: Vec<u8>,
+    hash: u64,
+    meta: EntryMeta,
+    move val: V,
+    val_bytes: u64,
+) -> Result<Option<V>, DashError> {
+    let existing = t.locate(key.view_of(), hash)
+    if existing is .Some(loc) {
+        let seg_idx = loc.0
+        let bucket_idx = loc.1
+        let slot_idx = loc.2
+        if seg_idx == DASH_OVERFLOW_SEG {
+            t.overflow_buckets[bucket_idx].metas[slot_idx] = meta
+            let prev = dash_swap_opt_slot<V>(
+                mut t.overflow_buckets[bucket_idx].vals,
+                slot_idx,
+                .Some(move val),
+            )
+            t.approx_bytes += val_bytes
+            dash_bump_bucket_version<V>(mut t, seg_idx, bucket_idx)
+            return .Ok(move prev)
+        }
+        t.segments[seg_idx].buckets[bucket_idx].metas[slot_idx] = meta
+        let prev = dash_swap_opt_slot<V>(
+            mut t.segments[seg_idx].buckets[bucket_idx].vals,
+            slot_idx,
+            .Some(move val),
+        )
+        t.approx_bytes += val_bytes
+        dash_bump_bucket_version<V>(mut t, seg_idx, bucket_idx)
+        return .Ok(move prev)
+    }
+
+    let eff_hash = dash_effective_hash(key.view_of(), hash, t.hash_seed)
+    let attempts: u8 = 0u8
+    while attempts <= DASH_MAX_GLOBAL_DEPTH {
+        let di = dash_dir_index(eff_hash, t.global_depth)
+        let seg_idx = t.dir[di]
+        if dash_find_free_slot_in_segment<V>(t.segments[seg_idx], eff_hash) is .Some(dst) {
+            let bucket_idx = dst.0
+            let slot_idx = dst.1
+            let key_len = key.len()
+            dash_insert_into_bucket_raw<V>(
+                mut t.segments[seg_idx].buckets[bucket_idx],
+                slot_idx,
+                move key,
+                eff_hash,
+                meta,
+                move val,
+                false,
+            )
+            t.len += 1u64
+            t.approx_bytes += DASH_ENTRY_OVERHEAD_BYTES + key_len + val_bytes
+            dash_bump_bucket_version<V>(mut t, seg_idx, bucket_idx)
+            return .Ok(.None)
+        }
+        if !dash_can_split_separate<V>(t.segments[seg_idx], eff_hash) {
+            break
+        }
+        if !dash_split_segment<V>(mut t, seg_idx, eff_hash) {
+            break
+        }
+        attempts += 1u8
+    }
+
+    match dash_put_overflow<V>(mut t, move key, eff_hash, meta, move val, val_bytes) {
+        .Ok(_) => .Ok(.None),
+        .Err(e) => .Err(e),
+    }
+}
+
 /// Inserts a new `(key, meta, val)` entry or overwrites an existing key in place.
-/// Splits only the overflowing segment if home, neighbor, and all 4 stash buckets are full.
+/// Splits only the overflowing segment if home, neighbor, and all 4 stash buckets are full,
+/// and spills losslessly into `overflow_buckets` on adversarial/max-depth collisions.
 /// On overwrite, returns `.Some(old_val)` and adds `val_bytes` (caller subtracts old value bytes via `sub_bytes`).
 @overflow(wrap)
 pub fn DashTable.put<V>(
@@ -618,50 +1019,10 @@ pub fn DashTable.put<V>(
     move val: V,
     val_bytes: u64,
 ) -> Option<V> {
-    let existing = t.locate(key.view_of(), hash)
-    if existing is .Some(loc) {
-        let seg_idx = loc.0
-        let bucket_idx = loc.1
-        let slot_idx = loc.2
-        t.segments[seg_idx].buckets[bucket_idx].metas[slot_idx] = meta
-        let prev = dash_swap_opt_slot<V>(
-            mut t.segments[seg_idx].buckets[bucket_idx].vals,
-            slot_idx,
-            .Some(move val),
-        )
-        t.approx_bytes += val_bytes
-        dash_bump_bucket_version<V>(mut t, seg_idx, bucket_idx)
-        return prev
+    match t.put_checked(move key, hash, meta, move val, val_bytes) {
+        .Ok(prev) => prev,
+        .Err(_) => .None,
     }
-
-    let attempts: u8 = 0u8
-    while attempts <= DASH_MAX_GLOBAL_DEPTH {
-        let di = dash_dir_index(hash, t.global_depth)
-        let seg_idx = t.dir[di]
-        if dash_find_free_slot_in_segment<V>(t.segments[seg_idx], hash) is .Some(dst) {
-            let bucket_idx = dst.0
-            let slot_idx = dst.1
-            let key_len = key.len()
-            dash_insert_into_bucket_raw<V>(
-                mut t.segments[seg_idx].buckets[bucket_idx],
-                slot_idx,
-                move key,
-                hash,
-                meta,
-                move val,
-                false,
-            )
-            t.len += 1u64
-            t.approx_bytes += DASH_ENTRY_OVERHEAD_BYTES + key_len + val_bytes
-            dash_bump_bucket_version<V>(mut t, seg_idx, bucket_idx)
-            return .None
-        }
-        if !dash_split_segment<V>(mut t, seg_idx, hash) {
-            return .None
-        }
-        attempts += 1u8
-    }
-    .None
 }
 
 /// Removes the entry at `(seg_idx, bucket_idx, slot_idx)` and returns `(key, meta, val)`.
@@ -673,10 +1034,44 @@ pub fn DashTable.remove_at<V>(
     slot_idx: u64,
     val_bytes: u64,
 ) -> Option<(Vec<u8>, EntryMeta, V)> {
-    if seg_idx >= t.segments.len() || bucket_idx >= DASH_TOTAL_BUCKETS || slot_idx >= DASH_SLOTS {
+    if slot_idx >= DASH_SLOTS {
         return .None
     }
     let bit: u16 = 1u16 << slot_idx.to_u16()
+    if seg_idx == DASH_OVERFLOW_SEG {
+        if bucket_idx >= t.overflow_buckets.len() {
+            return .None
+        }
+        let occ = t.overflow_buckets[bucket_idx].occupied
+        if (occ & bit) == 0u16 {
+            return .None
+        }
+        t.overflow_buckets[bucket_idx].occupied = occ & (~bit)
+        t.overflow_buckets[bucket_idx].visited = t.overflow_buckets[bucket_idx].visited & (~bit)
+        t.overflow_buckets[bucket_idx].fps[slot_idx] = 0u8
+        t.overflow_buckets[bucket_idx].hashes[slot_idx] = 0u64
+        let meta = t.overflow_buckets[bucket_idx].metas[slot_idx]
+        t.overflow_buckets[bucket_idx].metas[slot_idx] = dash_empty_meta()
+        let old_key = std.mem.take(mut t.overflow_buckets[bucket_idx].keys[slot_idx])
+        let key_len = old_key.len()
+        let old_val_opt = dash_swap_opt_slot<V>(
+            mut t.overflow_buckets[bucket_idx].vals,
+            slot_idx,
+            Option<V>.None,
+        )
+        t.overflow_len = dash_sub_u64(t.overflow_len, 1u64)
+        t.len = dash_sub_u64(t.len, 1u64)
+        t.approx_bytes = dash_sub_u64(t.approx_bytes, DASH_ENTRY_OVERHEAD_BYTES + key_len + val_bytes)
+        dash_bump_bucket_version<V>(mut t, seg_idx, bucket_idx)
+        dash_trim_overflow_buckets<V>(mut t)
+        let .Some(old_val) = old_val_opt else {
+            return .None
+        }
+        return .Some((move old_key, meta, move old_val))
+    }
+    if seg_idx >= t.segments.len() || bucket_idx >= DASH_TOTAL_BUCKETS {
+        return .None
+    }
     let occ = t.segments[seg_idx].buckets[bucket_idx].occupied
     if (occ & bit) == 0u16 {
         return .None
@@ -744,6 +1139,7 @@ pub fn DashTable.evict_one_sieve<V>(mut t: DashTable<V>) -> Option<(Vec<u8>, Ent
         let cur_slot = t.hand_slot
         let occ = t.segments[cur_seg].buckets[cur_bucket].occupied
         if occ == 0u16 {
+            t.segments[cur_seg].buckets[cur_bucket].visited = 0u16
             steps += DASH_SLOTS - cur_slot
             dash_advance_hand_bucket<V>(mut t)
             continue
@@ -754,17 +1150,55 @@ pub fn DashTable.evict_one_sieve<V>(mut t: DashTable<V>) -> Option<(Vec<u8>, Ent
         if (occ & bit) == 0u16 {
             continue
         }
-        let vis = t.segments[cur_seg].buckets[cur_bucket].visited
+        let vis = t.segments[cur_seg].buckets[cur_bucket].visited & occ
+        t.segments[cur_seg].buckets[cur_bucket].visited = vis
         if (vis & bit) != 0u16 {
             t.segments[cur_seg].buckets[cur_bucket].visited = vis & (~bit)
         } else {
-            return t.remove_at(cur_seg, cur_bucket, cur_slot, 0u64)
+            let removed = t.remove_at(cur_seg, cur_bucket, cur_slot, 0u64)
+            if removed is .Some(entry) {
+                return .Some(move entry)
+            }
+        }
+    }
+    // Sweep overflow buckets if all primary segments were empty or hot.
+    if t.overflow_len > 0u64 {
+        for pass in 0u64..2u64 {
+            let _ = pass
+            for bi in 0u64..t.overflow_buckets.len() {
+                let occ = t.overflow_buckets[bi].occupied
+                if occ == 0u16 {
+                    t.overflow_buckets[bi].visited = 0u16
+                    continue
+                }
+                let vis = t.overflow_buckets[bi].visited & occ
+                t.overflow_buckets[bi].visited = vis
+                let m: u32 = occ.to_u32()
+                while m != 0u32 {
+                    let slot = std.u32.trailing_zeros(m).to_u64()
+                    m = m & (m - 1u32)
+                    if slot >= DASH_SLOTS {
+                        continue
+                    }
+                    let bit: u16 = 1u16 << slot.to_u16()
+                    if (t.overflow_buckets[bi].visited & bit) != 0u16 {
+                        t.overflow_buckets[bi].visited = t.overflow_buckets[bi].visited & (~bit)
+                    } else {
+                        let removed = t.remove_at(DASH_OVERFLOW_SEG, bi, slot, 0u64)
+                        if removed is .Some(entry) {
+                            return .Some(move entry)
+                        }
+                    }
+                }
+            }
         }
     }
     .None
 }
 
-/// Samples up to 16 occupied keys from the sweeping hand and evicts the one with smallest positive `expire_at_ms`.
+/// Scans across segments (and overflow buckets) past persistent keys to collect up to 16 volatile
+/// TTL candidates (bounded to 256 occupied inspections once a volatile key is found, or up to 1,024
+/// occupied inspections while searching for the first volatile key), evicting the earliest `expire_at_ms`.
 /// Subtracts key + entry overhead from `approx_bytes`; caller subtracts value bytes via `sub_bytes`.
 @overflow(wrap)
 pub fn DashTable.evict_one_volatile_ttl<V>(mut t: DashTable<V>) -> Option<(Vec<u8>, EntryMeta, V)> {
@@ -774,14 +1208,21 @@ pub fn DashTable.evict_one_volatile_ttl<V>(mut t: DashTable<V>) -> Option<(Vec<u
     dash_normalize_hand<V>(mut t)
     let max_steps = t.segments.len() * DASH_TOTAL_BUCKETS * DASH_SLOTS
     let steps: u64 = 0u64
-    let sampled: u64 = 0u64
+    let occupied_inspected: u64 = 0u64
+    let volatile_sampled: u64 = 0u64
     let has_best = false
     let best_exp: u64 = std.u64.MAX
     let best_seg: u64 = 0u64
     let best_bucket: u64 = 0u64
     let best_slot: u64 = 0u64
 
-    while steps < max_steps && sampled < 16u64 {
+    while steps < max_steps && volatile_sampled < 16u64 {
+        if has_best && occupied_inspected >= 256u64 {
+            break
+        }
+        if !has_best && occupied_inspected >= 1024u64 {
+            break
+        }
         let cur_seg = t.hand_seg
         let cur_bucket = t.hand_bucket
         let cur_slot = t.hand_slot
@@ -797,14 +1238,47 @@ pub fn DashTable.evict_one_volatile_ttl<V>(mut t: DashTable<V>) -> Option<(Vec<u
         if (occ & bit) == 0u16 {
             continue
         }
-        sampled += 1u64
+        occupied_inspected += 1u64
         let exp = t.segments[cur_seg].buckets[cur_bucket].metas[cur_slot].expire_at_ms
-        if exp > NO_EXPIRE && (!has_best || exp < best_exp) {
-            has_best = true
-            best_exp = exp
-            best_seg = cur_seg
-            best_bucket = cur_bucket
-            best_slot = cur_slot
+        if exp > NO_EXPIRE {
+            volatile_sampled += 1u64
+            if !has_best || exp < best_exp {
+                has_best = true
+                best_exp = exp
+                best_seg = cur_seg
+                best_bucket = cur_bucket
+                best_slot = cur_slot
+            }
+        }
+    }
+
+    if t.overflow_len > 0u64 && volatile_sampled < 16u64 {
+        let ov_inspected: u64 = 0u64
+        for bi in 0u64..t.overflow_buckets.len() {
+            if volatile_sampled >= 16u64 || ov_inspected >= 256u64 {
+                break
+            }
+            let occ = t.overflow_buckets[bi].occupied
+            let m: u32 = occ.to_u32()
+            while m != 0u32 && volatile_sampled < 16u64 && ov_inspected < 256u64 {
+                let slot = std.u32.trailing_zeros(m).to_u64()
+                m = m & (m - 1u32)
+                if slot >= DASH_SLOTS {
+                    continue
+                }
+                ov_inspected += 1u64
+                let exp = t.overflow_buckets[bi].metas[slot].expire_at_ms
+                if exp > NO_EXPIRE {
+                    volatile_sampled += 1u64
+                    if !has_best || exp < best_exp {
+                        has_best = true
+                        best_exp = exp
+                        best_seg = DASH_OVERFLOW_SEG
+                        best_bucket = bi
+                        best_slot = slot
+                    }
+                }
+            }
         }
     }
 
@@ -834,7 +1308,16 @@ pub fn DashTable.bucket_needs_snapshot<V>(
     bucket_idx: u64,
     snap_ver: u64,
 ) -> bool {
-    if snap_ver == 0u64 || seg_idx >= t.segments.len() || bucket_idx >= DASH_TOTAL_BUCKETS {
+    if snap_ver == 0u64 {
+        return false
+    }
+    if seg_idx == DASH_OVERFLOW_SEG {
+        if bucket_idx >= t.overflow_buckets.len() {
+            return false
+        }
+        return t.overflow_buckets[bucket_idx].version < snap_ver
+    }
+    if seg_idx >= t.segments.len() || bucket_idx >= DASH_TOTAL_BUCKETS {
         return false
     }
     t.segments[seg_idx].buckets[bucket_idx].version < snap_ver
@@ -847,6 +1330,18 @@ pub fn DashTable.mark_bucket_snapshotted<V>(
     bucket_idx: u64,
     snap_ver: u64,
 ) {
+    if seg_idx == DASH_OVERFLOW_SEG {
+        if bucket_idx >= t.overflow_buckets.len() {
+            return
+        }
+        if t.overflow_buckets[bucket_idx].version < snap_ver {
+            t.overflow_buckets[bucket_idx].version = snap_ver
+        }
+        if snap_ver > t.max_bucket_version {
+            t.max_bucket_version = snap_ver
+        }
+        return
+    }
     if seg_idx >= t.segments.len() || bucket_idx >= DASH_TOTAL_BUCKETS {
         return
     }
@@ -859,7 +1354,7 @@ pub fn DashTable.mark_bucket_snapshotted<V>(
 }
 
 /// Cursor-paginated key scan for Redis `SCAN`, skipping expired keys (`expire_at_ms > 0 && expire_at_ms <= now_ms`).
-/// Returns `(next_cursor, keys)`; `next_cursor == 0` indicates a completed full table scan.
+/// Covers both primary segments and `overflow_buckets`. Returns `(next_cursor, keys)`; `next_cursor == 0` means done.
 @overflow(wrap)
 pub fn DashTable.scan_keys<V>(
     t: DashTable<V>,
@@ -873,7 +1368,9 @@ pub fn DashTable.scan_keys<V>(
         return (0u64, move out)
     }
     let slots_per_seg = DASH_TOTAL_BUCKETS * DASH_SLOTS
-    let total_slots = num_segs * slots_per_seg
+    let seg_slots = num_segs * slots_per_seg
+    let ov_slots = t.overflow_buckets.len() * DASH_SLOTS
+    let total_slots = seg_slots + ov_slots
     if cursor >= total_slots {
         return (0u64, move out)
     }
@@ -883,26 +1380,49 @@ pub fn DashTable.scan_keys<V>(
     let pos = cursor
 
     while pos < total_slots && out.len() < target && buckets_visited < max_buckets_work {
-        let seg_idx = pos / slots_per_seg
-        let rem = pos % slots_per_seg
-        let bucket_idx = rem / DASH_SLOTS
-        let slot_idx = rem % DASH_SLOTS
-        let occ = t.segments[seg_idx].buckets[bucket_idx].occupied
-        if occ == 0u16 {
-            pos += DASH_SLOTS - slot_idx
-            buckets_visited += 1u64
-            continue
-        }
-        let bit: u16 = 1u16 << slot_idx.to_u16()
-        if (occ & bit) != 0u16 {
-            let exp = t.segments[seg_idx].buckets[bucket_idx].metas[slot_idx].expire_at_ms
-            if !(exp > NO_EXPIRE && exp <= now_ms) {
-                out.push(t.segments[seg_idx].buckets[bucket_idx].keys[slot_idx].clone())
+        if pos < seg_slots {
+            let seg_idx = pos / slots_per_seg
+            let rem = pos % slots_per_seg
+            let bucket_idx = rem / DASH_SLOTS
+            let slot_idx = rem % DASH_SLOTS
+            let occ = t.segments[seg_idx].buckets[bucket_idx].occupied
+            if occ == 0u16 {
+                pos += DASH_SLOTS - slot_idx
+                buckets_visited += 1u64
+                continue
             }
-        }
-        pos += 1u64
-        if slot_idx + 1u64 == DASH_SLOTS {
-            buckets_visited += 1u64
+            let bit: u16 = 1u16 << slot_idx.to_u16()
+            if (occ & bit) != 0u16 {
+                let exp = t.segments[seg_idx].buckets[bucket_idx].metas[slot_idx].expire_at_ms
+                if !(exp > NO_EXPIRE && exp <= now_ms) {
+                    out.push(t.segments[seg_idx].buckets[bucket_idx].keys[slot_idx].clone())
+                }
+            }
+            pos += 1u64
+            if slot_idx + 1u64 == DASH_SLOTS {
+                buckets_visited += 1u64
+            }
+        } else {
+            let ov_pos = pos - seg_slots
+            let ob_idx = ov_pos / DASH_SLOTS
+            let slot_idx = ov_pos % DASH_SLOTS
+            let occ = t.overflow_buckets[ob_idx].occupied
+            if occ == 0u16 {
+                pos += DASH_SLOTS - slot_idx
+                buckets_visited += 1u64
+                continue
+            }
+            let bit: u16 = 1u16 << slot_idx.to_u16()
+            if (occ & bit) != 0u16 {
+                let exp = t.overflow_buckets[ob_idx].metas[slot_idx].expire_at_ms
+                if !(exp > NO_EXPIRE && exp <= now_ms) {
+                    out.push(t.overflow_buckets[ob_idx].keys[slot_idx].clone())
+                }
+            }
+            pos += 1u64
+            if slot_idx + 1u64 == DASH_SLOTS {
+                buckets_visited += 1u64
+            }
         }
     }
 
@@ -910,10 +1430,12 @@ pub fn DashTable.scan_keys<V>(
     (next_cursor, move out)
 }
 
-/// Drops all keys and resets `t` back to a single empty segment (preserving monotonic `snapshot_version`).
+/// Drops all keys and resets `t` back to a single empty segment (preserving monotonic `snapshot_version` and `hash_seed`).
 pub fn DashTable.clear<V>(mut t: DashTable<V>) {
     t.segments.clear()
     t.segments.push(dash_new_segment<V>(0u8))
+    t.overflow_buckets.clear()
+    t.overflow_len = 0u64
     t.dir.clear()
     t.dir.push(0u64)
     t.global_depth = 0u8

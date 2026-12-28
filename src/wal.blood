@@ -9,11 +9,21 @@ pub const WAL_META_MAGIC: u32 = 0x5445_4d41u32
 /// Current metadata file format version.
 pub const WAL_META_VERSION: u8 = 1u8
 
+/// Magic bytes `"ASNP"` (LE) prefixing self-describing v2 disk snapshots (`snap-g<g>.bin`)
+/// with embedded `(group_id, cp_op, cp_view, cp_ck)` so recovery survives corrupt/missing `meta.bin`.
+pub const WAL_SNAP_MAGIC: u32 = 0x504e_5341u32
+
+/// Self-describing disk snapshot envelope format version.
+pub const WAL_SNAP_VERSION: u8 = 2u8
+
 /// Fixed WAL record header size: `magic:u32, tag:u8, reserved:u8, group_id:u16, body_len:u32`.
 priv const WAL_HEADER_BYTES: u64 = 12u64
 
 /// Trailing CRC32C checksum size per WAL record.
 priv const WAL_TRAILER_BYTES: u64 = 4u64
+
+/// Fixed v2 `"ASNP"` snapshot envelope header size: `magic:4, ver:1, rsv:1, gid:2, op:8, view:8, ck:8, len:4 = 36B`.
+priv const WAL_SNAP_HEADER_BYTES: u64 = 36u64
 
 /// WAL record tags.
 priv const WAL_TAG_ENTRY: u8 = 1u8
@@ -59,6 +69,11 @@ priv fn wal_snap_path(wal_dir: str, group_id: u16) -> str {
     "$wal_dir/snap-g$group_id.bin"
 }
 
+/// Fsyncs parent directory `dir` metadata so newly created segments, renames, and unlinks survive power loss.
+priv fn wal_sync_dir(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))?
+}
+
 /// Parses `"wal-NNNNNN.log"` filename -> `.Some(seg_num)`, else `.None`.
 priv fn wal_parse_seg_name(name: str) -> Option<u64> {
     if !name.starts_with("wal-") || !name.ends_with(".log") {
@@ -82,6 +97,84 @@ priv fn wal_parse_seg_name(name: str) -> Option<u64> {
         acc = acc * 10u64 + d
     }
     .Some(acc)
+}
+
+/// Encodes raw checkpoint payload `inner` inside a self-describing CRC32C-verified `"ASNP"` v2 envelope
+/// embedding `(group_id, cp_op, cp_view, cp_ck)`.
+priv fn wal_encode_snap_v2(
+    group_id: u16,
+    cp_op: u64,
+    cp_view: u64,
+    cp_ck: u64,
+    inner: [u8],
+) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(WAL_SNAP_HEADER_BYTES + inner.len() + 4u64)
+    out.push_u32_le(WAL_SNAP_MAGIC)
+    out.push_byte(WAL_SNAP_VERSION)
+    out.push_byte(0u8)
+    out.push_u16_le(group_id)
+    out.push_u64_le(cp_op)
+    out.push_u64_le(cp_view)
+    out.push_u64_le(cp_ck)
+    out.push_u32_le(inner.len().to_u32())
+    out.push_bytes(inner)
+    let crc = std.hash.crc32c(out.view_of())
+    out.push_u32_le(crc)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Decoded metadata from a v2 `"ASNP"` snapshot envelope (payload resides at `buf[WAL_SNAP_HEADER_BYTES..(WAL_SNAP_HEADER_BYTES + payload_len)]`).
+@derive(Copy, Eq, Show)
+priv struct WalSnapV2Header {
+    cp_op: u64
+    cp_view: u64
+    cp_ck: u64
+    payload_len: u64
+}
+
+/// Validates and parses an `"ASNP"` v2 snapshot envelope for `expected_group_id`.
+/// Returns `.Some(header)` on a valid v2 envelope, `.None` if malformed or not v2.
+priv fn wal_decode_snap_v2(buf: [u8], expected_group_id: u16) -> Option<WalSnapV2Header> {
+    if buf.len() < WAL_SNAP_HEADER_BYTES + 4u64 {
+        return .None
+    }
+    let magic = std.bytes.load_u32_le(buf, 0u64)
+    if magic != WAL_SNAP_MAGIC {
+        return .None
+    }
+    let body_end = buf.len() - 4u64
+    let want_crc = std.bytes.load_u32_le(buf, body_end)
+    if std.hash.crc32c(buf[0u64..body_end]) != want_crc {
+        return .None
+    }
+    let r = std.bytes.Reader.new(buf[0u64..WAL_SNAP_HEADER_BYTES])
+    let .Some(_) = r.u32_le() else { return .None }
+    let .Some(ver) = r.u8() else { return .None }
+    if ver != WAL_SNAP_VERSION {
+        return .None
+    }
+    let .Some(reserved) = r.u8() else { return .None }
+    if reserved != 0u8 {
+        return .None
+    }
+    let .Some(gid) = r.u16_le() else { return .None }
+    if gid != expected_group_id {
+        return .None
+    }
+    let .Some(cp_op) = r.u64_le() else { return .None }
+    let .Some(cp_view) = r.u64_le() else { return .None }
+    let .Some(cp_ck) = r.u64_le() else { return .None }
+    let .Some(plen_u32) = r.u32_le() else { return .None }
+    let plen = plen_u32.to_u64()
+    if WAL_SNAP_HEADER_BYTES + plen != body_end {
+        return .None
+    }
+    .Some(WalSnapV2Header {
+        cp_op,
+        cp_view,
+        cp_ck,
+        payload_len: plen,
+    })
 }
 
 /// Per-group reconstructed durable state loaded from `meta.bin`, snapshots, and WAL segments.
@@ -111,7 +204,7 @@ priv fn wal_group_state_new() -> WalGroupState {
 
 /// Segmented, CRC32C-verified, group-committed disk WAL + durable checkpoint manager.
 /// Uses pure `std.sys.Fs` (`fdatasync` / `F_BARRIERFSYNC` via `SyncMode.Ordered` for WAL appends,
-/// `SyncMode.Stable` for atomic snapshots and metadata).
+/// `SyncMode.Stable` + parent-directory `sync_dir_os` for segments, snapshots, and metadata).
 pub struct WalStore {
     pub enabled: bool
     pub durability: DurabilityMode
@@ -119,12 +212,15 @@ pub struct WalStore {
     pub num_groups: u16
     priv active_seg: u64
     priv active_bytes: u64
+    priv active_seg_max_op: u64
+    priv seg_max_op: Map<u64, u64>
     priv fd_raw: i32
     priv write_buf: std.bytes.Bytes
     priv pending_ops: Vec<(u16, u64)>
     priv disk_cp_op: Vec<u64>
     priv disk_cp_view: Vec<u64>
     priv disk_cp_ck: Vec<u64>
+    pub last_io_err: Option<str>
     pub total_flushes: u64
     pub total_records: u64
 }
@@ -138,12 +234,15 @@ pub fn WalStore.disabled() -> WalStore {
         num_groups: 0u16,
         active_seg: 0u64,
         active_bytes: 0u64,
+        active_seg_max_op: 0u64,
+        seg_max_op: Map.new<u64, u64>(),
         fd_raw: -1i32,
         write_buf: std.bytes.Bytes.new(),
         pending_ops: [],
         disk_cp_op: [],
         disk_cp_view: [],
         disk_cp_ck: [],
+        last_io_err: .None,
         total_flushes: 0u64,
         total_records: 0u64,
     }
@@ -176,7 +275,8 @@ pub fn WalStore.open(
     let wal_dir = "$root/node-$node_id"
     std.sys.Fs.make_dir_all(wal_dir)?
     let segs = wal_list_segments(wal_dir)?
-    let active_seg = if segs.is_empty() { 1u64 } else { segs[segs.len() - 1u64] }
+    let created_new = segs.is_empty()
+    let active_seg = if created_new { 1u64 } else { segs[segs.len() - 1u64] }
     let path = wal_segment_path(wal_dir, active_seg)
     let fd = std.sys.Fs.open(path, std.sys.OpenHow.Append)?
     let sz_res = try std.sys.Fs.size(fd)
@@ -188,6 +288,9 @@ pub fn WalStore.open(
             fail e
         },
     }
+    if created_new || sz == 0u64 {
+        wal_sync_dir(wal_dir)?
+    }
     let ng_u64 = num_groups.to_u64()
     WalStore {
         enabled: true,
@@ -196,12 +299,15 @@ pub fn WalStore.open(
         num_groups,
         active_seg,
         active_bytes: sz,
+        active_seg_max_op: 0u64,
+        seg_max_op: Map.new<u64, u64>(),
         fd_raw: raw,
         write_buf: std.bytes.Bytes.with_capacity(65_536u64),
         pending_ops: Vec.with_capacity<(u16, u64)>(256u64),
         disk_cp_op: Vec.filled<u64>(ng_u64, 0u64),
         disk_cp_view: Vec.filled<u64>(ng_u64, 0u64),
         disk_cp_ck: Vec.filled<u64>(ng_u64, 0u64),
+        last_io_err: .None,
         total_flushes: 0u64,
         total_records: 0u64,
     }
@@ -216,10 +322,25 @@ pub fn WalStore.close(mut wal: WalStore) needs { std.sys.Fs } {
     }
 }
 
-/// Appends one framed CRC32C record into `wal.write_buf`.
-priv fn wal_append_frame(mut wal: WalStore, tag: u8, group_id: u16, body: [u8]) {
-    if !wal.enabled || body.len() > WAL_MAX_RECORD_BYTES {
-        return
+/// Returns `true` if `wal` latched an oversize or I/O failure awaiting caller inspection.
+pub fn WalStore.has_io_err(wal: WalStore) -> bool {
+    wal.last_io_err.is_some()
+}
+
+/// Takes and clears the latched `last_io_err` message, if any.
+pub fn WalStore.take_last_err(mut wal: WalStore) -> Option<str> {
+    std.mem.replace(mut wal.last_io_err, Option<str>.None)
+}
+
+/// Appends one framed CRC32C record into `wal.write_buf`, returning `false` and latching
+/// `wal.last_io_err` if the record exceeds `WAL_MAX_RECORD_BYTES`.
+priv fn wal_append_frame(mut wal: WalStore, tag: u8, group_id: u16, body: [u8]) -> bool {
+    if !wal.enabled {
+        return true
+    }
+    if body.len() > WAL_MAX_RECORD_BYTES {
+        wal.last_io_err = .Some("WAL record exceeds WAL_MAX_RECORD_BYTES")
+        return false
     }
     let start = wal.write_buf.len()
     wal.write_buf.push_u32_le(WAL_MAGIC)
@@ -232,16 +353,24 @@ priv fn wal_append_frame(mut wal: WalStore, tag: u8, group_id: u16, body: [u8]) 
     let crc = std.hash.crc32c(wal.write_buf.view_range(start, end))
     wal.write_buf.push_u32_le(crc)
     wal.total_records += 1u64
+    true
 }
 
-/// Buffers a `vsr.LogEntry` (`Effect.Persist` / `Effect.RepairPersist`) for the next group-commit flush.
-pub fn WalStore.record_entry(mut wal: WalStore, group_id: u16, entry: vsr.LogEntry) {
+/// Fail-closed variant of `record_entry`: rejects oversize payloads with `.Err(...)` and latches
+/// `wal.last_io_err` instead of silently dropping records.
+pub fn WalStore.record_entry_checked(
+    mut wal: WalStore,
+    group_id: u16,
+    entry: vsr.LogEntry,
+) -> Result<(), str> {
     if !wal.enabled {
-        return
+        return .Ok(())
     }
     let plen = entry.payload.len()
     if plen > vsr.MAX_FRAME_BYTES {
-        return
+        let msg = "WAL entry payload exceeds MAX_FRAME_BYTES"
+        wal.last_io_err = .Some(msg.clone())
+        return .Err(msg)
     }
     let body = std.bytes.Bytes.with_capacity(60u64 + plen)
     body.push_u64_le(entry.op)
@@ -253,8 +382,20 @@ pub fn WalStore.record_entry(mut wal: WalStore, group_id: u16, entry: vsr.LogEnt
     body.push_u64_le(entry.client_req_id)
     body.push_u32_le(plen.to_u32())
     body.push_bytes(entry.payload.view_of())
-    wal_append_frame(mut wal, WAL_TAG_ENTRY, group_id, body.view_of())
+    if !wal_append_frame(mut wal, WAL_TAG_ENTRY, group_id, body.view_of()) {
+        return .Err("WAL record exceeds WAL_MAX_RECORD_BYTES")
+    }
+    if entry.op > wal.active_seg_max_op {
+        wal.active_seg_max_op = entry.op
+    }
     wal.pending_ops.push((group_id, entry.op))
+    .Ok(())
+}
+
+/// Buffers a `vsr.LogEntry` (`Effect.Persist` / `Effect.RepairPersist`) for the next group-commit flush.
+/// Oversize entries latch `wal.last_io_err` so subsequent `flush_sync`/`flush_nosync` fail closed.
+pub fn WalStore.record_entry(mut wal: WalStore, group_id: u16, entry: vsr.LogEntry) {
+    let _ = wal.record_entry_checked(group_id, entry)
 }
 
 /// Buffers a durable view bump (`Effect.PersistView`, VSR Defect #5).
@@ -264,7 +405,7 @@ pub fn WalStore.record_view(mut wal: WalStore, group_id: u16, view: u64) {
     }
     let body = std.bytes.Bytes.with_capacity(8u64)
     body.push_u64_le(view)
-    wal_append_frame(mut wal, WAL_TAG_VIEW, group_id, body.view_of())
+    let _ = wal_append_frame(mut wal, WAL_TAG_VIEW, group_id, body.view_of())
 }
 
 /// Buffers a committed op watermark so cold restarts know which WAL tail entries were quorum-committed.
@@ -274,7 +415,7 @@ pub fn WalStore.record_commit(mut wal: WalStore, group_id: u16, commit_op: u64) 
     }
     let body = std.bytes.Bytes.with_capacity(8u64)
     body.push_u64_le(commit_op)
-    wal_append_frame(mut wal, WAL_TAG_COMMIT, group_id, body.view_of())
+    let _ = wal_append_frame(mut wal, WAL_TAG_COMMIT, group_id, body.view_of())
 }
 
 /// Buffers a committed membership reconfiguration record (`config_epoch`, `voters`).
@@ -288,7 +429,7 @@ pub fn WalStore.record_config(mut wal: WalStore, group_id: u16, config_epoch: u6
     for i in 0u64..voters.len() {
         body.push_u16_le(voters[i])
     }
-    wal_append_frame(mut wal, WAL_TAG_CONFIG, group_id, body.view_of())
+    let _ = wal_append_frame(mut wal, WAL_TAG_CONFIG, group_id, body.view_of())
 }
 
 /// Returns `true` if `wal` has buffered bytes awaiting a flush.
@@ -296,22 +437,38 @@ pub fn WalStore.has_pending(wal: WalStore) -> bool {
     wal.enabled && !wal.write_buf.is_empty()
 }
 
-/// Rotates to a fresh WAL segment file when the active segment exceeds `WAL_SEGMENT_MAX_BYTES`.
-priv fn wal_maybe_rotate(mut wal: WalStore) needs { std.sys.Fs } fails { std.sys.IoError } {
-    if !wal.enabled || wal.active_bytes < WAL_SEGMENT_MAX_BYTES {
+/// Unconditionally rotates to `active_seg + 1`, recording the previous segment's `max_op` and
+/// fsyncing the parent directory so the new segment's directory entry is durable.
+pub fn WalStore.force_rotate(mut wal: WalStore) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !wal.enabled {
         return
     }
+    wal.seg_max_op.insert(wal.active_seg, wal.active_seg_max_op)
     wal.close()
     wal.active_seg += 1u64
     let path = wal_segment_path(wal.wal_dir, wal.active_seg)
     let fd = std.sys.Fs.open(path, std.sys.OpenHow.Append)?
     wal.fd_raw = std.os.into_raw(move fd)
     wal.active_bytes = 0u64
+    wal.active_seg_max_op = 0u64
+    wal_sync_dir(wal.wal_dir)?
+}
+
+/// Rotates to a fresh WAL segment file when the active segment exceeds `WAL_SEGMENT_MAX_BYTES`.
+priv fn wal_maybe_rotate(mut wal: WalStore) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !wal.enabled || wal.active_bytes < WAL_SEGMENT_MAX_BYTES {
+        return
+    }
+    wal.force_rotate()?
 }
 
 /// Writes all buffered WAL records in one syscall and calls `SyncMode.Ordered` (`fdatasync`),
 /// returning the list of `(group_id, op)` entries now durable on disk.
+/// Fails closed if a prior record latched `wal.last_io_err` or if write/sync errors.
 pub fn WalStore.flush_sync(mut wal: WalStore) -> Vec<(u16, u64)> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if wal.last_io_err.is_some() {
+        fail std.sys.io_of(std.os.EIO, wal.wal_dir)
+    }
     if !wal.enabled || wal.fd_raw < 0i32 {
         wal.write_buf.clear()
         return std.mem.take(mut wal.pending_ops)
@@ -329,6 +486,7 @@ pub fn WalStore.flush_sync(mut wal: WalStore) -> Vec<(u16, u64)> needs { std.sys
     }
     wal.fd_raw = std.os.into_raw(move fd)
     if write_res is .Some(err) {
+        wal.last_io_err = .Some("WAL flush_sync I/O failure")
         fail err
     }
     wal.active_bytes += wal.write_buf.len()
@@ -339,7 +497,11 @@ pub fn WalStore.flush_sync(mut wal: WalStore) -> Vec<(u16, u64)> needs { std.sys
 }
 
 /// Writes buffered WAL records without calling `fdatasync` (used between periodic sync ticks in `quorum-ram-wal`).
+/// Fails closed if a prior record latched `wal.last_io_err` or if write errors.
 pub fn WalStore.flush_nosync(mut wal: WalStore) -> Vec<(u16, u64)> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if wal.last_io_err.is_some() {
+        fail std.sys.io_of(std.os.EIO, wal.wal_dir)
+    }
     if !wal.enabled || wal.fd_raw < 0i32 || wal.write_buf.is_empty() {
         return std.mem.take(mut wal.pending_ops)
     }
@@ -352,6 +514,7 @@ pub fn WalStore.flush_nosync(mut wal: WalStore) -> Vec<(u16, u64)> needs { std.s
     }
     wal.fd_raw = std.os.into_raw(move fd)
     if write_res is .Some(err) {
+        wal.last_io_err = .Some("WAL flush_nosync I/O failure")
         fail err
     }
     wal.active_bytes += wal.write_buf.len()
@@ -359,6 +522,98 @@ pub fn WalStore.flush_nosync(mut wal: WalStore) -> Vec<(u16, u64)> needs { std.s
     wal.total_flushes += 1u64
     wal_maybe_rotate(mut wal)?
     std.mem.take(mut wal.pending_ops)
+}
+
+/// Computes the highest `WAL_TAG_ENTRY` op present in one raw WAL segment buffer.
+priv fn wal_scan_segment_max_op(data: [u8]) -> u64 {
+    let n = data.len()
+    let pos: u64 = 0u64
+    let max_op: u64 = 0u64
+    while pos + WAL_HEADER_BYTES + WAL_TRAILER_BYTES <= n {
+        let magic = std.bytes.load_u32_le(data, pos)
+        if magic != WAL_MAGIC {
+            break
+        }
+        let tag = data[pos + 4u64]
+        let reserved = data[pos + 5u64]
+        if reserved != 0u8 {
+            break
+        }
+        let body_len = std.bytes.load_u32_le(data, pos + 8u64).to_u64()
+        if body_len > WAL_MAX_RECORD_BYTES {
+            break
+        }
+        let total = WAL_HEADER_BYTES + body_len + WAL_TRAILER_BYTES
+        if pos + total > n {
+            break
+        }
+        let body_end = pos + WAL_HEADER_BYTES + body_len
+        let want_crc = std.bytes.load_u32_le(data, body_end)
+        if std.hash.crc32c(data[pos..body_end]) != want_crc {
+            break
+        }
+        if tag == WAL_TAG_ENTRY && body_len >= 8u64 {
+            let op = std.bytes.load_u64_le(data, pos + WAL_HEADER_BYTES)
+            if op > max_op {
+                max_op = op
+            }
+        }
+        pos += total
+    }
+    max_op
+}
+
+/// Returns the minimum durable checkpoint op across all groups (`0` if any group has no snapshot yet).
+pub fn WalStore.min_checkpoint_op(wal: WalStore) -> u64 {
+    if !wal.enabled || wal.disk_cp_op.is_empty() {
+        return 0u64
+    }
+    let min_op = wal.disk_cp_op[0u64]
+    for i in 1u64..wal.disk_cp_op.len() {
+        if wal.disk_cp_op[i] < min_op {
+            min_op = wal.disk_cp_op[i]
+        }
+    }
+    min_op
+}
+
+/// Deletes obsolete rotated WAL segments (`seg_num < wal.active_seg`) whose highest recorded entry
+/// `op` is strictly below `min_keep_op`. Fsyncs `wal_dir` after unlinking and returns deleted count.
+/// Never deletes the active segment or any segment containing entries `>= min_keep_op`.
+pub fn WalStore.gc_segments_below(
+    mut wal: WalStore,
+    min_keep_op: u64,
+) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !wal.enabled || min_keep_op == 0u64 {
+        return 0u64
+    }
+    let segs = wal_list_segments(wal.wal_dir)?
+    let deleted: u64 = 0u64
+    for i in 0u64..segs.len() {
+        let seg_num = segs[i]
+        if seg_num >= wal.active_seg {
+            continue
+        }
+        let path = wal_segment_path(wal.wal_dir, seg_num)
+        let seg_max: u64 = match wal.seg_max_op.lookup(seg_num) {
+            .Some(v) => v,
+            .None => {
+                let raw = std.sys.Fs.read_regular_bounded(path, WAL_MAX_READ_SEGMENT)?
+                let scanned = wal_scan_segment_max_op(raw.view_of())
+                wal.seg_max_op.insert(seg_num, scanned)
+                scanned
+            },
+        }
+        if seg_max < min_keep_op {
+            std.sys.Fs.remove(path)?
+            let _ = wal.seg_max_op.remove(seg_num)
+            deleted += 1u64
+        }
+    }
+    if deleted > 0u64 {
+        wal_sync_dir(wal.wal_dir)?
+    }
+    deleted
 }
 
 /// Atomically writes durable node metadata (`meta.bin`) capturing every group's `disk_view`,
@@ -396,7 +651,8 @@ pub fn WalStore.persist_meta(wal: WalStore, node: AortaNode) needs { std.sys.Fs 
     std.sys.Fs.write_durable(wal_meta_path(wal.wal_dir), out.view_of(), std.os.SyncMode.Stable)?
 }
 
-/// Atomically persists a CRC32C-verified forkless checkpoint for `group_id` alongside `meta.bin`.
+/// Atomically persists a self-describing `"ASNP"` v2 CRC32C-verified forkless checkpoint for `group_id`
+/// (embedding `cp_op`, `cp_view`, `cp_ck`) alongside `meta.bin`.
 pub fn WalStore.persist_group_snapshot(
     mut wal: WalStore,
     mut node: AortaNode,
@@ -414,18 +670,22 @@ pub fn WalStore.persist_group_snapshot(
     if cop > node.vsr_node.groups[gidx].checkpoint_op {
         let _ = node.vsr_node.groups[gidx].take_checkpoint(cop)
     }
-    let snap = node.encode_group_checkpoint(group_id, now_ms)
-    std.sys.Fs.write_durable(wal_snap_path(wal.wal_dir, group_id), snap.view_of(), std.os.SyncMode.Stable)?
+    let cp_op = node.vsr_node.groups[gidx].checkpoint_op
+    let cp_view = node.vsr_node.groups[gidx].checkpoint_view
+    let cp_ck = node.vsr_node.groups[gidx].checkpoint_checksum
+    let inner = node.encode_group_checkpoint(group_id, now_ms)
+    let wrapped = wal_encode_snap_v2(group_id, cp_op, cp_view, cp_ck, inner.view_of())
+    std.sys.Fs.write_durable(wal_snap_path(wal.wal_dir, group_id), wrapped.view_of(), std.os.SyncMode.Stable)?
     if gidx < wal.disk_cp_op.len() {
-        wal.disk_cp_op[gidx] = node.vsr_node.groups[gidx].checkpoint_op
-        wal.disk_cp_view[gidx] = node.vsr_node.groups[gidx].checkpoint_view
-        wal.disk_cp_ck[gidx] = node.vsr_node.groups[gidx].checkpoint_checksum
+        wal.disk_cp_op[gidx] = cp_op
+        wal.disk_cp_view[gidx] = cp_view
+        wal.disk_cp_ck[gidx] = cp_ck
     }
     wal.persist_meta(node)?
 }
 
 /// Durably persists a CRC32C-verified snapshot received over the cluster bus (learner join or
-/// lagging-backup catchup) alongside `meta.bin` so subsequent cold restarts retain the snapshot anchor.
+/// lagging-backup catchup) wrapped in `"ASNP"` v2 envelope alongside `meta.bin`.
 pub fn WalStore.persist_received_snapshot(
     mut wal: WalStore,
     node: AortaNode,
@@ -442,7 +702,8 @@ pub fn WalStore.persist_received_snapshot(
     if gidx >= node.vsr_node.groups.len() {
         return
     }
-    std.sys.Fs.write_durable(wal_snap_path(wal.wal_dir, group_id), data, std.os.SyncMode.Stable)?
+    let wrapped = wal_encode_snap_v2(group_id, cp_op, cp_view, cp_ck, data)
+    std.sys.Fs.write_durable(wal_snap_path(wal.wal_dir, group_id), wrapped.view_of(), std.os.SyncMode.Stable)?
     if gidx < wal.disk_cp_op.len() {
         wal.disk_cp_op[gidx] = cp_op
         wal.disk_cp_view[gidx] = cp_view
@@ -514,15 +775,16 @@ priv fn wal_load_meta(wal_dir: str, mut states: Vec<WalGroupState>) needs { std.
     }
 }
 
-/// Scans one WAL segment file, returning `(valid_prefix_bytes, records_decoded)`.
+/// Scans one WAL segment file, returning `(valid_prefix_bytes, records_decoded, max_entry_op)`.
 /// Stops cleanly before any torn or corrupted tail record.
 priv fn wal_scan_segment(
     data: [u8],
     mut states: Vec<WalGroupState>,
-) -> (u64, u64) {
+) -> (u64, u64, u64) {
     let n = data.len()
     let pos: u64 = 0u64
     let count: u64 = 0u64
+    let max_op: u64 = 0u64
     while pos + WAL_HEADER_BYTES + WAL_TRAILER_BYTES <= n {
         let magic = std.bytes.load_u32_le(data, pos)
         if magic != WAL_MAGIC {
@@ -574,6 +836,9 @@ priv fn wal_scan_segment(
                     payload: move payload,
                 }
                 if vsr.verify_entry_checksum(gid.to_u16(), entry) {
+                    if op > max_op {
+                        max_op = op
+                    }
                     if view > states[gid].disk_view {
                         states[gid].disk_view = view
                     }
@@ -610,7 +875,7 @@ priv fn wal_scan_segment(
         pos += total
         count += 1u64
     }
-    (pos, count)
+    (pos, count, max_op)
 }
 
 /// Deduplicates WAL entries above `cp_op` by keeping the highest-view entry at each `op`
@@ -650,8 +915,9 @@ priv fn wal_canonicalize_entries(
     out
 }
 
-/// Recovers persisted metadata, group snapshots, and all CRC32C-verified WAL segments into `node`,
-/// truncating any torn tail record on the latest segment. Returns the number of WAL records replayed.
+/// Recovers persisted metadata, group snapshots (`"ASNP"` v2 with embedded `cp_op` or legacy v1 `"AOCP"`),
+/// and all CRC32C-verified WAL segments into `node`, truncating any torn tail record on disk.
+/// Returns the number of WAL records replayed.
 pub fn WalStore.recover_into_node(
     mut wal: WalStore,
     mut node: AortaNode,
@@ -670,8 +936,9 @@ pub fn WalStore.recover_into_node(
     }
     wal_load_meta(wal.wal_dir, mut states)
 
-    // Restore verified disk snapshots into each group store first; only trust `cp_op` if its
-    // matching `snap-g<g>.bin` file loaded cleanly.
+    // Restore verified disk snapshots into each group store first.
+    // For `"ASNP"` v2 snapshots, the embedded `(cp_op, cp_view, cp_ck)` is authoritative even if
+    // `meta.bin` is missing or corrupted; legacy v1 `"AOCP"` snapshots fall back to `meta.bin`.
     for g in 0u64..ng {
         let snap_loaded: bool = false
         let spath = wal_snap_path(wal.wal_dir, g.to_u16())
@@ -683,7 +950,25 @@ pub fn WalStore.recover_into_node(
         if has_snap {
             let sbytes_res = try std.sys.Fs.read_regular_bounded(spath, 256u64 * 1024u64 * 1024u64)
             if sbytes_res is .Ok(sb) {
-                snap_loaded = node.install_disk_snapshot(g.to_u16(), sb.view_of(), now_ms)
+                let sview = sb.view_of()
+                if wal_decode_snap_v2(sview, g.to_u16()) is .Some(hdr) {
+                    let inner = sview[WAL_SNAP_HEADER_BYTES..(WAL_SNAP_HEADER_BYTES + hdr.payload_len)]
+                    snap_loaded = node.install_disk_snapshot(g.to_u16(), inner, now_ms)
+                    if snap_loaded {
+                        states[g].cp_op = hdr.cp_op
+                        states[g].cp_view = hdr.cp_view
+                        states[g].cp_ck = hdr.cp_ck
+                        if hdr.cp_view > states[g].disk_view {
+                            states[g].disk_view = hdr.cp_view
+                        }
+                        if hdr.cp_op > states[g].committed_up_to {
+                            states[g].committed_up_to = hdr.cp_op
+                        }
+                    }
+                } else {
+                    // Backward-compatible legacy v1 `"AOCP"` snapshot format.
+                    snap_loaded = node.install_disk_snapshot(g.to_u16(), sview, now_ms)
+                }
             }
         }
         if !snap_loaded {
@@ -698,15 +983,22 @@ pub fn WalStore.recover_into_node(
         }
     }
 
-    // Scan all WAL segments in ascending order, truncating any torn tail on the final segment.
+    // Scan all WAL segments in ascending order, truncating any torn tail and recording per-segment max ops.
     let segs = wal_list_segments(wal.wal_dir)?
+    wal.seg_max_op.clear()
     let total_records: u64 = 0u64
+    let last_seg_max_op: u64 = 0u64
     for si in 0u64..segs.len() {
         let seg_num = segs[si]
         let path = wal_segment_path(wal.wal_dir, seg_num)
         let raw = std.sys.Fs.read_regular_bounded(path, WAL_MAX_READ_SEGMENT)?
-        let (valid_len, recs) = wal_scan_segment(raw.view_of(), mut states)
+        let (valid_len, recs, seg_max) = wal_scan_segment(raw.view_of(), mut states)
         total_records += recs
+        if si + 1u64 < segs.len() {
+            wal.seg_max_op.insert(seg_num, seg_max)
+        } else {
+            last_seg_max_op = seg_max
+        }
         if valid_len < raw.len() {
             let tfd = std.sys.Fs.open(path, std.sys.OpenHow.ReadWrite)?
             let t_err: Option<std.sys.IoError> = try {
@@ -743,6 +1035,8 @@ pub fn WalStore.recover_into_node(
 
     let reopen_seg = if segs.is_empty() { 1u64 } else { segs[segs.len() - 1u64] }
     wal.active_seg = reopen_seg
+    wal.active_seg_max_op = last_seg_max_op
+    wal.last_io_err = .None
     let reopen_path = wal_segment_path(wal.wal_dir, reopen_seg)
     let fd = std.sys.Fs.open(reopen_path, std.sys.OpenHow.Append)?
     let sz_res = try std.sys.Fs.size(fd)

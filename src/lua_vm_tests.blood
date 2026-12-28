@@ -183,7 +183,7 @@ test "script_cache_load_get_exists_flush_and_limits" {
     assert loaded == .Ok(expected_sha.clone())
     assert cache.len() == 1u64
     assert cache.exists(expected_sha)
-    // Case-insensitive lookup for EVALSHA / SCRIPT EXISTS.
+    // Case-insensitive lookup for EVALSHA / SCRIPT EXISTS / SCRIPT SHOW (`get`).
     assert cache.exists("E0E1F9FABFC9D4800C877A703B823AC0578FF8DB")
     assert cache.get(expected_sha) == .Some(std.bytes.of_str("return 1"))
     assert cache.get("E0E1F9FABFC9D4800C877A703B823AC0578FF8DB") == .Some(std.bytes.of_str("return 1"))
@@ -626,5 +626,431 @@ test "lua_eval_cas_tables_pairs_strings_and_parser_bounds" {
     // Malformed syntax checks
     assert lua_eval("break", empty, empty) { cmd => mock_exec(mut db, cmd) } is .Err(_)
     assert lua_eval("return 'unterminated", empty, empty) { cmd => mock_exec(mut db, cmd) } is .Err(_)
+}
+
+// ============================================================================
+// P0 Security & Crash Hardening Tests
+// ============================================================================
+
+test "lua_security_oom_heap_budget_and_dag_export_bomb" {
+    assert MAX_LUA_HEAP_BYTES == 16_777_216u64
+    assert MAX_LUA_EXPORT_NODES == 65_536u64
+    let db = mock_kv_new()
+    let empty: Vec<Vec<u8>> = []
+
+    // 1 MiB x 10k table OOM bomb rejected cleanly by MAX_LUA_HEAP_BYTES.
+    let oom_bomb = """
+        local s = string.rep('a', 1048576)
+        local t = {}
+        for i = 1, 10000 do
+            t[i] = s
+        end
+        return #t
+    """
+    let r_oom = lua_eval(oom_bomb, empty, empty) { cmd => mock_exec(mut db, cmd) }
+    assert r_oom == .Err("ERR script exceeded memory limit")
+
+    // pcall MUST NOT bypass fatal memory limit or step limit.
+    let pcall_oom = """
+        local ok, err = pcall(function()
+            local s = string.rep('a', 1048576)
+            local t = {}
+            for i = 1, 10000 do t[i] = s end
+        end)
+        return ok
+    """
+    let r_pcall_oom = lua_eval(pcall_oom, empty, empty) { cmd => mock_exec(mut db, cmd) }
+    assert r_pcall_oom == .Err("ERR script exceeded memory limit")
+
+    let pcall_spin = "local ok, err = pcall(function() while true do end end); return ok"
+    let r_pcall_spin = lua_eval(pcall_spin, empty, empty) { cmd => mock_exec(mut db, cmd) }
+    assert r_pcall_spin is .Err(_)
+
+    // 30-level 2^30 table DAG expansion bomb rejected cleanly by MAX_LUA_EXPORT_NODES.
+    let dag_bomb = """
+        local t = {1}
+        for i = 1, 30 do
+            t = {t, t}
+        end
+        return t
+    """
+    let r_dag = lua_eval(dag_bomb, empty, empty) { cmd => mock_exec(mut db, cmd) }
+    assert r_dag is .Err(_)
+
+    // Same 30-level DAG passed to cjson.encode also rejected cleanly (never OOM/hang).
+    let cjson_dag = """
+        local t = {1}
+        for i = 1, 30 do
+            t = {t, t}
+        end
+        return cjson.encode(t)
+    """
+    let r_cjson_dag = lua_eval(cjson_dag, empty, empty) { cmd => mock_exec(mut db, cmd) }
+    assert r_cjson_dag is .Err(_)
+
+    // string.byte pre-allocation bounds check rejects > MAX_LUA_STACK before allocating.
+    let byte_bomb = "local s = string.rep('a', 100000); return string.byte(s, 1, 100000)"
+    let r_byte = lua_eval(byte_bomb, empty, empty) { cmd => mock_exec(mut db, cmd) }
+    assert r_byte is .Err(_)
+}
+
+test "lua_security_unpack_overflow_and_float_to_int_safety" {
+    let db = mock_kv_new()
+    let empty: Vec<Vec<u8>> = []
+
+    // unpack extreme i64 bounds MUST NOT trigger signed-subtraction overflow trap.
+    let r_u1 = lua_eval("return unpack({}, -9223372036854775808, 9223372036854775807)", empty, empty) { cmd => mock_exec(mut db, cmd) }
+    assert r_u1 is .Err(_)
+    let r_u2 = lua_eval("return unpack({}, -1000000000000000000, 1000000000000000000)", empty, empty) { cmd => mock_exec(mut db, cmd) }
+    assert r_u2 is .Err(_)
+    let r_u3 = lua_eval("return unpack({1, 2, 3}, 1, math.huge)", empty, empty) { cmd => mock_exec(mut db, cmd) }
+    assert r_u3 is .Err(_)
+    let r_u4 = lua_eval("return unpack({1, 2, 3}, 5, 2)", empty, empty) { cmd => mock_exec(mut db, cmd) }
+    assert r_u4 == .Ok(LuaVal.Nil)
+    let r_u5 = lua_eval("local t = {}; t[-9223372036854775808] = 'min'; return unpack(t, -9223372036854775808, -9223372036854775808)", empty, empty) { cmd => mock_exec(mut db, cmd) }
+    assert r_u5 == .Ok(LuaVal.Str { v: std.bytes.of_str("min") })
+
+    // write_lua_val_resp handles NaN, +Inf, -Inf, and 1e30 safely without UB/trap.
+    let b_inf = std.bytes.Bytes.new()
+    lua_val_to_resp(LuaVal.Float { v: std.f64.INFINITY }, false, mut b_inf)
+    assert b_inf.to_str()? == ":0\r\n"
+
+    let b_ninf = std.bytes.Bytes.new()
+    lua_val_to_resp(LuaVal.Float { v: std.f64.NEG_INFINITY }, false, mut b_ninf)
+    assert b_ninf.to_str()? == ":0\r\n"
+
+    let b_nan = std.bytes.Bytes.new()
+    lua_val_to_resp(LuaVal.Float { v: std.f64.NAN }, false, mut b_nan)
+    assert b_nan.to_str()? == ":0\r\n"
+
+    let b_huge = std.bytes.Bytes.new()
+    lua_val_to_resp(LuaVal.Float { v: 1.0e30 }, false, mut b_huge)
+    assert b_huge.to_str()? == ":0\r\n"
+
+    // math.huge / NaN / 1e30 in string.format, string.sub, string.byte, string.char, string.rep, string.find, table.*
+    assert lua_eval("return string.format('%d', math.huge)", empty, empty) { cmd => mock_exec(mut db, cmd) } is .Err(_)
+    assert lua_eval("return string.format('%d', 0/0)", empty, empty) { cmd => mock_exec(mut db, cmd) } is .Err(_)
+    assert lua_eval("return string.format('%u', 1e30)", empty, empty) { cmd => mock_exec(mut db, cmd) } is .Err(_)
+    assert lua_eval("return string.format('%x', -math.huge)", empty, empty) { cmd => mock_exec(mut db, cmd) } is .Err(_)
+    assert lua_eval("return string.sub('hello', 1, math.huge)", empty, empty) { cmd => mock_exec(mut db, cmd) } is .Err(_)
+    assert lua_eval("return string.sub('hello', 0/0, 3)", empty, empty) { cmd => mock_exec(mut db, cmd) } is .Err(_)
+    assert lua_eval("return string.byte('hello', math.huge)", empty, empty) { cmd => mock_exec(mut db, cmd) } is .Err(_)
+    assert lua_eval("return string.char(math.huge)", empty, empty) { cmd => mock_exec(mut db, cmd) } is .Err(_)
+    assert lua_eval("return string.rep('a', math.huge)", empty, empty) { cmd => mock_exec(mut db, cmd) } is .Err(_)
+    assert lua_eval("return string.find('hello', 'e', math.huge)", empty, empty) { cmd => mock_exec(mut db, cmd) } is .Err(_)
+    assert lua_eval("local t = {1}; table.insert(t, math.huge, 2); return t", empty, empty) { cmd => mock_exec(mut db, cmd) } is .Err(_)
+    assert lua_eval("local t = {1}; return table.remove(t, math.huge)", empty, empty) { cmd => mock_exec(mut db, cmd) } is .Err(_)
+    assert lua_eval("return table.concat({'a'}, ',', 1, math.huge)", empty, empty) { cmd => mock_exec(mut db, cmd) } is .Err(_)
+    assert lua_eval("return tonumber('10', math.huge)", empty, empty) { cmd => mock_exec(mut db, cmd) } is .Err(_)
+    assert lua_eval("return select(math.huge, 1, 2)", empty, empty) { cmd => mock_exec(mut db, cmd) } is .Err(_)
+}
+
+test "lua_security_crlf_and_nul_resp_injection_sanitized" {
+    let db = mock_kv_new()
+    let empty: Vec<Vec<u8>> = []
+
+    // redis.error_reply strips \r, \n, and \0
+    let r_err = lua_eval("return redis.error_reply('ERR bad\\r\\n+INJECTED\\0tail')", empty, empty) { cmd => mock_exec(mut db, cmd) }
+    let .Ok(v_err) = r_err else {
+        assert false
+        return
+    }
+    let b_err = std.bytes.Bytes.new()
+    lua_val_to_resp(v_err, false, mut b_err)
+    let wire_err = b_err.to_str()?
+    assert wire_err == "-ERR bad  +INJECTEDtail\r\n"
+
+    // redis.status_reply strips \r, \n, and \0
+    let r_ok = lua_eval("return redis.status_reply('OK\\r\\n+PWN\\0x')", empty, empty) { cmd => mock_exec(mut db, cmd) }
+    let .Ok(v_ok) = r_ok else {
+        assert false
+        return
+    }
+    let b_ok = std.bytes.Bytes.new()
+    lua_val_to_resp(v_ok, false, mut b_ok)
+    let wire_ok = b_ok.to_str()?
+    assert wire_ok == "+OK  +PWNx\r\n"
+
+    // error() strips \r, \n, and \0
+    let r_throw = lua_eval("error('ERR boom\\r\\n-FAKE\\0end')", empty, empty) { cmd => mock_exec(mut db, cmd) }
+    assert r_throw == .Err("ERR boom  -FAKEend")
+
+    // Hand-constructed { ok = ... } / { err = ... } tables are also sanitized at RESP encoding.
+    let r_raw_ok = lua_eval("return { ok = 'HI\\r\\n+BAD\\0!' }", empty, empty) { cmd => mock_exec(mut db, cmd) }
+    let .Ok(v_raw_ok) = r_raw_ok else {
+        assert false
+        return
+    }
+    let b_raw = std.bytes.Bytes.new()
+    lua_val_to_resp(v_raw_ok, false, mut b_raw)
+    assert b_raw.to_str()? == "+HI  +BAD!\r\n"
+}
+
+// ============================================================================
+// Valkey scripting.tcl & BullMQ/Sidekiq Compatibility Tests
+// ============================================================================
+
+test "lua_compat_pcall_and_xpcall" {
+    let db = mock_kv_new()
+    db.wrong_type_keys.insert(std.bytes.of_str("badkey"))
+    let keys: Vec<Vec<u8>> = [std.bytes.of_str("badkey")]
+    let empty: Vec<Vec<u8>> = []
+
+    // pcall catches Lua error() and returns (false, msg); success returns (true, multi-ret)
+    let s1 = """
+        local function multi(x) return x + 1, x * 2 end
+        local ok1, a, b = pcall(multi, 10)
+        local ok2, err2 = pcall(function() error('kaboom') end)
+        local ok3, err3 = pcall(123)
+        local ok4, ok5, err5 = pcall(pcall, function() error('nested') end)
+        return table.concat({
+            tostring(ok1), tostring(a), tostring(b),
+            tostring(ok2), err2,
+            tostring(ok3), type(err3),
+            tostring(ok4), tostring(ok5), err5
+        }, '|')
+    """
+    let r1 = lua_eval(s1, empty, empty) { cmd => mock_exec(mut db, cmd) }
+    assert r1 == .Ok(LuaVal.Str { v: std.bytes.of_str("true|11|20|false|kaboom|false|string|true|false|nested") })
+
+    // pcall catches redis.call WRONGTYPE error cleanly without aborting script
+    let s2 = """
+        local ok, err = pcall(redis.call, 'INCR', KEYS[1])
+        local ok_fn, err_fn = pcall(function() return redis.call('INCR', KEYS[1]) end)
+        if not ok and not ok_fn and string.find(err, 'WRONGTYPE') and string.find(err_fn, 'WRONGTYPE') then
+            return 'caught'
+        end
+        return 'missed'
+    """
+    let r2 = lua_eval(s2, keys, empty) { cmd => mock_exec(mut db, cmd) }
+    assert r2 == .Ok(LuaVal.Str { v: std.bytes.of_str("caught") })
+
+    // xpcall transforms error with custom handler, and handles error inside handler
+    let s3 = """
+        local ok1, v1 = xpcall(function(x) return x * 3 end, function(e) return 'H:' .. e end, 7)
+        local ok2, v2 = xpcall(function() error('oops') end, function(e) return 'H:' .. e end)
+        local ok3, v3 = xpcall(function() error('oops') end, function(e) error('bad_handler') end)
+        return table.concat({tostring(ok1), tostring(v1), tostring(ok2), v2, tostring(ok3), v3}, '|')
+    """
+    let r3 = lua_eval(s3, empty, empty) { cmd => mock_exec(mut db, cmd) }
+    assert r3 == .Ok(LuaVal.Str { v: std.bytes.of_str("true|21|false|H:oops|false|error in error handling") })
+}
+
+test "lua_compat_bit_library" {
+    let db = mock_kv_new()
+    let empty: Vec<Vec<u8>> = []
+
+    let s = """
+        local res = {
+            tostring(bit.tobit(0xffffffff)),
+            tostring(bit.tobit(0x80000000)),
+            tostring(bit.tobit(0x100000001)),
+            tostring(bit.bnot(0)),
+            tostring(bit.bnot(-1)),
+            tostring(bit.band(0xff, 0x0f, 0x03)),
+            tostring(bit.bor(1, 2, 4)),
+            tostring(bit.bxor(0xff, 0x0f)),
+            tostring(bit.lshift(1, 31)),
+            tostring(bit.lshift(1, 32)),
+            tostring(bit.rshift(-1, 24)),
+            tostring(bit.arshift(-256, 4)),
+            tostring(bit.arshift(0x80000000, 31)),
+            tostring(bit.rol(0x12345678, 4)),
+            tostring(bit.ror(0x12345678, 4)),
+            tostring(bit.bswap(0x12345678)),
+            bit.tohex(255, 4),
+            bit.tohex(255, -4),
+            bit.tohex(-1)
+        }
+        return table.concat(res, '|')
+    """
+    let r = lua_eval(s, empty, empty) { cmd => mock_exec(mut db, cmd) }
+    assert r == .Ok(LuaVal.Str {
+        v: std.bytes.of_str("-1|-2147483648|1|-1|0|3|7|240|-2147483648|1|255|-16|-1|591751041|-2128394905|2018915346|00ff|00FF|ffffffff"),
+    })
+}
+
+test "lua_compat_cjson_encode_decode_null_and_bullmq" {
+    let db = mock_kv_new()
+    let keys: Vec<Vec<u8>> = [std.bytes.of_str("bull:job:99")]
+    let argv: Vec<Vec<u8>> = [std.bytes.of_str("{\"id\":99,\"attempts\":0,\"meta\":{\"ok\":true,\"err\":null,\"tags\":[\"a\",\"b\\nc\"]}}")]
+
+    // BullMQ pattern: decode JSON payload, inspect cjson.null, mutate, re-encode, store in Redis
+    let bull_json = """
+        local job = cjson.decode(ARGV[1])
+        assert(job.id == 99)
+        assert(job.meta.ok == true)
+        assert(job.meta.err == cjson.null)
+        assert(job.meta.err ~= nil)
+        assert(type(cjson.null) == 'userdata')
+        assert(job.meta.tags[2] == 'b\\nc')
+        job.attempts = job.attempts + 1
+        local encoded = cjson.encode(job)
+        redis.call('SET', KEYS[1], encoded)
+        local back = cjson.decode(redis.call('GET', KEYS[1]))
+        return table.concat({
+            tostring(back.id),
+            tostring(back.attempts),
+            tostring(back.meta.err == cjson.null),
+            cjson.encode({}),
+            cjson.encode({1, cjson.null, 3}),
+            cjson.encode(cjson.null)
+        }, '|')
+    """
+    let r1 = lua_eval(bull_json, keys, argv) { cmd => mock_exec(mut db, cmd) }
+    assert r1 == .Ok(LuaVal.Str { v: std.bytes.of_str("99|1|true|{}|[1,null,3]|null") })
+
+    // Unicode escape + UTF-16 surrogate pair decoding
+    let empty: Vec<Vec<u8>> = []
+    let r_uni = lua_eval(r#"return cjson.decode([=["\u0041\u00e9\uD83D\uDE00"]=])"#, empty, empty) { cmd => mock_exec(mut db, cmd) }
+    assert r_uni == .Ok(LuaVal.Str { v: std.bytes.of_str("A\u{00E9}\u{1F600}") })
+
+    // Invalid JSON, NaN/Inf encode, trailing garbage, and excessive nesting rejected cleanly
+    assert lua_eval("return cjson.encode(1/0)", empty, empty) { cmd => mock_exec(mut db, cmd) } is .Err(_)
+    assert lua_eval("return cjson.encode(0/0)", empty, empty) { cmd => mock_exec(mut db, cmd) } is .Err(_)
+    assert lua_eval("return cjson.decode('[1, 2,]')", empty, empty) { cmd => mock_exec(mut db, cmd) } is .Err(_)
+    assert lua_eval("return cjson.decode('123 trailing')", empty, empty) { cmd => mock_exec(mut db, cmd) } is .Err(_)
+    let deep_json = "return cjson.decode(string.rep('[', 40) .. '1' .. string.rep(']', 40))"
+    assert lua_eval(deep_json, empty, empty) { cmd => mock_exec(mut db, cmd) } is .Err(_)
+}
+
+test "lua_compat_table_sort_math_and_redis_repl" {
+    let db = mock_kv_new()
+    let empty: Vec<Vec<u8>> = []
+
+    // table.sort default ascending, custom descending, and adversarial always-true comparator
+    let s_sort = """
+        local a = {5, 1, 4, 2, 3}
+        table.sort(a)
+        local b = {'pear', 'apple', 'banana'}
+        table.sort(b, function(x, y) return x > y end)
+        local adv = {1, 2, 3, 4, 5, 6, 7, 8}
+        table.sort(adv, function(x, y) return true end)
+        return table.concat(a, ',') .. '|' .. table.concat(b, ',') .. '|' .. tostring(#adv)
+    """
+    let r_sort = lua_eval(s_sort, empty, empty) { cmd => mock_exec(mut db, cmd) }
+    assert r_sort == .Ok(LuaVal.Str { v: std.bytes.of_str("1,2,3,4,5|pear,banana,apple|8") })
+
+    // Expanded math library + deterministic math.randomseed/math.random
+    let s_math = """
+        local ip, fp = math.modf(3.75)
+        local l = math.floor(math.log(math.exp(5)) + 0.5)
+        local sc = math.floor(math.sin(math.pi / 2) + math.cos(0) + 0.5)
+        math.randomseed(42)
+        local r1 = math.random(1, 1000)
+        local r2 = math.random(1, 1000)
+        math.randomseed(42)
+        local r1b = math.random(1, 1000)
+        local r2b = math.random(1, 1000)
+        local u = math.random()
+        assert(u >= 0 and u < 1)
+        assert(r1 == r1b and r2 == r2b)
+        return table.concat({tostring(ip), string.format('%.2f', fp), tostring(l), tostring(sc)}, '|')
+    """
+    let r_math = lua_eval(s_math, empty, empty) { cmd => mock_exec(mut db, cmd) }
+    assert r_math == .Ok(LuaVal.Str { v: std.bytes.of_str("3|0.75|5|2") })
+
+    // redis.replicate_commands(), redis.set_repl(), and REPL_* constants
+    let s_repl = """
+        local ok = redis.replicate_commands()
+        redis.set_repl(redis.REPL_ALL)
+        redis.set_repl(redis.REPL_NONE)
+        local bad_ok = pcall(redis.set_repl, 99)
+        return table.concat({
+            tostring(ok),
+            tostring(redis.REPL_NONE),
+            tostring(redis.REPL_AOF),
+            tostring(redis.REPL_REPLICA),
+            tostring(redis.REPL_SLAVE),
+            tostring(redis.REPL_ALL),
+            tostring(bad_ok)
+        }, '|')
+    """
+    let r_repl = lua_eval(s_repl, empty, empty) { cmd => mock_exec(mut db, cmd) }
+    assert r_repl == .Ok(LuaVal.Str { v: std.bytes.of_str("true|0|1|2|2|3|false") })
+}
+
+test "lua_security_globals_readonly_and_metatables" {
+    let db = mock_kv_new()
+    let empty: Vec<Vec<u8>> = []
+
+    // Global variable creation & nonexistent global read rejected (Valkey scripting.tcl)
+    let r_gwrite = lua_eval("x = 1; return x", empty, empty) { cmd => mock_exec(mut db, cmd) }
+    assert r_gwrite == .Err("ERR Script attempted to create global variable 'x'")
+
+    let r_gread = lua_eval("return nonexistent_var", empty, empty) { cmd => mock_exec(mut db, cmd) }
+    assert r_gread == .Err("ERR Script attempted to access nonexistent global variable 'nonexistent_var'")
+
+    // Readonly protection on all builtin library tables
+    assert lua_eval("redis.call = 1", empty, empty) { cmd => mock_exec(mut db, cmd) } is .Err(_)
+    assert lua_eval("math.floor = 1", empty, empty) { cmd => mock_exec(mut db, cmd) } is .Err(_)
+    assert lua_eval("string.sub = 1", empty, empty) { cmd => mock_exec(mut db, cmd) } is .Err(_)
+    assert lua_eval("table.insert = 1", empty, empty) { cmd => mock_exec(mut db, cmd) } is .Err(_)
+    assert lua_eval("bit.band = 1", empty, empty) { cmd => mock_exec(mut db, cmd) } is .Err(_)
+    assert lua_eval("cjson.encode = 1", empty, empty) { cmd => mock_exec(mut db, cmd) } is .Err(_)
+    assert lua_eval("rawset(math, 'pwn', 1)", empty, empty) { cmd => mock_exec(mut db, cmd) } is .Err(_)
+    assert lua_eval("table.insert(math, 1)", empty, empty) { cmd => mock_exec(mut db, cmd) } is .Err(_)
+
+    // CVE-2025-46818 immunity: reject modifying metatables of primitives and builtin tables
+    assert lua_eval("return getmetatable('')", empty, empty) { cmd => mock_exec(mut db, cmd) } == .Ok(LuaVal.Nil)
+    assert lua_eval("return getmetatable(redis)", empty, empty) { cmd => mock_exec(mut db, cmd) } == .Ok(LuaVal.Nil)
+    assert lua_eval("setmetatable('', {})", empty, empty) { cmd => mock_exec(mut db, cmd) } is .Err(_)
+    assert lua_eval("setmetatable(42, {})", empty, empty) { cmd => mock_exec(mut db, cmd) } is .Err(_)
+    assert lua_eval("setmetatable(string, {})", empty, empty) { cmd => mock_exec(mut db, cmd) } is .Err(_)
+    assert lua_eval("setmetatable(redis, {})", empty, empty) { cmd => mock_exec(mut db, cmd) } is .Err(_)
+
+    // Script-owned tables support __index, __newindex, __tostring, __len, __call, __metatable
+    let s_mt = """
+        local Counter = {}
+        Counter.__index = Counter
+        function Counter:add(n)
+            self.v = self.v + n
+            return self.v
+        end
+        function Counter.__tostring(self)
+            return 'C=' .. tostring(self.v)
+        end
+        function Counter.__len(self)
+            return self.v * 10
+        end
+        function Counter.__call(self, delta)
+            return self:add(delta)
+        end
+
+        local c = setmetatable({v = 5}, Counter)
+        assert(getmetatable(c) == Counter)
+        local a1 = c:add(3)
+        local a2 = c(2)
+        local ts = tostring(c)
+        local ln = #c
+
+        -- __newindex interceptor with rawset
+        local log_keys = {}
+        local watched = setmetatable({}, {
+            __newindex = function(t, k, v)
+                table.insert(log_keys, k)
+                rawset(t, k, v)
+            end
+        })
+        watched.foo = 10
+        watched.foo = 20
+
+        -- __metatable hides and locks metatable
+        local locked = setmetatable({}, { __metatable = 'sealed' })
+        local lock_tag = getmetatable(locked)
+        local lock_ok = pcall(setmetatable, locked, {})
+
+        return table.concat({
+            tostring(a1), tostring(a2), ts, tostring(ln),
+            table.concat(log_keys, ','), tostring(watched.foo),
+            lock_tag, tostring(lock_ok)
+        }, '|')
+    """
+    let r_mt = lua_eval(s_mt, empty, empty) { cmd => mock_exec(mut db, cmd) }
+    assert r_mt == .Ok(LuaVal.Str { v: std.bytes.of_str("8|10|C=10|100|foo|20|sealed|false") })
+
+    // Cyclic __index / __call metatables fail cleanly without hanging
+    let r_cyc_idx = lua_eval("local m = {}; m.__index = m; setmetatable(m, m); return m.nope", empty, empty) { cmd => mock_exec(mut db, cmd) }
+    assert r_cyc_idx is .Err(_)
 }
 

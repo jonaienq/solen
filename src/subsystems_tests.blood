@@ -103,7 +103,7 @@ test "pubsub_classic_pattern_and_sharded_delivery_plus_disconnect" {
     // Classic PUBLISH on "news.tech": delivers 2 exact (conn 1 RESP2, conn 2 RESP3) + 1 pattern (conn 1 RESP2) = 3.
     // Must NOT leak into sharded subscription on "news.tech".
     let out: Vec<PubSubDelivery> = []
-    let n = hub.publish(subt_b("news.tech").view_of(), subt_b("hello").view_of(), mut out)
+    let n = pubsub_publish(mut hub, subt_b("news.tech").view_of(), subt_b("hello").view_of(), mut out)
     assert n == 3u64
     assert out.len() == 3u64
     assert out[0u64].conn_id == 1u64
@@ -118,7 +118,7 @@ test "pubsub_classic_pattern_and_sharded_delivery_plus_disconnect" {
 
     // Sharded SPUBLISH on "news.tech": delivers ONLY to conn 2's sharded sub with `smessage` push (`>`).
     let sout: Vec<PubSubDelivery> = []
-    let sn = hub.spublish(subt_b("news.tech").view_of(), subt_b("sharded-msg").view_of(), mut sout)
+    let sn = pubsub_spublish(mut hub, subt_b("news.tech").view_of(), subt_b("sharded-msg").view_of(), mut sout)
     assert sn == 1u64
     assert sout.len() == 1u64
     assert sout[0u64].conn_id == 2u64
@@ -513,13 +513,18 @@ test "auth_constant_time_verify_and_unauthed_allowlist" {
     assert auth_verify(cfg, subt_vec_list(["AUTH"]).view_of()).is_err()
     assert auth_verify(cfg, subt_vec_list(["AUTH", "default", "top-secret-pass", "extra"]).view_of()).is_err()
 
-    // Unauthenticated allowlist
+    // Unauthenticated allowlist (PING and bare HELLO must be rejected when auth is active)
     assert auth_cmd_allowed_unauthed(subt_b("AUTH").view_of())
     assert auth_cmd_allowed_unauthed(subt_b("auth").view_of())
-    assert auth_cmd_allowed_unauthed(subt_b("PING").view_of())
-    assert auth_cmd_allowed_unauthed(subt_b("HELLO").view_of())
     assert auth_cmd_allowed_unauthed(subt_b("QUIT").view_of())
     assert auth_cmd_allowed_unauthed(subt_b("RESET").view_of())
+    assert !auth_cmd_allowed_unauthed(subt_b("PING").view_of())
+    assert !auth_cmd_allowed_unauthed(subt_b("HELLO").view_of())
+    assert auth_is_unauthed_exempt(subt_b("AUTH").view_of())
+    assert auth_is_unauthed_exempt(subt_b("QUIT").view_of())
+    assert auth_is_unauthed_exempt(subt_b("RESET").view_of())
+    assert !auth_is_unauthed_exempt(subt_b("PING").view_of())
+    assert !auth_is_unauthed_exempt(subt_b("HELLO").view_of())
     assert !auth_cmd_allowed_unauthed(subt_b("GET").view_of())
     assert !auth_cmd_allowed_unauthed(subt_b("SET").view_of())
     assert !auth_cmd_allowed_unauthed(subt_b("CLUSTER").view_of())
@@ -571,4 +576,379 @@ test "auth_acl_responses_and_tls_config_validation" {
     out.clear()
     format_acl_response(sec_cfg, subt_b("BOGUS").view_of(), mut out)
     assert subt_bytes_to_str(out.view_of()).starts_with("-ERR ")
+}
+
+// ---------------------------------------------------------------------------
+// S8: TtlWheel 100k Repeated EXPIRE Deduplication Test
+// ---------------------------------------------------------------------------
+
+test "ttl_wheel_100k_repeated_expire_deduplicates_without_starving_other_keys" {
+    let w = TtlWheel.new(0u64)
+    let t0: u64 = 10_000u64
+    let hot_h = hash_key(b"hot_key")
+
+    // Repeat EXPIRE on the same key 100,000 times into the overflow tier (>4.5h):
+    // tracked must stay 1 and never exhaust the 65,536 cap.
+    for i in 0u64..100_000u64 {
+        w.schedule(subt_b("hot_key"), hot_h, t0 + 999_999_000u64 + i, t0)
+    }
+    assert w.tracked == 1u64
+
+    // Rescheduling the same key across tiers (overflow -> tier0 -> tier2 -> overflow) still keeps tracked == 1.
+    w.schedule(subt_b("hot_key"), hot_h, t0 + 5_000u64, t0)
+    assert w.tracked == 1u64
+    w.schedule(subt_b("hot_key"), hot_h, t0 + 3_600_000u64, t0)
+    assert w.tracked == 1u64
+    w.schedule(subt_b("hot_key"), hot_h, t0 + 999_999_000u64, t0)
+    assert w.tracked == 1u64
+
+    // Scheduling a second key must still work and expire right on schedule.
+    let victim_h = hash_key(b"victim_key")
+    w.schedule(subt_b("victim_key"), victim_h, t0 + 2_000u64, t0)
+    assert w.tracked == 2u64
+
+    let out: Vec<TtlRef> = []
+    assert w.collect_expired(t0 + 2_000u64, 16u64, mut out) == 1u64
+    assert out.len() == 1u64
+    assert std.bytes.eq(out[0u64].key.view_of(), b"victim_key")
+    assert w.tracked == 1u64
+
+    // Explicit cancel removes the remaining key cleanly.
+    assert w.cancel(b"hot_key")
+    assert !w.cancel(b"hot_key")
+    assert w.tracked == 0u64
+}
+
+// ---------------------------------------------------------------------------
+// S7: BlockQueue 2,000-Waiter Stress Cleanup Test
+// ---------------------------------------------------------------------------
+
+test "blocking_queue_2000_waiters_lazy_tombstone_fast_cleanup" {
+    let q = BlockQueue.new()
+
+    // Park 2,000 waiters all watching the same hot key "hot" + "shared" + unique per-waiter key.
+    for i in 1u64..=2000u64 {
+        let dl: u64 = if i > 1500u64 && i <= 1900u64 { 5_000u64 } else { 0u64 }
+        assert q.enqueue(BlockWaiter {
+            conn_id: i,
+            seq: i * 10u64,
+            resp3: (i & 1u64) == 0u64,
+            op: BlockOp.BlPop,
+            keys: subt_vec_list(["hot", "shared", "u:$i"]),
+            deadline_ms: dl,
+        })
+    }
+    assert q.len() == 2000u64
+    assert q.watched_keys_len() == 2002u64
+
+    // Disconnect 1,500 waiters (triggers geometric >50% compaction in O(N) total instead of O(N^2)).
+    for i in 1u64..=1500u64 {
+        q.on_disconnect(i)
+    }
+    assert q.len() == 500u64
+    assert q.has_waiters_for_key(b"hot")
+    assert q.has_waiters_for_key(b"shared")
+    assert !q.has_waiters_for_key(b"u:1")
+    assert !q.has_waiters_for_key(b"u:1500")
+    assert q.has_waiters_for_key(b"u:1901")
+
+    // Expire waiters 1501..=1900 at now_ms=5000.
+    let expired: Vec<(u64, u64, bool)> = []
+    q.collect_expired(5_000u64, mut expired)
+    assert expired.len() == 400u64
+    assert q.len() == 100u64
+    assert !q.has_waiters_for_key(b"u:1501")
+    assert !q.has_waiters_for_key(b"u:1900")
+
+    // Remaining 100 waiters (1901..=2000) wake in exact FIFO order on "hot".
+    for expected in 1901u64..=2000u64 {
+        let w_opt = q.pop_waiter_for_key(b"hot")
+        let .Some(w) = w_opt else {
+            assert false
+            return
+        }
+        assert w.conn_id == expected
+        assert w.seq == expected * 10u64
+    }
+    assert q.is_empty()
+    assert q.watched_keys_len() == 0u64
+    assert !q.has_waiters_for_key(b"hot")
+    assert !q.has_waiters_for_key(b"shared")
+}
+
+// ---------------------------------------------------------------------------
+// S8: PubSub Zero-Clone Fanout Test
+// ---------------------------------------------------------------------------
+
+test "pubsub_zero_clone_fanout_1000_subscribers_single_frame_alloc" {
+    let hub = PubSubHub.new()
+    assert !hub.has_subscribers()
+
+    let reply = std.bytes.Bytes.new()
+    let ch_arg = subt_vec_list(["ch:big"])
+    for cid in 1u64..=500u64 {
+        reply.clear()
+        assert hub.subscribe(cid, false, ch_arg.view_of(), mut reply)
+    }
+    for cid in 501u64..=1000u64 {
+        reply.clear()
+        assert hub.subscribe(cid, true, ch_arg.view_of(), mut reply)
+    }
+    let pat_arg = subt_vec_list(["ch:*"])
+    for cid in 2001u64..=2020u64 {
+        reply.clear()
+        assert hub.psubscribe(cid, false, pat_arg.view_of(), mut reply)
+    }
+    for cid in 3001u64..=3010u64 {
+        reply.clear()
+        assert hub.ssubscribe(cid, true, ch_arg.view_of(), mut reply)
+    }
+    assert hub.has_subscribers()
+
+    // Build a 64 KiB payload and publish via zero-clone fanout.
+    let big_msg = std.bytes.Bytes.with_capacity(65_536u64)
+    for _ in 0u64..65_536u64 {
+        big_msg.push_byte('Z')
+    }
+
+    let batches: Vec<PubSubFanout> = []
+    let n = hub.publish_fanout(b"ch:big", big_msg.view_of(), mut batches)
+    assert n == 1020u64
+    // Exactly 2 fanout batches (1 exact + 1 pattern), NOT 1,020 cloned Vec<u8> messages!
+    assert batches.len() == 2u64
+    assert batches[0u64].resp2_conns.len() == 500u64
+    assert batches[0u64].resp3_conns.len() == 500u64
+    assert batches[0u64].resp2_frame[0u64] == '*'
+    assert batches[0u64].resp3_frame[0u64] == '>'
+    assert batches[0u64].resp2_frame.len() > 65_536u64
+    assert batches[1u64].resp2_conns.len() == 20u64
+    assert batches[1u64].resp3_conns.is_empty()
+    assert batches[1u64].resp3_frame.is_empty()
+
+    // publish_targets helper returns all 1,000 exact targets + 1 single RESP2 frame.
+    let (targets, frame) = pubsub_publish_targets(mut hub, b"ch:big", b"ping-payload")
+    assert targets.len() == 1000u64
+    assert subt_bytes_to_str(frame.view_of()) == "*3\r\n$7\r\nmessage\r\n$6\r\nch:big\r\n$12\r\nping-payload\r\n"
+
+    // Sharded fanout produces 1 batch with 10 RESP3 recipients and 1 shared `smessage` frame.
+    let sbatches: Vec<PubSubFanout> = []
+    let sn = hub.spublish_fanout(b"ch:big", b"shard-hi", mut sbatches)
+    assert sn == 10u64
+    assert sbatches.len() == 1u64
+    assert sbatches[0u64].resp2_conns.is_empty()
+    assert sbatches[0u64].resp3_conns.len() == 10u64
+    assert subt_bytes_to_str(sbatches[0u64].resp3_frame.view_of())
+        == ">3\r\n$8\r\nsmessage\r\n$6\r\nch:big\r\n$8\r\nshard-hi\r\n"
+}
+
+// ---------------------------------------------------------------------------
+// S6: Multi-User AclRegistry Tests
+// ---------------------------------------------------------------------------
+
+test "acl_registry_multiuser_categories_keys_epoch_backoff_and_reload" {
+    let reg = AclRegistry.from_auth_config(AuthConfig { requirepass: "admin-pw", acl_enabled: true })
+    assert reg.epoch() == 1u64
+    assert reg.is_auth_required()
+    assert acl_registry_user_count(reg) == 1u64
+    assert reg.authenticate(b"default", b"admin-pw")
+    assert !reg.authenticate(b"default", b"wrong-pw")
+
+    // Failed attempt counter + exponential backoff after 5 failures, cleared on success.
+    for _ in 0u64..4u64 {
+        assert !reg.authenticate(b"default", b"bad")
+    }
+    assert acl_registry_failed_attempts_for(reg, "default") == 5u64
+    assert reg.backoff_ms_for("default") == 100u64
+    assert !reg.authenticate(b"default", b"bad")
+    assert reg.backoff_ms_for("default") == 200u64
+    assert acl_registry_total_failed_attempts(reg) == 6u64
+    assert reg.authenticate(b"default", b"admin-pw")
+    assert acl_registry_failed_attempts_for(reg, "default") == 0u64
+    assert reg.backoff_ms_for("default") == 0u64
+
+    // Create restricted read-only user "reader" limited to ~app:* and +@read -get.
+    let ep_before = reg.epoch()
+    let r_rules = subt_vec_list(["on", ">readpass", "~app:*", "-@all", "+@read", "-get"])
+    assert reg.set_user("reader", r_rules.view_of()).is_ok()
+    assert reg.epoch() == ep_before + 1u64
+    assert reg.authenticate(b"reader", b"readpass")
+    assert !reg.authenticate(b"reader", b"admin-pw")
+
+    let app_keys = subt_vec_list(["app:user:1"])
+    let sys_keys = subt_vec_list(["sys:secret"])
+    let no_keys: Vec<Vec<u8>> = []
+    assert reg.can_exec("reader", "HGET", app_keys.view_of())
+    assert !reg.can_exec("reader", "GET", app_keys.view_of())
+    assert !reg.can_exec("reader", "HGET", sys_keys.view_of())
+    assert !reg.can_exec("reader", "SET", app_keys.view_of())
+    assert !reg.can_exec("reader", "FLUSHALL", no_keys.view_of())
+
+    // Create operator user with +@all -@dangerous +keys ~*.
+    let op_rules = subt_vec_list(["on", ">op1", ">op2", "<op1", "~*", "+@all", "-@dangerous", "+keys"])
+    assert reg.set_user("ops", op_rules.view_of()).is_ok()
+    assert !reg.authenticate(b"ops", b"op1")
+    assert reg.authenticate(b"ops", b"op2")
+    assert reg.can_exec("ops", "SET", sys_keys.view_of())
+    assert reg.can_exec("ops", "KEYS", no_keys.view_of())
+    assert !reg.can_exec("ops", "FLUSHALL", no_keys.view_of())
+    assert !reg.can_exec("ops", "BOGUSCMD", no_keys.view_of())
+
+    // Invalid rule fails closed without mutating user or bumping epoch.
+    let ep_snap = reg.epoch()
+    assert reg.set_user("ops", subt_vec_list(["off", "+@nonexistent"]).view_of()).is_err()
+    assert reg.epoch() == ep_snap
+    assert reg.authenticate(b"ops", b"op2")
+
+    // format_list & get_user_fields never leak plaintext passwords.
+    let lines = reg.format_list()
+    assert lines.len() == 3u64
+    for i in 0u64..lines.len() {
+        assert !lines[i].contains("admin-pw")
+        assert !lines[i].contains("readpass")
+        assert !lines[i].contains("op2")
+    }
+    let info_opt = reg.get_user_fields("reader")
+    let .Some(info) = info_opt else {
+        assert false
+        return
+    }
+    assert info.name == "reader"
+    assert info.passwords.len() == 1u64
+    assert info.passwords[0u64].len() == 64u64
+    assert info.keys.len() == 1u64 && info.keys[0u64] == "~app:*"
+
+    // del_user refuses deleting default, succeeds on custom user & bumps epoch.
+    assert !reg.del_user("default")
+    let ep_del = reg.epoch()
+    assert reg.del_user("ops")
+    assert reg.epoch() == ep_del + 1u64
+    assert !reg.can_exec("ops", "GET", app_keys.view_of())
+
+    // Atomic file hot-reload: malformed file leaves live registry untouched.
+    let ep_pre_bad = reg.epoch()
+    assert reg.reload_from_acl_file("user default on nopass ~* +@all\nnot_a_user bad\n").is_err()
+    assert reg.epoch() == ep_pre_bad
+    assert reg.can_exec("reader", "HGET", app_keys.view_of())
+
+    // Valid ACL file hot-reload atomically swaps users and bumps epoch.
+    let acl_doc = "# Kyverno-mounted ACL file\nuser default on >newdef ~* &* +@all\nuser svc on >svcpw ~svc:* &* -@all +@read +@write\n"
+    let loaded = reg.reload_from_acl_file(acl_doc)
+    assert loaded == .Ok(2u64)
+    assert reg.epoch() == ep_pre_bad + 1u64
+    assert reg.authenticate(b"default", b"newdef")
+    assert !reg.authenticate(b"default", b"admin-pw")
+    assert reg.authenticate(b"svc", b"svcpw")
+    assert !reg.authenticate(b"reader", b"readpass")
+    assert reg.can_exec("svc", "SET", subt_vec_list(["svc:k1"]).view_of())
+    assert !reg.can_exec("svc", "SET", app_keys.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// S1: Cluster Bus PEER_ADD Validation & HMAC-SHA256 Mutual Auth Tests
+// ---------------------------------------------------------------------------
+
+test "cluster_bus_peer_add_crlf_rejection_and_hmac_auth" {
+    // Valid hostnames pass validation and encode/decode cleanly.
+    assert is_valid_peer_host(b"127.0.0.1")
+    assert is_valid_peer_host(b"aorta-0.aorta-headless.default.svc.cluster.local")
+    assert is_valid_peer_host(b"[::1]")
+
+    let valid_wire = std.bytes.Bytes.new()
+    encode_peer_add(
+        PeerSpec { node_id: 2u16, host: "aorta-2.svc.local", client_port: 6379u16, cluster_port: 16379u16 },
+        mut valid_wire,
+    )?
+    let out_frames: Vec<BusFrame> = []
+    let used = decode_bus_frames(valid_wire.view_of(), mut out_frames)?
+    assert used == valid_wire.len()
+    assert out_frames.len() == 1u64
+
+    // Hostnames with CRLF, LF, NUL, space, DEL, empty, or >255 bytes must fail closed at encode!
+    let bad_hosts: [str; 7] = [
+        "",
+        "127.0.0.1\r\nFLUSHALL\r\n",
+        "127.0.0.1\n",
+        "127.0.0.1\r",
+        "bad host",
+        "bad\thost",
+        "bad\u{007f}host",
+    ]
+    for i in 0u64..7u64 {
+        let w = std.bytes.Bytes.new()
+        let enc_res = try encode_peer_add(
+            PeerSpec { node_id: 3u16, host: bad_hosts[i].clone(), client_port: 6379u16, cluster_port: 16379u16 },
+            mut w,
+        )
+        assert enc_res is .Err(.MalformedEntry)
+        assert w.is_empty()
+    }
+    let long_host_b = std.bytes.Bytes.with_capacity(256u64)
+    for _ in 0u64..256u64 {
+        long_host_b.push_byte('a')
+    }
+    assert !is_valid_peer_host(long_host_b.view_of())
+
+    // Hand-craft a raw wire PEER_ADD frame containing CRLF injection to verify decode_bus_frames rejects it!
+    let injected = std.bytes.of_str("10.0.0.1\r\nSET pwn 1\r\n")
+    let raw_bad = std.bytes.Bytes.new()
+    raw_bad.push_u32_le(BUS_MAGIC)
+    raw_bad.push_byte(BUS_VERSION)
+    raw_bad.push_byte(BUS_TAG_PEER_ADD)
+    raw_bad.push_u16_le(0u16)
+    raw_bad.push_u32_le((8u64 + injected.len()).to_u32())
+    raw_bad.push_u16_le(9u16)
+    raw_bad.push_u16_le(6379u16)
+    raw_bad.push_u16_le(16379u16)
+    raw_bad.push_u16_le(injected.len().to_u16())
+    raw_bad.push_bytes(injected.view_of())
+    let dec_bad: Vec<BusFrame> = []
+    assert (try decode_bus_frames(raw_bad.view_of(), mut dec_bad)) is .Err(.MalformedEntry)
+    assert dec_bad.is_empty()
+
+    // Cluster-bus HMAC-SHA256 mutual authentication encode/decode/verify/tamper rejection.
+    let secret = b"cluster-shared-secret-32-bytes!!"
+    let nonce: u64 = 0xfeed_face_1234_5678u64
+    let node_id: u16 = 4u16
+    let auth_wire = std.bytes.Bytes.new()
+    encode_bus_auth(secret, nonce, node_id, mut auth_wire)
+    assert auth_wire.len() == BUS_HEADER_BYTES + BUS_AUTH_BODY_LEN
+
+    // Incomplete prefix returns None without failing.
+    assert (try decode_bus_auth_frame(auth_wire.view_of()[0u64..20u64])) == .Ok(.None)
+
+    // Full frame decodes and verifies cleanly.
+    let decoded_auth = decode_bus_auth_frame(auth_wire.view_of())?
+    let .Some(auth_pair) = decoded_auth else {
+        assert false
+        return
+    }
+    let (af, consumed) = auth_pair
+    assert consumed == auth_wire.len()
+    assert af.node_id == node_id
+    assert af.nonce == nonce
+    assert verify_bus_auth(secret, af.nonce, af.node_id, af.mac.view_of())
+
+    // Tampered MAC, wrong secret, wrong nonce, wrong node_id, empty secret all fail closed!
+    assert !verify_bus_auth(b"wrong-secret", af.nonce, af.node_id, af.mac.view_of())
+    assert !verify_bus_auth(b"", af.nonce, af.node_id, af.mac.view_of())
+    assert !verify_bus_auth(secret, af.nonce + 1u64, af.node_id, af.mac.view_of())
+    assert !verify_bus_auth(secret, af.nonce, af.node_id + 1u16, af.mac.view_of())
+    let tampered_mac = af.mac.clone()
+    tampered_mac[0u64] = tampered_mac[0u64] ^ 0x01u8
+    assert !verify_bus_auth(secret, af.nonce, af.node_id, tampered_mac.view_of())
+
+    // Combined stream with BUS_TAG_AUTH + PeerAdd decodes both frames cleanly.
+    let stream = std.bytes.Bytes.new()
+    encode_bus_auth(secret, nonce, node_id, mut stream)
+    encode_peer_add(
+        PeerSpec { node_id: 5u16, host: "10.0.0.5", client_port: 6379u16, cluster_port: 16379u16 },
+        mut stream,
+    )?
+    let mix_frames: Vec<BusFrame> = []
+    let mix_auths: Vec<BusAuthFrame> = []
+    let mix_used = decode_bus_frames_with_auth(stream.view_of(), mut mix_frames, mut mix_auths)?
+    assert mix_used == stream.len()
+    assert mix_auths.len() == 1u64
+    assert mix_frames.len() == 1u64
+    assert verify_bus_auth(secret, mix_auths[0u64].nonce, mix_auths[0u64].node_id, mix_auths[0u64].mac.view_of())
 }

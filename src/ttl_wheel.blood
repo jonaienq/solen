@@ -32,12 +32,22 @@ pub struct TtlRef {
     pub key: Vec<u8>
 }
 
-/// Segcache-inspired coarse 3-tier hierarchical TTL timing wheel with bounded memory and bounded per-tick work.
+/// Exact bucket coordinates for O(1) deduplication and in-place reschedule/cancel.
+@derive(Copy, Eq, Show)
+priv struct TtlLoc {
+    tier: u8
+    slot: u16
+    idx: u32
+}
+
+/// Segcache-inspired coarse 3-tier hierarchical TTL timing wheel with O(1) per-key deduplication,
+/// bounded memory, and bounded per-tick work.
 pub struct TtlWheel {
     priv tier0: Vec<Vec<TtlRef>>
     priv tier1: Vec<Vec<TtlRef>>
     priv tier2: Vec<Vec<TtlRef>>
     priv overflow: Vec<TtlRef>
+    priv key_loc: Map<Vec<u8>, TtlLoc>
     priv last_tick0: u64
     priv last_tick1: u64
     priv last_tick2: u64
@@ -59,23 +69,127 @@ priv fn ttl_new_tier() -> Vec<Vec<TtlRef>> {
     tier
 }
 
-/// Inserts `entry` into the appropriate tier based on `delta = expire_at_ms - now_ms` (without modifying `tracked`).
+/// Computes `(tier, slot)` (`tier` in 0..=3; `slot = 0` for overflow) for `expire_at_ms` relative to `now_ms`.
 @overflow(wrap)
-priv fn ttl_insert_entry(mut w: TtlWheel, move entry: TtlRef, now_ms: u64) {
-    let exp = entry.expire_at_ms
-    let eff_ts = if exp > now_ms { exp } else { now_ms }
-    let delta = if exp > now_ms { exp - now_ms } else { 0u64 }
+priv fn ttl_target_tier_slot(expire_at_ms: u64, now_ms: u64) -> (u8, u64) {
+    let eff_ts = if expire_at_ms > now_ms { expire_at_ms } else { now_ms }
+    let delta = if expire_at_ms > now_ms { expire_at_ms - now_ms } else { 0u64 }
     if delta < TTL_TIER0_SPAN_MS {
-        let slot = (eff_ts / TTL_TIER0_STEP_MS) & 63u64
-        w.tier0[slot].push(move entry)
+        (0u8, (eff_ts / TTL_TIER0_STEP_MS) & 63u64)
     } else if delta < TTL_TIER1_SPAN_MS {
-        let slot = (eff_ts / TTL_TIER1_STEP_MS) & 63u64
-        w.tier1[slot].push(move entry)
+        (1u8, (eff_ts / TTL_TIER1_STEP_MS) & 63u64)
     } else if delta < TTL_TIER2_SPAN_MS {
-        let slot = (eff_ts / TTL_TIER2_STEP_MS) & 63u64
-        w.tier2[slot].push(move entry)
+        (2u8, (eff_ts / TTL_TIER2_STEP_MS) & 63u64)
     } else {
+        (3u8, 0u64)
+    }
+}
+
+/// Updates `key_loc` for `key` to `loc` without allocating when `key` already exists in the index.
+priv fn ttl_set_loc(mut key_loc: Map<Vec<u8>, TtlLoc>, key: [u8], loc: TtlLoc) {
+    if key_loc.index_of_slice_opt(key) is .Some(mi) {
+        key_loc.with_value_mut(mi) { mut dst => dst = loc }
+    } else {
+        key_loc.insert(std.slice.to_vec(key), loc)
+    }
+}
+
+/// Pushes `entry` into `(tier, slot)` and records its exact `TtlLoc` in `w.key_loc` (without modifying `tracked`).
+priv fn ttl_push_bucket(mut w: TtlWheel, tier: u8, slot: u64, move entry: TtlRef) {
+    let idx: u64 = if tier == 0u8 {
+        let i = w.tier0[slot].len()
+        let loc = TtlLoc { tier, slot: slot.to_u16(), idx: i.to_u32() }
+        ttl_set_loc(mut w.key_loc, entry.key.view_of(), loc)
+        w.tier0[slot].push(move entry)
+        i
+    } else if tier == 1u8 {
+        let i = w.tier1[slot].len()
+        let loc = TtlLoc { tier, slot: slot.to_u16(), idx: i.to_u32() }
+        ttl_set_loc(mut w.key_loc, entry.key.view_of(), loc)
+        w.tier1[slot].push(move entry)
+        i
+    } else if tier == 2u8 {
+        let i = w.tier2[slot].len()
+        let loc = TtlLoc { tier, slot: slot.to_u16(), idx: i.to_u32() }
+        ttl_set_loc(mut w.key_loc, entry.key.view_of(), loc)
+        w.tier2[slot].push(move entry)
+        i
+    } else {
+        let i = w.overflow.len()
+        let loc = TtlLoc { tier: 3u8, slot: 0u16, idx: i.to_u32() }
+        ttl_set_loc(mut w.key_loc, entry.key.view_of(), loc)
         w.overflow.push(move entry)
+        i
+    }
+    let _ = idx
+}
+
+/// Swap-removes index `idx` from a single bucket Vec and updates `key_loc` for the swapped trailing element.
+/// Does NOT remove the popped key from `key_loc` (callers either delete it from `key_loc` or immediately re-insert it).
+priv fn ttl_swap_remove_from_vec(
+    mut bucket: Vec<TtlRef>,
+    mut key_loc: Map<Vec<u8>, TtlLoc>,
+    tier: u8,
+    slot: u64,
+    idx: u64,
+) -> Option<TtlRef> {
+    if idx >= bucket.len() {
+        return .None
+    }
+    let last = bucket.len() - 1u64
+    if idx != last {
+        bucket.swap(idx, last)
+        let moved_key = bucket[idx].key.view_of()
+        ttl_set_loc(
+            mut key_loc,
+            moved_key,
+            TtlLoc { tier, slot: slot.to_u16(), idx: idx.to_u32() },
+        )
+    }
+    bucket.try_pop()
+}
+
+/// Swap-removes entry at `(tier, slot, idx)` from `w`, updating any swapped element's `key_loc`.
+priv fn ttl_pop_bucket_entry(mut w: TtlWheel, tier: u8, slot: u64, idx: u64) -> Option<TtlRef> {
+    if tier == 0u8 {
+        ttl_swap_remove_from_vec(mut w.tier0[slot], mut w.key_loc, 0u8, slot, idx)
+    } else if tier == 1u8 {
+        ttl_swap_remove_from_vec(mut w.tier1[slot], mut w.key_loc, 1u8, slot, idx)
+    } else if tier == 2u8 {
+        ttl_swap_remove_from_vec(mut w.tier2[slot], mut w.key_loc, 2u8, slot, idx)
+    } else {
+        ttl_swap_remove_from_vec(mut w.overflow, mut w.key_loc, 3u8, 0u64, idx)
+    }
+}
+
+/// Inserts `entry` into the appropriate tier based on `delta = expire_at_ms - now_ms` (without modifying `tracked`).
+priv fn ttl_insert_entry(mut w: TtlWheel, move entry: TtlRef, now_ms: u64) {
+    let (tier, slot) = ttl_target_tier_slot(entry.expire_at_ms, now_ms)
+    ttl_push_bucket(mut w, tier, slot, move entry)
+}
+
+/// Updates an existing entry's `(hash, expire_at_ms)` in place when its `(tier, slot)` did not change.
+priv fn ttl_update_in_place(mut w: TtlWheel, loc: TtlLoc, hash: u64, expire_at_ms: u64) {
+    let idx = loc.idx.to_u64()
+    let slot = loc.slot.to_u64()
+    if loc.tier == 0u8 {
+        if idx < w.tier0[slot].len() {
+            w.tier0[slot][idx].hash = hash
+            w.tier0[slot][idx].expire_at_ms = expire_at_ms
+        }
+    } else if loc.tier == 1u8 {
+        if idx < w.tier1[slot].len() {
+            w.tier1[slot][idx].hash = hash
+            w.tier1[slot][idx].expire_at_ms = expire_at_ms
+        }
+    } else if loc.tier == 2u8 {
+        if idx < w.tier2[slot].len() {
+            w.tier2[slot][idx].hash = hash
+            w.tier2[slot][idx].expire_at_ms = expire_at_ms
+        }
+    } else if idx < w.overflow.len() {
+        w.overflow[idx].hash = hash
+        w.overflow[idx].expire_at_ms = expire_at_ms
     }
 }
 
@@ -96,14 +210,11 @@ priv fn ttl_drain_tier0_bucket(
     while i < w.tier0[slot].len() && cur < max_batch && scanned < work_limit {
         scanned += 1u64
         if w.tier0[slot][i].expire_at_ms <= now_ms {
-            let last = w.tier0[slot].len() - 1u64
-            if i != last {
-                w.tier0[slot].swap(i, last)
-            }
-            let popped = w.tier0[slot].try_pop()
+            let popped = ttl_swap_remove_from_vec(mut w.tier0[slot], mut w.key_loc, 0u8, slot, i)
             let .Some(item) = popped else {
                 break
             }
+            let _ = w.key_loc.remove(item.key.clone())
             out.push(move item)
             w.tracked = ttl_sub_u64(w.tracked, 1u64)
             cur += 1u64
@@ -133,28 +244,21 @@ priv fn ttl_drain_tier1_bucket(
         scanned += 1u64
         let exp = w.tier1[slot][i].expire_at_ms
         if exp <= now_ms {
-            let last = w.tier1[slot].len() - 1u64
-            if i != last {
-                w.tier1[slot].swap(i, last)
-            }
-            let popped = w.tier1[slot].try_pop()
+            let popped = ttl_swap_remove_from_vec(mut w.tier1[slot], mut w.key_loc, 1u8, slot, i)
             let .Some(item) = popped else {
                 break
             }
+            let _ = w.key_loc.remove(item.key.clone())
             out.push(move item)
             w.tracked = ttl_sub_u64(w.tracked, 1u64)
             cur += 1u64
         } else if exp - now_ms < TTL_TIER0_SPAN_MS {
-            let last = w.tier1[slot].len() - 1u64
-            if i != last {
-                w.tier1[slot].swap(i, last)
-            }
-            let popped = w.tier1[slot].try_pop()
+            let popped = ttl_swap_remove_from_vec(mut w.tier1[slot], mut w.key_loc, 1u8, slot, i)
             let .Some(item) = popped else {
                 break
             }
             let dst = (exp / TTL_TIER0_STEP_MS) & 63u64
-            w.tier0[dst].push(move item)
+            ttl_push_bucket(mut w, 0u8, dst, move item)
         } else {
             i += 1u64
         }
@@ -181,23 +285,16 @@ priv fn ttl_drain_tier2_bucket(
         scanned += 1u64
         let exp = w.tier2[slot][i].expire_at_ms
         if exp <= now_ms {
-            let last = w.tier2[slot].len() - 1u64
-            if i != last {
-                w.tier2[slot].swap(i, last)
-            }
-            let popped = w.tier2[slot].try_pop()
+            let popped = ttl_swap_remove_from_vec(mut w.tier2[slot], mut w.key_loc, 2u8, slot, i)
             let .Some(item) = popped else {
                 break
             }
+            let _ = w.key_loc.remove(item.key.clone())
             out.push(move item)
             w.tracked = ttl_sub_u64(w.tracked, 1u64)
             cur += 1u64
         } else if exp - now_ms < TTL_TIER1_SPAN_MS {
-            let last = w.tier2[slot].len() - 1u64
-            if i != last {
-                w.tier2[slot].swap(i, last)
-            }
-            let popped = w.tier2[slot].try_pop()
+            let popped = ttl_swap_remove_from_vec(mut w.tier2[slot], mut w.key_loc, 2u8, slot, i)
             let .Some(item) = popped else {
                 break
             }
@@ -234,23 +331,16 @@ priv fn ttl_drain_overflow(
         scanned += 1u64
         let exp = w.overflow[idx].expire_at_ms
         if exp <= now_ms {
-            let last = w.overflow.len() - 1u64
-            if idx != last {
-                w.overflow.swap(idx, last)
-            }
-            let popped = w.overflow.try_pop()
+            let popped = ttl_swap_remove_from_vec(mut w.overflow, mut w.key_loc, 3u8, 0u64, idx)
             let .Some(item) = popped else {
                 break
             }
+            let _ = w.key_loc.remove(item.key.clone())
             out.push(move item)
             w.tracked = ttl_sub_u64(w.tracked, 1u64)
             cur += 1u64
         } else if exp - now_ms < TTL_TIER2_SPAN_MS {
-            let last = w.overflow.len() - 1u64
-            if idx != last {
-                w.overflow.swap(idx, last)
-            }
-            let popped = w.overflow.try_pop()
+            let popped = ttl_swap_remove_from_vec(mut w.overflow, mut w.key_loc, 3u8, 0u64, idx)
             let .Some(item) = popped else {
                 break
             }
@@ -275,6 +365,7 @@ pub fn TtlWheel.new(max_entries: u64) -> TtlWheel {
         tier1: ttl_new_tier(),
         tier2: ttl_new_tier(),
         overflow: [],
+        key_loc: Map.new<Vec<u8>, TtlLoc>(),
         last_tick0: 0u64,
         last_tick1: 0u64,
         last_tick2: 0u64,
@@ -285,8 +376,10 @@ pub fn TtlWheel.new(max_entries: u64) -> TtlWheel {
     }
 }
 
-/// Registers `(key, hash, expire_at_ms)` into the appropriate wheel tier.
-/// Silently skips when `expire_at_ms == NO_EXPIRE` or `tracked >= max_entries` (Never-OOM; lazy GET expiry remains exact).
+/// Registers or updates `(key, hash, expire_at_ms)` in the appropriate wheel tier with O(1) deduplication.
+/// Repeated `EXPIRE` calls on the same key update or move its single entry in place (keeping `tracked` exact)
+/// instead of filling `overflow` and starving proactive expiration for other keys.
+/// Silently skips new keys when `expire_at_ms == NO_EXPIRE` or `tracked >= max_entries` (Never-OOM).
 pub fn TtlWheel.schedule(
     mut w: TtlWheel,
     move key: Vec<u8>,
@@ -294,7 +387,7 @@ pub fn TtlWheel.schedule(
     expire_at_ms: u64,
     now_ms: u64,
 ) {
-    if expire_at_ms == NO_EXPIRE || w.tracked >= w.max_entries {
+    if expire_at_ms == NO_EXPIRE {
         return
     }
     let tick0 = now_ms / TTL_TIER0_STEP_MS
@@ -316,13 +409,50 @@ pub fn TtlWheel.schedule(
             w.last_tick2 = tick2
         }
     }
+
+    let (new_tier, new_slot) = ttl_target_tier_slot(expire_at_ms, now_ms)
+    if w.key_loc.index_of_slice_opt(key.view_of()) is .Some(mi) {
+        let old_loc = w.key_loc.values_view()[mi]
+        if old_loc.tier == new_tier && old_loc.slot.to_u64() == new_slot {
+            ttl_update_in_place(mut w, old_loc, hash, expire_at_ms)
+            return
+        }
+        let _ = ttl_pop_bucket_entry(mut w, old_loc.tier, old_loc.slot.to_u64(), old_loc.idx.to_u64())
+        let entry = TtlRef {
+            hash,
+            expire_at_ms,
+            key: move key,
+        }
+        ttl_push_bucket(mut w, new_tier, new_slot, move entry)
+        return
+    }
+
+    if w.tracked >= w.max_entries {
+        return
+    }
     let entry = TtlRef {
         hash,
         expire_at_ms,
         key: move key,
     }
-    ttl_insert_entry(mut w, move entry, now_ms)
+    ttl_push_bucket(mut w, new_tier, new_slot, move entry)
     w.tracked += 1u64
+}
+
+/// Removes a scheduled `key` from `w` in O(1) (e.g. on `PERSIST` or `DEL`). Returns `true` if removed.
+pub fn TtlWheel.cancel(mut w: TtlWheel, key: [u8]) -> bool {
+    let .Some(mi) = w.key_loc.index_of_slice_opt(key) else {
+        return false
+    }
+    let loc = w.key_loc.values_view()[mi]
+    let popped = ttl_pop_bucket_entry(mut w, loc.tier, loc.slot.to_u64(), loc.idx.to_u64())
+    let _ = w.key_loc.remove(std.slice.to_vec(key))
+    if popped.is_some() {
+        w.tracked = ttl_sub_u64(w.tracked, 1u64)
+        true
+    } else {
+        false
+    }
 }
 
 /// Drains up to `max_batch` expired candidates (`expire_at_ms <= now_ms`) into `out` with bounded per-tick work.
@@ -405,6 +535,7 @@ pub fn TtlWheel.clear(mut w: TtlWheel) {
         w.tier2[i].clear()
     }
     w.overflow.clear()
+    w.key_loc.clear()
     w.last_tick0 = 0u64
     w.last_tick1 = 0u64
     w.last_tick2 = 0u64

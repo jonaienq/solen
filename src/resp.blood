@@ -3,12 +3,75 @@ namespace aorta
 /// Maximum byte length allowed for a single RESP `*<argc>` or `$<len>` header line before failing closed.
 priv const MAX_RESP_LEN_LINE_BYTES: u64 = 64u64
 
-/// Fail-closed RESP2/RESP3 streaming parser error.
+/// Maximum byte length allowed for a single inline Redis command line (64 KiB, matching Valkey `PROTO_INLINE_MAX_SIZE`).
+pub const MAX_RESP_INLINE_BYTES: u64 = 65_536u64
+
+/// Fail-closed RESP2/RESP3 streaming parser error (legacy compact variants preserved for existing callers).
 @derive(Copy, Eq, Show)
 pub enum RespError {
     Malformed,
     BulkTooLarge { len: u64 },
     ArrayTooLarge { len: u64 },
+}
+
+/// Detailed Valkey-compatible RESP2/RESP3 streaming parser error.
+@derive(Copy, Eq, Show)
+pub enum RespParseError {
+    InvalidMultibulkLength,
+    InvalidBulkLength,
+    ExpectedDollar { got: u8 },
+    UnbalancedQuotes,
+    TooBigInlineRequest,
+    TooBigBulkCountString,
+    BulkTooLarge { len: u64 },
+    ArrayTooLarge { len: u64 },
+    Malformed,
+}
+
+/// Formats `got` byte for `expected '$', got '...'` without producing invalid UTF-8.
+priv fn resp_format_expected_dollar(got: u8) -> str {
+    let out = std.bytes.Bytes.with_capacity(48u64)
+    out.push_str("ERR Protocol error: expected '$', got '")
+    if got >= 32u8 && got <= 126u8 {
+        out.push_byte(got)
+    } else {
+        out.push_str("\\x")
+        let hi = (got >> 4u8) & 0x0fu8
+        let lo = got & 0x0fu8
+        out.push_byte(if hi < 10u8 { '0' + hi } else { 'a' + (hi - 10u8) })
+        out.push_byte(if lo < 10u8 { '0' + lo } else { 'a' + (lo - 10u8) })
+    }
+    out.push_byte('\'')
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Formats `err` into a Valkey-compatible `ERR Protocol error: ...` message (without leading `-` / `\r\n`).
+pub fn resp_parse_error_message(err: RespParseError) -> str {
+    match err {
+        .InvalidMultibulkLength => "ERR Protocol error: invalid multibulk length",
+        .ArrayTooLarge { len: _ } => "ERR Protocol error: invalid multibulk length",
+        .InvalidBulkLength => "ERR Protocol error: invalid bulk length",
+        .BulkTooLarge { len: _ } => "ERR Protocol error: invalid bulk length",
+        .ExpectedDollar { got } => resp_format_expected_dollar(got),
+        .UnbalancedQuotes => "ERR Protocol error: unbalanced quotes in request",
+        .TooBigInlineRequest => "ERR Protocol error: too big inline request",
+        .TooBigBulkCountString => "ERR Protocol error: too big bulk count string",
+        .Malformed => "ERR Protocol error: malformed request",
+    }
+}
+
+/// Writes a Valkey-compatible `-ERR Protocol error: ...\r\n` frame directly into `out`.
+pub fn resp_write_parse_error(err: RespParseError, mut out: std.bytes.Bytes) {
+    resp_write_error(mut out, resp_parse_error_message(err))
+}
+
+priv fn resp_parse_error_to_legacy(err: RespParseError) -> RespError {
+    match err {
+        .BulkTooLarge { len } => RespError.BulkTooLarge { len },
+        .ArrayTooLarge { len } => RespError.ArrayTooLarge { len },
+        .TooBigInlineRequest => RespError.BulkTooLarge { len: MAX_RESP_INLINE_BYTES + 1u64 },
+        _ => RespError.Malformed,
+    }
 }
 
 /// One parsed Redis/Valkey command (command name plus binary-safe byte arguments).
@@ -78,6 +141,30 @@ pub fn find_crlf(buf: [u8], start: u64) -> Option<u64> {
     .None
 }
 
+/// Scans `buf` starting at byte offset `start` for the next `\n` byte using 16-byte SIMD
+/// (`std.simd.u8x16`) with a scalar tail for remaining bytes.
+priv fn find_lf(buf: [u8], start: u64) -> Option<u64> {
+    let n = buf.len()
+    let pos: u64 = start
+    while pos < n && n - pos >= 16u64 {
+        let chunk = std.simd.u8x16.load_slice(buf, pos)
+        let eq_nl = std.simd.u8x16.in_range(chunk, 10u8, 10u8)
+        let mask: u32 = std.simd.boolx16.bitmask(eq_nl) & 0xffffu32
+        if mask != 0u32 {
+            let lane = std.u32.trailing_zeros(mask).to_u64()
+            return .Some(pos + lane)
+        }
+        pos += 16u64
+    }
+    while pos < n {
+        if buf[pos] == 10u8 {
+            return .Some(pos)
+        }
+        pos += 1u64
+    }
+    .None
+}
+
 /// Copies `src[from..to]` into a freshly sized `Vec<u8>`.
 priv fn copy_slice_to_vec(src: [u8], from: u64, to: u64) -> Vec<u8> {
     if to <= from {
@@ -90,19 +177,26 @@ priv fn copy_slice_to_vec(src: [u8], from: u64, to: u64) -> Vec<u8> {
 }
 
 /// Parses an unsigned decimal RESP length from `buf[from..to]`.
-/// Fails `RespError.Malformed` on empty input, negative signs, or any non-digit byte.
+/// Fails `InvalidMultibulkLength` (`is_array == true`) or `InvalidBulkLength` (`is_array == false`)
+/// on empty input, negative signs, or any non-digit byte.
 /// Clamps values above `std.u64.MAX` to `std.u64.MAX` after validating all remaining digits so
 /// callers fail closed with `ArrayTooLarge` / `BulkTooLarge`.
-priv fn parse_resp_uint(buf: [u8], from: u64, to: u64) -> u64 fails { RespError } {
+priv fn parse_resp_uint_kind(buf: [u8], from: u64, to: u64, is_array: bool) -> u64 fails { RespParseError } {
     if from >= to {
-        fail RespError.Malformed
+        if is_array {
+            fail RespParseError.InvalidMultibulkLength
+        }
+        fail RespParseError.InvalidBulkLength
     }
     let acc: u64 = 0u64
     let overflowed: bool = false
     for i in from..to {
         let c = buf[i]
         if c < '0' || c > '9' {
-            fail RespError.Malformed
+            if is_array {
+                fail RespParseError.InvalidMultibulkLength
+            }
+            fail RespParseError.InvalidBulkLength
         }
         let d = (c - '0').to_u64()
         if !overflowed {
@@ -118,25 +212,34 @@ priv fn parse_resp_uint(buf: [u8], from: u64, to: u64) -> u64 fails { RespError 
 }
 
 /// Parses one RESP multibulk array command starting at `pos` (`buf[pos] == '*'`).
+/// Treats `*-1\r\n` and `*0\r\n` (including `*00\r\n`) as empty/ignored frames per Valkey `protocol.tcl`.
 /// Returns `.Some(next_pos)` on a complete frame, `.None` on an incomplete trailing read,
 /// or fails closed before allocating any `Vec`.
 priv fn parse_multibulk_one(
     buf: [u8],
     pos: u64,
     mut out: Vec<RespCommand>,
-) -> Option<u64> fails { RespError } {
+) -> Option<u64> fails { RespParseError } {
     let n = buf.len()
     let hdr_crlf = find_crlf(buf, pos + 1u64)
     let .Some(hdr_end) = hdr_crlf else {
         if n - (pos + 1u64) > MAX_RESP_LEN_LINE_BYTES {
-            fail RespError.Malformed
+            fail RespParseError.TooBigBulkCountString
         }
         return .None
     }
+    let hdr_len = hdr_end - (pos + 1u64)
+    if hdr_len > MAX_RESP_LEN_LINE_BYTES {
+        fail RespParseError.TooBigBulkCountString
+    }
+    // Null multibulk array `*-1\r\n` is treated as an empty/ignored request.
+    if hdr_len == 2u64 && buf[pos + 1u64] == '-' && buf[pos + 2u64] == '1' {
+        return .Some(hdr_end + 2u64)
+    }
 
-    let argc = parse_resp_uint(buf, pos + 1u64, hdr_end)?
+    let argc = parse_resp_uint_kind(buf, pos + 1u64, hdr_end, true)?
     if argc > MAX_RESP_ARRAY_LEN {
-        fail RespError.ArrayTooLarge { len: argc }
+        fail RespParseError.ArrayTooLarge { len: argc }
     }
     let first_elem = hdr_end + 2u64
     if argc == 0u64 {
@@ -152,18 +255,21 @@ priv fn parse_multibulk_one(
             return .None
         }
         if buf[cur] != '$' {
-            fail RespError.Malformed
+            fail RespParseError.ExpectedDollar { got: buf[cur] }
         }
         let len_crlf = find_crlf(buf, cur + 1u64)
         let .Some(len_end) = len_crlf else {
             if n - (cur + 1u64) > MAX_RESP_LEN_LINE_BYTES {
-                fail RespError.Malformed
+                fail RespParseError.TooBigBulkCountString
             }
             return .None
         }
-        let blen = parse_resp_uint(buf, cur + 1u64, len_end)?
+        if len_end - (cur + 1u64) > MAX_RESP_LEN_LINE_BYTES {
+            fail RespParseError.TooBigBulkCountString
+        }
+        let blen = parse_resp_uint_kind(buf, cur + 1u64, len_end, false)?
         if blen > MAX_RESP_BULK_BYTES {
-            fail RespError.BulkTooLarge { len: blen }
+            fail RespParseError.BulkTooLarge { len: blen }
         }
         let data_start = len_end + 2u64
         if n - data_start < blen + 2u64 {
@@ -171,7 +277,7 @@ priv fn parse_multibulk_one(
         }
         let term = data_start + blen
         if buf[term] != '\r' || buf[term + 1u64] != '\n' {
-            fail RespError.Malformed
+            fail RespParseError.Malformed
         }
         cur = term + 2u64
     }
@@ -181,9 +287,9 @@ priv fn parse_multibulk_one(
     let rpos: u64 = first_elem
     for _ in 0u64..argc {
         let .Some(len_end) = find_crlf(buf, rpos + 1u64) else {
-            fail RespError.Malformed
+            fail RespParseError.Malformed
         }
-        let blen = parse_resp_uint(buf, rpos + 1u64, len_end)?
+        let blen = parse_resp_uint_kind(buf, rpos + 1u64, len_end, false)?
         let data_start = len_end + 2u64
         args.push(copy_slice_to_vec(buf, data_start, data_start + blen))
         rpos = data_start + blen + 2u64
@@ -205,53 +311,57 @@ priv fn hex_nibble(b: u8) -> Option<u8> {
     }
 }
 
-/// Parses one Redis inline command line (`PING\r\n`, `SET "my key" val\r\n`, whitespace keepalives).
-/// Returns `.Some(next_pos)` on a complete `\r\n`-terminated line, `.None` on an incomplete line.
+/// Parses one Redis inline command line (`PING\r\n`, `PING\n`, `SET "my key" val\n`, whitespace keepalives).
+/// Supports both `\r\n` and bare `\n` terminators and rejects unbalanced quotes with `RespParseError.UnbalancedQuotes`.
+/// Returns `.Some(next_pos)` on a complete line, `.None` on an incomplete line.
 priv fn parse_inline_one(
     buf: [u8],
     pos: u64,
     mut out: Vec<RespCommand>,
-) -> Option<u64> fails { RespError } {
+) -> Option<u64> fails { RespParseError } {
     let n = buf.len()
-    let crlf = find_crlf(buf, pos)
-    let .Some(line_end) = crlf else {
-        if n - pos > MAX_RESP_BULK_BYTES {
-            fail RespError.BulkTooLarge { len: n - pos }
+    let lf_opt = find_lf(buf, pos)
+    let .Some(lf) = lf_opt else {
+        if n - pos > MAX_RESP_INLINE_BYTES {
+            fail RespParseError.TooBigInlineRequest
         }
         return .None
     }
+    let line_end = if lf > pos && buf[lf - 1u64] == '\r' { lf - 1u64 } else { lf }
     let line_len = line_end - pos
-    if line_len > MAX_RESP_BULK_BYTES {
-        fail RespError.BulkTooLarge { len: line_len }
+    if line_len > MAX_RESP_INLINE_BYTES {
+        fail RespParseError.TooBigInlineRequest
     }
 
     let args: Vec<Vec<u8>> = []
     let i: u64 = pos
     while i < line_end {
-        while i < line_end && (buf[i] == ' ' || buf[i] == '\t') {
+        while i < line_end && (buf[i] == ' ' || buf[i] == '\t' || buf[i] == '\r') {
             i += 1u64
         }
         if i >= line_end {
             break
         }
         if args.len() >= MAX_RESP_ARRAY_LEN {
-            fail RespError.ArrayTooLarge { len: args.len() + 1u64 }
+            fail RespParseError.ArrayTooLarge { len: args.len() + 1u64 }
         }
-        let c = buf[i]
-        if c == '"' {
-            i += 1u64
-            let tok: Vec<u8> = []
-            let closed: bool = false
-            while i < line_end {
-                let ch = buf[i]
+        let tok: Vec<u8> = []
+        let in_dq: bool = false
+        let in_sq: bool = false
+        while i < line_end {
+            let ch = buf[i]
+            if in_dq {
                 if ch == '"' {
                     i += 1u64
-                    closed = true
+                    in_dq = false
+                    if i < line_end && buf[i] != ' ' && buf[i] != '\t' && buf[i] != '\r' {
+                        fail RespParseError.UnbalancedQuotes
+                    }
                     break
                 } else if ch == '\\' {
                     i += 1u64
                     if i >= line_end {
-                        fail RespError.Malformed
+                        fail RespParseError.UnbalancedQuotes
                     }
                     let esc = buf[i]
                     if esc == 'n' {
@@ -288,23 +398,13 @@ priv fn parse_inline_one(
                     tok.push(ch)
                     i += 1u64
                 }
-            }
-            if !closed {
-                fail RespError.Malformed
-            }
-            if i < line_end && buf[i] != ' ' && buf[i] != '\t' {
-                fail RespError.Malformed
-            }
-            args.push(move tok)
-        } else if c == '\'' {
-            i += 1u64
-            let tok: Vec<u8> = []
-            let closed: bool = false
-            while i < line_end {
-                let ch = buf[i]
+            } else if in_sq {
                 if ch == '\'' {
                     i += 1u64
-                    closed = true
+                    in_sq = false
+                    if i < line_end && buf[i] != ' ' && buf[i] != '\t' && buf[i] != '\r' {
+                        fail RespParseError.UnbalancedQuotes
+                    }
                     break
                 } else if ch == '\\' && line_end - i > 1u64 && buf[i + 1u64] == '\'' {
                     tok.push('\'')
@@ -313,34 +413,36 @@ priv fn parse_inline_one(
                     tok.push(ch)
                     i += 1u64
                 }
+            } else {
+                if ch == ' ' || ch == '\t' || ch == '\r' {
+                    break
+                } else if ch == '"' {
+                    in_dq = true
+                    i += 1u64
+                } else if ch == '\'' {
+                    in_sq = true
+                    i += 1u64
+                } else {
+                    tok.push(ch)
+                    i += 1u64
+                }
             }
-            if !closed {
-                fail RespError.Malformed
-            }
-            if i < line_end && buf[i] != ' ' && buf[i] != '\t' {
-                fail RespError.Malformed
-            }
-            args.push(move tok)
-        } else {
-            let start_tok = i
-            while i < line_end && buf[i] != ' ' && buf[i] != '\t' {
-                i += 1u64
-            }
-            args.push(copy_slice_to_vec(buf, start_tok, i))
         }
+        if in_dq || in_sq {
+            fail RespParseError.UnbalancedQuotes
+        }
+        args.push(move tok)
     }
 
     if !args.is_empty() {
         out.push(RespCommand { args: move args })
     }
-    .Some(line_end + 2u64)
+    .Some(lf + 1u64)
 }
 
-/// Parses as many complete RESP multibulk and inline commands as exist in `buf`, appending them
-/// to `out` and returning total bytes consumed.
-/// Stops cleanly (returning the byte offset before any incomplete trailing command) on partial reads.
-/// Enforces `MAX_RESP_ARRAY_LEN` and `MAX_RESP_BULK_BYTES` before allocating.
-pub fn parse_commands(buf: [u8], mut out: Vec<RespCommand>) -> u64 fails { RespError } {
+/// Parses as many complete RESP multibulk and inline commands as exist in `buf`, returning
+/// detailed Valkey-compatible `RespParseError` diagnostics on protocol violations.
+pub fn parse_commands_detailed(buf: [u8], mut out: Vec<RespCommand>) -> u64 fails { RespParseError } {
     let n = buf.len()
     let pos: u64 = 0u64
     while pos < n {
@@ -352,6 +454,9 @@ pub fn parse_commands(buf: [u8], mut out: Vec<RespCommand>) -> u64 fails { RespE
             } else {
                 break
             }
+        } else if lead == '\n' {
+            // Bare `\n` keepalive: consume cleanly without emitting a command.
+            pos += 1u64
         } else if lead == '\r' && pos + 1u64 < n && buf[pos + 1u64] == '\n' {
             // Bare `\r\n` keepalive: consume cleanly without emitting a command.
             pos += 2u64
@@ -367,15 +472,29 @@ pub fn parse_commands(buf: [u8], mut out: Vec<RespCommand>) -> u64 fails { RespE
     pos
 }
 
-/// Single-pass zero-allocation parser for RESP multibulk and unquoted inline commands.
+/// Parses as many complete RESP multibulk and inline commands as exist in `buf`, appending them
+/// to `out` and returning total bytes consumed.
+/// Stops cleanly (returning the byte offset before any incomplete trailing command) on partial reads.
+/// Enforces `MAX_RESP_ARRAY_LEN`, `MAX_RESP_BULK_BYTES`, and `MAX_RESP_INLINE_BYTES` before allocating.
+priv fn parse_commands(buf: [u8], mut out: Vec<RespCommand>) -> u64 fails { RespError } {
+    try {
+        parse_commands_detailed(buf, mut out)?
+    } catch {
+        err => fail resp_parse_error_to_legacy(err),
+    }
+}
+
+/// Single-pass zero-allocation parser for RESP multibulk and unquoted inline commands returning
+/// detailed Valkey-compatible `RespParseError` diagnostics.
+/// Treats `*-1\r\n`, `*0\r\n`, `*00\r\n`, bare `\n`, and `\r\n` as empty/ignored frames.
 /// Appends parsed command descriptors into `cmds` and argument spans into `spans`, returning
 /// `(bytes_consumed, needs_owned_fallback)`. When `needs_owned_fallback` is `true`, a quoted inline
-/// command starts at `bytes_consumed` and callers should parse from there with `parse_commands`.
-pub fn parse_command_spans(
+/// command starts at `bytes_consumed` and callers should parse from there with `parse_commands_detailed`.
+pub fn parse_command_spans_detailed(
     buf: [u8],
     mut cmds: Vec<RespSliceCmd>,
     mut spans: Vec<RespSpan>,
-) -> (u64, bool) fails { RespError } {
+) -> (u64, bool) fails { RespParseError } {
     let n = buf.len()
     let pos: u64 = 0u64
     while pos < n {
@@ -384,13 +503,21 @@ pub fn parse_command_spans(
             let hdr_crlf = find_crlf(buf, pos + 1u64)
             let .Some(hdr_end) = hdr_crlf else {
                 if n - (pos + 1u64) > MAX_RESP_LEN_LINE_BYTES {
-                    fail RespError.Malformed
+                    fail RespParseError.TooBigBulkCountString
                 }
                 break
             }
-            let argc = parse_resp_uint(buf, pos + 1u64, hdr_end)?
+            let hdr_len = hdr_end - (pos + 1u64)
+            if hdr_len > MAX_RESP_LEN_LINE_BYTES {
+                fail RespParseError.TooBigBulkCountString
+            }
+            if hdr_len == 2u64 && buf[pos + 1u64] == '-' && buf[pos + 2u64] == '1' {
+                pos = hdr_end + 2u64
+                continue
+            }
+            let argc = parse_resp_uint_kind(buf, pos + 1u64, hdr_end, true)?
             if argc > MAX_RESP_ARRAY_LEN {
-                fail RespError.ArrayTooLarge { len: argc }
+                fail RespParseError.ArrayTooLarge { len: argc }
             }
             let arg_offset = spans.len()
             let cur = hdr_end + 2u64
@@ -404,18 +531,22 @@ pub fn parse_command_spans(
                 }
                 if buf[cur] != '$' {
                     spans.truncate(arg_offset)
-                    fail RespError.Malformed
+                    fail RespParseError.ExpectedDollar { got: buf[cur] }
                 }
                 let len_crlf = find_crlf(buf, cur + 1u64)
                 let .Some(len_end) = len_crlf else {
                     if n - (cur + 1u64) > MAX_RESP_LEN_LINE_BYTES {
                         spans.truncate(arg_offset)
-                        fail RespError.Malformed
+                        fail RespParseError.TooBigBulkCountString
                     }
                     break false
                 }
+                if len_end - (cur + 1u64) > MAX_RESP_LEN_LINE_BYTES {
+                    spans.truncate(arg_offset)
+                    fail RespParseError.TooBigBulkCountString
+                }
                 let blen = try {
-                    parse_resp_uint(buf, cur + 1u64, len_end)?
+                    parse_resp_uint_kind(buf, cur + 1u64, len_end, false)?
                 } catch {
                     err => {
                         spans.truncate(arg_offset)
@@ -424,7 +555,7 @@ pub fn parse_command_spans(
                 }
                 if blen > MAX_RESP_BULK_BYTES {
                     spans.truncate(arg_offset)
-                    fail RespError.BulkTooLarge { len: blen }
+                    fail RespParseError.BulkTooLarge { len: blen }
                 }
                 let data_start = len_end + 2u64
                 if n - data_start < blen + 2u64 {
@@ -433,7 +564,7 @@ pub fn parse_command_spans(
                 let data_end = data_start + blen
                 if buf[data_end] != '\r' || buf[data_end + 1u64] != '\n' {
                     spans.truncate(arg_offset)
-                    fail RespError.Malformed
+                    fail RespParseError.Malformed
                 }
                 spans.push(RespSpan { start: data_start, end: data_end })
                 cur = data_end + 2u64
@@ -446,19 +577,22 @@ pub fn parse_command_spans(
             }
             cmds.push(RespSliceCmd { arg_offset, arg_count: argc })
             pos = cur
+        } else if lead == '\n' {
+            pos += 1u64
         } else if lead == '\r' && pos + 1u64 < n && buf[pos + 1u64] == '\n' {
             pos += 2u64
         } else {
-            let crlf = find_crlf(buf, pos)
-            let .Some(line_end) = crlf else {
-                if n - pos > MAX_RESP_BULK_BYTES {
-                    fail RespError.BulkTooLarge { len: n - pos }
+            let lf_opt = find_lf(buf, pos)
+            let .Some(lf) = lf_opt else {
+                if n - pos > MAX_RESP_INLINE_BYTES {
+                    fail RespParseError.TooBigInlineRequest
                 }
                 break
             }
+            let line_end = if lf > pos && buf[lf - 1u64] == '\r' { lf - 1u64 } else { lf }
             let line_len = line_end - pos
-            if line_len > MAX_RESP_BULK_BYTES {
-                fail RespError.BulkTooLarge { len: line_len }
+            if line_len > MAX_RESP_INLINE_BYTES {
+                fail RespParseError.TooBigInlineRequest
             }
             // Fall back cleanly to owned parser if the inline line contains quotes.
             let has_quote: bool = for qi in pos..line_end {
@@ -475,7 +609,7 @@ pub fn parse_command_spans(
             let arg_offset = spans.len()
             let i = pos
             while i < line_end {
-                while i < line_end && (buf[i] == ' ' || buf[i] == '\t') {
+                while i < line_end && (buf[i] == ' ' || buf[i] == '\t' || buf[i] == '\r') {
                     i += 1u64
                 }
                 if i >= line_end {
@@ -483,10 +617,10 @@ pub fn parse_command_spans(
                 }
                 if spans.len() - arg_offset >= MAX_RESP_ARRAY_LEN {
                     spans.truncate(arg_offset)
-                    fail RespError.ArrayTooLarge { len: spans.len() - arg_offset + 1u64 }
+                    fail RespParseError.ArrayTooLarge { len: spans.len() - arg_offset + 1u64 }
                 }
                 let start_tok = i
-                while i < line_end && buf[i] != ' ' && buf[i] != '\t' {
+                while i < line_end && buf[i] != ' ' && buf[i] != '\t' && buf[i] != '\r' {
                     i += 1u64
                 }
                 spans.push(RespSpan { start: start_tok, end: i })
@@ -495,10 +629,26 @@ pub fn parse_command_spans(
             if cnt > 0u64 {
                 cmds.push(RespSliceCmd { arg_offset, arg_count: cnt })
             }
-            pos = line_end + 2u64
+            pos = lf + 1u64
         }
     }
     (pos, false)
+}
+
+/// Single-pass zero-allocation parser for RESP multibulk and unquoted inline commands.
+/// Appends parsed command descriptors into `cmds` and argument spans into `spans`, returning
+/// `(bytes_consumed, needs_owned_fallback)`. When `needs_owned_fallback` is `true`, a quoted inline
+/// command starts at `bytes_consumed` and callers should parse from there with `parse_commands`.
+priv fn parse_command_spans(
+    buf: [u8],
+    mut cmds: Vec<RespSliceCmd>,
+    mut spans: Vec<RespSpan>,
+) -> (u64, bool) fails { RespError } {
+    try {
+        parse_command_spans_detailed(buf, mut cmds, mut spans)?
+    } catch {
+        err => fail resp_parse_error_to_legacy(err),
+    }
 }
 
 /// Materializes an owned `RespCommand` from a zero-copy `RespSliceCmd` when needed by slow paths.

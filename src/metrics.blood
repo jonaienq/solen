@@ -116,6 +116,7 @@ pub struct MetricsRegistry {
     pub next_slowlog_id: u64
     pub cmd_stats: Map<str, CommandStat>
     pub hot_counts: Vec<u64>
+    pub hot_total_us: Vec<u64>
 }
 
 /// Point-in-time node telemetry snapshot exported via Prometheus `/metrics`.
@@ -153,6 +154,7 @@ pub fn MetricsRegistry.with_config(max_len: u64, threshold_us: u64) -> MetricsRe
         next_slowlog_id: 0u64,
         cmd_stats: Map.new<str, CommandStat>(),
         hot_counts: Vec.filled<u64>(MET_HOT_CMD_COUNT, 0u64),
+        hot_total_us: Vec.filled<u64>(MET_HOT_CMD_COUNT, 0u64),
     }
 }
 
@@ -408,16 +410,17 @@ pub fn MetricsRegistry.record_hot_name(mut reg: MetricsRegistry, name: [u8]) -> 
     false
 }
 
-priv fn met_merge_hot_one(mut out: Map<str, CommandStat>, cmd_upper: str, count: u64) {
+priv fn met_merge_hot_one(mut out: Map<str, CommandStat>, cmd_upper: str, count: u64, total_us: u64) {
     if count == 0u64 || cmd_upper.is_empty() {
         return
     }
     if out.index_of_str_opt(cmd_upper) is .Some(idx) {
         out.with_value_mut(idx) { mut st =>
             st.calls = met_sat_add_u64(st.calls, count)
+            st.total_us = met_sat_add_u64(st.total_us, total_us)
         }
     } else {
-        out.insert(cmd_upper.clone(), CommandStat { calls: count, total_us: 0u64 })
+        out.insert(cmd_upper.clone(), CommandStat { calls: count, total_us })
     }
 }
 
@@ -426,7 +429,8 @@ priv fn met_merged_cmd_stats(reg: MetricsRegistry) -> Map<str, CommandStat> {
     for i in 0u64..reg.hot_counts.len() {
         let c = reg.hot_counts[i]
         if c > 0u64 {
-            met_merge_hot_one(mut out, met_hot_cmd_name(i), c)
+            let us = if i < reg.hot_total_us.len() { reg.hot_total_us[i] } else { 0u64 }
+            met_merge_hot_one(mut out, met_hot_cmd_name(i), c, us)
         }
     }
     out
@@ -510,6 +514,168 @@ pub fn MetricsRegistry.record_command(
             timestamp_s: now_ms / 1000u64,
             duration_us,
             args: met_capture_slowlog_args(args),
+        }
+        reg.slowlog.push_front(move entry)
+        while reg.slowlog.len() > cap {
+            let _ = reg.slowlog.pop_back()
+        }
+    }
+}
+
+/// Copies and bounds command arguments directly from zero-copy `RespSpan`s for slowlog retention.
+priv fn met_capture_slowlog_spans(
+    raw_buf: [u8],
+    spans: [RespSpan],
+    sc: RespSliceCmd,
+) -> Vec<Vec<u8>> {
+    let total = sc.arg_count
+    let capped_n = if total > MAX_SLOWLOG_ARGS { MAX_SLOWLOG_ARGS - 1u64 } else { total }
+    let out: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(if total > MAX_SLOWLOG_ARGS { MAX_SLOWLOG_ARGS } else { total })
+
+    for i in 0u64..capped_n {
+        let sp = spans[sc.arg_offset + i]
+        let raw = raw_buf[sp.start..sp.end]
+        if raw.len() <= MAX_SLOWLOG_ARG_BYTES {
+            out.push(std.slice.to_vec(raw))
+        } else {
+            let rem = raw.len() - MAX_SLOWLOG_ARG_BYTES
+            let b = std.bytes.Bytes.with_capacity(MAX_SLOWLOG_ARG_BYTES + 32u64)
+            b.push_bytes(raw[0u64..MAX_SLOWLOG_ARG_BYTES])
+            b.push_str("... (")
+            b.push_u64(rem)
+            b.push_str(" more bytes)")
+            out.push(std.bytes.Bytes.into_vec(move b))
+        }
+    }
+
+    if total > MAX_SLOWLOG_ARGS {
+        let extra = total - capped_n
+        let note = std.bytes.Bytes.with_capacity(32u64)
+        note.push_str("... (")
+        note.push_u64(extra)
+        note.push_str(" more arguments)")
+        out.push(std.bytes.Bytes.into_vec(move note))
+    }
+
+    out
+}
+
+/// Records real elapsed microsecond duration for an already-counted `RespCommand` execution
+/// (updating `hot_total_us` or `cmd_stats.total_us` without double-counting calls) and records a
+/// slowlog entry when `duration_us >= slowlog_threshold_us`.
+pub fn MetricsRegistry.record_duration_us(
+    mut reg: MetricsRegistry,
+    name: [u8],
+    duration_us: u64,
+    now_ms: u64,
+    args: [Vec<u8>],
+) {
+    if !name.is_empty() && duration_us > 0u64 {
+        if met_hot_cmd_index(name) is .Some(idx) {
+            if idx < reg.hot_total_us.len() {
+                reg.hot_total_us[idx] = met_sat_add_u64(reg.hot_total_us[idx], duration_us)
+            }
+        } else {
+            let upper = arg_to_upper_ascii(name)
+            if reg.cmd_stats.index_of_str_opt(upper) is .Some(idx) {
+                reg.cmd_stats.with_value_mut(idx) { mut st =>
+                    st.total_us = met_sat_add_u64(st.total_us, duration_us)
+                }
+            }
+        }
+    }
+
+    let cap = if reg.slowlog_max_len > MAX_SLOWLOG_ENTRIES {
+        MAX_SLOWLOG_ENTRIES
+    } else {
+        reg.slowlog_max_len
+    }
+    if cap == 0u64 {
+        return
+    }
+    if reg.slowlog_threshold_us == 0u64 {
+        // `exec_command` already pushed a 0us slowlog entry when threshold == 0; patch its real duration.
+        if reg.slowlog.pop_front() is .Some(entry_raw) {
+            let entry = move entry_raw
+            if entry.duration_us == 0u64 {
+                entry.duration_us = duration_us
+            }
+            reg.slowlog.push_front(move entry)
+        }
+        return
+    }
+    if duration_us >= reg.slowlog_threshold_us {
+        let id = reg.next_slowlog_id
+        reg.next_slowlog_id = met_sat_add_u64(reg.next_slowlog_id, 1u64)
+        let entry = SlowLogEntry {
+            id,
+            timestamp_s: now_ms / 1000u64,
+            duration_us,
+            args: met_capture_slowlog_args(args),
+        }
+        reg.slowlog.push_front(move entry)
+        while reg.slowlog.len() > cap {
+            let _ = reg.slowlog.pop_back()
+        }
+    }
+}
+
+/// Zero-allocation duration recorder for an already-counted `exec_slice` command; only materializes
+/// slowlog arguments if `duration_us >= slowlog_threshold_us`.
+pub fn MetricsRegistry.record_duration_spans(
+    mut reg: MetricsRegistry,
+    raw_buf: [u8],
+    spans: [RespSpan],
+    sc: RespSliceCmd,
+    duration_us: u64,
+    now_ms: u64,
+) {
+    if sc.arg_count == 0u64 {
+        return
+    }
+    let s0 = spans[sc.arg_offset]
+    let name = raw_buf[s0.start..s0.end]
+    if !name.is_empty() && duration_us > 0u64 {
+        if met_hot_cmd_index(name) is .Some(idx) {
+            if idx < reg.hot_total_us.len() {
+                reg.hot_total_us[idx] = met_sat_add_u64(reg.hot_total_us[idx], duration_us)
+            }
+        } else {
+            let upper = arg_to_upper_ascii(name)
+            if reg.cmd_stats.index_of_str_opt(upper) is .Some(idx) {
+                reg.cmd_stats.with_value_mut(idx) { mut st =>
+                    st.total_us = met_sat_add_u64(st.total_us, duration_us)
+                }
+            }
+        }
+    }
+
+    let cap = if reg.slowlog_max_len > MAX_SLOWLOG_ENTRIES {
+        MAX_SLOWLOG_ENTRIES
+    } else {
+        reg.slowlog_max_len
+    }
+    if cap == 0u64 {
+        return
+    }
+    if reg.slowlog_threshold_us == 0u64 {
+        if reg.slowlog.pop_front() is .Some(entry_raw) {
+            let entry = move entry_raw
+            if entry.duration_us == 0u64 {
+                entry.duration_us = duration_us
+            }
+            reg.slowlog.push_front(move entry)
+        }
+        return
+    }
+    if duration_us >= reg.slowlog_threshold_us {
+        let id = reg.next_slowlog_id
+        reg.next_slowlog_id = met_sat_add_u64(reg.next_slowlog_id, 1u64)
+        let entry = SlowLogEntry {
+            id,
+            timestamp_s: now_ms / 1000u64,
+            duration_us,
+            args: met_capture_slowlog_spans(raw_buf, spans, sc),
         }
         reg.slowlog.push_front(move entry)
         while reg.slowlog.len() > cap {

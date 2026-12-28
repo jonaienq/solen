@@ -5,7 +5,7 @@ ARG BLOOD_VERSION=0.0.25
 ARG TARGETARCH
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    ca-certificates curl clang lld git \
+    ca-certificates curl clang lld git libssl-dev \
     && rm -rf /var/lib/apt/lists/*
 
 RUN set -eu; \
@@ -39,7 +39,7 @@ LABEL org.opencontainers.image.title="aorta" \
       org.opencontainers.image.source="https://github.com/jonaienq/aorta" \
       org.opencontainers.image.licenses="MIT"
 
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates \
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates libssl3t64 \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd -r -g 10001 aorta \
     && useradd -r -u 10001 -g 10001 -s /usr/sbin/nologin -d /var/lib/aorta aorta \
