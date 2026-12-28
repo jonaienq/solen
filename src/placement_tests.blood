@@ -1,0 +1,420 @@
+namespace aorta
+
+priv fn plt_make_peer(node_id: u16) -> PeerSpec {
+    let host: str = "10.0.0."
+    std.text.push_u64(mut host, node_id.to_u64() + 1u64)
+    PeerSpec {
+        node_id,
+        host,
+        client_port: DEFAULT_CLIENT_PORT,
+        cluster_port: DEFAULT_CLUSTER_PORT,
+    }
+}
+
+priv fn plt_make_peers_range(start_id: u16, count: u16) -> Vec<PeerSpec> {
+    let peers: Vec<PeerSpec> = Vec.with_capacity<PeerSpec>(count.to_u64())
+    for i in 0u16..count {
+        peers.push(plt_make_peer(start_id + i))
+    }
+    peers
+}
+
+/// Asserts every non-negotiable cloud-native HA invariant at an intermediate or final state:
+/// - exact 16,384-slot coverage with quorum on every group,
+/// - every group maintains exactly `expected_rf` distinct voters,
+/// - every group's `primary_node` belongs to its voter set.
+priv fn assert_pl_ha_invariants(pt: PlacementTable, expected_rf: u64) {
+    assert pt.all_slots_covered()
+    assert pt.groups.len() == pt.num_groups.to_u64()
+    for gi in 0u64..pt.groups.len() {
+        assert pt.groups[gi].voters.len() == expected_rf
+        // Verify all voters in the group are distinct.
+        for a in 0u64..pt.groups[gi].voters.len() {
+            for b in (a + 1u64)..pt.groups[gi].voters.len() {
+                assert pt.groups[gi].voters[a] != pt.groups[gi].voters[b]
+            }
+        }
+        // Verify primary_node is always a member of voters.
+        let primary_in_voters: bool = false
+        for a in 0u64..pt.groups[gi].voters.len() {
+            if pt.groups[gi].voters[a] == pt.groups[gi].primary_node {
+                primary_in_voters = true
+            }
+        }
+        assert primary_in_voters
+    }
+}
+
+/// Drives all pending `StartLearnerSync` and `TransferLeader` actions in `actions` to completion,
+/// asserting `RF == expected_rf` distinct voters and `all_slots_covered` at EVERY intermediate step.
+/// Returns `(swaps_committed, exited_nodes)`.
+priv fn plt_drive_actions_to_completion(
+    mut pt: PlacementTable,
+    mut actions: Vec<PlacementAction>,
+    expected_rf: u64,
+    departing_check: [u16],
+) -> (u64, Vec<u16>) {
+    let cursor: u64 = 0u64
+    let swaps: u64 = 0u64
+    let exited: Vec<u16> = []
+    let max_steps: u64 = 256u64
+    let steps: u64 = 0u64
+
+    while cursor < actions.len() {
+        assert steps < max_steps
+        steps += 1u64
+        let act = actions[cursor]
+        cursor += 1u64
+
+        match act {
+            .StartLearnerSync { group_id, from_primary: _, learner_node: _ } => {
+                // Mid-sync progress must not swap early or break RF.
+                assert !pt.on_learner_synced(group_id, 50u64, 100u64, mut actions)
+                assert_pl_ha_invariants(pt, expected_rf)
+                for di in 0u64..departing_check.len() {
+                    let dn = departing_check[di]
+                    if pt.node_group_count(dn) > 0u64 {
+                        assert !pt.is_node_safe_to_exit(dn)
+                    }
+                }
+
+                // Finish learner catch-up.
+                assert pt.on_learner_synced(group_id, 100u64, 100u64, mut actions)
+                assert_pl_ha_invariants(pt, expected_rf)
+            },
+            .TransferLeader { group_id, from_node: _, to_node } => {
+                assert pt.on_leader_transferred(group_id, to_node, mut actions)
+                assert_pl_ha_invariants(pt, expected_rf)
+            },
+            .CommitSwap { group_id: _, add_node: _, remove_node: _, new_primary: _ } => {
+                swaps += 1u64
+                assert_pl_ha_invariants(pt, expected_rf)
+            },
+            .NodeSafeToExit { node_id } => {
+                assert pt.node_group_count(node_id) == 0u64
+                assert pt.node_primary_count(node_id) == 0u64
+                assert pt.is_node_safe_to_exit(node_id)
+                exited.push(node_id)
+            },
+        }
+    }
+    (swaps, exited)
+}
+
+test "placement_3pod_init_16384_slots_and_router_parity" {
+    let peers = plt_make_peers_range(0u16, 3u16)
+    let pt = PlacementTable.new_cluster(DEFAULT_NUM_GROUPS, 3u8, move peers)?
+
+    assert pt.num_groups == 12u16
+    assert pt.replication_factor == 3u8
+    assert pt.nodes.len() == 3u64
+    assert_pl_ha_invariants(pt, 3u64)
+
+    // Verify exact 16,384-slot parity with `vsr.ClusterRouter` and contiguous slot partition.
+    let router = vsr.ClusterRouter.new(12u16, 4u16, 3u8)
+    for slot in 0u16..vsr.REDIS_HASH_SLOTS {
+        let gid = pt.group_for_slot(slot)
+        assert gid == router.group_for_slot(slot)
+        let (rgid, primary) = pt.route_slot(slot)
+        assert rgid == gid
+        assert primary == pt.groups[gid.to_u64()].primary_node
+        assert slot >= pt.groups[gid.to_u64()].slot_start
+        assert slot < pt.groups[gid.to_u64()].slot_end
+    }
+
+    // Even primary distribution (4/pod) and full voter coverage (12/pod).
+    for nid in 0u16..3u16 {
+        assert pt.node_primary_count(nid) == 4u64
+        assert pt.node_group_count(nid) == 12u64
+        assert !pt.is_node_safe_to_exit(nid)
+        assert pt.find_peer(nid) is .Some(_)
+    }
+    assert pt.find_peer(99u16) is .None
+
+    // Standalone RF=1 placement covers all 16,384 slots on 1 pod.
+    let solo = PlacementTable.new_standalone(plt_make_peer(7u16), DEFAULT_NUM_GROUPS)
+    assert_pl_ha_invariants(solo, 1u64)
+    assert solo.node_primary_count(7u16) == 12u64
+    assert solo.node_group_count(7u16) == 12u64
+
+    // Fail-closed constructor checks: insufficient nodes & duplicate node IDs.
+    let too_few = plt_make_peers_range(0u16, 2u16)
+    assert (try PlacementTable.new_cluster(12u16, 3u8, move too_few)) is .Err(.InsufficientNodes)
+
+    let dup_peers: Vec<PeerSpec> = [plt_make_peer(0u16), plt_make_peer(1u16), plt_make_peer(1u16)]
+    assert (try PlacementTable.new_cluster(12u16, 3u8, move dup_peers)) is .Err(.DuplicateNode)
+}
+
+test "placement_single_pod_crash_failover_recovery_and_quorum_loss" {
+    let peers = plt_make_peers_range(0u16, 3u16)
+    let pt = PlacementTable.new_cluster(DEFAULT_NUM_GROUPS, 3u8, move peers)?
+    let epoch_before = pt.epoch
+
+    // Crash pod 0: its 4 groups (0, 3, 6, 9) immediately fail over to surviving voters.
+    let failed_over = pt.on_pod_crash(0u16)
+    assert failed_over.len() == 4u64
+    assert failed_over[0u64] == 0u16
+    assert failed_over[1u64] == 3u16
+    assert failed_over[2u64] == 6u16
+    assert failed_over[3u64] == 9u16
+    assert pt.epoch > epoch_before
+    assert pt.nodes[0u64].status == NodeStatus.Failed
+    assert pt.node_primary_count(0u16) == 0u64
+
+    // 100% of all 16,384 slots remain online (2 healthy voters >= quorum 2 on every group).
+    assert_pl_ha_invariants(pt, 3u64)
+    let info_ok = pt.format_cluster_info()
+    assert info_ok.contains("cluster_state:ok\r\n")
+    assert info_ok.contains("cluster_slots_ok:16384\r\n")
+
+    // Unsolicited VSR view-change primary update works on Stable groups.
+    let no_actions: Vec<PlacementAction> = []
+    let epoch_vc = pt.epoch
+    assert pt.on_leader_transferred(0u16, 2u16, mut no_actions)
+    assert pt.groups[0u64].primary_node == 2u16
+    assert pt.epoch == epoch_vc + 1u64
+    // Outsider node cannot become primary.
+    assert !pt.on_leader_transferred(0u16, 99u16, mut no_actions)
+
+    // Pod 0 recovers -> status returns to Active.
+    pt.on_pod_recovered(0u16)
+    assert pt.nodes[0u64].status == NodeStatus.Active
+    assert_pl_ha_invariants(pt, 3u64)
+
+    // Losing 2 of 3 pods breaks quorum -> all_slots_covered becomes false and CLUSTER INFO fails.
+    let _ = pt.on_pod_crash(0u16)
+    let _ = pt.on_pod_crash(1u16)
+    assert !pt.all_slots_covered()
+    let info_fail = pt.format_cluster_info()
+    assert info_fail.contains("cluster_state:fail\r\n")
+    assert info_fail.contains("cluster_slots_ok:0\r\n")
+    assert info_fail.contains("cluster_slots_fail:16384\r\n")
+}
+
+test "placement_full_3_to_6_scale_up_balanced_zero_downtime" {
+    let init_peers = plt_make_peers_range(0u16, 3u16)
+    let pt = PlacementTable.new_cluster(DEFAULT_NUM_GROUPS, 3u8, move init_peers)?
+
+    // Reject duplicate active node before scaling up.
+    let dup_add: Vec<PeerSpec> = [plt_make_peer(0u16)]
+    let bad_actions: Vec<PlacementAction> = []
+    assert (try pt.scale_up_add_nodes(move dup_add, mut bad_actions)) is .Err(.DuplicateNode)
+    assert bad_actions.len() == 0u64
+
+    // Scale 3 -> 6 by adding pods 3, 4, 5.
+    let actions: Vec<PlacementAction> = []
+    let new_peers = plt_make_peers_range(3u16, 3u16)
+    let wave1 = pt.scale_up_add_nodes(move new_peers, mut actions)?
+    assert wave1 == 12u64
+    assert pt.nodes.len() == 6u64
+    assert_pl_ha_invariants(pt, 3u64)
+
+    // Drive every StartLearnerSync -> on_learner_synced -> TransferLeader -> on_leader_transferred
+    // across Wave 1 and Wave 2 to full completion.
+    let empty_dep: Vec<u16> = []
+    let (swaps, exited) = plt_drive_actions_to_completion(mut pt, mut actions, 3u64, empty_dep.view_of())
+    assert swaps == 18u64
+    assert exited.len() == 0u64
+
+    // Every group must be Stable with no dangling learner and exact RF=3 distinct voters.
+    assert_pl_ha_invariants(pt, 3u64)
+    for gi in 0u64..pt.groups.len() {
+        assert pt.groups[gi].reconfig is .Stable
+        assert pt.groups[gi].learner is .None
+    }
+
+    // Perfect 6-pod balance: 2 primaries/pod and 6 replicas/pod!
+    for nid in 0u16..6u16 {
+        assert pt.node_primary_count(nid) == 2u64
+        assert pt.node_group_count(nid) == 6u64
+        assert !pt.is_node_safe_to_exit(nid)
+    }
+}
+
+test "placement_full_6_to_3_scale_down_batch_zero_data_loss" {
+    // Start from a fully balanced 6-pod cluster (G=12, RF=3).
+    let init_peers = plt_make_peers_range(0u16, 3u16)
+    let pt = PlacementTable.new_cluster(DEFAULT_NUM_GROUPS, 3u8, move init_peers)?
+    let up_actions: Vec<PlacementAction> = []
+    let extra_peers = plt_make_peers_range(3u16, 3u16)
+    let _ = pt.scale_up_add_nodes(move extra_peers, mut up_actions)?
+    let empty_dep: Vec<u16> = []
+    let _ = plt_drive_actions_to_completion(mut pt, mut up_actions, 3u64, empty_dep.view_of())
+
+    // Batch drain pods 5, 4, 3 back onto {0, 1, 2}.
+    let departing: [u16; 3] = [5u16, 4u16, 3u16]
+    let down_actions: Vec<PlacementAction> = []
+    let scheduled = pt.plan_drain_nodes(departing, mut down_actions)?
+    assert scheduled == 12u64
+
+    // Departing pods still belong to groups -> none may be marked safe_to_exit yet!
+    for di in 0u64..3u64 {
+        let nid = departing[di]
+        assert pt.node_group_count(nid) > 0u64
+        assert !pt.is_node_safe_to_exit(nid)
+    }
+    assert_pl_ha_invariants(pt, 3u64)
+
+    // Drive every learner catchup + leader transfer + atomic swap to completion.
+    let (swaps, exited) = plt_drive_actions_to_completion(mut pt, mut down_actions, 3u64, departing)
+    assert swaps == 18u64
+    assert exited.len() == 3u64
+
+    // Departing pods 3, 4, 5 are now Left with 0 groups, 0 primaries, and safe_to_exit == true!
+    for nid in 3u16..6u16 {
+        assert pt.node_group_count(nid) == 0u64
+        assert pt.node_primary_count(nid) == 0u64
+        assert pt.is_node_safe_to_exit(nid)
+        assert pt.nodes[nid.to_u64()].status == NodeStatus.Left
+    }
+
+    // All 12 groups live safely on {0, 1, 2} with RF=3 distinct voters and balanced primaries!
+    assert_pl_ha_invariants(pt, 3u64)
+    for gi in 0u64..pt.groups.len() {
+        assert pt.groups[gi].reconfig is .Stable
+        assert pt.groups[gi].learner is .None
+        for vi in 0u64..pt.groups[gi].voters.len() {
+            assert pt.groups[gi].voters[vi] < 3u16
+        }
+    }
+    for nid in 0u16..3u16 {
+        assert pt.node_group_count(nid) == 12u64
+        assert pt.node_primary_count(nid) == 4u64
+        assert !pt.is_node_safe_to_exit(nid)
+    }
+}
+
+test "placement_6_to_3_one_by_one_drain_and_re_scale_up" {
+    // Start from a balanced 6-pod cluster (G=12, RF=3).
+    let init_peers = plt_make_peers_range(0u16, 3u16)
+    let pt = PlacementTable.new_cluster(DEFAULT_NUM_GROUPS, 3u8, move init_peers)?
+    let up_actions: Vec<PlacementAction> = []
+    let extra_peers = plt_make_peers_range(3u16, 3u16)
+    let _ = pt.scale_up_add_nodes(move extra_peers, mut up_actions)?
+    let empty_dep: Vec<u16> = []
+    let _ = plt_drive_actions_to_completion(mut pt, mut up_actions, 3u64, empty_dep.view_of())
+
+    // Drain pods 5, then 4, then 3 one by one (StatefulSet rolling scale-down).
+    let order: [u16; 3] = [5u16, 4u16, 3u16]
+    for step in 0u64..3u64 {
+        let pod = order[step]
+        let single: [u16; 1] = [pod]
+        let actions: Vec<PlacementAction> = []
+        let scheduled = pt.plan_drain_nodes(single, mut actions)?
+        assert scheduled > 0u64
+        assert !pt.is_node_safe_to_exit(pod)
+        let (step_swaps, exited) = plt_drive_actions_to_completion(mut pt, mut actions, 3u64, single)
+        assert step_swaps > 0u64
+        assert exited.len() == 1u64
+        assert exited[0u64] == pod
+        assert pt.is_node_safe_to_exit(pod)
+        assert pt.node_group_count(pod) == 0u64
+        assert pt.node_primary_count(pod) == 0u64
+    }
+
+    assert_pl_ha_invariants(pt, 3u64)
+    for nid in 0u16..3u16 {
+        assert pt.node_group_count(nid) == 12u64
+        assert pt.node_primary_count(nid) == 4u64
+    }
+
+    // Verify StatefulSet pod IDs 3, 4, 5 can rejoin cleanly on a subsequent 3 -> 6 scale-up!
+    let rejoin_actions: Vec<PlacementAction> = []
+    let rejoin_peers = plt_make_peers_range(3u16, 3u16)
+    let rejoin_sched = pt.scale_up_add_nodes(move rejoin_peers, mut rejoin_actions)?
+    assert rejoin_sched == 12u64
+    let _ = plt_drive_actions_to_completion(mut pt, mut rejoin_actions, 3u64, empty_dep.view_of())
+    assert_pl_ha_invariants(pt, 3u64)
+    for nid in 0u16..6u16 {
+        assert pt.node_group_count(nid) == 6u64
+        assert pt.node_primary_count(nid) == 2u64
+    }
+}
+
+test "placement_fail_closed_drain_guards" {
+    let init_peers = plt_make_peers_range(0u16, 3u16)
+    let pt = PlacementTable.new_cluster(DEFAULT_NUM_GROUPS, 3u8, move init_peers)?
+    let epoch_before = pt.epoch
+    let actions: Vec<PlacementAction> = []
+
+    // Refusing to drain a 3-pod RF=3 cluster down to 2 pods!
+    let one: [u16; 1] = [2u16]
+    assert (try pt.plan_drain_nodes(one, mut actions)) is .Err(.InsufficientNodes)
+    assert actions.len() == 0u64
+    assert pt.epoch == epoch_before
+    for nid in 0u16..3u16 {
+        assert pt.nodes[nid.to_u64()].status == NodeStatus.Active
+    }
+    for gi in 0u64..pt.groups.len() {
+        assert pt.groups[gi].reconfig is .Stable
+    }
+
+    // Refusing unknown node ID!
+    let unknown: [u16; 1] = [77u16]
+    assert (try pt.plan_drain_nodes(unknown, mut actions)) is .Err(.UnknownNode)
+    assert actions.len() == 0u64
+
+    // On a 6-pod RF=3 cluster, refusing to drain 4 pods (leaving only 2 < RF=3).
+    let up_actions: Vec<PlacementAction> = []
+    let extra_peers = plt_make_peers_range(3u16, 3u16)
+    let _ = pt.scale_up_add_nodes(move extra_peers, mut up_actions)?
+    let empty_dep: Vec<u16> = []
+    let _ = plt_drive_actions_to_completion(mut pt, mut up_actions, 3u64, empty_dep.view_of())
+    let too_many: [u16; 4] = [5u16, 4u16, 3u16, 2u16]
+    let drain_actions: Vec<PlacementAction> = []
+    assert (try pt.plan_drain_nodes(too_many, mut drain_actions)) is .Err(.InsufficientNodes)
+    assert drain_actions.len() == 0u64
+}
+
+test "placement_cluster_info_and_cluster_nodes_formatting" {
+    let init_peers = plt_make_peers_range(0u16, 3u16)
+    let pt = PlacementTable.new_cluster(DEFAULT_NUM_GROUPS, 3u8, move init_peers)?
+
+    let info = pt.format_cluster_info()
+    assert info.contains("cluster_state:ok\r\n")
+    assert info.contains("cluster_slots_assigned:16384\r\n")
+    assert info.contains("cluster_slots_ok:16384\r\n")
+    assert info.contains("cluster_slots_fail:0\r\n")
+    assert info.contains("cluster_known_nodes:3\r\n")
+    assert info.contains("cluster_size:3\r\n")
+    assert info.contains("cluster_current_epoch:1\r\n")
+
+    let nodes_txt = pt.format_cluster_nodes(0u16)
+    assert nodes_txt.ends_with("\n")
+    let lines = nodes_txt.trim().lines()
+    assert lines.len() == 3u64
+    assert lines[0u64].contains("0000000000000000000000000000000000000000 ")
+    assert lines[0u64].contains("10.0.0.1:6379@16379 ")
+    assert lines[0u64].contains(" myself,master ")
+    assert lines[0u64].contains(" connected ")
+    assert lines[0u64].contains(" 0-1365 ")
+    assert !lines[1u64].contains("myself")
+    assert lines[1u64].contains("10.0.0.2:6379@16379 ")
+    assert lines[1u64].contains(" master ")
+    assert lines[2u64].contains("15019-16383")
+
+    // After crashing pod 1, CLUSTER NODES flags it as `fail` and `disconnected`.
+    let _ = pt.on_pod_crash(1u16)
+    let degraded_nodes = pt.format_cluster_nodes(0u16)
+    let dlines = degraded_nodes.trim().lines()
+    assert dlines.len() == 3u64
+    assert dlines[1u64].contains(",fail ")
+    assert dlines[1u64].contains(" disconnected")
+
+    // After recovering pod 1, scaling 3 -> 6 -> 3 omits Left pods from CLUSTER NODES & known_nodes.
+    pt.on_pod_recovered(1u16)
+    let up_actions: Vec<PlacementAction> = []
+    let extra_peers = plt_make_peers_range(3u16, 3u16)
+    let _ = pt.scale_up_add_nodes(move extra_peers, mut up_actions)?
+    let empty_dep: Vec<u16> = []
+    let _ = plt_drive_actions_to_completion(mut pt, mut up_actions, 3u64, empty_dep.view_of())
+    assert pt.format_cluster_info().contains("cluster_known_nodes:6\r\n")
+    assert pt.format_cluster_nodes(0u16).trim().lines().len() == 6u64
+
+    let dep: [u16; 3] = [5u16, 4u16, 3u16]
+    let down_actions: Vec<PlacementAction> = []
+    let _ = pt.plan_drain_nodes(dep, mut down_actions)?
+    let _ = plt_drive_actions_to_completion(mut pt, mut down_actions, 3u64, dep)
+    assert pt.format_cluster_info().contains("cluster_known_nodes:3\r\n")
+    assert pt.format_cluster_nodes(0u16).trim().lines().len() == 3u64
+}

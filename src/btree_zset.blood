@@ -1,0 +1,527 @@
+namespace aorta
+
+/// Maximum entries stored in a single contiguous B+Tree leaf before splitting into two 16-entry leaves.
+pub const BTREE_LEAF_MAX: u64 = 32u64
+
+/// Half-leaf size produced when a full leaf splits.
+priv const BTREE_LEAF_SPLIT: u64 = 16u64
+
+/// Underflow threshold below which a leaf considers merging with an adjacent sibling.
+priv const BTREE_LEAF_MERGE_MIN: u64 = 8u64
+
+/// Maximum combined size allowed for a sibling leaf merge (leaves hysteresis below `BTREE_LEAF_MAX`).
+priv const BTREE_LEAF_MERGE_MAX: u64 = 24u64
+
+/// One `(score, member)` element stored contiguously inside a B+Tree leaf.
+@derive(Eq, Show)
+pub struct ZEntry {
+    pub score: f64
+    pub member: Vec<u8>
+}
+
+/// Contiguous sorted leaf block replacing pointer-chasing skiplist nodes.
+@derive(Eq, Show)
+pub struct ZLeaf {
+    pub entries: Vec<ZEntry>
+}
+
+/// Cache-aligned B+Tree Sorted Set (`T2 ZSET`) with an O(1) `member -> score` map
+/// and compact parallel parent directory arrays (`leaf_counts`, `leaf_max_scores`, `leaf_max_members`).
+pub struct BTreeZSet {
+    priv leaves: Vec<ZLeaf>
+    priv leaf_counts: Vec<u64>
+    priv leaf_max_scores: Vec<f64>
+    priv leaf_max_members: Vec<Vec<u8>>
+    priv scores: Map<Vec<u8>, f64>
+    priv total_member_bytes: u64
+    pub len: u64
+}
+
+/// Canonicalizes `-0.0` to `+0.0` so score comparisons and bit representations agree.
+priv fn btree_normalize_score(score: f64) -> f64 {
+    if score == 0.0f64 { 0.0f64 } else { score }
+}
+
+/// Total ordering on `(score, member)`: compares `score` ascending first, then lexicographical `member` bytes.
+pub fn zentry_cmp(a_score: f64, a_mem: [u8], b_score: f64, b_mem: [u8]) -> Ordering {
+    let a_nan = std.f64.is_nan(a_score)
+    let b_nan = std.f64.is_nan(b_score)
+    if a_nan || b_nan {
+        if a_nan && b_nan {
+            return std.bytes.cmp(a_mem, b_mem)
+        }
+        if a_nan {
+            return Ordering.Greater
+        }
+        return Ordering.Less
+    }
+    if a_score < b_score {
+        Ordering.Less
+    } else if a_score > b_score {
+        Ordering.Greater
+    } else {
+        std.bytes.cmp(a_mem, b_mem)
+    }
+}
+
+/// Infallible in-place `Vec` insertion at `idx` (clamped to `v.len()`), requiring no `Copy`/`Clone`/`Default`.
+priv fn btree_vec_insert<T>(mut v: Vec<T>, idx: u64, move x: T) {
+    let n = v.len()
+    let pos = if idx > n { n } else { idx }
+    v.push(move x)
+    let j = n
+    while j > pos {
+        v.swap(j - 1u64, j)
+        j -= 1u64
+    }
+}
+
+/// Returns the number of contiguous leaves currently allocated in `z` (for internal/test inspection).
+priv fn btree_leaf_count(z: BTreeZSet) -> u64 {
+    z.leaves.len()
+}
+
+/// Returns the maximum entry count across all leaves in `z` (for internal/test invariant checks).
+priv fn btree_max_leaf_len(z: BTreeZSet) -> u64 {
+    let best: u64 = 0u64
+    for i in 0u64..z.leaf_counts.len() {
+        if z.leaf_counts[i] > best {
+            best = z.leaf_counts[i]
+        }
+    }
+    best
+}
+
+/// Refreshes parent directory metadata (`leaf_counts`, `leaf_max_scores`, `leaf_max_members`) for `leaf_idx`.
+priv fn btree_refresh_leaf_meta(mut z: BTreeZSet, leaf_idx: u64) {
+    let cnt = z.leaves[leaf_idx].entries.len()
+    let last_idx = cnt - 1u64
+    let max_score = z.leaves[leaf_idx].entries[last_idx].score
+    let max_member = z.leaves[leaf_idx].entries[last_idx].member.clone()
+    z.leaf_counts[leaf_idx] = cnt
+    z.leaf_max_scores[leaf_idx] = max_score
+    let _ = std.mem.replace(mut z.leaf_max_members[leaf_idx], move max_member)
+}
+
+/// Binary searches the parent directory for the first leaf whose max entry is `>= (score, member)`.
+/// Returns `z.leaves.len()` if `(score, member)` is strictly greater than every leaf's max.
+priv fn btree_find_leaf(z: BTreeZSet, score: f64, member: [u8]) -> u64 {
+    let n = z.leaves.len()
+    let lo: u64 = 0u64
+    let hi: u64 = n
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let c = zentry_cmp(
+            score,
+            member,
+            z.leaf_max_scores[mid],
+            z.leaf_max_members[mid].view_of(),
+        )
+        if c is .Greater {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+/// Binary searches inside one sorted leaf for the first index `>= (score, member)`.
+priv fn btree_leaf_lower_bound(entries: [ZEntry], score: f64, member: [u8]) -> u64 {
+    let lo: u64 = 0u64
+    let hi: u64 = entries.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let c = zentry_cmp(entries[mid].score, entries[mid].member.view_of(), score, member)
+        if c is .Less {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+/// Splits a full leaf (`len >= BTREE_LEAF_MAX`) into two 16-entry contiguous leaves.
+priv fn btree_split_leaf(mut z: BTreeZSet, leaf_idx: u64) {
+    let right_entries: Vec<ZEntry> = Vec.with_capacity<ZEntry>(BTREE_LEAF_SPLIT)
+    while z.leaves[leaf_idx].entries.len() > BTREE_LEAF_SPLIT {
+        let .Some(e) = z.leaves[leaf_idx].entries.try_pop() else { break }
+        right_entries.push(move e)
+    }
+    right_entries.reverse()
+    let right_len = right_entries.len()
+    let right_max_score = right_entries[right_len - 1u64].score
+    let right_max_member = right_entries[right_len - 1u64].member.clone()
+    let right_leaf = ZLeaf { entries: move right_entries }
+
+    btree_refresh_leaf_meta(mut z, leaf_idx)
+    btree_vec_insert<ZLeaf>(mut z.leaves, leaf_idx + 1u64, move right_leaf)
+    btree_vec_insert<u64>(mut z.leaf_counts, leaf_idx + 1u64, right_len)
+    btree_vec_insert<f64>(mut z.leaf_max_scores, leaf_idx + 1u64, right_max_score)
+    btree_vec_insert<Vec<u8>>(mut z.leaf_max_members, leaf_idx + 1u64, move right_max_member)
+}
+
+/// Inserts a new `ZEntry` into the sorted leaf array, splitting at `BTREE_LEAF_MAX`.
+priv fn btree_insert_into_leaves(mut z: BTreeZSet, move entry: ZEntry) {
+    if z.leaves.is_empty() {
+        let max_score = entry.score
+        let max_member = entry.member.clone()
+        let entries: Vec<ZEntry> = Vec.with_capacity<ZEntry>(8u64)
+        entries.push(move entry)
+        z.leaves.push(ZLeaf { entries: move entries })
+        z.leaf_counts.push(1u64)
+        z.leaf_max_scores.push(max_score)
+        z.leaf_max_members.push(move max_member)
+        return
+    }
+
+    let raw_idx = btree_find_leaf(z, entry.score, entry.member.view_of())
+    let n_leaves = z.leaves.len()
+    let leaf_idx = if raw_idx >= n_leaves { n_leaves - 1u64 } else { raw_idx }
+    let pos = btree_leaf_lower_bound(
+        z.leaves[leaf_idx].entries.view_of(),
+        entry.score,
+        entry.member.view_of(),
+    )
+    btree_vec_insert<ZEntry>(mut z.leaves[leaf_idx].entries, pos, move entry)
+    let new_len = z.leaves[leaf_idx].entries.len()
+    if new_len >= BTREE_LEAF_MAX {
+        btree_split_leaf(mut z, leaf_idx)
+    } else {
+        btree_refresh_leaf_meta(mut z, leaf_idx)
+    }
+}
+
+/// Removes `(score, member)` from its leaf, dropping empty leaves and coalescing underfull siblings.
+priv fn btree_remove_from_leaves(mut z: BTreeZSet, score: f64, member: [u8]) {
+    if z.leaves.is_empty() {
+        return
+    }
+    let leaf_idx = btree_find_leaf(z, score, member)
+    if leaf_idx >= z.leaves.len() {
+        return
+    }
+    let leaf_len = z.leaves[leaf_idx].entries.len()
+    let pos = btree_leaf_lower_bound(z.leaves[leaf_idx].entries.view_of(), score, member)
+    if pos >= leaf_len {
+        return
+    }
+    let cmp = zentry_cmp(
+        z.leaves[leaf_idx].entries[pos].score,
+        z.leaves[leaf_idx].entries[pos].member.view_of(),
+        score,
+        member,
+    )
+    if !(cmp is .Equal) {
+        return
+    }
+    let _ = z.leaves[leaf_idx].entries.try_remove(pos)
+
+    let rem_len = z.leaves[leaf_idx].entries.len()
+    if rem_len == 0u64 {
+        let _ = z.leaves.try_remove(leaf_idx)
+        let _ = z.leaf_counts.try_remove(leaf_idx)
+        let _ = z.leaf_max_scores.try_remove(leaf_idx)
+        let _ = z.leaf_max_members.try_remove(leaf_idx)
+        return
+    }
+
+    btree_refresh_leaf_meta(mut z, leaf_idx)
+
+    // Coalesce with a neighbor if underfull and combined size stays well below split threshold.
+    if rem_len <= BTREE_LEAF_MERGE_MIN {
+        let num_leaves = z.leaves.len()
+        if leaf_idx + 1u64 < num_leaves {
+            let right_cnt = z.leaf_counts[leaf_idx + 1u64]
+            if rem_len + right_cnt <= BTREE_LEAF_MERGE_MAX {
+                let .Some(right_leaf) = z.leaves.try_remove(leaf_idx + 1u64) else { return }
+                let _ = z.leaf_counts.try_remove(leaf_idx + 1u64)
+                let _ = z.leaf_max_scores.try_remove(leaf_idx + 1u64)
+                let _ = z.leaf_max_members.try_remove(leaf_idx + 1u64)
+                let ZLeaf { entries: right_entries } = move right_leaf
+                z.leaves[leaf_idx].entries.append_move(move right_entries)
+                btree_refresh_leaf_meta(mut z, leaf_idx)
+                return
+            }
+        }
+        if leaf_idx > 0u64 {
+            let left_cnt = z.leaf_counts[leaf_idx - 1u64]
+            if left_cnt + rem_len <= BTREE_LEAF_MERGE_MAX {
+                let .Some(cur_leaf) = z.leaves.try_remove(leaf_idx) else { return }
+                let _ = z.leaf_counts.try_remove(leaf_idx)
+                let _ = z.leaf_max_scores.try_remove(leaf_idx)
+                let _ = z.leaf_max_members.try_remove(leaf_idx)
+                let ZLeaf { entries: cur_entries } = move cur_leaf
+                z.leaves[leaf_idx - 1u64].entries.append_move(move cur_entries)
+                btree_refresh_leaf_meta(mut z, leaf_idx - 1u64)
+            }
+        }
+    }
+}
+
+/// Jumps directly via `leaf_counts` to the `(leaf_idx, entry_idx)` holding 0-based ascending `rank`.
+priv fn btree_locate_rank(z: BTreeZSet, rank: u64) -> (u64, u64) {
+    let rem = rank
+    for i in 0u64..z.leaf_counts.len() {
+        let cnt = z.leaf_counts[i]
+        if rem < cnt {
+            return (i, rem)
+        }
+        rem -= cnt
+    }
+    let last = z.leaves.len() - 1u64
+    (last, z.leaves[last].entries.len() - 1u64)
+}
+
+/// Normalizes Redis inclusive `[start, stop]` indices (supporting negative indices) over length `len`.
+/// Returns `.None` when the resulting range is empty.
+priv fn btree_normalize_range(len: u64, start: i64, stop: i64) -> Option<(u64, u64)> {
+    if len == 0u64 {
+        return .None
+    }
+    let n = len.to_i64()
+    let s = if start < 0i64 { n + start } else { start }
+    let e = if stop < 0i64 { n + stop } else { stop }
+    let lo = if s < 0i64 { 0i64 } else { s }
+    if e < 0i64 || lo >= n || lo > e {
+        return .None
+    }
+    let hi = if e >= n { n - 1i64 } else { e }
+    .Some((lo.to_u64(), hi.to_u64()))
+}
+
+/// Creates an empty `BTreeZSet`.
+pub fn BTreeZSet.new() -> BTreeZSet {
+    BTreeZSet {
+        leaves: [],
+        leaf_counts: [],
+        leaf_max_scores: [],
+        leaf_max_members: [],
+        scores: Map.new(),
+        total_member_bytes: 0u64,
+        len: 0u64,
+    }
+}
+
+/// Number of members in the sorted set.
+pub fn BTreeZSet.len(z: BTreeZSet) -> u64 {
+    z.len
+}
+
+/// Returns the score for `member`, or `.None` if absent (O(1), zero allocation).
+pub fn BTreeZSet.score(z: BTreeZSet, member: [u8]) -> Option<f64> {
+    if z.scores.index_of_slice_opt(member) is .Some(idx) {
+        .Some(z.scores.values_view()[idx])
+    } else {
+        .None
+    }
+}
+
+/// Inserts or updates `member` with `score`.
+/// Returns `true` if `member` was newly added, `false` if an existing member's score was updated.
+pub fn BTreeZSet.add(mut z: BTreeZSet, score: f64, move member: Vec<u8>) -> bool {
+    let s = btree_normalize_score(score)
+    let existing = z.scores.index_of_slice_opt(member.view_of())
+    if existing is .Some(idx) {
+        let old_score = z.scores.values_view()[idx]
+        if old_score == s && std.f64.to_bits(old_score) == std.f64.to_bits(s) {
+            return false
+        }
+        btree_remove_from_leaves(mut z, old_score, member.view_of())
+        z.scores.with_value_mut(idx) { mut sc => sc = s }
+        btree_insert_into_leaves(mut z, ZEntry { score: s, member: move member })
+        return false
+    }
+
+    let mlen = member.len()
+    z.scores.insert(member.clone(), s)
+    btree_insert_into_leaves(mut z, ZEntry { score: s, member: move member })
+    z.len += 1u64
+    z.total_member_bytes += mlen
+    true
+}
+
+/// Increments `member`'s score by `delta` (starting from `0.0` if absent) and returns the new score.
+pub fn BTreeZSet.incr_by(mut z: BTreeZSet, delta: f64, move member: Vec<u8>) -> f64 {
+    let old = BTreeZSet.score(z, member.view_of()) ?? 0.0f64
+    let next = btree_normalize_score(old + delta)
+    let _ = BTreeZSet.add(mut z, next, move member)
+    next
+}
+
+/// Removes `member` from the sorted set. Returns `true` if removed, `false` if absent.
+pub fn BTreeZSet.remove(mut z: BTreeZSet, member: [u8]) -> bool {
+    let existing = z.scores.index_of_slice_opt(member)
+    let .Some(idx) = existing else { return false }
+    let old_score = z.scores.values_view()[idx]
+    let mlen = member.len()
+    let key_vec = std.slice.to_vec(member)
+    let _ = z.scores.remove(key_vec)
+    btree_remove_from_leaves(mut z, old_score, member)
+    if z.len > 0u64 {
+        z.len -= 1u64
+    }
+    if z.total_member_bytes >= mlen {
+        z.total_member_bytes -= mlen
+    } else {
+        z.total_member_bytes = 0u64
+    }
+    true
+}
+
+/// Returns the 0-based ascending rank of `member`, or `.None` if absent.
+pub fn BTreeZSet.rank(z: BTreeZSet, member: [u8]) -> Option<u64> {
+    let existing = z.scores.index_of_slice_opt(member)
+    let .Some(idx) = existing else { return .None }
+    let sc = z.scores.values_view()[idx]
+    let leaf_idx = btree_find_leaf(z, sc, member)
+    if leaf_idx >= z.leaves.len() {
+        return .None
+    }
+    let base_rank: u64 = 0u64
+    for i in 0u64..leaf_idx {
+        base_rank += z.leaf_counts[i]
+    }
+    let pos = btree_leaf_lower_bound(z.leaves[leaf_idx].entries.view_of(), sc, member)
+    if pos >= z.leaves[leaf_idx].entries.len() {
+        return .None
+    }
+    let cmp = zentry_cmp(
+        z.leaves[leaf_idx].entries[pos].score,
+        z.leaves[leaf_idx].entries[pos].member.view_of(),
+        sc,
+        member,
+    )
+    if cmp is .Equal {
+        .Some(base_rank + pos)
+    } else {
+        .None
+    }
+}
+
+/// Returns inclusive `[start..=stop]` range of `(member, score)` pairs (supporting negative Redis indices).
+/// When `rev` is `true`, ranks are indexed from highest score to lowest (`ZREVRANGE` semantics).
+pub fn BTreeZSet.range(z: BTreeZSet, start: i64, stop: i64, rev: bool) -> Vec<(Vec<u8>, f64)> {
+    let .Some(bounds) = btree_normalize_range(z.len, start, stop) else { return [] }
+    let lo = bounds.0
+    let hi = bounds.1
+    let count = hi - lo + 1u64
+    let out: Vec<(Vec<u8>, f64)> = Vec.with_capacity<(Vec<u8>, f64)>(count)
+
+    if !rev {
+        let start_pos = btree_locate_rank(z, lo)
+        let leaf_idx = start_pos.0
+        let entry_idx = start_pos.1
+        while out.len() < count {
+            let e_mem = z.leaves[leaf_idx].entries[entry_idx].member.clone()
+            let e_sc = z.leaves[leaf_idx].entries[entry_idx].score
+            out.push((move e_mem, e_sc))
+            if out.len() == count {
+                break
+            }
+            entry_idx += 1u64
+            if entry_idx >= z.leaves[leaf_idx].entries.len() {
+                leaf_idx += 1u64
+                entry_idx = 0u64
+            }
+        }
+        return out
+    }
+
+    // Reversed range: logical index `lo` maps to ascending rank `z.len - 1 - lo`, walking downward.
+    let asc_hi = (z.len - 1u64) - lo
+    let start_pos = btree_locate_rank(z, asc_hi)
+    let leaf_idx = start_pos.0
+    let entry_idx = start_pos.1
+    while out.len() < count {
+        let e_mem = z.leaves[leaf_idx].entries[entry_idx].member.clone()
+        let e_sc = z.leaves[leaf_idx].entries[entry_idx].score
+        out.push((move e_mem, e_sc))
+        if out.len() == count {
+            break
+        }
+        if entry_idx > 0u64 {
+            entry_idx -= 1u64
+        } else {
+            leaf_idx -= 1u64
+            entry_idx = z.leaves[leaf_idx].entries.len() - 1u64
+        }
+    }
+    out
+}
+
+/// Returns all `(member, score)` pairs with `min_score <= score <= max_score` in ascending order.
+pub fn BTreeZSet.range_by_score(
+    z: BTreeZSet,
+    min_score: f64,
+    max_score: f64,
+) -> Vec<(Vec<u8>, f64)> {
+    if z.len == 0u64
+        || std.f64.is_nan(min_score)
+        || std.f64.is_nan(max_score)
+        || min_score > max_score
+    {
+        return []
+    }
+    let n_leaves = z.leaves.len()
+    let lo: u64 = 0u64
+    let hi: u64 = n_leaves
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if z.leaf_max_scores[mid] < min_score {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    if lo >= n_leaves {
+        return []
+    }
+
+    let first_len = z.leaves[lo].entries.len()
+    let elo: u64 = 0u64
+    let ehi: u64 = first_len
+    while elo < ehi {
+        let mid = elo + (ehi - elo) / 2u64
+        if z.leaves[lo].entries[mid].score < min_score {
+            elo = mid + 1u64
+        } else {
+            ehi = mid
+        }
+    }
+
+    let out: Vec<(Vec<u8>, f64)> = []
+    for li in lo..n_leaves {
+        let start_ei = if li == lo { elo } else { 0u64 }
+        let l_len = z.leaves[li].entries.len()
+        for ei in start_ei..l_len {
+            let sc = z.leaves[li].entries[ei].score
+            if sc > max_score {
+                return out
+            }
+            out.push((z.leaves[li].entries[ei].member.clone(), sc))
+        }
+    }
+    out
+}
+
+/// Approximate heap memory usage in bytes (O(1)).
+pub fn BTreeZSet.approx_bytes(z: BTreeZSet) -> u64 {
+    192u64 + z.leaves.len() * 96u64 + z.len * 64u64 + z.total_member_bytes * 2u64
+}
+
+/// Returns all entries in sorted `(score, member)` order for forkless snapshot serialization.
+pub fn BTreeZSet.all_entries(z: BTreeZSet) -> Vec<ZEntry> {
+    let out: Vec<ZEntry> = Vec.with_capacity<ZEntry>(z.len)
+    for li in 0u64..z.leaves.len() {
+        let l_len = z.leaves[li].entries.len()
+        for ei in 0u64..l_len {
+            out.push(ZEntry {
+                score: z.leaves[li].entries[ei].score,
+                member: z.leaves[li].entries[ei].member.clone(),
+            })
+        }
+    }
+    out
+}

@@ -1,0 +1,245 @@
+namespace aorta
+
+/// Inter-pod cluster bus magic bytes `"ARTB"` in little-endian u32.
+pub const BUS_MAGIC: u32 = 0x4254_5241u32
+
+/// Current cluster bus binary protocol version.
+pub const BUS_VERSION: u8 = 1u8
+
+/// Fixed cluster bus frame header size in bytes (`magic:u32, ver:u8, tag:u8, reserved:u16, len:u32`).
+pub const BUS_HEADER_BYTES: u64 = 12u64
+
+/// Hard maximum cluster bus frame body size (64 MiB — Never-OOM fail-closed cap).
+pub const BUS_MAX_FRAME_BYTES: u64 = 67_108_864u64
+
+/// Inter-pod frame tag: VSR+ consensus protocol message (`vsr.encode_message` payload).
+pub const BUS_TAG_VSR: u8 = 1u8
+
+/// Inter-pod frame tag: request a DashTable group checkpoint from a healthy peer.
+pub const BUS_TAG_CHECKPOINT_REQ: u8 = 2u8
+
+/// Inter-pod frame tag: serialized DashTable group checkpoint payload + VSR checkpoint metadata.
+pub const BUS_TAG_CHECKPOINT_DATA: u8 = 3u8
+
+/// Inter-pod frame tag: transparently proxied RESP client command (`--proxy-redirects`).
+pub const BUS_TAG_PROXY_REQ: u8 = 4u8
+
+/// Inter-pod frame tag: raw RESP reply for a transparently proxied command.
+pub const BUS_TAG_PROXY_RESP: u8 = 5u8
+
+/// Typed message frame exchanged over the inter-pod `:16379` TCP cluster bus.
+@derive(Eq, Show)
+pub enum BusFrame {
+    Vsr { msg: vsr.Message },
+    CheckpointReq { group_id: u16, from_node: u16 },
+    CheckpointData {
+        group_id: u16
+        cp_op: u64
+        cp_view: u64
+        cp_checksum: u64
+        data: Vec<u8>
+    },
+    ProxyReq { req_id: u64, resp3: bool, raw_cmd: Vec<u8> },
+    ProxyResp { req_id: u64, raw_reply: Vec<u8> },
+}
+
+/// Copies a byte slice into a tightly sized `Vec<u8>`.
+priv fn bus_copy_slice(src: [u8]) -> Vec<u8> {
+    if src.len() == 0u64 {
+        return []
+    }
+    let out: Vec<u8> = Vec.with_capacity<u8>(src.len())
+    out.push_bytes(src)
+    out
+}
+
+/// Encodes one `RespCommand` as canonical binary-safe RESP2 multibulk bytes (`*<argc>\r\n...`).
+pub fn encode_resp_command_raw(cmd: RespCommand, mut out: std.bytes.Bytes) {
+    resp_write_array_header(mut out, cmd.args.len())
+    for i in 0u64..cmd.args.len() {
+        resp_write_bulk(mut out, cmd.args[i].view_of())
+    }
+}
+
+/// Encodes one length-prefixed `BusFrame` onto `out`, rolling back `out` on failure.
+pub fn encode_bus_frame(frame: BusFrame, mut out: std.bytes.Bytes) fails { vsr.WireError } {
+    let start = out.len()
+    let tag: u8 = match frame {
+        .Vsr { .. } => BUS_TAG_VSR,
+        .CheckpointReq { .. } => BUS_TAG_CHECKPOINT_REQ,
+        .CheckpointData { .. } => BUS_TAG_CHECKPOINT_DATA,
+        .ProxyReq { .. } => BUS_TAG_PROXY_REQ,
+        .ProxyResp { .. } => BUS_TAG_PROXY_RESP,
+    }
+
+    out.push_u32_le(BUS_MAGIC)
+    out.push_byte(BUS_VERSION)
+    out.push_byte(tag)
+    out.push_u16_le(0u16)
+    let len_at = out.len()
+    out.push_u32_le(0u32)
+
+    let body_start = out.len()
+    match frame {
+        .Vsr { msg } => {
+            let encoded = try vsr.encode_message(msg, mut out)
+            match encoded {
+                .Ok(_) => {},
+                .Err(e) => {
+                    out.truncate(start)
+                    fail e
+                },
+            }
+        },
+        .CheckpointReq { group_id, from_node } => {
+            out.push_u16_le(group_id)
+            out.push_u16_le(from_node)
+        },
+        .CheckpointData { group_id, cp_op, cp_view, cp_checksum, data } => {
+            let dlen = data.len()
+            if dlen > BUS_MAX_FRAME_BYTES - 30u64 {
+                out.truncate(start)
+                fail vsr.WireError.FrameTooLarge { len: dlen }
+            }
+            out.push_u16_le(group_id)
+            out.push_u64_le(cp_op)
+            out.push_u64_le(cp_view)
+            out.push_u64_le(cp_checksum)
+            out.push_u32_le(dlen.to_u32())
+            out.push_bytes(data.view_of())
+        },
+        .ProxyReq { req_id, resp3, raw_cmd } => {
+            let rlen = raw_cmd.len()
+            if rlen > BUS_MAX_FRAME_BYTES - 9u64 {
+                out.truncate(start)
+                fail vsr.WireError.FrameTooLarge { len: rlen }
+            }
+            out.push_u64_le(req_id)
+            out.push_byte(if resp3 { 1u8 } else { 0u8 })
+            out.push_bytes(raw_cmd.view_of())
+        },
+        .ProxyResp { req_id, raw_reply } => {
+            let rlen = raw_reply.len()
+            if rlen > BUS_MAX_FRAME_BYTES - 8u64 {
+                out.truncate(start)
+                fail vsr.WireError.FrameTooLarge { len: rlen }
+            }
+            out.push_u64_le(req_id)
+            out.push_bytes(raw_reply.view_of())
+        },
+    }
+
+    let body_len = out.len() - body_start
+    if body_len > BUS_MAX_FRAME_BYTES {
+        out.truncate(start)
+        fail vsr.WireError.FrameTooLarge { len: body_len }
+    }
+    out.put_u32_le(len_at, body_len.to_u32())
+}
+
+/// Decodes all complete `BusFrame`s from the front of `buf`, appending them to `out` and
+/// returning total bytes consumed.
+///
+/// Streaming-safe: stops cleanly before an incomplete trailing frame.
+/// Fail-closed: rejects bad magic, unsupported version, non-zero reserved bits, unknown tags,
+/// oversize lengths, or malformed frame payloads immediately.
+pub fn decode_bus_frames(buf: [u8], mut out: Vec<BusFrame>) -> u64 fails { vsr.WireError } {
+    let n = buf.len()
+    let pos: u64 = 0u64
+    while n - pos >= BUS_HEADER_BYTES {
+        let magic = std.bytes.load_u32_le(buf, pos)
+        if magic != BUS_MAGIC {
+            fail vsr.WireError.BadMagic
+        }
+        let version = buf[pos + 4u64]
+        if version != BUS_VERSION {
+            fail vsr.WireError.UnsupportedVersion { version }
+        }
+        let tag = buf[pos + 5u64]
+        if tag < BUS_TAG_VSR || tag > BUS_TAG_PROXY_RESP {
+            fail vsr.WireError.UnknownTag { tag }
+        }
+        let reserved = std.bytes.load_u16_le(buf, pos + 6u64)
+        if reserved != 0u16 {
+            fail vsr.WireError.MalformedEntry
+        }
+        let body_len = std.bytes.load_u32_le(buf, pos + 8u64).to_u64()
+        if body_len > BUS_MAX_FRAME_BYTES {
+            fail vsr.WireError.FrameTooLarge { len: body_len }
+        }
+        let total = BUS_HEADER_BYTES + body_len
+        if n - pos < total {
+            break
+        }
+
+        let body_start = pos + BUS_HEADER_BYTES
+        let body = buf[body_start..(pos + total)]
+        if tag == BUS_TAG_VSR {
+            let (msg, used) = vsr.decode_message(body)?
+            if used != body.len() {
+                fail vsr.WireError.TrailingBytes
+            }
+            out.push(BusFrame.Vsr { msg: move msg })
+        } else if tag == BUS_TAG_CHECKPOINT_REQ {
+            if body.len() != 4u64 {
+                fail vsr.WireError.MalformedEntry
+            }
+            let group_id = std.bytes.load_u16_le(body, 0u64)
+            let from_node = std.bytes.load_u16_le(body, 2u64)
+            out.push(BusFrame.CheckpointReq { group_id, from_node })
+        } else if tag == BUS_TAG_CHECKPOINT_DATA {
+            let r = std.bytes.Reader.new(body)
+            let .Some(group_id) = r.u16_le() else { fail vsr.WireError.Truncated }
+            let .Some(cp_op) = r.u64_le() else { fail vsr.WireError.Truncated }
+            let .Some(cp_view) = r.u64_le() else { fail vsr.WireError.Truncated }
+            let .Some(cp_checksum) = r.u64_le() else { fail vsr.WireError.Truncated }
+            let .Some(dlen_u32) = r.u32_le() else { fail vsr.WireError.Truncated }
+            let dlen = dlen_u32.to_u64()
+            if dlen > BUS_MAX_FRAME_BYTES {
+                fail vsr.WireError.FrameTooLarge { len: dlen }
+            }
+            let .Some(slice) = r.take(dlen) else { fail vsr.WireError.Truncated }
+            if r.remaining() != 0u64 {
+                fail vsr.WireError.TrailingBytes
+            }
+            let data = bus_copy_slice(slice)
+            out.push(BusFrame.CheckpointData {
+                group_id,
+                cp_op,
+                cp_view,
+                cp_checksum,
+                data: move data,
+            })
+        } else if tag == BUS_TAG_PROXY_REQ {
+            if body.len() < 9u64 {
+                fail vsr.WireError.Truncated
+            }
+            let req_id = std.bytes.load_u64_le(body, 0u64)
+            let r3 = body[8u64]
+            if r3 > 1u8 {
+                fail vsr.WireError.MalformedEntry
+            }
+            let raw_cmd = bus_copy_slice(body[9u64..])
+            out.push(BusFrame.ProxyReq {
+                req_id,
+                resp3: r3 == 1u8,
+                raw_cmd: move raw_cmd,
+            })
+        } else if tag == BUS_TAG_PROXY_RESP {
+            if body.len() < 8u64 {
+                fail vsr.WireError.Truncated
+            }
+            let req_id = std.bytes.load_u64_le(body, 0u64)
+            let raw_reply = bus_copy_slice(body[8u64..])
+            out.push(BusFrame.ProxyResp {
+                req_id,
+                raw_reply: move raw_reply,
+            })
+        } else {
+            fail vsr.WireError.UnknownTag { tag }
+        }
+
+        pos += total
+    }
+    pos
+}

@@ -1,0 +1,1216 @@
+namespace aorta
+
+/// Cloud lifecycle state of one cluster pod in the placement table.
+@derive(Copy, Eq, Show)
+pub enum NodeStatus {
+    Active,
+    Draining,
+    Failed,
+    Left,
+}
+
+/// Cluster pod entry pairing static network identity with dynamic cloud lifecycle state.
+@derive(Eq, Show)
+pub struct ClusterNode {
+    pub spec: PeerSpec
+    pub status: NodeStatus
+}
+
+/// Safe 3-step zero-data-loss replica replacement state machine for one Multi-VSR+ group.
+///
+/// Replacing a voter NEVER removes the old pod first:
+/// 1. `CatchingUpLearner`: stream snapshot + VSR log tail to `add_node` while keeping `RF` voters.
+/// 2. `TransferringLeader`: when `remove_node == primary_node`, hand off leadership cleanly.
+/// 3. `Stable`: atomically swap `remove_node` out and `add_node` in while bumping `epoch`.
+@derive(Copy, Eq, Show)
+pub enum GroupReconfig {
+    Stable,
+    CatchingUpLearner {
+        add_node: u16
+        remove_node: u16
+        synced_ops: u64
+        target_ops: u64
+    },
+    TransferringLeader {
+        target_primary: u16
+        remove_node: u16
+    },
+}
+
+/// Authoritative placement and reconfiguration state for one Multi-VSR+ consensus group.
+@derive(Eq, Show)
+pub struct GroupPlacement {
+    pub group_id: u16
+    pub slot_start: u16
+    pub slot_end: u16
+    pub primary_node: u16
+    pub voters: Vec<u16>
+    pub learner: Option<u16>
+    pub reconfig: GroupReconfig
+}
+
+/// Fail-closed placement validation and scaling errors.
+@derive(Copy, Eq, Show)
+pub enum PlacementError {
+    InsufficientNodes,
+    DuplicateNode,
+    UnknownNode,
+    UnknownGroup,
+    GroupBusy,
+    SlotOutOfRange,
+}
+
+/// Control-plane actions emitted by `PlacementTable` transitions for the cluster bus and pod runtime.
+@derive(Copy, Eq, Show)
+pub enum PlacementAction {
+    StartLearnerSync {
+        group_id: u16
+        from_primary: u16
+        learner_node: u16
+    },
+    TransferLeader {
+        group_id: u16
+        from_node: u16
+        to_node: u16
+    },
+    CommitSwap {
+        group_id: u16
+        add_node: u16
+        remove_node: u16
+        new_primary: u16
+    },
+    NodeSafeToExit {
+        node_id: u16
+    },
+}
+
+/// Authoritative cluster topology, 16,384-slot partition map, and elastic scaling state machine.
+@derive(Eq, Show)
+pub struct PlacementTable {
+    pub epoch: u64
+    pub replication_factor: u8
+    pub num_groups: u16
+    pub nodes: Vec<ClusterNode>
+    pub groups: Vec<GroupPlacement>
+}
+
+// ---------------------------------------------------------------------------
+// Internal helpers
+// ---------------------------------------------------------------------------
+
+priv fn pl_has_u16(xs: [u16], val: u16) -> bool {
+    for i in 0u64..xs.len() {
+        if xs[i] == val {
+            return true
+        }
+    }
+    false
+}
+
+priv fn pl_has_distinct_u16(xs: [u16]) -> bool {
+    for i in 0u64..xs.len() {
+        for j in (i + 1u64)..xs.len() {
+            if xs[i] == xs[j] {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn pl_find_node_index(pt: PlacementTable, node_id: u16) -> Option<u64> {
+    for i in 0u64..pt.nodes.len() {
+        if pt.nodes[i].spec.node_id == node_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn pl_node_status_of(pt: PlacementTable, node_id: u16) -> Option<NodeStatus> {
+    match pl_find_node_index(pt, node_id) {
+        .Some(idx) => .Some(pt.nodes[idx].status),
+        .None => .None,
+    }
+}
+
+priv fn pl_is_status_healthy(st: NodeStatus) -> bool {
+    st == NodeStatus.Active || st == NodeStatus.Draining
+}
+
+priv fn pl_is_node_active(pt: PlacementTable, node_id: u16) -> bool {
+    match pl_node_status_of(pt, node_id) {
+        .Some(st) => st == NodeStatus.Active,
+        .None => false,
+    }
+}
+
+priv fn pl_is_node_healthy(pt: PlacementTable, node_id: u16) -> bool {
+    match pl_node_status_of(pt, node_id) {
+        .Some(st) => pl_is_status_healthy(st),
+        .None => false,
+    }
+}
+
+priv fn pl_is_node_draining(pt: PlacementTable, node_id: u16) -> bool {
+    match pl_node_status_of(pt, node_id) {
+        .Some(st) => st == NodeStatus.Draining,
+        .None => false,
+    }
+}
+
+priv fn pl_is_learner_anywhere(pt: PlacementTable, node_id: u16) -> bool {
+    for i in 0u64..pt.groups.len() {
+        if pt.groups[i].learner is .Some(lid) && lid == node_id {
+            return true
+        }
+    }
+    false
+}
+
+priv fn pl_count_active_nodes(pt: PlacementTable) -> u64 {
+    let count: u64 = 0u64
+    for i in 0u64..pt.nodes.len() {
+        if pt.nodes[i].status == NodeStatus.Active {
+            count += 1u64
+        }
+    }
+    count
+}
+
+priv fn pl_has_any_draining_node(pt: PlacementTable) -> bool {
+    for i in 0u64..pt.nodes.len() {
+        if pt.nodes[i].status == NodeStatus.Draining {
+            return true
+        }
+    }
+    false
+}
+
+/// Counts groups where `node_id` will hold a voter slot once all in-flight swaps commit.
+priv fn pl_projected_replica_count(pt: PlacementTable, node_id: u16) -> u64 {
+    let count: u64 = 0u64
+    for i in 0u64..pt.groups.len() {
+        let in_voters = pl_has_u16(pt.groups[i].voters.view_of(), node_id)
+        let projected_in = match pt.groups[i].reconfig {
+            .Stable => in_voters,
+            .CatchingUpLearner { add_node, remove_node, .. } => {
+                node_id == add_node || (in_voters && node_id != remove_node)
+            },
+            .TransferringLeader { target_primary: _, remove_node } => {
+                let joining = match pt.groups[i].learner {
+                    .Some(lid) => lid == node_id,
+                    .None => false,
+                }
+                joining || (in_voters && node_id != remove_node)
+            },
+        }
+        if projected_in {
+            count += 1u64
+        }
+    }
+    count
+}
+
+/// Counts projected primaries for `node_id`, optionally skipping one group index (`skip_idx`).
+priv fn pl_projected_primary_count_except(pt: PlacementTable, node_id: u16, skip_idx: u64) -> u64 {
+    let count: u64 = 0u64
+    for i in 0u64..pt.groups.len() {
+        if i == skip_idx {
+            continue
+        }
+        let projected_primary = match pt.groups[i].reconfig {
+            .Stable => pt.groups[i].primary_node == node_id,
+            .TransferringLeader { target_primary, remove_node: _ } => target_primary == node_id,
+            .CatchingUpLearner { add_node, remove_node, .. } => {
+                if remove_node == pt.groups[i].primary_node {
+                    node_id == add_node
+                } else {
+                    pt.groups[i].primary_node == node_id
+                }
+            },
+        }
+        if projected_primary {
+            count += 1u64
+        }
+    }
+    count
+}
+
+priv fn pl_projected_primary_count(pt: PlacementTable, node_id: u16) -> u64 {
+    pl_projected_primary_count_except(pt, node_id, std.u64.MAX)
+}
+
+/// Selects the least-loaded healthy candidate for leadership transfer among surviving voters
+/// plus the freshly caught-up `add_node` (never selecting `remove_node`).
+priv fn pl_pick_transfer_target(
+    pt: PlacementTable,
+    gidx: u64,
+    add_node: u16,
+    remove_node: u16,
+) -> u16 {
+    let found_active: bool = false
+    let best_node: u16 = add_node
+    let best_load: u64 = std.u64.MAX
+
+    // Evaluate active surviving voters first.
+    for vi in 0u64..pt.groups[gidx].voters.len() {
+        let cand = pt.groups[gidx].voters[vi]
+        if cand != remove_node && pl_is_node_active(pt, cand) {
+            let load = pl_projected_primary_count_except(pt, cand, gidx)
+            if !found_active || load < best_load || (load == best_load && cand < best_node) {
+                found_active = true
+                best_node = cand
+                best_load = load
+            }
+        }
+    }
+
+    // Also consider the newly caught-up `add_node`, breaking ties in its favor to spread leaders.
+    if add_node != remove_node && pl_is_node_active(pt, add_node) {
+        let add_load = pl_projected_primary_count_except(pt, add_node, gidx)
+        if !found_active || add_load <= best_load {
+            found_active = true
+            best_node = add_node
+        }
+    }
+
+    if found_active {
+        return best_node
+    }
+
+    // Fallback when no Active candidate is available (e.g. concurrent drains).
+    if add_node != remove_node && pl_is_node_healthy(pt, add_node) {
+        return add_node
+    }
+    for vi in 0u64..pt.groups[gidx].voters.len() {
+        let cand = pt.groups[gidx].voters[vi]
+        if cand != remove_node && pl_is_node_healthy(pt, cand) {
+            return cand
+        }
+    }
+    add_node
+}
+
+/// Checks if `node_id` is `Draining` and has reached zero voter, primary, and learner memberships.
+/// When true, transitions `node_id` to `NodeStatus.Left` and emits `NodeSafeToExit`.
+priv fn pl_maybe_mark_node_safe_to_exit(
+    mut pt: PlacementTable,
+    node_id: u16,
+    mut actions: Vec<PlacementAction>,
+) {
+    let .Some(nidx) = pl_find_node_index(pt, node_id) else { return }
+    if pt.nodes[nidx].status != NodeStatus.Draining {
+        return
+    }
+    if pt.node_group_count(node_id) == 0u64
+        && pt.node_primary_count(node_id) == 0u64
+        && !pl_is_learner_anywhere(pt, node_id)
+    {
+        pt.nodes[nidx].status = NodeStatus.Left
+        actions.push(PlacementAction.NodeSafeToExit { node_id })
+    }
+}
+
+/// If `pt.groups[gidx]` is `Stable` and still holds a `Draining` voter, starts a safe
+/// `CatchingUpLearner` migration to the least-loaded `Active` node outside `voters`.
+priv fn pl_schedule_drain_for_group(
+    mut pt: PlacementTable,
+    gidx: u64,
+    mut actions: Vec<PlacementAction>,
+) -> bool {
+    if !(pt.groups[gidx].reconfig is .Stable) {
+        return false
+    }
+
+    // Pick a draining voter to evacuate (prefer evacuating a draining primary first).
+    let cur_primary = pt.groups[gidx].primary_node
+    let found_remove: bool = false
+    let remove_node: u16 = 0u16
+    if pl_is_node_draining(pt, cur_primary)
+        && pl_has_u16(pt.groups[gidx].voters.view_of(), cur_primary)
+    {
+        found_remove = true
+        remove_node = cur_primary
+    } else {
+        for vi in 0u64..pt.groups[gidx].voters.len() {
+            let v = pt.groups[gidx].voters[vi]
+            if pl_is_node_draining(pt, v) {
+                found_remove = true
+                remove_node = v
+                break
+            }
+        }
+    }
+    if !found_remove {
+        return false
+    }
+
+    // Pick the least-loaded Active node not already in this group's voter set.
+    let found_add: bool = false
+    let add_node: u16 = 0u16
+    let best_rep: u64 = std.u64.MAX
+    let best_prim: u64 = std.u64.MAX
+    for ni in 0u64..pt.nodes.len() {
+        if pt.nodes[ni].status != NodeStatus.Active {
+            continue
+        }
+        let cand = pt.nodes[ni].spec.node_id
+        if pl_has_u16(pt.groups[gidx].voters.view_of(), cand) {
+            continue
+        }
+        let rep = pl_projected_replica_count(pt, cand)
+        let prim = pl_projected_primary_count(pt, cand)
+        let better = !found_add
+            || rep < best_rep
+            || (rep == best_rep && prim < best_prim)
+            || (rep == best_rep && prim == best_prim && cand < add_node)
+        if better {
+            found_add = true
+            add_node = cand
+            best_rep = rep
+            best_prim = prim
+        }
+    }
+    if !found_add {
+        return false
+    }
+
+    let gid = pt.groups[gidx].group_id
+    pt.groups[gidx].learner = .Some(add_node)
+    pt.groups[gidx].reconfig = GroupReconfig.CatchingUpLearner {
+        add_node,
+        remove_node,
+        synced_ops: 0u64,
+        target_ops: 1u64,
+    }
+    actions.push(PlacementAction.StartLearnerSync {
+        group_id: gid,
+        from_primary: cur_primary,
+        learner_node: add_node,
+    })
+    true
+}
+
+/// Schedules one balanced replica swap on `pt.groups[gidx]` when `Active` replica counts differ
+/// by more than 1 (`proj_rep(remove) > proj_rep(add) + 1`), strictly decreasing load variance.
+priv fn pl_schedule_rebalance_for_group(
+    mut pt: PlacementTable,
+    gidx: u64,
+    allow_balanced_primary_move: bool,
+    mut actions: Vec<PlacementAction>,
+) -> bool {
+    if !(pt.groups[gidx].reconfig is .Stable) {
+        return false
+    }
+    let active_count = pl_count_active_nodes(pt)
+    if active_count <= pt.replication_factor.to_u64() {
+        return false
+    }
+
+    // 1. Find the least-loaded Active node not already in this group's voters.
+    let found_add: bool = false
+    let add_node: u16 = 0u16
+    let add_rep: u64 = std.u64.MAX
+    let add_prim: u64 = std.u64.MAX
+    for ni in 0u64..pt.nodes.len() {
+        if pt.nodes[ni].status != NodeStatus.Active {
+            continue
+        }
+        let cand = pt.nodes[ni].spec.node_id
+        if pl_has_u16(pt.groups[gidx].voters.view_of(), cand) {
+            continue
+        }
+        let rep = pl_projected_replica_count(pt, cand)
+        let prim = pl_projected_primary_count(pt, cand)
+        let better = !found_add
+            || rep < add_rep
+            || (rep == add_rep && prim < add_prim)
+            || (rep == add_rep && prim == add_prim && cand < add_node)
+        if better {
+            found_add = true
+            add_node = cand
+            add_rep = rep
+            add_prim = prim
+        }
+    }
+    if !found_add {
+        return false
+    }
+
+    let ideal_primaries = pt.num_groups.to_u64() / active_count
+    let cur_primary = pt.groups[gidx].primary_node
+    let found_remove: bool = false
+    let remove_node: u16 = 0u16
+
+    // 2a. If the current primary is overloaded on BOTH replicas and primaries while `add_node`
+    //     is below its ideal primary share, swap the primary out so leadership spreads evenly too.
+    if pl_is_node_active(pt, cur_primary)
+        && pl_has_u16(pt.groups[gidx].voters.view_of(), cur_primary)
+    {
+        let p_rep = pl_projected_replica_count(pt, cur_primary)
+        let p_prim = pl_projected_primary_count(pt, cur_primary)
+        if p_rep > add_rep + 1u64 && p_prim > ideal_primaries && add_prim < ideal_primaries {
+            found_remove = true
+            remove_node = cur_primary
+        }
+    }
+
+    // 2b. Otherwise choose the most-replicated Active voter in this group (avoiding already-balanced
+    //     primaries during Pass 1 so we never degrade primary balance unnecessarily).
+    if !found_remove {
+        let best_rem_rep: u64 = 0u64
+        let best_rem_prim: u64 = 0u64
+        for vi in 0u64..pt.groups[gidx].voters.len() {
+            let v = pt.groups[gidx].voters[vi]
+            if !pl_is_node_active(pt, v) {
+                continue
+            }
+            if !allow_balanced_primary_move && v == cur_primary {
+                continue
+            }
+            let v_rep = pl_projected_replica_count(pt, v)
+            if v_rep <= add_rep + 1u64 {
+                continue
+            }
+            let v_prim = pl_projected_primary_count(pt, v)
+            let better = !found_remove
+                || v_rep > best_rem_rep
+                || (v_rep == best_rem_rep && v_prim > best_rem_prim)
+                || (v_rep == best_rem_rep && v_prim == best_rem_prim && v < remove_node)
+            if better {
+                found_remove = true
+                remove_node = v
+                best_rem_rep = v_rep
+                best_rem_prim = v_prim
+            }
+        }
+    }
+
+    if !found_remove {
+        return false
+    }
+
+    let gid = pt.groups[gidx].group_id
+    pt.groups[gidx].learner = .Some(add_node)
+    pt.groups[gidx].reconfig = GroupReconfig.CatchingUpLearner {
+        add_node,
+        remove_node,
+        synced_ops: 0u64,
+        target_ops: 1u64,
+    }
+    actions.push(PlacementAction.StartLearnerSync {
+        group_id: gid,
+        from_primary: cur_primary,
+        learner_node: add_node,
+    })
+    true
+}
+
+/// Scans `Stable` groups to schedule beneficial replica balancing swaps when no nodes are draining.
+priv fn pl_schedule_rebalance_steps(
+    mut pt: PlacementTable,
+    mut actions: Vec<PlacementAction>,
+) -> u64 {
+    if pl_has_any_draining_node(pt) {
+        return 0u64
+    }
+    let scheduled: u64 = 0u64
+    // Pass 1: preserve balanced primaries while equalizing replica counts.
+    for i in 0u64..pt.groups.len() {
+        if pl_schedule_rebalance_for_group(mut pt, i, false, mut actions) {
+            scheduled += 1u64
+        }
+    }
+    // Pass 2: fallback for any group where only the primary voter is still overloaded.
+    for i in 0u64..pt.groups.len() {
+        if pl_schedule_rebalance_for_group(mut pt, i, true, mut actions) {
+            scheduled += 1u64
+        }
+    }
+    scheduled
+}
+
+/// Atomically swaps `remove_node` out and `add_node` in while maintaining `voters.len() == RF`,
+/// bumps `pt.epoch`, emits `CommitSwap`, checks `NodeSafeToExit`, and schedules follow-up waves.
+priv fn pl_commit_voter_swap(
+    mut pt: PlacementTable,
+    gidx: u64,
+    add_node: u16,
+    remove_node: u16,
+    new_primary: u16,
+    mut actions: Vec<PlacementAction>,
+) {
+    let replaced: bool = for vi in 0u64..pt.groups[gidx].voters.len() {
+        if pt.groups[gidx].voters[vi] == remove_node {
+            pt.groups[gidx].voters[vi] = add_node
+            break true
+        }
+    } else {
+        false
+    }
+    if !replaced && !pl_has_u16(pt.groups[gidx].voters.view_of(), add_node) {
+        pt.groups[gidx].voters.push(add_node)
+    }
+
+    let gid = pt.groups[gidx].group_id
+    pt.groups[gidx].primary_node = new_primary
+    pt.groups[gidx].learner = .None
+    pt.groups[gidx].reconfig = GroupReconfig.Stable
+    pt.epoch += 1u64
+
+    actions.push(PlacementAction.CommitSwap {
+        group_id: gid,
+        add_node,
+        remove_node,
+        new_primary,
+    })
+
+    pl_maybe_mark_node_safe_to_exit(mut pt, remove_node, mut actions)
+
+    // Continue multi-wave drain on this group, or multi-wave scale-up rebalancing once drain-free.
+    if !pl_schedule_drain_for_group(mut pt, gidx, mut actions) {
+        let _ = pl_schedule_rebalance_steps(mut pt, mut actions)
+    }
+}
+
+priv fn pl_hex_digit_str(nibble: u16) -> str {
+    match nibble & 0xfu16 {
+        0u16 => "0",
+        1u16 => "1",
+        2u16 => "2",
+        3u16 => "3",
+        4u16 => "4",
+        5u16 => "5",
+        6u16 => "6",
+        7u16 => "7",
+        8u16 => "8",
+        9u16 => "9",
+        10u16 => "a",
+        11u16 => "b",
+        12u16 => "c",
+        13u16 => "d",
+        14u16 => "e",
+        _ => "f",
+    }
+}
+
+/// Appends a deterministic 40-hex-character Valkey/Redis Cluster node ID for `node_id`.
+priv fn pl_push_node_hex_id(mut out: str, node_id: u16) {
+    out.push("000000000000000000000000000000000000")
+    out.push(pl_hex_digit_str(node_id >> 12u16))
+    out.push(pl_hex_digit_str(node_id >> 8u16))
+    out.push(pl_hex_digit_str(node_id >> 4u16))
+    out.push(pl_hex_digit_str(node_id))
+}
+
+// ---------------------------------------------------------------------------
+// Public PlacementTable API
+// ---------------------------------------------------------------------------
+
+/// Builds an RF=1 single-pod `PlacementTable` covering all 16,384 Redis hash-slots across `num_groups`.
+pub fn PlacementTable.new_standalone(self_spec: PeerSpec, num_groups: u16) -> PlacementTable {
+    let router = vsr.ClusterRouter.new(num_groups, 1u16, 1u8)
+    let g_count = router.num_groups
+    let self_id = self_spec.node_id
+    let nodes: Vec<ClusterNode> = [
+        ClusterNode {
+            spec: self_spec.clone(),
+            status: NodeStatus.Active,
+        },
+    ]
+    let groups: Vec<GroupPlacement> = Vec.with_capacity<GroupPlacement>(g_count.to_u64())
+    for g in 0u16..g_count {
+        let (slot_start, slot_end) = router.slot_range_for_group(g)
+        groups.push(GroupPlacement {
+            group_id: g,
+            slot_start,
+            slot_end,
+            primary_node: self_id,
+            voters: [self_id],
+            learner: .None,
+            reconfig: GroupReconfig.Stable,
+        })
+    }
+    PlacementTable {
+        epoch: 1u64,
+        replication_factor: 1u8,
+        num_groups: g_count,
+        nodes,
+        groups,
+    }
+}
+
+/// Builds a multi-pod `PlacementTable` with `num_groups` groups and replication factor `rf`.
+///
+/// Validates `rf > 0`, `peers.len() >= rf`, and unique `node_id`s, partitions `[0, 16384)`
+/// identically to `vsr.ClusterRouter`, and spreads primaries and `rf` distinct voters evenly.
+pub fn PlacementTable.new_cluster(
+    num_groups: u16,
+    rf: u8,
+    move peers: Vec<PeerSpec>,
+) -> PlacementTable fails { PlacementError } {
+    if rf == 0u8 || peers.len() < rf.to_u64() {
+        fail PlacementError.InsufficientNodes
+    }
+    let n = peers.len()
+    for i in 0u64..n {
+        for j in (i + 1u64)..n {
+            if peers[i].node_id == peers[j].node_id {
+                fail PlacementError.DuplicateNode
+            }
+        }
+    }
+
+    let router = vsr.ClusterRouter.new(num_groups, 1u16, 1u8)
+    let g_count = router.num_groups
+    let rf_u64 = rf.to_u64()
+    let groups: Vec<GroupPlacement> = Vec.with_capacity<GroupPlacement>(g_count.to_u64())
+    for g in 0u64..g_count.to_u64() {
+        let gid = g.to_u16()
+        let (slot_start, slot_end) = router.slot_range_for_group(gid)
+        let primary_node = peers[g % n].node_id
+        let voters: Vec<u16> = Vec.with_capacity<u16>(rf_u64)
+        for k in 0u64..rf_u64 {
+            voters.push(peers[(g + k) % n].node_id)
+        }
+        groups.push(GroupPlacement {
+            group_id: gid,
+            slot_start,
+            slot_end,
+            primary_node,
+            voters,
+            learner: .None,
+            reconfig: GroupReconfig.Stable,
+        })
+    }
+
+    let nodes: Vec<ClusterNode> = Vec.with_capacity<ClusterNode>(n)
+    for p in move peers {
+        nodes.push(ClusterNode {
+            spec: move p,
+            status: NodeStatus.Active,
+        })
+    }
+
+    PlacementTable {
+        epoch: 1u64,
+        replication_factor: rf,
+        num_groups: g_count,
+        nodes,
+        groups,
+    }
+}
+
+/// Maps a Redis CRC16 hash-slot (`0..16384`) to its owning Multi-VSR+ group ID.
+pub fn PlacementTable.group_for_slot(pt: PlacementTable, slot: u16) -> u16 {
+    let g_count = if pt.num_groups == 0u16 { 1u16 } else { pt.num_groups }
+    let router = vsr.ClusterRouter.new(g_count, 1u16, 1u8)
+    router.group_for_slot(slot)
+}
+
+/// Maps a Redis CRC16 hash-slot to `(group_id, primary_node_id)`.
+pub fn PlacementTable.route_slot(pt: PlacementTable, slot: u16) -> (u16, u16) {
+    let gid = pt.group_for_slot(slot)
+    let idx = gid.to_u64()
+    if idx < pt.groups.len() {
+        (gid, pt.groups[idx].primary_node)
+    } else {
+        (gid, 0u16)
+    }
+}
+
+/// Looks up the `PeerSpec` for `node_id`.
+pub fn PlacementTable.find_peer(pt: PlacementTable, node_id: u16) -> Option<PeerSpec> {
+    match pl_find_node_index(pt, node_id) {
+        .Some(idx) => .Some(pt.nodes[idx].spec.clone()),
+        .None => .None,
+    }
+}
+
+/// Returns the number of Multi-VSR+ groups where `node_id` currently sits in `voters`.
+pub fn PlacementTable.node_group_count(pt: PlacementTable, node_id: u16) -> u64 {
+    let count: u64 = 0u64
+    for i in 0u64..pt.groups.len() {
+        if pl_has_u16(pt.groups[i].voters.view_of(), node_id) {
+            count += 1u64
+        }
+    }
+    count
+}
+
+/// Returns the number of Multi-VSR+ groups currently led by `node_id`.
+pub fn PlacementTable.node_primary_count(pt: PlacementTable, node_id: u16) -> u64 {
+    let count: u64 = 0u64
+    for i in 0u64..pt.groups.len() {
+        if pt.groups[i].primary_node == node_id {
+            count += 1u64
+        }
+    }
+    count
+}
+
+/// Returns `true` ONLY when a departing pod (`Draining` or `Left`) holds 0 voter memberships,
+/// leads 0 groups, and is not an in-flight learner for any group.
+pub fn PlacementTable.is_node_safe_to_exit(pt: PlacementTable, node_id: u16) -> bool {
+    let .Some(st) = pl_node_status_of(pt, node_id) else { return false }
+    if st != NodeStatus.Draining && st != NodeStatus.Left {
+        return false
+    }
+    pt.node_group_count(node_id) == 0u64
+        && pt.node_primary_count(node_id) == 0u64
+        && !pl_is_learner_anywhere(pt, node_id)
+}
+
+/// Verifies exact contiguous slot coverage over `[0, 16384)` AND that every group has `RF` distinct
+/// voters, a healthy (`Active` or `Draining`) primary in `voters`, and `>= quorum` healthy voters.
+pub fn PlacementTable.all_slots_covered(pt: PlacementTable) -> bool {
+    if pt.groups.len() == 0u64 || pt.groups.len() != pt.num_groups.to_u64() {
+        return false
+    }
+    let rf_u64 = pt.replication_factor.to_u64()
+    if rf_u64 == 0u64 {
+        return false
+    }
+    let quorum = vsr.quorum_size(pt.replication_factor)
+    let cursor: u16 = 0u16
+    for i in 0u64..pt.groups.len() {
+        let start = pt.groups[i].slot_start
+        let end = pt.groups[i].slot_end
+        if start != cursor || end <= start || end > vsr.REDIS_HASH_SLOTS {
+            return false
+        }
+        cursor = end
+
+        if pt.groups[i].voters.len() != rf_u64 {
+            return false
+        }
+        if !pl_has_distinct_u16(pt.groups[i].voters.view_of()) {
+            return false
+        }
+
+        let primary = pt.groups[i].primary_node
+        if !pl_has_u16(pt.groups[i].voters.view_of(), primary) || !pl_is_node_healthy(pt, primary) {
+            return false
+        }
+
+        let healthy_voters: u64 = 0u64
+        for vi in 0u64..pt.groups[i].voters.len() {
+            if pl_is_node_healthy(pt, pt.groups[i].voters[vi]) {
+                healthy_voters += 1u64
+            }
+        }
+        if healthy_voters < quorum {
+            return false
+        }
+    }
+    cursor == vsr.REDIS_HASH_SLOTS
+}
+
+/// Adds `new_peers` as `NodeStatus.Active` and plans balanced replica migrations so groups spread
+/// evenly across all active pods. Emits `PlacementAction.StartLearnerSync` for each scheduled group.
+pub fn PlacementTable.scale_up_add_nodes(
+    mut pt: PlacementTable,
+    move new_peers: Vec<PeerSpec>,
+    mut actions: Vec<PlacementAction>,
+) -> u64 fails { PlacementError } {
+    // Fail-closed validation before mutating cluster state.
+    let m = new_peers.len()
+    for i in 0u64..m {
+        let nid = new_peers[i].node_id
+        for j in (i + 1u64)..m {
+            if new_peers[j].node_id == nid {
+                fail PlacementError.DuplicateNode
+            }
+        }
+        if pl_find_node_index(pt, nid) is .Some(existing_idx) {
+            if pt.nodes[existing_idx].status != NodeStatus.Left {
+                fail PlacementError.DuplicateNode
+            }
+        }
+    }
+
+    let added_any = m > 0u64
+    for p in move new_peers {
+        let nid = p.node_id
+        if pl_find_node_index(pt, nid) is .Some(existing_idx) {
+            pt.nodes[existing_idx].spec = move p
+            pt.nodes[existing_idx].status = NodeStatus.Active
+        } else {
+            pt.nodes.push(ClusterNode {
+                spec: move p,
+                status: NodeStatus.Active,
+            })
+        }
+    }
+
+    if added_any {
+        pt.epoch += 1u64
+    }
+
+    pl_schedule_rebalance_steps(mut pt, mut actions)
+}
+
+/// Gracefully drains `departing` pods (SIGTERM or scale-down `6 -> 3`) without ever dropping below
+/// `RF` voters or quorum. Fails closed with `PlacementError.InsufficientNodes` if fewer than `RF`
+/// active pods would remain.
+pub fn PlacementTable.plan_drain_nodes(
+    mut pt: PlacementTable,
+    departing: [u16],
+    mut actions: Vec<PlacementAction>,
+) -> u64 fails { PlacementError } {
+    if departing.len() == 0u64 {
+        return 0u64
+    }
+
+    // 1. Validate every departing node exists and is not currently an in-flight join target.
+    for i in 0u64..departing.len() {
+        let nid = departing[i]
+        if pl_find_node_index(pt, nid) is .None {
+            fail PlacementError.UnknownNode
+        }
+        if pl_is_learner_anywhere(pt, nid) {
+            fail PlacementError.GroupBusy
+        }
+        for gi in 0u64..pt.groups.len() {
+            match pt.groups[gi].reconfig {
+                .TransferringLeader { target_primary, .. } => {
+                    if target_primary == nid {
+                        fail PlacementError.GroupBusy
+                    }
+                },
+                _ => {},
+            }
+        }
+    }
+
+    // 2. Fail-closed quorum / RF preservation guard: remaining Active pods must be >= RF.
+    let remaining_active: u64 = 0u64
+    for i in 0u64..pt.nodes.len() {
+        if pt.nodes[i].status == NodeStatus.Active
+            && !pl_has_u16(departing, pt.nodes[i].spec.node_id)
+        {
+            remaining_active += 1u64
+        }
+    }
+    if remaining_active < pt.replication_factor.to_u64() {
+        fail PlacementError.InsufficientNodes
+    }
+
+    // 3. Mark departing Active nodes as Draining.
+    let changed: bool = false
+    for i in 0u64..departing.len() {
+        let nid = departing[i]
+        if pl_find_node_index(pt, nid) is .Some(nidx) {
+            if pt.nodes[nidx].status == NodeStatus.Active {
+                pt.nodes[nidx].status = NodeStatus.Draining
+                changed = true
+            }
+        }
+    }
+    if changed {
+        pt.epoch += 1u64
+    }
+
+    // 4. Schedule CatchingUpLearner migrations for every Stable group hosting a Draining voter.
+    let scheduled: u64 = 0u64
+    for gi in 0u64..pt.groups.len() {
+        if pl_schedule_drain_for_group(mut pt, gi, mut actions) {
+            scheduled += 1u64
+        }
+    }
+
+    // 5. Any departing pod already holding zero groups is immediately safe to exit.
+    for i in 0u64..departing.len() {
+        pl_maybe_mark_node_safe_to_exit(mut pt, departing[i], mut actions)
+    }
+
+    scheduled
+}
+
+/// Advances learner snapshot/log catch-up for `group_id`.
+///
+/// Returns `false` if `group_id` is not in `CatchingUpLearner` or `synced_ops < target_ops`.
+/// Once `synced_ops >= target_ops`:
+/// - If `remove_node == primary_node`, transitions to `TransferringLeader` and emits `TransferLeader`.
+/// - Otherwise commits the atomic voter swap immediately, bumping `epoch`, emitting `CommitSwap`,
+///   and marking `remove_node` safe to exit if fully drained.
+pub fn PlacementTable.on_learner_synced(
+    mut pt: PlacementTable,
+    group_id: u16,
+    synced_ops: u64,
+    target_ops: u64,
+    mut actions: Vec<PlacementAction>,
+) -> bool {
+    let idx = group_id.to_u64()
+    if idx >= pt.groups.len() || pt.groups[idx].group_id != group_id {
+        return false
+    }
+
+    let reconfig = pt.groups[idx].reconfig
+    match reconfig {
+        .CatchingUpLearner { add_node, remove_node, synced_ops: _, target_ops: _ } => {
+            if synced_ops < target_ops {
+                pt.groups[idx].reconfig = GroupReconfig.CatchingUpLearner {
+                    add_node,
+                    remove_node,
+                    synced_ops,
+                    target_ops,
+                }
+                return false
+            }
+
+            let cur_primary = pt.groups[idx].primary_node
+            if remove_node == cur_primary {
+                let target_primary = pl_pick_transfer_target(pt, idx, add_node, remove_node)
+                pt.groups[idx].reconfig = GroupReconfig.TransferringLeader {
+                    target_primary,
+                    remove_node,
+                }
+                actions.push(PlacementAction.TransferLeader {
+                    group_id,
+                    from_node: cur_primary,
+                    to_node: target_primary,
+                })
+                true
+            } else {
+                pl_commit_voter_swap(mut pt, idx, add_node, remove_node, cur_primary, mut actions)
+                true
+            }
+        },
+        _ => false,
+    }
+}
+
+/// Completes a planned `TransferringLeader` handoff (atomically swapping `remove_node` -> `add_node`
+/// and setting `primary_node = new_primary`), OR applies an unsolicited VSR view-change primary
+/// update when `g.reconfig is .Stable`.
+pub fn PlacementTable.on_leader_transferred(
+    mut pt: PlacementTable,
+    group_id: u16,
+    new_primary: u16,
+    mut actions: Vec<PlacementAction>,
+) -> bool {
+    let idx = group_id.to_u64()
+    if idx >= pt.groups.len() || pt.groups[idx].group_id != group_id {
+        return false
+    }
+
+    let reconfig = pt.groups[idx].reconfig
+    match reconfig {
+        .TransferringLeader { target_primary: _, remove_node } => {
+            let .Some(add_node) = pt.groups[idx].learner else { return false }
+            let valid_primary = new_primary == add_node
+                || (new_primary != remove_node
+                    && pl_has_u16(pt.groups[idx].voters.view_of(), new_primary))
+            if !valid_primary {
+                return false
+            }
+            pl_commit_voter_swap(mut pt, idx, add_node, remove_node, new_primary, mut actions)
+            true
+        },
+        .Stable => {
+            if !pl_has_u16(pt.groups[idx].voters.view_of(), new_primary) {
+                return false
+            }
+            if pt.groups[idx].primary_node != new_primary {
+                pt.groups[idx].primary_node = new_primary
+                pt.epoch += 1u64
+            }
+            true
+        },
+        .CatchingUpLearner { .. } => false,
+    }
+}
+
+/// Marks `dead_node_id` as `NodeStatus.Failed` and immediately fails over every group led by it
+/// to the first healthy surviving voter in `voters`, returning the list of failed-over `group_id`s.
+pub fn PlacementTable.on_pod_crash(mut pt: PlacementTable, dead_node_id: u16) -> Vec<u16> {
+    let failed_over: Vec<u16> = []
+    let .Some(nidx) = pl_find_node_index(pt, dead_node_id) else { return failed_over }
+    pt.nodes[nidx].status = NodeStatus.Failed
+
+    for i in 0u64..pt.groups.len() {
+        // Abort any in-flight reconfig attempting to promote the crashed pod.
+        let abort_reconfig = match pt.groups[i].reconfig {
+            .Stable => false,
+            .CatchingUpLearner { add_node, .. } => add_node == dead_node_id,
+            .TransferringLeader { target_primary, .. } => {
+                let learner_dead = match pt.groups[i].learner {
+                    .Some(lid) => lid == dead_node_id,
+                    .None => false,
+                }
+                target_primary == dead_node_id || learner_dead
+            },
+        }
+        if abort_reconfig {
+            pt.groups[i].learner = .None
+            pt.groups[i].reconfig = GroupReconfig.Stable
+        }
+
+        if pt.groups[i].primary_node == dead_node_id {
+            // Prefer first Active surviving voter, falling back to first Draining surviving voter.
+            let promoted: bool = false
+            let new_primary: u16 = dead_node_id
+            for vi in 0u64..pt.groups[i].voters.len() {
+                let v = pt.groups[i].voters[vi]
+                if v != dead_node_id && pl_is_node_active(pt, v) {
+                    promoted = true
+                    new_primary = v
+                    break
+                }
+            }
+            if !promoted {
+                for vi in 0u64..pt.groups[i].voters.len() {
+                    let v = pt.groups[i].voters[vi]
+                    if v != dead_node_id && pl_is_node_healthy(pt, v) {
+                        promoted = true
+                        new_primary = v
+                        break
+                    }
+                }
+            }
+            if promoted {
+                pt.groups[i].primary_node = new_primary
+                pt.epoch += 1u64
+                failed_over.push(pt.groups[i].group_id)
+            }
+        }
+    }
+
+    failed_over
+}
+
+/// Restores a previously `Failed` pod back to `NodeStatus.Active`.
+pub fn PlacementTable.on_pod_recovered(mut pt: PlacementTable, node_id: u16) {
+    if pl_find_node_index(pt, node_id) is .Some(nidx) {
+        if pt.nodes[nidx].status == NodeStatus.Failed {
+            pt.nodes[nidx].status = NodeStatus.Active
+            pt.epoch += 1u64
+        }
+    }
+}
+
+/// Formats standard Valkey/Redis `CLUSTER NODES` lines for all active, draining, and failed pods.
+pub fn PlacementTable.format_cluster_nodes(pt: PlacementTable, self_node_id: u16) -> str {
+    let out: str = ""
+    for ni in 0u64..pt.nodes.len() {
+        let st = pt.nodes[ni].status
+        if st == NodeStatus.Left {
+            continue
+        }
+        let nid = pt.nodes[ni].spec.node_id
+        let is_master = pt.node_primary_count(nid) > 0u64
+
+        pl_push_node_hex_id(mut out, nid)
+        out.push(" ")
+        out.push(pt.nodes[ni].spec.host)
+        out.push(":")
+        std.text.push_u64(mut out, pt.nodes[ni].spec.client_port.to_u64())
+        out.push("@")
+        std.text.push_u64(mut out, pt.nodes[ni].spec.cluster_port.to_u64())
+        out.push(" ")
+
+        if nid == self_node_id {
+            out.push("myself,")
+        }
+        if is_master {
+            out.push("master")
+        } else {
+            out.push("slave")
+        }
+        if st == NodeStatus.Failed {
+            out.push(",fail")
+        } else if st == NodeStatus.Draining {
+            out.push(",nofailover")
+        }
+
+        out.push(" - 0 0 ")
+        std.text.push_u64(mut out, pt.epoch)
+        if st == NodeStatus.Failed {
+            out.push(" disconnected")
+        } else {
+            out.push(" connected")
+        }
+
+        for gi in 0u64..pt.groups.len() {
+            if pt.groups[gi].primary_node == nid {
+                let start = pt.groups[gi].slot_start
+                let end = pt.groups[gi].slot_end
+                if end > start {
+                    out.push(" ")
+                    std.text.push_u64(mut out, start.to_u64())
+                    if end > start + 1u16 {
+                        out.push("-")
+                        std.text.push_u64(mut out, (end - 1u16).to_u64())
+                    }
+                }
+            }
+        }
+        out.push("\n")
+    }
+    out
+}
+
+/// Formats standard Valkey/Redis `CLUSTER INFO` key-value telemetry.
+pub fn PlacementTable.format_cluster_info(pt: PlacementTable) -> str {
+    let quorum = vsr.quorum_size(pt.replication_factor)
+    let slots_assigned: u64 = 0u64
+    let slots_ok: u64 = 0u64
+    for gi in 0u64..pt.groups.len() {
+        let start = pt.groups[gi].slot_start
+        let end = pt.groups[gi].slot_end
+        if end > start {
+            let span = (end - start).to_u64()
+            slots_assigned += span
+            let primary_ok = pl_has_u16(pt.groups[gi].voters.view_of(), pt.groups[gi].primary_node)
+                && pl_is_node_healthy(pt, pt.groups[gi].primary_node)
+            let healthy_voters: u64 = 0u64
+            for vi in 0u64..pt.groups[gi].voters.len() {
+                if pl_is_node_healthy(pt, pt.groups[gi].voters[vi]) {
+                    healthy_voters += 1u64
+                }
+            }
+            if primary_ok && healthy_voters >= quorum {
+                slots_ok += span
+            }
+        }
+    }
+    let slots_fail = if slots_assigned > slots_ok { slots_assigned - slots_ok } else { 0u64 }
+
+    let known_nodes: u64 = 0u64
+    let cluster_size: u64 = 0u64
+    for ni in 0u64..pt.nodes.len() {
+        let st = pt.nodes[ni].status
+        if st != NodeStatus.Left {
+            known_nodes += 1u64
+            if pl_is_status_healthy(st) && pt.node_primary_count(pt.nodes[ni].spec.node_id) > 0u64 {
+                cluster_size += 1u64
+            }
+        }
+    }
+
+    let ok = pt.all_slots_covered()
+    let out: str = ""
+    if ok {
+        out.push("cluster_state:ok\r\n")
+    } else {
+        out.push("cluster_state:fail\r\n")
+    }
+    out.push("cluster_slots_assigned:")
+    std.text.push_u64(mut out, slots_assigned)
+    out.push("\r\ncluster_slots_ok:")
+    std.text.push_u64(mut out, slots_ok)
+    out.push("\r\ncluster_slots_pfail:0\r\ncluster_slots_fail:")
+    std.text.push_u64(mut out, slots_fail)
+    out.push("\r\ncluster_known_nodes:")
+    std.text.push_u64(mut out, known_nodes)
+    out.push("\r\ncluster_size:")
+    std.text.push_u64(mut out, cluster_size)
+    out.push("\r\ncluster_current_epoch:")
+    std.text.push_u64(mut out, pt.epoch)
+    out.push("\r\ncluster_my_epoch:")
+    std.text.push_u64(mut out, pt.epoch)
+    out.push("\r\ncluster_stats_messages_sent:0\r\ncluster_stats_messages_received:0\r\n")
+    out
+}

@@ -1,0 +1,414 @@
+namespace aorta
+
+/// Buckets per coarse tier in `TtlWheel`.
+pub const TTL_WHEEL_BUCKETS: u64 = 64u64
+
+/// Tier 0 granularity: 1,000 ms per bucket (64 buckets cover 0..64s).
+pub const TTL_TIER0_STEP_MS: u64 = 1_000u64
+
+/// Tier 1 granularity: 16,000 ms per bucket (64 buckets cover 64s..~17min).
+pub const TTL_TIER1_STEP_MS: u64 = 16_000u64
+
+/// Tier 2 granularity: 256,000 ms per bucket (64 buckets cover ~17min..~4.5h).
+pub const TTL_TIER2_STEP_MS: u64 = 256_000u64
+
+/// Full span of Tier 0 (`64 * 1,000 ms = 64,000 ms`).
+pub const TTL_TIER0_SPAN_MS: u64 = 64_000u64
+
+/// Full span of Tier 1 (`64 * 16,000 ms = 1,024,000 ms`).
+pub const TTL_TIER1_SPAN_MS: u64 = 1_024_000u64
+
+/// Full span of Tier 2 (`64 * 256,000 ms = 16,384,000 ms`).
+pub const TTL_TIER2_SPAN_MS: u64 = 16_384_000u64
+
+/// Default Never-OOM entry cap used when `TtlWheel.new(0)` is called.
+pub const DEFAULT_TTL_WHEEL_MAX_ENTRIES: u64 = 65_536u64
+
+/// Candidate key reference scheduled for proactive expiration.
+@derive(Eq, Show)
+pub struct TtlRef {
+    pub hash: u64
+    pub expire_at_ms: u64
+    pub key: Vec<u8>
+}
+
+/// Segcache-inspired coarse 3-tier hierarchical TTL timing wheel with bounded memory and bounded per-tick work.
+pub struct TtlWheel {
+    priv tier0: Vec<Vec<TtlRef>>
+    priv tier1: Vec<Vec<TtlRef>>
+    priv tier2: Vec<Vec<TtlRef>>
+    priv overflow: Vec<TtlRef>
+    priv last_tick0: u64
+    priv last_tick1: u64
+    priv last_tick2: u64
+    priv overflow_cursor: u64
+    priv initialized: bool
+    pub tracked: u64
+    pub max_entries: u64
+}
+
+priv fn ttl_sub_u64(a: u64, b: u64) -> u64 {
+    if a > b { a - b } else { 0u64 }
+}
+
+priv fn ttl_new_tier() -> Vec<Vec<TtlRef>> {
+    let tier: Vec<Vec<TtlRef>> = Vec.with_capacity<Vec<TtlRef>>(TTL_WHEEL_BUCKETS)
+    for _ in 0u64..TTL_WHEEL_BUCKETS {
+        tier.push([])
+    }
+    tier
+}
+
+/// Inserts `entry` into the appropriate tier based on `delta = expire_at_ms - now_ms` (without modifying `tracked`).
+@overflow(wrap)
+priv fn ttl_insert_entry(mut w: TtlWheel, move entry: TtlRef, now_ms: u64) {
+    let exp = entry.expire_at_ms
+    let eff_ts = if exp > now_ms { exp } else { now_ms }
+    let delta = if exp > now_ms { exp - now_ms } else { 0u64 }
+    if delta < TTL_TIER0_SPAN_MS {
+        let slot = (eff_ts / TTL_TIER0_STEP_MS) & 63u64
+        w.tier0[slot].push(move entry)
+    } else if delta < TTL_TIER1_SPAN_MS {
+        let slot = (eff_ts / TTL_TIER1_STEP_MS) & 63u64
+        w.tier1[slot].push(move entry)
+    } else if delta < TTL_TIER2_SPAN_MS {
+        let slot = (eff_ts / TTL_TIER2_STEP_MS) & 63u64
+        w.tier2[slot].push(move entry)
+    } else {
+        w.overflow.push(move entry)
+    }
+}
+
+/// Drains expired candidates from `w.tier0[slot]` up to `max_batch`, bounded by `work_limit` inspections.
+/// Returns `(new_collected, bucket_finished)`.
+priv fn ttl_drain_tier0_bucket(
+    mut w: TtlWheel,
+    slot: u64,
+    now_ms: u64,
+    max_batch: u64,
+    collected: u64,
+    work_limit: u64,
+    mut out: Vec<TtlRef>,
+) -> (u64, bool) {
+    let cur = collected
+    let i: u64 = 0u64
+    let scanned: u64 = 0u64
+    while i < w.tier0[slot].len() && cur < max_batch && scanned < work_limit {
+        scanned += 1u64
+        if w.tier0[slot][i].expire_at_ms <= now_ms {
+            let last = w.tier0[slot].len() - 1u64
+            if i != last {
+                w.tier0[slot].swap(i, last)
+            }
+            let popped = w.tier0[slot].try_pop()
+            let .Some(item) = popped else {
+                break
+            }
+            out.push(move item)
+            w.tracked = ttl_sub_u64(w.tracked, 1u64)
+            cur += 1u64
+        } else {
+            i += 1u64
+        }
+    }
+    (cur, i >= w.tier0[slot].len())
+}
+
+/// Drains expired candidates from `w.tier1[slot]` and demotes near-term items into Tier 0.
+/// Returns `(new_collected, bucket_finished)`.
+@overflow(wrap)
+priv fn ttl_drain_tier1_bucket(
+    mut w: TtlWheel,
+    slot: u64,
+    now_ms: u64,
+    max_batch: u64,
+    collected: u64,
+    work_limit: u64,
+    mut out: Vec<TtlRef>,
+) -> (u64, bool) {
+    let cur = collected
+    let i: u64 = 0u64
+    let scanned: u64 = 0u64
+    while i < w.tier1[slot].len() && cur < max_batch && scanned < work_limit {
+        scanned += 1u64
+        let exp = w.tier1[slot][i].expire_at_ms
+        if exp <= now_ms {
+            let last = w.tier1[slot].len() - 1u64
+            if i != last {
+                w.tier1[slot].swap(i, last)
+            }
+            let popped = w.tier1[slot].try_pop()
+            let .Some(item) = popped else {
+                break
+            }
+            out.push(move item)
+            w.tracked = ttl_sub_u64(w.tracked, 1u64)
+            cur += 1u64
+        } else if exp - now_ms < TTL_TIER0_SPAN_MS {
+            let last = w.tier1[slot].len() - 1u64
+            if i != last {
+                w.tier1[slot].swap(i, last)
+            }
+            let popped = w.tier1[slot].try_pop()
+            let .Some(item) = popped else {
+                break
+            }
+            let dst = (exp / TTL_TIER0_STEP_MS) & 63u64
+            w.tier0[dst].push(move item)
+        } else {
+            i += 1u64
+        }
+    }
+    (cur, i >= w.tier1[slot].len())
+}
+
+/// Drains expired candidates from `w.tier2[slot]` and demotes closer items into Tier 1 or Tier 0.
+/// Returns `(new_collected, bucket_finished)`.
+@overflow(wrap)
+priv fn ttl_drain_tier2_bucket(
+    mut w: TtlWheel,
+    slot: u64,
+    now_ms: u64,
+    max_batch: u64,
+    collected: u64,
+    work_limit: u64,
+    mut out: Vec<TtlRef>,
+) -> (u64, bool) {
+    let cur = collected
+    let i: u64 = 0u64
+    let scanned: u64 = 0u64
+    while i < w.tier2[slot].len() && cur < max_batch && scanned < work_limit {
+        scanned += 1u64
+        let exp = w.tier2[slot][i].expire_at_ms
+        if exp <= now_ms {
+            let last = w.tier2[slot].len() - 1u64
+            if i != last {
+                w.tier2[slot].swap(i, last)
+            }
+            let popped = w.tier2[slot].try_pop()
+            let .Some(item) = popped else {
+                break
+            }
+            out.push(move item)
+            w.tracked = ttl_sub_u64(w.tracked, 1u64)
+            cur += 1u64
+        } else if exp - now_ms < TTL_TIER1_SPAN_MS {
+            let last = w.tier2[slot].len() - 1u64
+            if i != last {
+                w.tier2[slot].swap(i, last)
+            }
+            let popped = w.tier2[slot].try_pop()
+            let .Some(item) = popped else {
+                break
+            }
+            ttl_insert_entry(mut w, move item, now_ms)
+        } else {
+            i += 1u64
+        }
+    }
+    (cur, i >= w.tier2[slot].len())
+}
+
+/// Scans `w.overflow` in rotating bounded slices, collecting expired items and cascading entries `< 4.5h` down.
+priv fn ttl_drain_overflow(
+    mut w: TtlWheel,
+    now_ms: u64,
+    max_batch: u64,
+    collected: u64,
+    work_limit: u64,
+    mut out: Vec<TtlRef>,
+) -> u64 {
+    if w.overflow.is_empty() {
+        w.overflow_cursor = 0u64
+        return collected
+    }
+    let cur = collected
+    let idx = if w.overflow_cursor < w.overflow.len() { w.overflow_cursor } else { 0u64 }
+    let limit = if w.overflow.len() < work_limit { w.overflow.len() } else { work_limit }
+    let scanned: u64 = 0u64
+
+    while !w.overflow.is_empty() && cur < max_batch && scanned < limit {
+        if idx >= w.overflow.len() {
+            idx = 0u64
+        }
+        scanned += 1u64
+        let exp = w.overflow[idx].expire_at_ms
+        if exp <= now_ms {
+            let last = w.overflow.len() - 1u64
+            if idx != last {
+                w.overflow.swap(idx, last)
+            }
+            let popped = w.overflow.try_pop()
+            let .Some(item) = popped else {
+                break
+            }
+            out.push(move item)
+            w.tracked = ttl_sub_u64(w.tracked, 1u64)
+            cur += 1u64
+        } else if exp - now_ms < TTL_TIER2_SPAN_MS {
+            let last = w.overflow.len() - 1u64
+            if idx != last {
+                w.overflow.swap(idx, last)
+            }
+            let popped = w.overflow.try_pop()
+            let .Some(item) = popped else {
+                break
+            }
+            ttl_insert_entry(mut w, move item, now_ms)
+        } else {
+            idx += 1u64
+            if idx >= w.overflow.len() {
+                idx = 0u64
+            }
+        }
+    }
+
+    w.overflow_cursor = if w.overflow.is_empty() { 0u64 } else if idx < w.overflow.len() { idx } else { 0u64 }
+    cur
+}
+
+/// Creates a bounded 3-tier `TtlWheel` capped at `max_entries` (`0` uses `DEFAULT_TTL_WHEEL_MAX_ENTRIES`).
+pub fn TtlWheel.new(max_entries: u64) -> TtlWheel {
+    let cap = if max_entries == 0u64 { DEFAULT_TTL_WHEEL_MAX_ENTRIES } else { max_entries }
+    TtlWheel {
+        tier0: ttl_new_tier(),
+        tier1: ttl_new_tier(),
+        tier2: ttl_new_tier(),
+        overflow: [],
+        last_tick0: 0u64,
+        last_tick1: 0u64,
+        last_tick2: 0u64,
+        overflow_cursor: 0u64,
+        initialized: false,
+        tracked: 0u64,
+        max_entries: cap,
+    }
+}
+
+/// Registers `(key, hash, expire_at_ms)` into the appropriate wheel tier.
+/// Silently skips when `expire_at_ms == NO_EXPIRE` or `tracked >= max_entries` (Never-OOM; lazy GET expiry remains exact).
+pub fn TtlWheel.schedule(
+    mut w: TtlWheel,
+    move key: Vec<u8>,
+    hash: u64,
+    expire_at_ms: u64,
+    now_ms: u64,
+) {
+    if expire_at_ms == NO_EXPIRE || w.tracked >= w.max_entries {
+        return
+    }
+    let tick0 = now_ms / TTL_TIER0_STEP_MS
+    let tick1 = now_ms / TTL_TIER1_STEP_MS
+    let tick2 = now_ms / TTL_TIER2_STEP_MS
+    if !w.initialized {
+        w.initialized = true
+        w.last_tick0 = tick0
+        w.last_tick1 = tick1
+        w.last_tick2 = tick2
+    } else {
+        if tick0 < w.last_tick0 {
+            w.last_tick0 = tick0
+        }
+        if tick1 < w.last_tick1 {
+            w.last_tick1 = tick1
+        }
+        if tick2 < w.last_tick2 {
+            w.last_tick2 = tick2
+        }
+    }
+    let entry = TtlRef {
+        hash,
+        expire_at_ms,
+        key: move key,
+    }
+    ttl_insert_entry(mut w, move entry, now_ms)
+    w.tracked += 1u64
+}
+
+/// Drains up to `max_batch` expired candidates (`expire_at_ms <= now_ms`) into `out` with bounded per-tick work.
+/// Returns the number of candidates appended to `out`.
+@overflow(wrap)
+pub fn TtlWheel.collect_expired(
+    mut w: TtlWheel,
+    now_ms: u64,
+    max_batch: u64,
+    mut out: Vec<TtlRef>,
+) -> u64 {
+    if max_batch == 0u64 || w.tracked == 0u64 || !w.initialized {
+        return 0u64
+    }
+    let collected: u64 = 0u64
+    let work_limit = if max_batch * 8u64 > 256u64 { max_batch * 8u64 } else { 256u64 }
+
+    // Tier 0 sweep (1,000 ms buckets, clamped to at most 64 distinct buckets per clock jump).
+    let cur_tick0 = now_ms / TTL_TIER0_STEP_MS
+    if cur_tick0 >= 64u64 && w.last_tick0 < cur_tick0 - 63u64 {
+        w.last_tick0 = cur_tick0 - 63u64
+    }
+    while w.last_tick0 <= cur_tick0 && collected < max_batch {
+        let slot = w.last_tick0 & 63u64
+        let (next_col, finished) = ttl_drain_tier0_bucket(mut w, slot, now_ms, max_batch, collected, work_limit, mut out)
+        collected = next_col
+        if !finished || w.last_tick0 == cur_tick0 {
+            break
+        }
+        w.last_tick0 += 1u64
+    }
+
+    // Tier 1 sweep (16,000 ms buckets, collecting expired & demoting < 64s items to Tier 0).
+    if collected < max_batch {
+        let cur_tick1 = now_ms / TTL_TIER1_STEP_MS
+        if cur_tick1 >= 64u64 && w.last_tick1 < cur_tick1 - 63u64 {
+            w.last_tick1 = cur_tick1 - 63u64
+        }
+        while w.last_tick1 <= cur_tick1 && collected < max_batch {
+            let slot = w.last_tick1 & 63u64
+            let (next_col, finished) = ttl_drain_tier1_bucket(mut w, slot, now_ms, max_batch, collected, work_limit, mut out)
+            collected = next_col
+            if !finished || w.last_tick1 == cur_tick1 {
+                break
+            }
+            w.last_tick1 += 1u64
+        }
+    }
+
+    // Tier 2 sweep (256,000 ms buckets, collecting expired & demoting < 17min items down).
+    if collected < max_batch {
+        let cur_tick2 = now_ms / TTL_TIER2_STEP_MS
+        if cur_tick2 >= 64u64 && w.last_tick2 < cur_tick2 - 63u64 {
+            w.last_tick2 = cur_tick2 - 63u64
+        }
+        while w.last_tick2 <= cur_tick2 && collected < max_batch {
+            let slot = w.last_tick2 & 63u64
+            let (next_col, finished) = ttl_drain_tier2_bucket(mut w, slot, now_ms, max_batch, collected, work_limit, mut out)
+            collected = next_col
+            if !finished || w.last_tick2 == cur_tick2 {
+                break
+            }
+            w.last_tick2 += 1u64
+        }
+    }
+
+    // Overflow sweep (> 4.5h items, bounded rotating scan).
+    if collected < max_batch && !w.overflow.is_empty() {
+        collected = ttl_drain_overflow(mut w, now_ms, max_batch, collected, work_limit, mut out)
+    }
+
+    collected
+}
+
+/// Drops all scheduled TTL entries while keeping tier allocations and `max_entries`.
+pub fn TtlWheel.clear(mut w: TtlWheel) {
+    for i in 0u64..TTL_WHEEL_BUCKETS {
+        w.tier0[i].clear()
+        w.tier1[i].clear()
+        w.tier2[i].clear()
+    }
+    w.overflow.clear()
+    w.last_tick0 = 0u64
+    w.last_tick1 = 0u64
+    w.last_tick2 = 0u64
+    w.overflow_cursor = 0u64
+    w.initialized = false
+    w.tracked = 0u64
+}
