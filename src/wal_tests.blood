@@ -1,0 +1,178 @@
+namespace aorta
+
+priv fn walt_bulk(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_byte('$')
+    b.push_u64(s.len())
+    b.push_str("\r\n")
+    b.push_str(s)
+    b.push_str("\r\n")
+    try {
+        std.bytes.to_str(b.view_of())?
+    } catch {
+        std.Malformed { .. } => "<invalid-utf8>",
+    }
+}
+
+priv fn walt_exec(
+    mut node: AortaNode,
+    mut wal: WalStore,
+    cid: u64,
+    args: [str],
+    now_ms: u64,
+) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let vec_args: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(args.len())
+    for i in 0u64..args.len() {
+        vec_args.push(std.bytes.of_str(args[i]))
+    }
+    let cmd = RespCommand { args: move vec_args }
+    let reply = std.bytes.Bytes.new()
+    let fx: Vec<vsr.Effect> = []
+    let outc = node.exec_command(cid, false, cmd, now_ms, mut reply, mut fx)
+    for eff in move fx {
+        match move eff {
+            vsr.Effect.Persist { entry } | vsr.Effect.RepairPersist { entry } => {
+                if eng_peek_op_group_id(entry.payload.view_of()) is .Some(gid) {
+                    wal.record_entry(gid, entry)
+                }
+            },
+            vsr.Effect.PersistView { group_id, view } => {
+                wal.record_view(group_id, view)
+            },
+            vsr.Effect.ConfigChanged { group_id, config_epoch, voters, .. } => {
+                wal.record_config(group_id, config_epoch, voters.view_of())
+            },
+            _ => {},
+        }
+    }
+    if outc is .PendingReplication { .. } {
+        let synced = wal.flush_sync()?
+        let more_fx: Vec<vsr.Effect> = []
+        let completed: Vec<CompletedReply> = []
+        for pair in move synced {
+            let (gid, op) = pair
+            node.on_wal_written(gid, op, now_ms, mut more_fx, mut completed)
+            let gidx = gid.to_u64()
+            if gidx < node.vsr_node.groups.len() {
+                wal.record_commit(gid, node.vsr_node.groups[gidx].commit_op)
+            }
+        }
+        let _ = wal.flush_sync()?
+        for rep in move completed {
+            if rep.conn_id == cid {
+                reply.push_bytes(rep.bytes.view_of())
+            }
+        }
+    }
+    try {
+        std.bytes.to_str(reply.view_of())?
+    } catch {
+        std.Malformed { .. } => "<invalid-utf8>",
+    }
+}
+
+test "wal_standalone_quorum_durable_cold_recovery_roundtrip" {
+    provide { std.sys.Host } {
+    let tmp = std.r#test.TempDir.with_prefix("aorta-wal-rt-")?
+    let dir = tmp.path()
+    defer std.r#test.TempDir.close(move tmp) ?? ()
+    let cfg = ServerConfig {
+        node_id: 0u16,
+        role: NodeRole.Standalone,
+        num_groups: 4u16,
+        replication_factor: 1u8,
+        durability: DurabilityMode.QuorumDurable,
+        data_dir: dir.clone(),
+    }
+
+    let node1 = AortaNode.new(cfg)?
+    let wal1 = WalStore.open(dir, 0u16, DurabilityMode.QuorumDurable, 4u16)?
+    assert wal1.enabled
+
+    for i in 0u64..10u64 {
+        let k = "k$i"
+        let v = "val-$i"
+        assert walt_exec(mut node1, mut wal1, 1u64, ["SET", k, v], 1000u64 + i)? == "+OK\r\n"
+    }
+    assert walt_exec(mut node1, mut wal1, 1u64, ["INCR", "counter"], 1020u64)? == ":1\r\n"
+    assert walt_exec(mut node1, mut wal1, 1u64, ["INCR", "counter"], 1021u64)? == ":2\r\n"
+    assert walt_exec(mut node1, mut wal1, 1u64, ["HSET", "h1", "f1", "hello"], 1022u64)? == ":1\r\n"
+    assert walt_exec(mut node1, mut wal1, 1u64, ["LPUSH", "l1", "a", "b"], 1023u64)? == ":2\r\n"
+    assert walt_exec(mut node1, mut wal1, 1u64, ["ZADD", "z1", "10", "alice"], 1024u64)? == ":1\r\n"
+    wal1.persist_meta(node1)?
+    wal1.close()
+
+    // Cold restart into a brand-new AortaNode and recover from WAL.
+    let node2 = AortaNode.new(cfg)?
+    assert node2.total_keys(2000u64) == 0u64
+    let wal2 = WalStore.open(dir, 0u16, DurabilityMode.QuorumDurable, 4u16)?
+    let recs = wal2.recover_into_node(mut node2, 2000u64)?
+    assert recs >= 15u64
+    assert node2.total_keys(2000u64) == 14u64
+
+    for i in 0u64..10u64 {
+        let k = "k$i"
+        let v = "val-$i"
+        assert walt_exec(mut node2, mut wal2, 2u64, ["GET", k], 2010u64)? == walt_bulk(v)
+    }
+    assert walt_exec(mut node2, mut wal2, 2u64, ["GET", "counter"], 2011u64)? == walt_bulk("2")
+    assert walt_exec(mut node2, mut wal2, 2u64, ["HGET", "h1", "f1"], 2012u64)? == walt_bulk("hello")
+    assert walt_exec(mut node2, mut wal2, 2u64, ["LLEN", "l1"], 2013u64)? == ":2\r\n"
+    assert walt_exec(mut node2, mut wal2, 2u64, ["ZSCORE", "z1", "alice"], 2014u64)? == walt_bulk("10")
+    wal2.close()
+    }
+}
+
+test "wal_torn_tail_truncation_and_snapshot_plus_delta_recovery" {
+    provide { std.sys.Host } {
+    let tmp = std.r#test.TempDir.with_prefix("aorta-wal-torn-")?
+    let dir = tmp.path()
+    defer std.r#test.TempDir.close(move tmp) ?? ()
+    let cfg = ServerConfig {
+        node_id: 0u16,
+        role: NodeRole.Standalone,
+        num_groups: 4u16,
+        replication_factor: 1u8,
+        durability: DurabilityMode.QuorumDurable,
+        data_dir: dir.clone(),
+    }
+
+    let node1 = AortaNode.new(cfg)?
+    let wal1 = WalStore.open(dir, 0u16, DurabilityMode.QuorumDurable, 4u16)?
+    for i in 0u64..8u64 {
+        assert walt_exec(mut node1, mut wal1, 1u64, ["SET", "s$i", "before-$i"], 1000u64 + i)? == "+OK\r\n"
+    }
+    // Persist snapshots for all 4 groups, then write 8 MORE keys as post-snapshot WAL deltas.
+    for g in 0u16..4u16 {
+        wal1.persist_group_snapshot(mut node1, g, 1100u64)?
+    }
+    for i in 0u64..8u64 {
+        assert walt_exec(mut node1, mut wal1, 1u64, ["SET", "d$i", "after-$i"], 1200u64 + i)? == "+OK\r\n"
+    }
+    wal1.close()
+
+    // Simulate power-loss torn tail by appending garbage partial bytes to wal-000001.log.
+    let seg_path = "$dir/node-0/wal-000001.log"
+    let fd = std.sys.Fs.open(seg_path, std.sys.OpenHow.Append)?
+    let junk: [u8; 19] = [
+        0x41u8, 0x57u8, 0x41u8, 0x4cu8, 1u8, 0u8, 0u8, 0u8,
+        99u8, 0u8, 0u8, 0u8, 0xdeu8, 0xadu8, 0xbeu8, 0xefu8, 1u8, 2u8, 3u8,
+    ]
+    let w_res = try std.sys.Fs.write_all(fd, junk)
+    std.sys.Fs.close_quiet(move fd)
+    let _ = w_res?
+
+    // Cold recovery must truncate the torn tail and restore all 16 keys (8 snapshot + 8 delta).
+    let node2 = AortaNode.new(cfg)?
+    let wal2 = WalStore.open(dir, 0u16, DurabilityMode.QuorumDurable, 4u16)?
+    let _ = wal2.recover_into_node(mut node2, 2000u64)?
+    assert node2.total_keys(2000u64) == 16u64
+    for i in 0u64..8u64 {
+        let v1 = "before-$i"
+        let v2 = "after-$i"
+        assert walt_exec(mut node2, mut wal2, 3u64, ["GET", "s$i"], 2010u64)? == walt_bulk(v1)
+        assert walt_exec(mut node2, mut wal2, 3u64, ["GET", "d$i"], 2011u64)? == walt_bulk(v2)
+    }
+    wal2.close()
+    }
+}

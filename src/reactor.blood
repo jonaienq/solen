@@ -547,6 +547,46 @@ priv fn rx_client_conn_new(fd: i32, conn_id: u64) -> RxClientConn {
     }
 }
 
+priv fn rx_is_batchable_write_op(op: [u8]) -> bool {
+    cmd_eq_ascii(op, "SET")
+        || cmd_eq_ascii(op, "INCR")
+        || cmd_eq_ascii(op, "DECR")
+        || cmd_eq_ascii(op, "INCRBY")
+        || cmd_eq_ascii(op, "DECRBY")
+        || cmd_eq_ascii(op, "HSET")
+        || cmd_eq_ascii(op, "LPUSH")
+        || cmd_eq_ascii(op, "RPUSH")
+        || cmd_eq_ascii(op, "SADD")
+        || cmd_eq_ascii(op, "ZADD")
+        || cmd_eq_ascii(op, "DEL")
+        || cmd_eq_ascii(op, "UNLINK")
+        || cmd_eq_ascii(op, "MSET")
+}
+
+priv fn rx_standalone_flush_wal(
+    mut wal: WalStore,
+    mut node: AortaNode,
+    mut c: RxClientConn,
+    mut vsr_effects: Vec<vsr.Effect>,
+    mut completed: Vec<CompletedReply>,
+    now_ms: u64,
+) needs { std.sys.Fs, std.sys.Stdio } {
+    if !wal.enabled {
+        vsr_effects.clear()
+        return
+    }
+    let effs = std.mem.take(mut vsr_effects)
+    let out_vsr: Vec<vsr.Effect> = []
+    completed.clear()
+    rx_wal_process_effects(mut wal, mut node, move effs, now_ms, mut out_vsr, mut completed)
+    let cid = c.conn_id
+    for rep in move std.mem.take(mut completed) {
+        if rep.conn_id == cid {
+            c.write_buf.push_bytes(rep.bytes.view_of())
+        }
+    }
+}
+
 priv fn rx_client_pending_write(c: RxClientConn) -> u64 {
     if c.write_buf.len() > c.write_off {
         c.write_buf.len() - c.write_off
@@ -555,10 +595,101 @@ priv fn rx_client_pending_write(c: RxClientConn) -> u64 {
     }
 }
 
+/// Records VSR persistence effects into `wal`, flushes according to durability mode, and delivers
+/// `on_wal_written` notifications + resulting replies into `completed`.
+priv fn rx_wal_process_effects(
+    mut wal: WalStore,
+    mut node: AortaNode,
+    move effs: Vec<vsr.Effect>,
+    now_ms: u64,
+    mut out_vsr: Vec<vsr.Effect>,
+    mut completed: Vec<CompletedReply>,
+) needs { std.sys.Fs, std.sys.Stdio } {
+    for eff in move effs {
+        match move eff {
+            vsr.Effect.Persist { entry } => {
+                if wal.enabled {
+                    if eng_peek_op_group_id(entry.payload.view_of()) is .Some(gid) {
+                        wal.record_entry(gid, entry)
+                    }
+                }
+            },
+            vsr.Effect.RepairPersist { entry } => {
+                if wal.enabled {
+                    if eng_peek_op_group_id(entry.payload.view_of()) is .Some(gid) {
+                        wal.record_entry(gid, entry)
+                    }
+                }
+            },
+            vsr.Effect.PersistView { group_id, view } => {
+                if wal.enabled {
+                    wal.record_view(group_id, view)
+                }
+            },
+            vsr.Effect.ConfigChanged { group_id, config_epoch, voters, retired } => {
+                if wal.enabled {
+                    wal.record_config(group_id, config_epoch, voters.view_of())
+                }
+                out_vsr.push(vsr.Effect.ConfigChanged {
+                    group_id,
+                    config_epoch,
+                    voters: move voters,
+                    retired,
+                })
+            },
+            other => {
+                out_vsr.push(move other)
+            },
+        }
+    }
+    if !wal.enabled || !wal.has_pending() {
+        return
+    }
+    if wal.durability == DurabilityMode.QuorumDurable {
+        match try wal.flush_sync() {
+            .Ok(synced) => {
+                for pair in move synced {
+                    let (gid, op) = pair
+                    let sub_fx: Vec<vsr.Effect> = []
+                    node.on_wal_written(gid, op, now_ms, mut sub_fx, mut completed)
+                    let gidx = gid.to_u64()
+                    if gidx < node.vsr_node.groups.len() {
+                        wal.record_commit(gid, node.vsr_node.groups[gidx].commit_op)
+                    }
+                    for s in move sub_fx {
+                        out_vsr.push(move s)
+                    }
+                }
+                if wal.has_pending() {
+                    match try wal.flush_sync() {
+                        .Ok(_) => {},
+                        .Err(e) => std.sys.Stdio.eprintln("aorta: WAL commit watermark flush failed: $e"),
+                    }
+                }
+            },
+            .Err(e) => {
+                std.sys.Stdio.eprintln("aorta: WAL flush_sync failed: $e")
+            },
+        }
+    } else {
+        // QuorumRamWalAsync: append commit watermarks and flush asynchronously without blocking on fsync.
+        for g in 0u64..node.vsr_node.groups.len() {
+            let cop = node.vsr_node.groups[g].commit_op
+            if cop > 0u64 {
+                wal.record_commit(g.to_u16(), cop)
+            }
+        }
+        match try wal.flush_nosync() {
+            .Ok(_) => {},
+            .Err(e) => std.sys.Stdio.eprintln("aorta: async WAL write failed: $e"),
+        }
+    }
+}
+
 priv fn rx_run_standalone_poll(
     cfg: ServerConfig,
     listen_raw: i32,
-) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio } {
+) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Signals, std.sys.Stdio } {
     let node = try {
         AortaNode.new(cfg)?
     } catch {
@@ -569,11 +700,35 @@ priv fn rx_run_standalone_poll(
         },
     }
 
+    let wal = try {
+        WalStore.open(cfg.data_dir, cfg.node_id, cfg.durability, cfg.num_groups)?
+    } catch {
+        err => {
+            std.sys.Stdio.eprintln("aorta: failed to open WAL: $err")
+            rx_close_fd(listen_raw)
+            return 1u8
+        },
+    }
+    let clk = rx_clock_new()
+    let init_ms = rx_clock_now_ms(clk)
+    if wal.enabled {
+        match try wal.recover_into_node(mut node, init_ms) {
+            .Ok(_) => {},
+            .Err(err) => {
+                std.sys.Stdio.eprintln("aorta: failed to recover WAL: $err")
+                wal.close()
+                rx_close_fd(listen_raw)
+                return 1u8
+            },
+        }
+    }
+
     let poll = try {
         std.sys.Poll.open()?
     } catch {
         err => {
             std.sys.Stdio.eprintln("aorta: failed to open poller: $err")
+            wal.close()
             rx_close_fd(listen_raw)
             return 1u8
         },
@@ -586,12 +741,12 @@ priv fn rx_run_standalone_poll(
     if !rx_watch_fd(mut poll, listen_raw, RX_TOK_CLIENT_LISTEN, std.sys.Interest.of(.Readable)) {
         std.sys.Stdio.eprintln("aorta: failed to register listener")
         std.sys.Poll.close(mut poll) ?? ()
+        wal.close()
         rx_close_fd(listen_raw)
         return 1u8
     }
 
-    let clk = rx_clock_new()
-    let last_tick_ms = rx_clock_now_ms(clk)
+    let last_tick_ms = init_ms
     let next_conn_id: u64 = 1u64
     let clients: Map<u64, RxClientConn> = Map.new()
     let ready: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(std.sys.POLL_BATCH)
@@ -697,12 +852,23 @@ priv fn rx_run_standalone_poll(
                                 let (consumed, needs_fallback) = pair
                                 let rview = rbuf.view_of()
                                 let sview = span_args.view_of()
+                                let pending_wal_writes: u64 = 0u64
                                 for ci in 0u64..span_cmds.len() {
                                     let sc = span_cmds[ci]
-                                    let is_quit = sc.arg_count >= 1u64
-                                        && cmd_eq_ascii(rview[sview[sc.arg_offset].start..sview[sc.arg_offset].end], "QUIT")
+                                    let op_slice = if sc.arg_count >= 1u64 {
+                                        rview[sview[sc.arg_offset].start..sview[sc.arg_offset].end]
+                                    } else {
+                                        b""
+                                    }
+                                    if pending_wal_writes > 0u64 && !rx_is_batchable_write_op(op_slice) {
+                                        rx_standalone_flush_wal(mut wal, mut node, mut c, mut vsr_effects, mut completed, now_ms)
+                                        pending_wal_writes = 0u64
+                                    }
+                                    let is_quit = sc.arg_count >= 1u64 && cmd_eq_ascii(op_slice, "QUIT")
                                     let r3 = c.resp3
-                                    vsr_effects.clear()
+                                    if !wal.enabled {
+                                        vsr_effects.clear()
+                                    }
                                     let outc = node.exec_slice(
                                         cid,
                                         r3,
@@ -714,7 +880,13 @@ priv fn rx_run_standalone_poll(
                                         mut vsr_effects,
                                     )
                                     match outc {
-                                        .Replied => {},
+                                        .Replied => {
+                                            if pending_wal_writes > 0u64 {
+                                                // A write errored synchronously after prior pending writes — flush in order.
+                                                rx_standalone_flush_wal(mut wal, mut node, mut c, mut vsr_effects, mut completed, now_ms)
+                                                pending_wal_writes = 0u64
+                                            }
+                                        },
                                         .SwitchProtocol { resp3 } => {
                                             c.resp3 = resp3
                                         },
@@ -727,7 +899,10 @@ priv fn rx_run_standalone_poll(
                                                 std.sys.Poll.deregister(mut poll, listen_raw) ?? ()
                                             }
                                         },
-                                        .PendingReplication { .. } | .ProxyTo { .. } => {},
+                                        .PendingReplication { .. } => {
+                                            pending_wal_writes += 1u64
+                                        },
+                                        .ProxyTo { .. } => {},
                                     }
                                     if is_quit {
                                         c.closing = true
@@ -737,6 +912,10 @@ priv fn rx_run_standalone_poll(
                                         alive = false
                                         break
                                     }
+                                }
+                                if wal.enabled && (!vsr_effects.is_empty() || pending_wal_writes > 0u64) {
+                                    rx_standalone_flush_wal(mut wal, mut node, mut c, mut vsr_effects, mut completed, now_ms)
+                                    pending_wal_writes = 0u64
                                 }
                                 if consumed >= rbuf.len() {
                                     rbuf.clear()
@@ -754,9 +933,20 @@ priv fn rx_run_standalone_poll(
                                                 rbuf.consume(fb_consumed)
                                             }
                                             for ci in 0u64..cmd_batch.len() {
+                                                let op_slice = if !cmd_batch[ci].args.is_empty() {
+                                                    cmd_batch[ci].args[0u64].view_of()
+                                                } else {
+                                                    b""
+                                                }
+                                                if pending_wal_writes > 0u64 && !rx_is_batchable_write_op(op_slice) {
+                                                    rx_standalone_flush_wal(mut wal, mut node, mut c, mut vsr_effects, mut completed, now_ms)
+                                                    pending_wal_writes = 0u64
+                                                }
                                                 let is_quit = rx_is_quit_cmd(cmd_batch[ci])
                                                 let r3 = c.resp3
-                                                vsr_effects.clear()
+                                                if !wal.enabled {
+                                                    vsr_effects.clear()
+                                                }
                                                 let outc = node.exec_command(
                                                     cid,
                                                     r3,
@@ -779,7 +969,10 @@ priv fn rx_run_standalone_poll(
                                                             std.sys.Poll.deregister(mut poll, listen_raw) ?? ()
                                                         }
                                                     },
-                                                    .PendingReplication { .. } | .ProxyTo { .. } => {},
+                                                    .PendingReplication { .. } => {
+                                                        pending_wal_writes += 1u64
+                                                    },
+                                                    .ProxyTo { .. } => {},
                                                 }
                                                 if is_quit {
                                                     c.closing = true
@@ -789,6 +982,9 @@ priv fn rx_run_standalone_poll(
                                                     alive = false
                                                     break
                                                 }
+                                            }
+                                            if wal.enabled && (!vsr_effects.is_empty() || pending_wal_writes > 0u64) {
+                                                rx_standalone_flush_wal(mut wal, mut node, mut c, mut vsr_effects, mut completed, now_ms)
                                             }
                                             cmd_batch.clear()
                                         },
@@ -857,6 +1053,12 @@ priv fn rx_run_standalone_poll(
             vsr_effects.clear()
             completed.clear()
             node.on_tick(now_ms, mut vsr_effects, mut completed)
+            if wal.enabled && wal.durability == DurabilityMode.QuorumRamWalAsync && wal.has_pending() {
+                match try wal.flush_sync() {
+                    .Ok(_) => {},
+                    .Err(e) => std.sys.Stdio.eprintln("aorta: async WAL tick sync failed: $e"),
+                }
+            }
             if !draining && rx_poll_signal(sig_watcher) {
                 std.sys.Stdio.eprintln("aorta: shutdown signal received, draining")
                 draining = true
@@ -882,6 +1084,17 @@ priv fn rx_run_standalone_poll(
         }
     }
 
+    if wal.enabled {
+        match try wal.flush_sync() {
+            .Ok(_) => {},
+            .Err(_) => {},
+        }
+        match try wal.persist_meta(node) {
+            .Ok(_) => {},
+            .Err(_) => {},
+        }
+        wal.close()
+    }
     for (_, c) in move clients.into_entries() {
         std.sys.Poll.deregister(mut poll, c.fd) ?? ()
         rx_close_fd(c.fd)
@@ -1401,6 +1614,7 @@ priv enum RxFanOutKind {
     MSet,
     IntSum,
     OkAll,
+    AllOne,
     ExecArray,
 }
 
@@ -1478,6 +1692,11 @@ priv enum RxCoreMsg {
         dst_key: Vec<u8>
         expire_at_ms: u64
         encoded_val: Vec<u8>
+    },
+    GroupPlacement {
+        group_id: u16
+        primary_node: u16
+        voters: Vec<u16>
     },
 }
 
@@ -1642,6 +1861,7 @@ priv fn rx_mc_rewrite_scan_reply(reply: [u8], target_core: u64, num_cores: u64) 
 
 priv fn rx_finalize_fanout(
     kind: RxFanOutKind,
+    expected: u64,
     int_sum: i64,
     move first_err: Option<Vec<u8>>,
     move parts: Vec<Option<Vec<u8>>>,
@@ -1668,6 +1888,10 @@ priv fn rx_finalize_fanout(
         },
         .IntSum => {
             resp_write_int(mut out, int_sum)
+        },
+        .AllOne => {
+            let v: i64 = if int_sum == expected.to_i64() { 1i64 } else { 0i64 }
+            resp_write_int(mut out, v)
         },
     }
     std.bytes.Bytes.into_vec(move out)
@@ -1707,7 +1931,7 @@ priv fn rx_apply_reply_slot(
                 } else {
                     move first_err
                 }
-                let next_sum: i64 = if kind == RxFanOutKind.IntSum {
+                let next_sum: i64 = if kind == RxFanOutKind.IntSum || kind == RxFanOutKind.AllOne {
                     if rx_parse_resp_int_reply(bytes.view_of()) is .Some(v) {
                         int_sum + v
                     } else {
@@ -1721,7 +1945,7 @@ priv fn rx_apply_reply_slot(
                 }
                 let next_recv = received + 1u64
                 if next_recv >= expected {
-                    let final_bytes = rx_finalize_fanout(kind, next_sum, move next_err, move p_vec)
+                    let final_bytes = rx_finalize_fanout(kind, expected, next_sum, move next_err, move p_vec)
                     RxReplySlot.Ready { seq: s, bytes: move final_bytes }
                 } else {
                     RxReplySlot.FanOut {
@@ -2651,6 +2875,7 @@ priv fn rx_mc_drain_inbox_poll(
                     bytes: move reply_vec,
                 })
             },
+            .GroupPlacement { .. } => {},
         }
     }
 
@@ -2877,6 +3102,7 @@ priv fn rx_mc_drain_inbox_uring(
                     bytes: move reply_vec,
                 })
             },
+            .GroupPlacement { .. } => {},
         }
     }
 
@@ -3822,8 +4048,11 @@ priv struct RxPendingCp {
     last_req_ms: u64
 }
 
+priv const RX_CROSS_FANOUT_CONN_BIT: u64 = 1u64 << 61u64
+
 @derive(Copy, Eq)
 priv struct RxClusterWaiter {
+    reply_core: u64
     conn_id: u64
     seq: u64
     part_idx: u64
@@ -3831,10 +4060,21 @@ priv struct RxClusterWaiter {
 
 @derive(Copy, Eq)
 priv struct RxLocalProxyWaiter {
+    reply_core: u64
     conn_id: u64
     seq: u64
     part_idx: u64
     peer_node_id: u16
+}
+
+priv struct RxClusterCrossFanOut {
+    reply_core: u64
+    conn_id: u64
+    seq: u64
+    part_idx: u64
+    expected: u64
+    received: u64
+    first_err: Option<Vec<u8>>
 }
 
 @derive(Copy, Eq)
@@ -3843,27 +4083,73 @@ priv struct RxRemoteProxyWaiter {
     req_id: u64
 }
 
+@derive(Copy, Eq)
+priv enum RxSwapStage {
+    SyncingLearner,
+    AddingVoter,
+    SettlingExpanded,
+    TransferringPrimary,
+    RemovingVoter,
+}
+
+priv struct RxGroupSwap {
+    group_id: u16
+    add_node: u16
+    remove_node: u16
+    stage: RxSwapStage
+    stage_since_ms: u64
+    last_action_ms: u64
+    queued_swaps: std.VecDeque<(u16, u16)>
+}
+
 priv struct RxClusterState {
     self_node_id: u16
+    core_id: u64
+    num_cores: u64
     boot_ms: u64
     vsr_msgs_rx: u64
     peer_known_commit: Vec<u64>
+    last_snap_op: Vec<u64>
     node: AortaNode
+    wal: WalStore
     clients: Map<u64, RxClusterClientConn>
     peers: Map<u16, RxPeerConn>
     inbound_peers: Map<u64, RxInboundPeer>
     pending_cp: Map<u16, RxPendingCp>
+    group_swaps: Map<u16, RxGroupSwap>
     local_vsr_waiters: Map<u64, RxClusterWaiter>
     local_proxy_waiters: Map<u64, RxLocalProxyWaiter>
     remote_proxy_waiters: Map<u64, RxRemoteProxyWaiter>
+    cross_fanouts: Map<u64, RxClusterCrossFanOut>
+    out_reqs: Vec<Vec<RxCrossReq>>
+    out_resps: Vec<Vec<RxCrossResp>>
+    extra_core_msgs: Vec<(u64, RxCoreMsg)>
     next_conn_id: u64
     next_wait_id: u64
     next_inbound_id: u64
     next_proxy_req_id: u64
     next_proxy_conn_seq: u64
+    next_cross_fanout_id: u64
     draining: bool
     drain_start_ms: u64
     drain_deadline_ms: u64
+}
+
+priv fn rx_vsr_msg_group_id(msg: vsr.Message) -> u16 {
+    match msg {
+        vsr.Message.Prepare { group_id, .. } => group_id,
+        vsr.Message.PrepareOk { group_id, .. } => group_id,
+        vsr.Message.Commit { group_id, .. } => group_id,
+        vsr.Message.HeartbeatOk { group_id, .. } => group_id,
+        vsr.Message.RequestPrepare { group_id, .. } => group_id,
+        vsr.Message.StartViewChange { group_id, .. } => group_id,
+        vsr.Message.DoViewChange { group_id, .. } => group_id,
+        vsr.Message.StartView { group_id, .. } => group_id,
+        vsr.Message.GetState { group_id, .. } => group_id,
+        vsr.Message.NewState { group_id, .. } => group_id,
+        vsr.Message.Recovery { group_id, .. } => group_id,
+        vsr.Message.RecoveryResponse { group_id, .. } => group_id,
+    }
 }
 
 priv fn rx_peer_disconnect(
@@ -3917,12 +4203,13 @@ priv fn rx_peer_try_connect(
     mut poll: std.sys.Poller,
     opt_tune_ring: Option<std.sys.Uring>,
     mut p: RxPeerConn,
+    core_port_off: u16,
     now_ms: u64,
 ) -> bool needs { std.sys.Poll, std.sys.Net, std.sys.Dns } {
     if p.state != RxPeerState.Disconnected || now_ms < p.next_retry_ms {
         return false
     }
-    let .Some(addr) = rx_resolve_addr(p.spec.host, p.spec.cluster_port) else {
+    let .Some(addr) = rx_resolve_addr(p.spec.host, p.spec.cluster_port + core_port_off) else {
         p.next_retry_ms = now_ms + RX_PEER_RETRY_MS
         return false
     }
@@ -4008,7 +4295,7 @@ priv fn rx_enqueue_peer_vsr_frame(
         return false
     }
     if p.state == RxPeerState.Disconnected && !st.draining {
-        if rx_peer_try_connect(mut poll, opt_tune_ring, mut p, now_ms) {
+        if rx_peer_try_connect(mut poll, opt_tune_ring, mut p, st.core_id.to_u16(), now_ms) {
             st.node.placement.on_pod_recovered(target_node_id)
         }
     }
@@ -4036,7 +4323,7 @@ priv fn rx_enqueue_peer_proxy_frame(
         return false
     }
     if p.state == RxPeerState.Disconnected && !st.draining {
-        if rx_peer_try_connect(mut poll, opt_tune_ring, mut p, now_ms) {
+        if rx_peer_try_connect(mut poll, opt_tune_ring, mut p, st.core_id.to_u16(), now_ms) {
             st.node.placement.on_pod_recovered(target_node_id)
         }
     }
@@ -4161,7 +4448,7 @@ priv fn rx_cluster_start_drain(
 
 /// Ground-truth Kubernetes readiness check for cluster pods (`CLUSTER READY`).
 /// Refuses Ready during drain, boot grace (<350ms), pending checkpoints, view misalignment,
-/// disconnected quorum, or while any group lags behind peer-observed `commit_op`.
+/// disconnected quorum, or while any hosted (non-retired) group lags behind peer-observed `commit_op`.
 priv fn rx_cluster_is_ready(st: RxClusterState, now_ms: u64) -> bool {
     if st.draining {
         return false
@@ -4189,11 +4476,19 @@ priv fn rx_cluster_is_ready(st: RxClusterState, now_ms: u64) -> bool {
             }
         }
     }
-    if conn_peers < need_peers || st.vsr_msgs_rx == 0u64 {
+    if conn_peers < need_peers {
         return false
     }
+    let hosted_count: u64 = 0u64
     for g in 0u64..st.node.vsr_node.groups.len() {
+        if !st.node.owns_group(g) {
+            continue
+        }
         let grp = st.node.vsr_node.groups[g]
+        if grp.retired {
+            continue
+        }
+        hosted_count += 1u64
         if grp.view < grp.checkpoint_view {
             return false
         }
@@ -4204,7 +4499,674 @@ priv fn rx_cluster_is_ready(st: RxClusterState, now_ms: u64) -> bool {
             }
         }
     }
+    if hosted_count > 0u64 && st.vsr_msgs_rx == 0u64 {
+        return false
+    }
     true
+}
+
+/// Registers a dynamically discovered peer in `st.peers` and `st.node.placement.nodes` and initiates TCP connect.
+priv fn rx_cluster_register_peer(
+    mut st: RxClusterState,
+    mut poll: std.sys.Poller,
+    opt_tune_ring: Option<std.sys.Uring>,
+    spec: PeerSpec,
+    now_ms: u64,
+) needs { std.sys.Poll, std.sys.Net, std.sys.Dns } {
+    let nid = spec.node_id
+    let in_pt = for i in 0u64..st.node.placement.nodes.len() {
+        if st.node.placement.nodes[i].spec.node_id == nid {
+            break true
+        }
+    } else {
+        false
+    }
+    if !in_pt {
+        st.node.placement.nodes.push(ClusterNode {
+            spec: spec.clone(),
+            status: NodeStatus.Active,
+        })
+        st.node.placement.epoch += 1u64
+    }
+    if nid != st.self_node_id && !st.peers.contains(nid) {
+        let p = rx_peer_conn_new(spec)
+        if !st.draining {
+            if rx_peer_try_connect(mut poll, opt_tune_ring, mut p, st.core_id.to_u16(), now_ms) {
+                st.node.placement.on_pod_recovered(nid)
+            }
+        }
+        st.peers.insert(nid, move p)
+        // Sync current group configs for groups we lead so the newly registered peer has fresh routing.
+        let ng = st.node.vsr_node.groups.len()
+        for g in 0u64..ng {
+            if !st.node.owns_group(g) {
+                continue
+            }
+            let grp = st.node.vsr_node.groups[g]
+            if !grp.retired && grp.is_primary() {
+                let frame = BusFrame.GroupConfig {
+                    group_id: g.to_u16(),
+                    config_epoch: grp.config_epoch,
+                    view: grp.view,
+                    commit_op: grp.commit_op,
+                    cp_checksum: grp.last_committed_checksum,
+                    voters: grp.voters.clone(),
+                }
+                let _ = rx_enqueue_peer_vsr_frame(mut st, mut poll, opt_tune_ring, nid, frame, now_ms)
+            }
+        }
+    }
+}
+
+/// Propagates updated `(primary_node, voters)` for an owned group to sibling cores so `CLUSTER NODES`
+/// and `CLUSTER SLOTS` stay consistent regardless of which core serves an admin query.
+priv fn rx_cluster_sync_sibling_placement(mut st: RxClusterState, group_id: u16) {
+    if st.num_cores <= 1u64 {
+        return
+    }
+    let gidx = group_id.to_u64()
+    if gidx >= st.node.placement.groups.len() || !st.node.owns_group(gidx) {
+        return
+    }
+    let prim = st.node.placement.groups[gidx].primary_node
+    let vs = st.node.placement.groups[gidx].voters.clone()
+    for c in 0u64..st.num_cores {
+        if c != st.core_id {
+            st.extra_core_msgs.push((c, RxCoreMsg.GroupPlacement {
+                group_id,
+                primary_node: prim,
+                voters: vs.clone(),
+            }))
+        }
+    }
+}
+
+/// Broadcasts `BusFrame.GroupConfig` for `group_id` to every known cluster peer.
+priv fn rx_cluster_broadcast_group_config(
+    mut st: RxClusterState,
+    mut poll: std.sys.Poller,
+    opt_tune_ring: Option<std.sys.Uring>,
+    group_id: u16,
+    now_ms: u64,
+) needs { std.sys.Poll, std.sys.Net, std.sys.Dns } {
+    let gidx = group_id.to_u64()
+    if gidx >= st.node.vsr_node.groups.len() {
+        return
+    }
+    let grp = st.node.vsr_node.groups[gidx]
+    if grp.retired {
+        return
+    }
+    let ep = grp.config_epoch
+    let vw = grp.view
+    let cop = grp.commit_op
+    let cck = grp.last_committed_checksum
+    let vs = grp.voters.clone()
+    let pids = st.peers.keys()
+    for i in 0u64..pids.len() {
+        let pid = pids[i]
+        let frame = BusFrame.GroupConfig {
+            group_id,
+            config_epoch: ep,
+            view: vw,
+            commit_op: cop,
+            cp_checksum: cck,
+            voters: vs.clone(),
+        }
+        let _ = rx_enqueue_peer_vsr_frame(mut st, mut poll, opt_tune_ring, pid, frame, now_ms)
+    }
+}
+
+/// Encodes and sends a verified `CheckpointData` snapshot for `group_id` to `target_node_id`.
+priv fn rx_cluster_send_group_checkpoint(
+    mut st: RxClusterState,
+    mut poll: std.sys.Poller,
+    opt_tune_ring: Option<std.sys.Uring>,
+    group_id: u16,
+    target_node_id: u16,
+    now_ms: u64,
+) -> bool needs { std.sys.Poll, std.sys.Net, std.sys.Dns } {
+    let gidx = group_id.to_u64()
+    if gidx >= st.node.vsr_node.groups.len() {
+        return false
+    }
+    let cp_op = st.node.vsr_node.groups[gidx].commit_op
+    let cp_view = st.node.vsr_node.groups[gidx].view
+    let cp_ck = st.node.vsr_node.groups[gidx].last_committed_checksum
+    let data = st.node.encode_group_checkpoint(group_id, now_ms)
+    let frame = BusFrame.CheckpointData {
+        group_id,
+        cp_op,
+        cp_view,
+        cp_checksum: cp_ck,
+        data: move data,
+    }
+    rx_enqueue_peer_vsr_frame(mut st, mut poll, opt_tune_ring, target_node_id, frame, now_ms)
+}
+
+/// Dispatches a `CLUSTER SWAP` or `CLUSTER REMOVEVOTER` control command to `target_node_id` via `ProxyReq`.
+priv fn rx_cluster_send_control_cmd(
+    mut st: RxClusterState,
+    mut poll: std.sys.Poller,
+    opt_tune_ring: Option<std.sys.Uring>,
+    target_node_id: u16,
+    cmd: RespCommand,
+    now_ms: u64,
+) needs { std.sys.Poll, std.sys.Net, std.sys.Dns } {
+    let raw_buf = std.bytes.Bytes.new()
+    encode_resp_command_raw(cmd, mut raw_buf)
+    let req_id = st.next_proxy_req_id
+    st.next_proxy_req_id += 1u64
+    let frame = BusFrame.ProxyReq {
+        req_id,
+        resp3: false,
+        raw_cmd: std.bytes.Bytes.into_vec(move raw_buf),
+    }
+    let _ = rx_enqueue_peer_vsr_frame(mut st, mut poll, opt_tune_ring, target_node_id, frame, now_ms)
+}
+
+priv fn rx_u16_to_bytes(v: u16) -> Vec<u8> {
+    let s: str = ""
+    std.text.push_u64(mut s, v.to_u64())
+    std.bytes.of_str(s)
+}
+
+priv fn rx_vec_contains_u16(xs: [u16], needle: u16) -> bool {
+    for i in 0u64..xs.len() {
+        if xs[i] == needle {
+            return true
+        }
+    }
+    false
+}
+
+/// Plans balanced RF-preserving swaps for all `G` groups onto `target_nodes` (sorted ascending)
+/// and dispatches each group's swap chain to its current primary.
+priv fn rx_cluster_plan_and_dispatch_swaps(
+    mut st: RxClusterState,
+    mut poll: std.sys.Poller,
+    opt_tune_ring: Option<std.sys.Uring>,
+    target_nodes: Vec<u16>,
+    now_ms: u64,
+) -> u64 needs { std.sys.Poll, std.sys.Net, std.sys.Dns } {
+    let n_tgt = target_nodes.len()
+    let rf = st.node.placement.replication_factor.to_u64()
+    if n_tgt < rf || rf == 0u64 {
+        return 0u64
+    }
+    let total_swaps: u64 = 0u64
+    let g_count = st.node.placement.groups.len()
+    for g in 0u64..g_count {
+        if !st.node.owns_group(g) {
+            continue
+        }
+        let cur_v = st.node.placement.groups[g].voters.clone()
+        let want_v: Vec<u16> = Vec.with_capacity<u16>(rf)
+        for k in 0u64..rf {
+            want_v.push(target_nodes[(g + k) % n_tgt])
+        }
+        let to_add: Vec<u16> = []
+        for i in 0u64..want_v.len() {
+            if !rx_vec_contains_u16(cur_v.view_of(), want_v[i]) {
+                to_add.push(want_v[i])
+            }
+        }
+        let to_rem: Vec<u16> = []
+        for i in 0u64..cur_v.len() {
+            if !rx_vec_contains_u16(want_v.view_of(), cur_v[i]) {
+                to_rem.push(cur_v[i])
+            }
+        }
+        let pairs = if to_add.len() < to_rem.len() { to_add.len() } else { to_rem.len() }
+        if pairs == 0u64 {
+            continue
+        }
+        total_swaps += pairs
+        let gid = g.to_u16()
+        let prim = if g < st.node.vsr_node.groups.len() && !st.node.vsr_node.groups[g].retired {
+            st.node.vsr_node.groups[g].primary_node_id()
+        } else {
+            st.node.placement.groups[g].primary_node
+        }
+        if prim == st.self_node_id {
+            let q = std.VecDeque.new<(u16, u16)>()
+            for pi in 1u64..pairs {
+                q.push_back((to_add[pi], to_rem[pi]))
+            }
+            let sw = RxGroupSwap {
+                group_id: gid,
+                add_node: to_add[0u64],
+                remove_node: to_rem[0u64],
+                stage: RxSwapStage.SyncingLearner,
+                stage_since_ms: now_ms,
+                last_action_ms: now_ms,
+                queued_swaps: move q,
+            }
+            let _ = rx_cluster_send_group_checkpoint(mut st, mut poll, opt_tune_ring, gid, to_add[0u64], now_ms)
+            st.group_swaps.insert(gid, move sw)
+        } else {
+            let args: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(3u64 + pairs * 2u64)
+            args.push(rx_vec_copy(b"CLUSTER"))
+            args.push(rx_vec_copy(b"SWAP"))
+            args.push(rx_u16_to_bytes(gid))
+            for pi in 0u64..pairs {
+                args.push(rx_u16_to_bytes(to_add[pi]))
+                args.push(rx_u16_to_bytes(to_rem[pi]))
+            }
+            rx_cluster_send_control_cmd(mut st, mut poll, opt_tune_ring, prim, RespCommand { args: move args }, now_ms)
+        }
+    }
+    total_swaps
+}
+
+/// Handles live cluster administration commands (`READY`, `SCALEUP`, `DRAINNODE`, `SAFETOEXIT`,
+/// `SWAP`, `REMOVEVOTER`) across both direct client sockets and inter-pod `ProxyReq` frames.
+/// Returns `.Some(resp_bytes)` if handled, or `.None` to continue normal execution.
+priv fn rx_cluster_try_handle_admin(
+    mut st: RxClusterState,
+    mut poll: std.sys.Poller,
+    opt_tune_ring: Option<std.sys.Uring>,
+    cmd: RespCommand,
+    now_ms: u64,
+    mut vsr_effects: Vec<vsr.Effect>,
+) -> Option<Vec<u8>> needs { std.sys.Poll, std.sys.Net, std.sys.Dns } {
+    if cmd.args.len() < 2u64 || !cmd_eq_ascii(cmd.args[0u64].view_of(), "CLUSTER") {
+        return .None
+    }
+    let sub = cmd.args[1u64].view_of()
+
+    if cmd_eq_ascii(sub, "READY") {
+        if rx_cluster_is_ready(st, now_ms) {
+            return .Some(rx_vec_copy(b"+OK\r\n"))
+        }
+        return .Some(rx_vec_copy(b"-ERR NOTREADY\r\n"))
+    }
+
+    if cmd_eq_ascii(sub, "SAFETOEXIT") && cmd.args.len() == 3u64 {
+        let .Ok(nid_u64) = try parse_u64_bytes(cmd.args[2u64].view_of()) else {
+            return .Some(rx_vec_copy(b"-ERR value is not an integer or out of range\r\n"))
+        }
+        let nid = nid_u64.to_u16()
+        let hosted = for g in 0u64..st.node.placement.groups.len() {
+            if !st.node.owns_group(g) {
+                continue
+            }
+            if rx_vec_contains_u16(st.node.placement.groups[g].voters.view_of(), nid) {
+                break true
+            }
+        } else {
+            false
+        }
+        let swapping = {
+            let sw_keys = st.group_swaps.keys()
+            for si in 0u64..sw_keys.len() {
+                if st.group_swaps.get_view(sw_keys[si]) is .Some(sw) {
+                    if sw.add_node == nid || sw.remove_node == nid {
+                        break true
+                    }
+                }
+            } else {
+                false
+            }
+        }
+        let safe_bs = if !hosted && !swapping { b":1\r\n" } else { b":0\r\n" }
+        return .Some(rx_vec_copy(safe_bs))
+    }
+
+    if cmd_eq_ascii(sub, "SCALEUP") && cmd.args.len() == 3u64 {
+        let csv = try {
+            std.bytes.to_str(cmd.args[2u64].view_of())?
+        } catch {
+            std.Malformed { .. } => return .Some(rx_vec_copy(b"-ERR syntax error\r\n")),
+        }
+        let new_peers = try {
+            parse_peers_csv(csv)?
+        } catch {
+            ConfigError.InvalidFlag { detail }
+            | ConfigError.MalformedClusterConfig { detail } => {
+                let eb = std.bytes.Bytes.new()
+                resp_write_error(mut eb, "ERR $detail")
+                return .Some(std.bytes.Bytes.into_vec(move eb))
+            },
+        }
+        // Snapshot existing nodes before registering new peers so we gossip full mesh both ways.
+        let existing_specs: Vec<PeerSpec> = []
+        for ni in 0u64..st.node.placement.nodes.len() {
+            existing_specs.push(st.node.placement.nodes[ni].spec.clone())
+        }
+        for i in 0u64..new_peers.len() {
+            rx_cluster_register_peer(mut st, mut poll, opt_tune_ring, new_peers[i].clone(), now_ms)
+        }
+        let all_pids = st.peers.keys()
+        for pi in 0u64..all_pids.len() {
+            let pid = all_pids[pi]
+            for ni in 0u64..new_peers.len() {
+                if new_peers[ni].node_id != pid {
+                    let _ = rx_enqueue_peer_vsr_frame(
+                        mut st,
+                        mut poll,
+                        opt_tune_ring,
+                        pid,
+                        BusFrame.PeerAdd { spec: new_peers[ni].clone() },
+                        now_ms,
+                    )
+                }
+            }
+            for ei in 0u64..existing_specs.len() {
+                if existing_specs[ei].node_id != pid {
+                    let _ = rx_enqueue_peer_vsr_frame(
+                        mut st,
+                        mut poll,
+                        opt_tune_ring,
+                        pid,
+                        BusFrame.PeerAdd { spec: existing_specs[ei].clone() },
+                        now_ms,
+                    )
+                }
+            }
+        }
+        let active: Vec<u16> = []
+        for ni in 0u64..st.node.placement.nodes.len() {
+            if st.node.placement.nodes[ni].status == NodeStatus.Active {
+                active.push(st.node.placement.nodes[ni].spec.node_id)
+            }
+        }
+        active.sort()
+        let scheduled = rx_cluster_plan_and_dispatch_swaps(mut st, mut poll, opt_tune_ring, active, now_ms)
+        let out = std.bytes.Bytes.new()
+        resp_write_int(mut out, scheduled.to_i64())
+        return .Some(std.bytes.Bytes.into_vec(move out))
+    }
+
+    if cmd_eq_ascii(sub, "DRAINNODE") && cmd.args.len() == 3u64 {
+        let csv = try {
+            std.bytes.to_str(cmd.args[2u64].view_of())?
+        } catch {
+            std.Malformed { .. } => return .Some(rx_vec_copy(b"-ERR syntax error\r\n")),
+        }
+        let parts = csv.trim().split(",")
+        let departing: Vec<u16> = []
+        for i in 0u64..parts.len() {
+            let tok = parts[i].trim()
+            if tok.is_empty() {
+                continue
+            }
+            let .Ok(v) = try parse_u64_bytes(std.bytes.of_str(tok).view_of()) else {
+                return .Some(rx_vec_copy(b"-ERR value is not an integer or out of range\r\n"))
+            }
+            departing.push(v.to_u16())
+        }
+        if departing.is_empty() {
+            return .Some(rx_vec_copy(b"-ERR no departing node IDs provided\r\n"))
+        }
+        let remaining: Vec<u16> = []
+        for ni in 0u64..st.node.placement.nodes.len() {
+            let nid = st.node.placement.nodes[ni].spec.node_id
+            if rx_vec_contains_u16(departing.view_of(), nid) {
+                st.node.placement.nodes[ni].status = NodeStatus.Draining
+            } else if st.node.placement.nodes[ni].status == NodeStatus.Active {
+                remaining.push(nid)
+            }
+        }
+        let rf = st.node.placement.replication_factor.to_u64()
+        if remaining.len() < rf {
+            return .Some(rx_vec_copy(b"-ERR insufficient active nodes remaining to preserve RF\r\n"))
+        }
+        remaining.sort()
+        let scheduled = rx_cluster_plan_and_dispatch_swaps(mut st, mut poll, opt_tune_ring, remaining, now_ms)
+        let out = std.bytes.Bytes.new()
+        resp_write_int(mut out, scheduled.to_i64())
+        return .Some(std.bytes.Bytes.into_vec(move out))
+    }
+
+    if cmd_eq_ascii(sub, "SWAP") && cmd.args.len() >= 5u64 && ((cmd.args.len() - 3u64) % 2u64) == 0u64 {
+        let .Ok(gid_u64) = try parse_u64_bytes(cmd.args[2u64].view_of()) else {
+            return .Some(rx_vec_copy(b"-ERR invalid group_id\r\n"))
+        }
+        let gid = gid_u64.to_u16()
+        let gidx = gid.to_u64()
+        if gidx >= st.node.vsr_node.groups.len() {
+            return .Some(rx_vec_copy(b"-ERR group out of range\r\n"))
+        }
+        if !st.node.vsr_node.groups[gidx].is_primary() {
+            let prim = if !st.node.vsr_node.groups[gidx].retired {
+                st.node.vsr_node.groups[gidx].primary_node_id()
+            } else {
+                st.node.placement.groups[gidx].primary_node
+            }
+            if prim != st.self_node_id {
+                rx_cluster_send_control_cmd(mut st, mut poll, opt_tune_ring, prim, cmd, now_ms)
+            }
+            return .Some(rx_vec_copy(b"+OK\r\n"))
+        }
+        let pairs = (cmd.args.len() - 3u64) / 2u64
+        let q = std.VecDeque.new<(u16, u16)>()
+        let first_add: u16 = 0u16
+        let first_rem: u16 = 0u16
+        for pi in 0u64..pairs {
+            let .Ok(a) = try parse_u64_bytes(cmd.args[3u64 + pi * 2u64].view_of()) else {
+                return .Some(rx_vec_copy(b"-ERR invalid add_node\r\n"))
+            }
+            let .Ok(r) = try parse_u64_bytes(cmd.args[4u64 + pi * 2u64].view_of()) else {
+                return .Some(rx_vec_copy(b"-ERR invalid remove_node\r\n"))
+            }
+            if pi == 0u64 {
+                first_add = a.to_u16()
+                first_rem = r.to_u16()
+            } else {
+                q.push_back((a.to_u16(), r.to_u16()))
+            }
+        }
+        let sw = RxGroupSwap {
+            group_id: gid,
+            add_node: first_add,
+            remove_node: first_rem,
+            stage: RxSwapStage.SyncingLearner,
+            stage_since_ms: now_ms,
+            last_action_ms: now_ms,
+            queued_swaps: move q,
+        }
+        let _ = rx_cluster_send_group_checkpoint(mut st, mut poll, opt_tune_ring, gid, first_add, now_ms)
+        st.group_swaps.insert(gid, move sw)
+        return .Some(rx_vec_copy(b"+OK\r\n"))
+    }
+
+    if cmd_eq_ascii(sub, "REMOVEVOTER") && cmd.args.len() >= 4u64 && ((cmd.args.len() - 4u64) % 2u64) == 0u64 {
+        let .Ok(gid_u64) = try parse_u64_bytes(cmd.args[2u64].view_of()) else {
+            return .Some(rx_vec_copy(b"-ERR invalid group_id\r\n"))
+        }
+        let .Ok(rem_u64) = try parse_u64_bytes(cmd.args[3u64].view_of()) else {
+            return .Some(rx_vec_copy(b"-ERR invalid remove_node\r\n"))
+        }
+        let gid = gid_u64.to_u16()
+        let gidx = gid.to_u64()
+        if gidx >= st.node.vsr_node.groups.len() {
+            return .Some(rx_vec_copy(b"-ERR group out of range\r\n"))
+        }
+        let q = std.VecDeque.new<(u16, u16)>()
+        let extra = (cmd.args.len() - 4u64) / 2u64
+        for pi in 0u64..extra {
+            if (try parse_u64_bytes(cmd.args[4u64 + pi * 2u64].view_of())) is .Ok(a) {
+                if (try parse_u64_bytes(cmd.args[5u64 + pi * 2u64].view_of())) is .Ok(r) {
+                    q.push_back((a.to_u16(), r.to_u16()))
+                }
+            }
+        }
+        let sw = RxGroupSwap {
+            group_id: gid,
+            add_node: st.self_node_id,
+            remove_node: rem_u64.to_u16(),
+            stage: RxSwapStage.RemovingVoter,
+            stage_since_ms: now_ms,
+            last_action_ms: 0u64,
+            queued_swaps: move q,
+        }
+        st.group_swaps.insert(gid, move sw)
+        let _ = vsr_effects.len()
+        return .Some(rx_vec_copy(b"+OK\r\n"))
+    }
+
+    .None
+}
+
+/// Advances all active two-step Ongaro §4.1 (`3 -> 4 -> 3`) group swaps hosted on this pod.
+priv fn rx_cluster_drive_swaps(
+    mut st: RxClusterState,
+    mut poll: std.sys.Poller,
+    opt_tune_ring: Option<std.sys.Uring>,
+    now_ms: u64,
+    mut vsr_effects: Vec<vsr.Effect>,
+    mut completed: Vec<CompletedReply>,
+) needs { std.sys.Poll, std.sys.Net, std.sys.Dns } {
+    if st.group_swaps.is_empty() {
+        return
+    }
+    let gids = st.group_swaps.keys()
+    for gi in 0u64..gids.len() {
+        let gid = gids[gi]
+        let gidx = gid.to_u64()
+        let .Some(sw) = st.group_swaps.remove(gid) else { continue }
+        if gidx >= st.node.vsr_node.groups.len() {
+            continue
+        }
+
+        if sw.stage == RxSwapStage.TransferringPrimary {
+            let grp = st.node.vsr_node.groups[gidx]
+            if !grp.is_primary() {
+                let new_prim = grp.primary_node_id()
+                if new_prim != st.self_node_id {
+                    let args: Vec<Vec<u8>> = [
+                        rx_vec_copy(b"CLUSTER"),
+                        rx_vec_copy(b"REMOVEVOTER"),
+                        rx_u16_to_bytes(gid),
+                        rx_u16_to_bytes(sw.remove_node),
+                    ]
+                    while !sw.queued_swaps.is_empty() {
+                        if sw.queued_swaps.pop_front() is .Some(pair) {
+                            args.push(rx_u16_to_bytes(pair.0))
+                            args.push(rx_u16_to_bytes(pair.1))
+                        }
+                    }
+                    rx_cluster_send_control_cmd(
+                        mut st,
+                        mut poll,
+                        opt_tune_ring,
+                        new_prim,
+                        RespCommand { args: move args },
+                        now_ms,
+                    )
+                    continue
+                }
+            } else if now_ms >= sw.last_action_ms + 150u64 {
+                // Pick first retained voter != self_node_id and trigger 1-RTT leadership transfer.
+                let target_opt: Option<u16> = for vi in 0u64..grp.voters.len() {
+                    let v = grp.voters[vi]
+                    if v != st.self_node_id && v != sw.remove_node {
+                        break .Some(v)
+                    }
+                } else {
+                    .None
+                }
+                if target_opt is .Some(tgt) {
+                    let raw_fx: Vec<vsr.Effect> = []
+                    let _ = st.node.vsr_node.transfer_leadership(gid, tgt, now_ms, mut raw_fx)
+                    eng_process_effects(mut st.node, move raw_fx, mut vsr_effects, mut completed)
+                    sw.last_action_ms = now_ms
+                }
+            }
+            st.group_swaps.insert(gid, move sw)
+            continue
+        }
+
+        if !st.node.vsr_node.groups[gidx].is_primary() {
+            // Wait briefly if leadership is still settling after REMOVEVOTER handoff.
+            if sw.stage == RxSwapStage.RemovingVoter && now_ms < sw.stage_since_ms + 2000u64 {
+                st.group_swaps.insert(gid, move sw)
+            }
+            continue
+        }
+
+        let cur_voters = st.node.vsr_node.groups[gidx].voters.clone()
+        if sw.stage == RxSwapStage.SyncingLearner {
+            if rx_vec_contains_u16(cur_voters.view_of(), sw.add_node) {
+                sw.stage = RxSwapStage.SettlingExpanded
+                sw.stage_since_ms = now_ms
+                sw.last_action_ms = now_ms
+            } else if now_ms >= sw.last_action_ms + RX_CP_RETRY_MS {
+                let _ = rx_cluster_send_group_checkpoint(mut st, mut poll, opt_tune_ring, gid, sw.add_node, now_ms)
+                sw.last_action_ms = now_ms
+            }
+            st.group_swaps.insert(gid, move sw)
+        } else if sw.stage == RxSwapStage.AddingVoter {
+            if rx_vec_contains_u16(cur_voters.view_of(), sw.add_node) {
+                sw.stage = RxSwapStage.SettlingExpanded
+                sw.stage_since_ms = now_ms
+                sw.last_action_ms = now_ms
+                rx_cluster_broadcast_group_config(mut st, mut poll, opt_tune_ring, gid, now_ms)
+                let _ = rx_cluster_send_group_checkpoint(mut st, mut poll, opt_tune_ring, gid, sw.add_node, now_ms)
+            } else if now_ms >= sw.last_action_ms + 250u64 {
+                let expanded = cur_voters.clone()
+                expanded.push(sw.add_node)
+                let raw_fx: Vec<vsr.Effect> = []
+                match try st.node.vsr_node.propose_reconfig(gid, move expanded, now_ms, mut raw_fx) {
+                    .Ok(_) => {
+                        eng_process_effects(mut st.node, move raw_fx, mut vsr_effects, mut completed)
+                        sw.last_action_ms = now_ms
+                    },
+                    .Err(_) => {
+                        sw.last_action_ms = now_ms
+                    },
+                }
+            }
+            st.group_swaps.insert(gid, move sw)
+        } else if sw.stage == RxSwapStage.SettlingExpanded {
+            if now_ms >= sw.stage_since_ms + 120u64 {
+                if sw.remove_node == st.self_node_id {
+                    sw.stage = RxSwapStage.TransferringPrimary
+                    sw.stage_since_ms = now_ms
+                    sw.last_action_ms = 0u64
+                } else {
+                    sw.stage = RxSwapStage.RemovingVoter
+                    sw.stage_since_ms = now_ms
+                    sw.last_action_ms = 0u64
+                }
+            }
+            st.group_swaps.insert(gid, move sw)
+        } else if sw.stage == RxSwapStage.RemovingVoter {
+            if !rx_vec_contains_u16(cur_voters.view_of(), sw.remove_node) {
+                // Step 2 committed! Advance to next queued swap for this group if any.
+                if sw.queued_swaps.pop_front() is .Some(next_pair) {
+                    sw.add_node = next_pair.0
+                    sw.remove_node = next_pair.1
+                    sw.stage = RxSwapStage.SyncingLearner
+                    sw.stage_since_ms = now_ms
+                    sw.last_action_ms = now_ms
+                    let _ = rx_cluster_send_group_checkpoint(mut st, mut poll, opt_tune_ring, gid, sw.add_node, now_ms)
+                    st.group_swaps.insert(gid, move sw)
+                }
+            } else if now_ms >= sw.last_action_ms + 250u64 {
+                let shrunk: Vec<u16> = Vec.with_capacity<u16>(cur_voters.len())
+                for vi in 0u64..cur_voters.len() {
+                    if cur_voters[vi] != sw.remove_node {
+                        shrunk.push(cur_voters[vi])
+                    }
+                }
+                let raw_fx: Vec<vsr.Effect> = []
+                match try st.node.vsr_node.propose_reconfig(gid, move shrunk, now_ms, mut raw_fx) {
+                    .Ok(_) => {
+                        eng_process_effects(mut st.node, move raw_fx, mut vsr_effects, mut completed)
+                        sw.last_action_ms = now_ms
+                    },
+                    .Err(_) => {
+                        sw.last_action_ms = now_ms
+                    },
+                }
+                st.group_swaps.insert(gid, move sw)
+            } else {
+                st.group_swaps.insert(gid, move sw)
+            }
+        }
+    }
 }
 
 priv fn rx_cluster_note_vsr_commit(mut st: RxClusterState, msg: vsr.Message) {
@@ -4236,6 +5198,246 @@ priv fn rx_cluster_emit_local_reply(mut c: RxClusterClientConn, bytes: [u8]) {
     }
 }
 
+/// Delivers a completed async reply (from local VSR commit, remote ProxyResp, or peer disconnect)
+/// to a local client, an owning sibling core (`out_resps`), or an in-flight cross-core fan-out.
+priv fn rx_cluster_deliver_waiter_reply(
+    mut st: RxClusterState,
+    reply_core: u64,
+    conn_id: u64,
+    seq: u64,
+    part_idx: u64,
+    move bytes: Vec<u8>,
+    mut dirty_clients: Vec<u64>,
+) {
+    if (conn_id & RX_CROSS_FANOUT_CONN_BIT) != 0u64 {
+        if st.cross_fanouts.remove(conn_id) is .Some(cf_raw) {
+            let cf = move cf_raw
+            let is_err = !bytes.is_empty() && bytes[0u64] == '-'
+            if is_err && cf.first_err.is_none() {
+                cf.first_err = .Some(move bytes)
+            }
+            cf.received += 1u64
+            if cf.received >= cf.expected {
+                let final_bs = match move cf.first_err {
+                    .Some(eb) => eb,
+                    .None => rx_vec_copy(b"+OK\r\n"),
+                }
+                if cf.reply_core == st.core_id {
+                    if st.clients.remove(cf.conn_id) is .Some(c_raw) {
+                        let c = move c_raw
+                        rx_apply_reply_slot(mut c.pending_slots, mut c.write_buf, cf.seq, cf.part_idx, move final_bs)
+                        st.clients.insert(cf.conn_id, move c)
+                        dirty_clients.push(cf.conn_id)
+                    }
+                } else if cf.reply_core < st.out_resps.len() {
+                    st.out_resps[cf.reply_core].push(RxCrossResp {
+                        conn_id: cf.conn_id,
+                        seq: cf.seq,
+                        part_idx: cf.part_idx,
+                        bytes: move final_bs,
+                    })
+                }
+            } else {
+                st.cross_fanouts.insert(conn_id, move cf)
+            }
+        }
+        return
+    }
+    if reply_core != st.core_id {
+        if reply_core < st.out_resps.len() {
+            st.out_resps[reply_core].push(RxCrossResp {
+                conn_id,
+                seq,
+                part_idx,
+                bytes: move bytes,
+            })
+        }
+        return
+    }
+    if st.clients.remove(conn_id) is .Some(c_raw) {
+        let c = move c_raw
+        rx_apply_reply_slot(mut c.pending_slots, mut c.write_buf, seq, part_idx, move bytes)
+        st.clients.insert(conn_id, move c)
+        dirty_clients.push(conn_id)
+    }
+}
+
+/// Executes a single-key/local command for slot `(reply_core, conn_id, seq, part_idx)` on this core's
+/// owned VSR groups (forwarding via this core's cluster bus on `.ProxyTo`), delivering immediate
+/// replies via `rx_cluster_deliver_waiter_reply` or registering async VSR/proxy waiters.
+priv fn rx_cluster_exec_for_slot(
+    mut st: RxClusterState,
+    mut poll: std.sys.Poller,
+    opt_tune_ring: Option<std.sys.Uring>,
+    client_listen_raw: i32,
+    reply_core: u64,
+    conn_id: u64,
+    seq: u64,
+    part_idx: u64,
+    resp3: bool,
+    cmd: RespCommand,
+    now_ms: u64,
+    mut vsr_effects: Vec<vsr.Effect>,
+    mut dirty_clients: Vec<u64>,
+) needs { std.sys.Poll, std.sys.Net, std.sys.Dns, std.sys.Stdio } {
+    if !cmd.args.is_empty() {
+        let op = cmd.args[0u64].view_of()
+        if rx_cluster_try_handle_admin(mut st, mut poll, opt_tune_ring, cmd, now_ms, mut vsr_effects) is .Some(admin_rep) {
+            rx_cluster_deliver_waiter_reply(
+                mut st,
+                reply_core,
+                conn_id,
+                seq,
+                part_idx,
+                move admin_rep,
+                mut dirty_clients,
+            )
+            return
+        }
+        if cmd_eq_ascii(op, "FLUSHDB") || cmd_eq_ascii(op, "FLUSHALL") {
+            let conn_pids: Vec<u16> = []
+            let all_pids = st.peers.keys()
+            for pi in 0u64..all_pids.len() {
+                let pid = all_pids[pi]
+                if st.peers.get_view(pid) is .Some(pv) {
+                    if pv.state == RxPeerState.Connected {
+                        conn_pids.push(pid)
+                    }
+                }
+            }
+            let cf_id = RX_CROSS_FANOUT_CONN_BIT | st.next_cross_fanout_id
+            st.next_cross_fanout_id += 1u64
+            st.cross_fanouts.insert(cf_id, RxClusterCrossFanOut {
+                reply_core,
+                conn_id,
+                seq,
+                part_idx,
+                expected: 1u64 + conn_pids.len(),
+                received: 0u64,
+                first_err: .None,
+            })
+            let wid = RX_WAIT_ID_BIT | st.next_wait_id
+            st.next_wait_id += 1u64
+            let tmp = std.bytes.Bytes.with_capacity(64u64)
+            let local_out = st.node.exec_command(wid, resp3, cmd, now_ms, mut tmp, mut vsr_effects)
+            match local_out {
+                .PendingReplication { .. } => {
+                    st.local_vsr_waiters.insert(wid, RxClusterWaiter {
+                        reply_core: st.core_id,
+                        conn_id: cf_id,
+                        seq: 0u64,
+                        part_idx: 0u64,
+                    })
+                },
+                _ => {
+                    let rep_bs = if tmp.is_empty() { rx_vec_copy(b"+OK\r\n") } else { std.bytes.Bytes.into_vec(move tmp) }
+                    rx_cluster_deliver_waiter_reply(mut st, st.core_id, cf_id, 0u64, 0u64, move rep_bs, mut dirty_clients)
+                },
+            }
+            for pi in 0u64..conn_pids.len() {
+                let pid = conn_pids[pi]
+                let raw_buf = std.bytes.Bytes.new()
+                encode_resp_command_raw(cmd, mut raw_buf)
+                let req_id = st.next_proxy_req_id
+                st.next_proxy_req_id += 1u64
+                let frame = BusFrame.ProxyReq {
+                    req_id,
+                    resp3,
+                    raw_cmd: std.bytes.Bytes.into_vec(move raw_buf),
+                }
+                if rx_enqueue_peer_proxy_frame(mut st, mut poll, opt_tune_ring, pid, frame, now_ms) {
+                    st.local_proxy_waiters.insert(req_id, RxLocalProxyWaiter {
+                        reply_core: st.core_id,
+                        conn_id: cf_id,
+                        seq: 0u64,
+                        part_idx: pi + 1u64,
+                        peer_node_id: pid,
+                    })
+                } else {
+                    rx_cluster_deliver_waiter_reply(
+                        mut st,
+                        st.core_id,
+                        cf_id,
+                        0u64,
+                        pi + 1u64,
+                        rx_vec_copy(b"-TRYAGAIN peer unavailable during FLUSHALL\r\n"),
+                        mut dirty_clients,
+                    )
+                }
+            }
+            return
+        }
+    }
+
+    let wid = RX_WAIT_ID_BIT | st.next_wait_id
+    st.next_wait_id += 1u64
+    let tmp_reply = std.bytes.Bytes.with_capacity(256u64)
+    let outc = st.node.exec_command(wid, resp3, cmd, now_ms, mut tmp_reply, mut vsr_effects)
+    match outc {
+        .Replied | .SwitchProtocol { .. } => {
+            rx_cluster_deliver_waiter_reply(
+                mut st,
+                reply_core,
+                conn_id,
+                seq,
+                part_idx,
+                std.bytes.Bytes.into_vec(move tmp_reply),
+                mut dirty_clients,
+            )
+        },
+        .StartDrain => {
+            rx_cluster_start_drain(mut st, mut poll, client_listen_raw, now_ms, "drain initiated via CLUSTER DRAIN")
+            rx_cluster_deliver_waiter_reply(
+                mut st,
+                reply_core,
+                conn_id,
+                seq,
+                part_idx,
+                std.bytes.Bytes.into_vec(move tmp_reply),
+                mut dirty_clients,
+            )
+        },
+        .PendingReplication { .. } => {
+            st.local_vsr_waiters.insert(wid, RxClusterWaiter {
+                reply_core,
+                conn_id,
+                seq,
+                part_idx,
+            })
+        },
+        .ProxyTo { node_id, slot: _ } => {
+            let raw_buf = std.bytes.Bytes.new()
+            encode_resp_command_raw(cmd, mut raw_buf)
+            let req_id = st.next_proxy_req_id
+            st.next_proxy_req_id += 1u64
+            let frame = BusFrame.ProxyReq {
+                req_id,
+                resp3,
+                raw_cmd: std.bytes.Bytes.into_vec(move raw_buf),
+            }
+            if rx_enqueue_peer_proxy_frame(mut st, mut poll, opt_tune_ring, node_id, frame, now_ms) {
+                st.local_proxy_waiters.insert(req_id, RxLocalProxyWaiter {
+                    reply_core,
+                    conn_id,
+                    seq,
+                    part_idx,
+                    peer_node_id: node_id,
+                })
+            } else {
+                rx_cluster_deliver_waiter_reply(
+                    mut st,
+                    reply_core,
+                    conn_id,
+                    seq,
+                    part_idx,
+                    rx_vec_copy(b"-TRYAGAIN proxy target node unavailable\r\n"),
+                    mut dirty_clients,
+                )
+            }
+        },
+    }
+}
+
 /// Cleans up all local VSR/proxy waiters and engine transaction queues for a disconnected cluster client.
 priv fn rx_cluster_cleanup_client(mut st: RxClusterState, cid: u64) {
     st.node.on_client_disconnect(cid)
@@ -4243,7 +5445,7 @@ priv fn rx_cluster_cleanup_client(mut st: RxClusterState, cid: u64) {
     for i in 0u64..wids.len() {
         let wid = wids[i]
         let matched = match st.local_vsr_waiters.get_view(wid) {
-            .Some(w) => w.conn_id == cid,
+            .Some(w) => w.reply_core == st.core_id && w.conn_id == cid,
             .None => false,
         }
         if matched {
@@ -4255,7 +5457,7 @@ priv fn rx_cluster_cleanup_client(mut st: RxClusterState, cid: u64) {
     for i in 0u64..rids.len() {
         let rid = rids[i]
         let matched = match st.local_proxy_waiters.get_view(rid) {
-            .Some(w) => w.conn_id == cid,
+            .Some(w) => w.reply_core == st.core_id && w.conn_id == cid,
             .None => false,
         }
         if matched {
@@ -4294,16 +5496,334 @@ priv fn rx_cluster_drive_client(
             break
         }
 
-        // Ground-truth cluster readiness check (`CLUSTER READY`).
-        if !c.in_multi && cmd_eq_ascii(op, "CLUSTER") && cmd.args.len() >= 2u64
-            && cmd_eq_ascii(cmd.args[1u64].view_of(), "READY")
-        {
-            if rx_cluster_is_ready(st, now_ms) {
-                rx_cluster_emit_local_reply(mut c, b"+OK\r\n")
-            } else {
-                rx_cluster_emit_local_reply(mut c, b"-ERR NOTREADY\r\n")
+        // Multi-core shared-nothing cluster routing (when `num_cores > 1` and outside MULTI).
+        if st.num_cores > 1u64 && !c.in_multi {
+            let mut_broadcast_kind: Option<RxFanOutKind> = .None
+            if cmd_eq_ascii(op, "DBSIZE") {
+                mut_broadcast_kind = .Some(RxFanOutKind.IntSum)
+            } else if cmd_eq_ascii(op, "FLUSHDB") || cmd_eq_ascii(op, "FLUSHALL") {
+                mut_broadcast_kind = .Some(RxFanOutKind.OkAll)
+            } else if cmd_eq_ascii(op, "CLUSTER") && cmd.args.len() >= 2u64 {
+                let sub = cmd.args[1u64].view_of()
+                if cmd_eq_ascii(sub, "READY") {
+                    mut_broadcast_kind = .Some(RxFanOutKind.OkAll)
+                } else if cmd_eq_ascii(sub, "SAFETOEXIT") && cmd.args.len() == 3u64 {
+                    mut_broadcast_kind = .Some(RxFanOutKind.AllOne)
+                } else if (cmd_eq_ascii(sub, "SCALEUP") || cmd_eq_ascii(sub, "DRAINNODE")) && cmd.args.len() == 3u64 {
+                    mut_broadcast_kind = .Some(RxFanOutKind.IntSum)
+                }
             }
-            continue
+            if mut_broadcast_kind is .Some(bkind) {
+                let r3 = c.resp3
+                let seq = c.next_seq
+                c.next_seq += 1u64
+                c.pending_slots.push(RxReplySlot.FanOut {
+                    seq,
+                    kind: bkind,
+                    expected: st.num_cores,
+                    received: 0u64,
+                    int_sum: 0i64,
+                    first_err: .None,
+                    parts: [],
+                })
+                for tc in 0u64..st.num_cores {
+                    if tc == st.core_id {
+                        if cmd_eq_ascii(op, "FLUSHDB") || cmd_eq_ascii(op, "FLUSHALL") {
+                            let cf_id = RX_CROSS_FANOUT_CONN_BIT | st.next_cross_fanout_id
+                            st.next_cross_fanout_id += 1u64
+                            let conn_pids: Vec<u16> = []
+                            let all_pids = st.peers.keys()
+                            for pi in 0u64..all_pids.len() {
+                                let pid = all_pids[pi]
+                                if st.peers.get_view(pid) is .Some(pv) {
+                                    if pv.state == RxPeerState.Connected {
+                                        conn_pids.push(pid)
+                                    }
+                                }
+                            }
+                            let cf_expected = 1u64 + conn_pids.len()
+                            let cf_done: u64 = 0u64
+                            let cf_err: Option<Vec<u8>> = .None
+                            let wid = RX_WAIT_ID_BIT | st.next_wait_id
+                            st.next_wait_id += 1u64
+                            tmp_reply.clear()
+                            let local_out = st.node.exec_command(wid, r3, cmd, now_ms, mut tmp_reply, mut vsr_effects)
+                            match local_out {
+                                .PendingReplication { .. } => {
+                                    st.local_vsr_waiters.insert(wid, RxClusterWaiter {
+                                        reply_core: st.core_id,
+                                        conn_id: cf_id,
+                                        seq: 0u64,
+                                        part_idx: 0u64,
+                                    })
+                                },
+                                _ => {
+                                    cf_done += 1u64
+                                    if !tmp_reply.is_empty() && tmp_reply.view_of()[0u64] == '-' && cf_err.is_none() {
+                                        cf_err = .Some(rx_vec_copy(tmp_reply.view_of()))
+                                    }
+                                },
+                            }
+                            for pi in 0u64..conn_pids.len() {
+                                let pid = conn_pids[pi]
+                                let raw_buf = std.bytes.Bytes.new()
+                                encode_resp_command_raw(cmd, mut raw_buf)
+                                let req_id = st.next_proxy_req_id
+                                st.next_proxy_req_id += 1u64
+                                let frame = BusFrame.ProxyReq {
+                                    req_id,
+                                    resp3: r3,
+                                    raw_cmd: std.bytes.Bytes.into_vec(move raw_buf),
+                                }
+                                if rx_enqueue_peer_proxy_frame(mut st, mut poll, opt_tune_ring, pid, frame, now_ms) {
+                                    st.local_proxy_waiters.insert(req_id, RxLocalProxyWaiter {
+                                        reply_core: st.core_id,
+                                        conn_id: cf_id,
+                                        seq: 0u64,
+                                        part_idx: pi + 1u64,
+                                        peer_node_id: pid,
+                                    })
+                                } else {
+                                    cf_done += 1u64
+                                    if cf_err.is_none() {
+                                        cf_err = .Some(rx_vec_copy(b"-TRYAGAIN peer unavailable during FLUSHALL\r\n"))
+                                    }
+                                }
+                            }
+                            if cf_done >= cf_expected {
+                                let done_bs = match move cf_err {
+                                    .Some(eb) => eb,
+                                    .None => rx_vec_copy(b"+OK\r\n"),
+                                }
+                                rx_apply_reply_slot(mut c.pending_slots, mut c.write_buf, seq, tc, move done_bs)
+                            } else {
+                                st.cross_fanouts.insert(cf_id, RxClusterCrossFanOut {
+                                    reply_core: st.core_id,
+                                    conn_id: cid,
+                                    seq,
+                                    part_idx: tc,
+                                    expected: cf_expected,
+                                    received: cf_done,
+                                    first_err: move cf_err,
+                                })
+                            }
+                        } else if rx_cluster_try_handle_admin(mut st, mut poll, opt_tune_ring, cmd, now_ms, mut vsr_effects) is .Some(admin_rep) {
+                            rx_apply_reply_slot(mut c.pending_slots, mut c.write_buf, seq, tc, move admin_rep)
+                        } else {
+                            tmp_reply.clear()
+                            let _ = st.node.exec_command(cid, r3, cmd, now_ms, mut tmp_reply, mut vsr_effects)
+                            rx_apply_reply_slot(mut c.pending_slots, mut c.write_buf, seq, tc, rx_vec_copy(tmp_reply.view_of()))
+                        }
+                    } else if tc < st.out_reqs.len() {
+                        st.out_reqs[tc].push(RxCrossReq {
+                            conn_id: cid,
+                            seq,
+                            part_idx: tc,
+                            resp3: r3,
+                            cmd: cmd.clone(),
+                        })
+                    }
+                }
+                if rx_cluster_client_pending_write(c) > MAX_CONN_WRITE_BUF {
+                    return false
+                }
+                continue
+            }
+
+            let mc_route = rx_route_mc_cmd(cmd, st.node.config.num_groups, st.num_cores.to_u16())
+            match mc_route {
+                .Single { core } => {
+                    if core != st.core_id && core < st.out_reqs.len() {
+                        let seq = c.next_seq
+                        c.next_seq += 1u64
+                        c.pending_slots.push(RxReplySlot.Pending { seq })
+                        st.out_reqs[core].push(RxCrossReq {
+                            conn_id: cid,
+                            seq,
+                            part_idx: 0u64,
+                            resp3: c.resp3,
+                            cmd: move cmd,
+                        })
+                        continue
+                    }
+                },
+                .SplitKeys { kind } => {
+                    let n_keys = cmd.args.len() - 1u64
+                    let seq = c.next_seq
+                    c.next_seq += 1u64
+                    let parts: Vec<Option<Vec<u8>>> = if kind == RxFanOutKind.MGet {
+                        Vec.filled<Option<Vec<u8>>>(n_keys, .None)
+                    } else {
+                        []
+                    }
+                    c.pending_slots.push(RxReplySlot.FanOut {
+                        seq,
+                        kind,
+                        expected: n_keys,
+                        received: 0u64,
+                        int_sum: 0i64,
+                        first_err: .None,
+                        parts: move parts,
+                    })
+                    let sub_op: Vec<u8> = if kind == RxFanOutKind.MGet {
+                        rx_vec_copy(b"GET")
+                    } else {
+                        rx_vec_copy(op)
+                    }
+                    for ki in 0u64..n_keys {
+                        let k_bytes = cmd.args[ki + 1u64].clone()
+                        let owner = rx_key_owner(k_bytes.view_of(), st.node.config.num_groups, st.num_cores.to_u16())
+                        let sub_cmd = RespCommand { args: [sub_op.clone(), move k_bytes] }
+                        if owner == st.core_id {
+                            let wid = RX_WAIT_ID_BIT | st.next_wait_id
+                            st.next_wait_id += 1u64
+                            tmp_reply.clear()
+                            let out_k = st.node.exec_command(wid, c.resp3, sub_cmd, now_ms, mut tmp_reply, mut vsr_effects)
+                            match out_k {
+                                .PendingReplication { .. } => {
+                                    st.local_vsr_waiters.insert(wid, RxClusterWaiter {
+                                        reply_core: st.core_id,
+                                        conn_id: cid,
+                                        seq,
+                                        part_idx: ki,
+                                    })
+                                },
+                                .ProxyTo { node_id, slot: _ } => {
+                                    let raw_buf = std.bytes.Bytes.new()
+                                    encode_resp_command_raw(sub_cmd, mut raw_buf)
+                                    let req_id = st.next_proxy_req_id
+                                    st.next_proxy_req_id += 1u64
+                                    let frame = BusFrame.ProxyReq {
+                                        req_id,
+                                        resp3: c.resp3,
+                                        raw_cmd: std.bytes.Bytes.into_vec(move raw_buf),
+                                    }
+                                    if rx_enqueue_peer_proxy_frame(mut st, mut poll, opt_tune_ring, node_id, frame, now_ms) {
+                                        st.local_proxy_waiters.insert(req_id, RxLocalProxyWaiter {
+                                            reply_core: st.core_id,
+                                            conn_id: cid,
+                                            seq,
+                                            part_idx: ki,
+                                            peer_node_id: node_id,
+                                        })
+                                    } else {
+                                        rx_apply_reply_slot(
+                                            mut c.pending_slots,
+                                            mut c.write_buf,
+                                            seq,
+                                            ki,
+                                            rx_vec_copy(b"-TRYAGAIN proxy target node unavailable\r\n"),
+                                        )
+                                    }
+                                },
+                                _ => {
+                                    rx_apply_reply_slot(mut c.pending_slots, mut c.write_buf, seq, ki, rx_vec_copy(tmp_reply.view_of()))
+                                },
+                            }
+                        } else if owner < st.out_reqs.len() {
+                            st.out_reqs[owner].push(RxCrossReq {
+                                conn_id: cid,
+                                seq,
+                                part_idx: ki,
+                                resp3: c.resp3,
+                                cmd: move sub_cmd,
+                            })
+                        }
+                    }
+                    if rx_cluster_client_pending_write(c) > MAX_CONN_WRITE_BUF {
+                        return false
+                    }
+                    continue
+                },
+                .SplitPairs { kind } => {
+                    let n_pairs = (cmd.args.len() - 1u64) / 2u64
+                    let seq = c.next_seq
+                    c.next_seq += 1u64
+                    c.pending_slots.push(RxReplySlot.FanOut {
+                        seq,
+                        kind,
+                        expected: n_pairs,
+                        received: 0u64,
+                        int_sum: 0i64,
+                        first_err: .None,
+                        parts: [],
+                    })
+                    for pi in 0u64..n_pairs {
+                        let k_bytes = cmd.args[1u64 + pi * 2u64].clone()
+                        let v_bytes = cmd.args[2u64 + pi * 2u64].clone()
+                        let owner = rx_key_owner(k_bytes.view_of(), st.node.config.num_groups, st.num_cores.to_u16())
+                        let sub_cmd = RespCommand { args: [rx_vec_copy(b"SET"), move k_bytes, move v_bytes] }
+                        if owner == st.core_id {
+                            let wid = RX_WAIT_ID_BIT | st.next_wait_id
+                            st.next_wait_id += 1u64
+                            tmp_reply.clear()
+                            let out_k = st.node.exec_command(wid, c.resp3, sub_cmd, now_ms, mut tmp_reply, mut vsr_effects)
+                            match out_k {
+                                .PendingReplication { .. } => {
+                                    st.local_vsr_waiters.insert(wid, RxClusterWaiter {
+                                        reply_core: st.core_id,
+                                        conn_id: cid,
+                                        seq,
+                                        part_idx: pi,
+                                    })
+                                },
+                                .ProxyTo { node_id, slot: _ } => {
+                                    let raw_buf = std.bytes.Bytes.new()
+                                    encode_resp_command_raw(sub_cmd, mut raw_buf)
+                                    let req_id = st.next_proxy_req_id
+                                    st.next_proxy_req_id += 1u64
+                                    let frame = BusFrame.ProxyReq {
+                                        req_id,
+                                        resp3: c.resp3,
+                                        raw_cmd: std.bytes.Bytes.into_vec(move raw_buf),
+                                    }
+                                    if rx_enqueue_peer_proxy_frame(mut st, mut poll, opt_tune_ring, node_id, frame, now_ms) {
+                                        st.local_proxy_waiters.insert(req_id, RxLocalProxyWaiter {
+                                            reply_core: st.core_id,
+                                            conn_id: cid,
+                                            seq,
+                                            part_idx: pi,
+                                            peer_node_id: node_id,
+                                        })
+                                    } else {
+                                        rx_apply_reply_slot(
+                                            mut c.pending_slots,
+                                            mut c.write_buf,
+                                            seq,
+                                            pi,
+                                            rx_vec_copy(b"-TRYAGAIN proxy target node unavailable\r\n"),
+                                        )
+                                    }
+                                },
+                                _ => {
+                                    rx_apply_reply_slot(mut c.pending_slots, mut c.write_buf, seq, pi, rx_vec_copy(tmp_reply.view_of()))
+                                },
+                            }
+                        } else if owner < st.out_reqs.len() {
+                            st.out_reqs[owner].push(RxCrossReq {
+                                conn_id: cid,
+                                seq,
+                                part_idx: pi,
+                                resp3: c.resp3,
+                                cmd: move sub_cmd,
+                            })
+                        }
+                    }
+                    if rx_cluster_client_pending_write(c) > MAX_CONN_WRITE_BUF {
+                        return false
+                    }
+                    continue
+                },
+                .Local | .Broadcast { .. } => {},
+            }
+        }
+
+        // Ground-truth cluster admin verbs (READY, SAFETOEXIT, SCALEUP, DRAINNODE, SWAP, REMOVEVOTER).
+        if !c.in_multi {
+            if rx_cluster_try_handle_admin(mut st, mut poll, opt_tune_ring, cmd, now_ms, mut vsr_effects) is .Some(admin_rep) {
+                rx_cluster_emit_local_reply(mut c, admin_rep.view_of())
+                continue
+            }
         }
 
         // Cluster-wide replicated FLUSHDB / FLUSHALL across local primary groups + all connected peers.
@@ -4338,6 +5858,7 @@ priv fn rx_cluster_drive_client(
             match local_out {
                 .PendingReplication { .. } => {
                     st.local_vsr_waiters.insert(wid, RxClusterWaiter {
+                        reply_core: st.core_id,
                         conn_id: cid,
                         seq,
                         part_idx: 0u64,
@@ -4366,6 +5887,7 @@ priv fn rx_cluster_drive_client(
                 }
                 if rx_enqueue_peer_proxy_frame(mut st, mut poll, opt_tune_ring, pid, frame, now_ms) {
                     st.local_proxy_waiters.insert(req_id, RxLocalProxyWaiter {
+                        reply_core: st.core_id,
                         conn_id: cid,
                         seq,
                         part_idx: pi + 1u64,
@@ -4456,6 +5978,7 @@ priv fn rx_cluster_drive_client(
                 c.next_seq += 1u64
                 c.pending_slots.push(RxReplySlot.Pending { seq })
                 st.local_vsr_waiters.insert(exec_cid, RxClusterWaiter {
+                    reply_core: st.core_id,
                     conn_id: cid,
                     seq,
                     part_idx: 0u64,
@@ -4479,6 +6002,7 @@ priv fn rx_cluster_drive_client(
                     c.next_seq += 1u64
                     c.pending_slots.push(RxReplySlot.Pending { seq })
                     st.local_proxy_waiters.insert(req_id, RxLocalProxyWaiter {
+                        reply_core: st.core_id,
                         conn_id: cid,
                         seq,
                         part_idx: 0u64,
@@ -4604,18 +6128,15 @@ priv fn rx_cluster_fail_peer_proxies(
     let dirty: Vec<u64> = []
     for i in 0u64..failed.len() {
         let w = failed[i]
-        if st.clients.remove(w.conn_id) is .Some(c_raw) {
-            let c = move c_raw
-            rx_apply_reply_slot(
-                mut c.pending_slots,
-                mut c.write_buf,
-                w.seq,
-                w.part_idx,
-                rx_vec_copy(b"-TRYAGAIN peer disconnected during proxy\r\n"),
-            )
-            st.clients.insert(w.conn_id, move c)
-            dirty.push(w.conn_id)
-        }
+        rx_cluster_deliver_waiter_reply(
+            mut st,
+            w.reply_core,
+            w.conn_id,
+            w.seq,
+            w.part_idx,
+            rx_vec_copy(b"-TRYAGAIN peer disconnected during proxy\r\n"),
+            mut dirty,
+        )
     }
     rx_cluster_flush_dirty_clients(
         mut st,
@@ -4629,7 +6150,7 @@ priv fn rx_cluster_fail_peer_proxies(
 }
 
 /// Drains `vsr_effects` and `completed` replies produced by `AortaNode` in a bounded flat loop,
-/// coalescing client socket writes and peer TCP flushes at the end of the batch.
+/// running group-committed WAL flushes, epoch-fenced peer routing, and coalesced socket writes.
 priv fn rx_cluster_drain_outputs(
     mut st: RxClusterState,
     mut poll: std.sys.Poller,
@@ -4638,27 +6159,37 @@ priv fn rx_cluster_drain_outputs(
     now_ms: u64,
     mut vsr_effects: Vec<vsr.Effect>,
     mut completed: Vec<CompletedReply>,
-) needs { std.sys.Poll, std.sys.Net, std.sys.Dns, std.sys.Stdio } {
+) needs { std.sys.Poll, std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Stdio } {
     let dirty_clients: Vec<u64> = []
     let rounds: u64 = 0u64
     while (!vsr_effects.is_empty() || !completed.is_empty()) && rounds < 32u64 {
         rounds += 1u64
-        let effs = std.mem.take(mut vsr_effects)
+        let raw_effs = std.mem.take(mut vsr_effects)
+        let effs: Vec<vsr.Effect> = []
+        rx_wal_process_effects(mut st.wal, mut st.node, move raw_effs, now_ms, mut effs, mut completed)
         let reps = std.mem.take(mut completed)
 
         for eff in move effs {
             match move eff {
                 vsr.Effect.Send { to, msg } => {
-                    let target = to.to_u16()
+                    let gid = rx_vsr_msg_group_id(msg)
+                    let gidx = gid.to_u64()
+                    let (target, ep) = if gidx < st.node.vsr_node.groups.len() {
+                        let nid = st.node.vsr_node.groups[gidx].node_id_for_replica(to) ?? to.to_u16()
+                        (nid, st.node.vsr_node.groups[gidx].config_epoch)
+                    } else {
+                        (to.to_u16(), 0u64)
+                    }
+                    let env = vsr.Envelope { config_epoch: ep, msg: move msg }
                     if target == st.self_node_id {
-                        st.node.on_vsr_message(move msg, now_ms, mut vsr_effects, mut completed)
+                        st.node.on_vsr_envelope(move env, now_ms, mut vsr_effects, mut completed)
                     } else {
                         let _ = rx_enqueue_peer_vsr_frame(
                             mut st,
                             mut poll,
                             opt_tune_ring,
                             target,
-                            BusFrame.Vsr { msg: move msg },
+                            BusFrame.VsrEnv { env: move env },
                             now_ms,
                         )
                     }
@@ -4670,7 +6201,12 @@ priv fn rx_cluster_drain_outputs(
                     checkpoint_view,
                     checkpoint_checksum,
                 } => {
-                    let from_u16 = from.to_u16()
+                    let gidx = group_id.to_u64()
+                    let from_u16 = if gidx < st.node.vsr_node.groups.len() {
+                        st.node.vsr_node.groups[gidx].node_id_for_replica(from) ?? from.to_u16()
+                    } else {
+                        from.to_u16()
+                    }
                     st.pending_cp.insert(group_id, RxPendingCp {
                         cp_op: checkpoint_op,
                         cp_view: checkpoint_view,
@@ -4687,11 +6223,37 @@ priv fn rx_cluster_drain_outputs(
                         now_ms,
                     )
                 },
+                vsr.Effect.ConfigChanged { group_id, .. } => {
+                    rx_cluster_broadcast_group_config(mut st, mut poll, opt_tune_ring, group_id, now_ms)
+                    rx_cluster_sync_sibling_placement(mut st, group_id)
+                    if st.wal.enabled {
+                        match try st.wal.persist_meta(st.node) {
+                            .Ok(_) => {},
+                            .Err(e) => std.sys.Stdio.eprintln("aorta: WAL meta persist failed: $e"),
+                        }
+                    }
+                },
+                vsr.Effect.NeedConfig { group_id, .. } => {
+                    let pids = st.peers.keys()
+                    for pi in 0u64..pids.len() {
+                        let _ = rx_enqueue_peer_vsr_frame(
+                            mut st,
+                            mut poll,
+                            opt_tune_ring,
+                            pids[pi],
+                            BusFrame.CheckpointReq { group_id, from_node: st.self_node_id },
+                            now_ms,
+                        )
+                    }
+                },
+                vsr.Effect.LeaderChanged { group_id, .. } => {
+                    rx_cluster_broadcast_group_config(mut st, mut poll, opt_tune_ring, group_id, now_ms)
+                    rx_cluster_sync_sibling_placement(mut st, group_id)
+                },
                 vsr.Effect.Persist { .. }
                 | vsr.Effect.PersistView { .. }
                 | vsr.Effect.Commit { .. }
-                | vsr.Effect.RepairPersist { .. }
-                | vsr.Effect.LeaderChanged { .. } => {},
+                | vsr.Effect.RepairPersist { .. } => {},
             }
         }
 
@@ -4707,13 +6269,16 @@ priv fn rx_cluster_drain_outputs(
                     )
                 }
             } else if st.local_vsr_waiters.remove(rcid) is .Some(w) {
-                if st.clients.remove(w.conn_id) is .Some(c_raw) {
-                    let c = move c_raw
-                    let rbytes = move rep.bytes
-                    rx_apply_reply_slot(mut c.pending_slots, mut c.write_buf, w.seq, w.part_idx, move rbytes)
-                    st.clients.insert(w.conn_id, move c)
-                    dirty_clients.push(w.conn_id)
-                }
+                let rbytes = move rep.bytes
+                rx_cluster_deliver_waiter_reply(
+                    mut st,
+                    w.reply_core,
+                    w.conn_id,
+                    w.seq,
+                    w.part_idx,
+                    move rbytes,
+                    mut dirty_clients,
+                )
             }
         }
 
@@ -4731,6 +6296,23 @@ priv fn rx_cluster_drain_outputs(
         }
     }
 
+    if st.wal.enabled {
+        let ng = st.node.vsr_node.groups.len()
+        for g in 0u64..ng {
+            if st.node.owns_group(g) && g < st.last_snap_op.len() && !st.node.vsr_node.groups[g].retired {
+                let cop = st.node.vsr_node.groups[g].commit_op
+                if cop >= st.last_snap_op[g] + 1024u64 {
+                    match try st.wal.persist_group_snapshot(mut st.node, g.to_u16(), now_ms) {
+                        .Ok(_) => {
+                            st.last_snap_op[g] = cop
+                        },
+                        .Err(e) => std.sys.Stdio.eprintln("aorta: WAL snapshot persist failed: $e"),
+                    }
+                }
+            }
+        }
+    }
+
     rx_cluster_flush_all_peers(mut st, mut poll, opt_tune_ring, client_listen_raw, now_ms, mut vsr_effects)
 }
 
@@ -4744,7 +6326,7 @@ priv fn rx_cluster_handle_bus_frames(
     now_ms: u64,
     mut vsr_effects: Vec<vsr.Effect>,
     mut completed: Vec<CompletedReply>,
-) needs { std.sys.Poll, std.sys.Net, std.sys.Dns, std.sys.Stdio } {
+) needs { std.sys.Poll, std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Stdio } {
     let dirty_clients: Vec<u64> = []
     for frame in move frames {
         match move frame {
@@ -4752,19 +6334,42 @@ priv fn rx_cluster_handle_bus_frames(
                 rx_cluster_note_vsr_commit(mut st, msg)
                 st.node.on_vsr_message(move msg, now_ms, mut vsr_effects, mut completed)
             },
+            .VsrEnv { env } => {
+                rx_cluster_note_vsr_commit(mut st, env.msg)
+                st.node.on_vsr_envelope(move env, now_ms, mut vsr_effects, mut completed)
+            },
             .CheckpointReq { group_id, from_node } => {
                 let gidx = group_id.to_u64()
                 if gidx >= st.node.vsr_node.groups.len() {
                     continue
                 }
-                if !(st.node.vsr_node.groups[gidx].status is .Normal)
-                    || st.node.vsr_node.groups[gidx].commit_op == 0u64
-                {
+                let grp = st.node.vsr_node.groups[gidx]
+                if grp.retired || !(grp.status is .Normal) {
                     continue
                 }
-                let cp_op = st.node.vsr_node.groups[gidx].commit_op
-                let cp_view = st.node.vsr_node.groups[gidx].view
-                let cp_ck = st.node.vsr_node.groups[gidx].last_committed_checksum
+                let cp_op = grp.commit_op
+                let cp_view = grp.view
+                let cp_ck = grp.last_committed_checksum
+                let cfg_frame = BusFrame.GroupConfig {
+                    group_id,
+                    config_epoch: grp.config_epoch,
+                    view: cp_view,
+                    commit_op: cp_op,
+                    cp_checksum: cp_ck,
+                    voters: grp.voters.clone(),
+                }
+                let peer_conn_ok = match st.peers.get_view(from_node) {
+                    .Some(pv) => pv.state == RxPeerState.Connected,
+                    .None => false,
+                }
+                if peer_conn_ok {
+                    let _ = rx_enqueue_peer_vsr_frame(mut st, mut poll, opt_tune_ring, from_node, cfg_frame, now_ms)
+                } else if inbound_id_opt is .Some(inb_id) {
+                    rx_enqueue_inbound_frame(mut st, inb_id, cfg_frame)
+                }
+                if cp_op == 0u64 {
+                    continue
+                }
                 let data = st.node.encode_group_checkpoint(group_id, now_ms)
                 let cp_frame = BusFrame.CheckpointData {
                     group_id,
@@ -4772,10 +6377,6 @@ priv fn rx_cluster_handle_bus_frames(
                     cp_view,
                     cp_checksum: cp_ck,
                     data: move data,
-                }
-                let peer_conn_ok = match st.peers.get_view(from_node) {
-                    .Some(pv) => pv.state == RxPeerState.Connected,
-                    .None => false,
                 }
                 if peer_conn_ok {
                     let _ = rx_enqueue_peer_vsr_frame(mut st, mut poll, opt_tune_ring, from_node, cp_frame, now_ms)
@@ -4786,6 +6387,37 @@ priv fn rx_cluster_handle_bus_frames(
                 }
             },
             .CheckpointData { group_id, cp_op, cp_view, cp_checksum, data } => {
+                let gidx = group_id.to_u64()
+                if gidx < st.node.vsr_node.groups.len() && st.node.vsr_node.groups[gidx].retired {
+                    // Joining non-voting learner installing snapshot ahead of Step 1 (`3 -> 4`).
+                    let ok = st.node.install_disk_snapshot(group_id, data.view_of(), now_ms)
+                    if ok {
+                        if cp_op > 0u64 {
+                            let raw_fx: Vec<vsr.Effect> = []
+                            st.node.vsr_node.groups[gidx].install_checkpoint(cp_op, cp_view, cp_checksum, now_ms, mut raw_fx)
+                        }
+                        let ready_frame = BusFrame.LearnerReady {
+                            group_id,
+                            node_id: st.self_node_id,
+                            op: cp_op,
+                        }
+                        if inbound_id_opt is .Some(inb_id) {
+                            rx_enqueue_inbound_frame(mut st, inb_id, ready_frame)
+                        }
+                        let all_pids = st.peers.keys()
+                        for pi in 0u64..all_pids.len() {
+                            let _ = rx_enqueue_peer_vsr_frame(
+                                mut st,
+                                mut poll,
+                                opt_tune_ring,
+                                all_pids[pi],
+                                ready_frame,
+                                now_ms,
+                            )
+                        }
+                    }
+                    continue
+                }
                 let use_op = cp_op
                 let use_view = cp_view
                 let use_ck = cp_checksum
@@ -4809,6 +6441,69 @@ priv fn rx_cluster_handle_bus_frames(
                     let _ = st.pending_cp.remove(group_id)
                 }
             },
+            .GroupConfig { group_id, config_epoch, view, commit_op, cp_checksum, voters } => {
+                let gidx = group_id.to_u64()
+                if gidx >= st.node.vsr_node.groups.len() || voters.is_empty() {
+                    continue
+                }
+                let cur_ep = st.node.vsr_node.groups[gidx].config_epoch
+                let cur_vw = st.node.vsr_node.groups[gidx].view
+                let is_newer = config_epoch > cur_ep || (config_epoch == cur_ep && view >= cur_vw)
+                if is_newer && gidx < st.node.placement.groups.len() {
+                    let n_v = voters.len().to_u8()
+                    let p_idx = vsr.primary_for_view(group_id, view, n_v).to_u64()
+                    let p_nid = if p_idx < voters.len() { voters[p_idx] } else { voters[0u64] }
+                    st.node.placement.groups[gidx].voters = voters.clone()
+                    st.node.placement.groups[gidx].primary_node = p_nid
+                    st.node.placement.epoch += 1u64
+                    if config_epoch == cur_ep && view > cur_vw && st.node.vsr_node.groups[gidx].retired {
+                        st.node.vsr_node.groups[gidx].view = view
+                    }
+                    rx_cluster_sync_sibling_placement(mut st, group_id)
+                }
+                if config_epoch > cur_ep {
+                    let raw_fx: Vec<vsr.Effect> = []
+                    let _ = st.node.vsr_node.groups[gidx].install_membership(
+                        config_epoch,
+                        voters.clone(),
+                        view,
+                        commit_op,
+                        view,
+                        cp_checksum,
+                        now_ms,
+                        mut raw_fx,
+                    )
+                    eng_process_effects(mut st.node, move raw_fx, mut vsr_effects, mut completed)
+                }
+            },
+            .LearnerReady { group_id, node_id, op: _ } => {
+                if st.group_swaps.remove(group_id) is .Some(sw_raw) {
+                    let sw = move sw_raw
+                    if sw.stage == RxSwapStage.SyncingLearner && sw.add_node == node_id {
+                        let gidx = group_id.to_u64()
+                        if gidx < st.node.vsr_node.groups.len() && st.node.vsr_node.groups[gidx].is_primary() {
+                            let expanded = st.node.vsr_node.groups[gidx].voters.clone()
+                            if !rx_vec_contains_u16(expanded.view_of(), node_id) {
+                                expanded.push(node_id)
+                                let raw_fx: Vec<vsr.Effect> = []
+                                match try st.node.vsr_node.propose_reconfig(group_id, move expanded, now_ms, mut raw_fx) {
+                                    .Ok(_) => {
+                                        eng_process_effects(mut st.node, move raw_fx, mut vsr_effects, mut completed)
+                                    },
+                                    .Err(_) => {},
+                                }
+                            }
+                            sw.stage = RxSwapStage.AddingVoter
+                            sw.stage_since_ms = now_ms
+                            sw.last_action_ms = now_ms
+                        }
+                    }
+                    st.group_swaps.insert(group_id, move sw)
+                }
+            },
+            .PeerAdd { spec } => {
+                rx_cluster_register_peer(mut st, mut poll, opt_tune_ring, spec, now_ms)
+            },
             .ProxyReq { req_id, resp3, raw_cmd } => {
                 let .Some(inb_id) = inbound_id_opt else { continue }
                 let cmds: Vec<RespCommand> = []
@@ -4829,6 +6524,19 @@ priv fn rx_cluster_handle_bus_frames(
                                 mut st,
                                 inb_id,
                                 BusFrame.ProxyResp { req_id, raw_reply: rx_vec_copy(b"-ERR empty proxied command\r\n") },
+                            )
+                        } else if rx_cluster_try_handle_admin(
+                            mut st,
+                            mut poll,
+                            opt_tune_ring,
+                            cmds[0u64],
+                            now_ms,
+                            mut vsr_effects,
+                        ) is .Some(admin_rep) {
+                            rx_enqueue_inbound_frame(
+                                mut st,
+                                inb_id,
+                                BusFrame.ProxyResp { req_id, raw_reply: move admin_rep },
                             )
                         } else {
                             let pseq = st.next_proxy_conn_seq
@@ -4877,7 +6585,29 @@ priv fn rx_cluster_handle_bus_frames(
                                         req_id,
                                     })
                                 },
-                                .ProxyTo { .. } => {
+                                .ProxyTo { slot, .. } => {
+                                    let group_id = st.node.placement.group_for_slot(slot)
+                                    let gidx = group_id.to_u64()
+                                    if gidx < st.node.vsr_node.groups.len() && gidx < st.node.placement.groups.len() {
+                                        let grp = st.node.vsr_node.groups[gidx]
+                                        let vs = if !grp.retired {
+                                            grp.voters.clone()
+                                        } else {
+                                            st.node.placement.groups[gidx].voters.clone()
+                                        }
+                                        rx_enqueue_inbound_frame(
+                                            mut st,
+                                            inb_id,
+                                            BusFrame.GroupConfig {
+                                                group_id,
+                                                config_epoch: grp.config_epoch,
+                                                view: grp.view,
+                                                commit_op: grp.commit_op,
+                                                cp_checksum: grp.last_committed_checksum,
+                                                voters: move vs,
+                                            },
+                                        )
+                                    }
                                     rx_enqueue_inbound_frame(
                                         mut st,
                                         inb_id,
@@ -4894,12 +6624,15 @@ priv fn rx_cluster_handle_bus_frames(
             },
             .ProxyResp { req_id, raw_reply } => {
                 if st.local_proxy_waiters.remove(req_id) is .Some(w) {
-                    if st.clients.remove(w.conn_id) is .Some(c_raw) {
-                        let c = move c_raw
-                        rx_apply_reply_slot(mut c.pending_slots, mut c.write_buf, w.seq, w.part_idx, move raw_reply)
-                        st.clients.insert(w.conn_id, move c)
-                        dirty_clients.push(w.conn_id)
-                    }
+                    rx_cluster_deliver_waiter_reply(
+                        mut st,
+                        w.reply_core,
+                        w.conn_id,
+                        w.seq,
+                        w.part_idx,
+                        move raw_reply,
+                        mut dirty_clients,
+                    )
                 }
             },
         }
@@ -4920,7 +6653,7 @@ priv fn rx_cluster_handle_bus_frames(
 
 priv fn rx_run_cluster_poll(
     cfg: ServerConfig,
-) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Signals, std.sys.Stdio } {
+) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Signals, std.sys.Stdio } {
     let .Some(client_addr) = rx_resolve_addr(cfg.host, cfg.client_port) else {
         std.sys.Stdio.eprintln("aorta: failed to resolve client listen address '${cfg.host}:${cfg.client_port}'")
         return 1u8
@@ -4959,11 +6692,39 @@ priv fn rx_run_cluster_poll(
         },
     }
 
+    let wal = try {
+        WalStore.open(cfg.data_dir, cfg.node_id, cfg.durability, cfg.num_groups)?
+    } catch {
+        err => {
+            std.sys.Stdio.eprintln("aorta: failed to open cluster WAL: $err")
+            rx_close_fd(cluster_listen_raw)
+            rx_close_fd(client_listen_raw)
+            return 1u8
+        },
+    }
+
+    let clk = rx_clock_new()
+    let init_ms = rx_clock_now_ms(clk)
+    if wal.enabled {
+        match try wal.recover_into_node(mut node, init_ms) {
+            .Ok(_) => {},
+            .Err(err) => {
+                std.sys.Stdio.eprintln("aorta: failed to recover cluster WAL: $err")
+                wal.close()
+                rx_close_fd(cluster_listen_raw)
+                rx_close_fd(client_listen_raw)
+                return 1u8
+            },
+        }
+    }
+    node.vsr_node.reset_liveness(init_ms)
+
     let poll = try {
         std.sys.Poll.open()?
     } catch {
         err => {
             std.sys.Stdio.eprintln("aorta: failed to open poller: $err")
+            wal.close()
             rx_close_fd(cluster_listen_raw)
             rx_close_fd(client_listen_raw)
             return 1u8
@@ -4981,6 +6742,7 @@ priv fn rx_run_cluster_poll(
         std.sys.Stdio.eprintln("aorta: failed to register cluster listeners")
         rx_close_opt_uring(move opt_tune_ring)
         std.sys.Poll.close(mut poll) ?? ()
+        wal.close()
         rx_close_fd(cluster_listen_raw)
         rx_close_fd(client_listen_raw)
         return 1u8
@@ -4994,29 +6756,41 @@ priv fn rx_run_cluster_poll(
         }
     }
 
-    let clk = rx_clock_new()
-    let init_ms = rx_clock_now_ms(clk)
     let last_tick_ms = init_ms
     let n_groups = node.vsr_node.groups.len()
+    let init_snap_ops: Vec<u64> = Vec.with_capacity<u64>(n_groups)
+    for g in 0u64..n_groups {
+        init_snap_ops.push(node.vsr_node.groups[g].checkpoint_op)
+    }
 
     let st = RxClusterState {
         self_node_id: cfg.node_id,
+        core_id: 0u64,
+        num_cores: 1u64,
         boot_ms: init_ms,
         vsr_msgs_rx: 0u64,
         peer_known_commit: Vec.filled<u64>(n_groups, 0u64),
+        last_snap_op: move init_snap_ops,
         node: move node,
+        wal: move wal,
         clients: Map.new(),
         peers: move peers_map,
         inbound_peers: Map.new(),
         pending_cp: Map.new(),
+        group_swaps: Map.new(),
         local_vsr_waiters: Map.new(),
         local_proxy_waiters: Map.new(),
         remote_proxy_waiters: Map.new(),
+        cross_fanouts: Map.new(),
+        out_reqs: [],
+        out_resps: [],
+        extra_core_msgs: [],
         next_conn_id: 1u64,
         next_wait_id: 1u64,
         next_inbound_id: 1u64,
         next_proxy_req_id: 1u64,
         next_proxy_conn_seq: 1u64,
+        next_cross_fanout_id: 1u64,
         draining: false,
         drain_start_ms: 0u64,
         drain_deadline_ms: 0u64,
@@ -5028,7 +6802,7 @@ priv fn rx_run_cluster_poll(
         let pid = init_pids[i]
         if st.peers.remove(pid) is .Some(p_raw) {
             let p = move p_raw
-            if rx_peer_try_connect(mut poll, opt_tune_ring, mut p, init_ms) {
+            if rx_peer_try_connect(mut poll, opt_tune_ring, mut p, 0u16, init_ms) {
                 st.node.placement.on_pod_recovered(pid)
             }
             st.peers.insert(pid, move p)
@@ -5392,7 +7166,15 @@ priv fn rx_run_cluster_poll(
         if now_ms >= last_tick_ms + RX_TICK_MS {
             last_tick_ms = now_ms
             st.node.on_tick(now_ms, mut vsr_effects, mut completed)
+            rx_cluster_drive_swaps(mut st, mut poll, opt_tune_ring, now_ms, mut vsr_effects, mut completed)
             rx_cluster_drain_outputs(mut st, mut poll, opt_tune_ring, client_listen_raw, now_ms, mut vsr_effects, mut completed)
+
+            if st.wal.enabled && st.wal.durability == DurabilityMode.QuorumRamWalAsync && st.wal.has_pending() {
+                match try st.wal.flush_sync() {
+                    .Ok(_) => {},
+                    .Err(e) => std.sys.Stdio.eprintln("aorta: async cluster WAL tick sync failed: $e"),
+                }
+            }
 
             // Lazily reconnect disconnected peers and expire stuck non-blocking connects.
             let timed_out_peers: Vec<u16> = []
@@ -5402,7 +7184,7 @@ priv fn rx_run_cluster_poll(
                 if st.peers.remove(pid) is .Some(p_raw) {
                     let p = move p_raw
                     if p.state == RxPeerState.Disconnected && !st.draining {
-                        if rx_peer_try_connect(mut poll, opt_tune_ring, mut p, now_ms) {
+                        if rx_peer_try_connect(mut poll, opt_tune_ring, mut p, 0u16, now_ms) {
                             st.node.placement.on_pod_recovered(pid)
                         }
                     } else if p.state == RxPeerState.Connecting
@@ -5513,6 +7295,17 @@ priv fn rx_run_cluster_poll(
         }
     }
 
+    if st.wal.enabled {
+        match try st.wal.flush_sync() {
+            .Ok(_) => {},
+            .Err(_) => {},
+        }
+        match try st.wal.persist_meta(st.node) {
+            .Ok(_) => {},
+            .Err(_) => {},
+        }
+        st.wal.close()
+    }
     for (_, c) in move st.clients.into_entries() {
         std.sys.Poll.deregister(mut poll, c.fd) ?? ()
         rx_close_fd(c.fd)
@@ -5537,11 +7330,926 @@ priv fn rx_run_cluster_poll(
 }
 
 // ---------------------------------------------------------------------------
+// Multi-Core Shared-Nothing Cluster Reactor (`SO_REUSEPORT` + per-core bus)
+// ---------------------------------------------------------------------------
+
+priv fn rx_cluster_flush_mc_out(
+    mut st: RxClusterState,
+    channels: Vec<std.sync.Channel<RxCoreMsg>>,
+    peer_wakers: Vec<RxWake>,
+    mut retry_queues: Vec<std.VecDeque<RxCoreMsg>>,
+) {
+    rx_flush_remote_batches(st.core_id, st.num_cores, mut st.out_reqs, channels, peer_wakers, mut retry_queues)
+    for origin in 0u64..st.num_cores {
+        if origin < st.out_resps.len() && !st.out_resps[origin].is_empty() {
+            let items = std.mem.take(mut st.out_resps[origin])
+            rx_send_core_msg(
+                channels,
+                peer_wakers,
+                mut retry_queues,
+                origin,
+                RxCoreMsg.RespBatch { items: move items },
+            )
+        }
+    }
+    rx_flush_extra_core_msgs(mut st.extra_core_msgs, channels, peer_wakers, mut retry_queues)
+    rx_flush_retry_queues(channels, peer_wakers, mut retry_queues)
+}
+
+priv fn rx_cluster_drain_inbox(
+    mut st: RxClusterState,
+    mut poll: std.sys.Poller,
+    opt_tune_ring: Option<std.sys.Uring>,
+    client_listen_raw: i32,
+    channels: Vec<std.sync.Channel<RxCoreMsg>>,
+    peer_wakers: Vec<RxWake>,
+    mut retry_queues: Vec<std.VecDeque<RxCoreMsg>>,
+    mut inbox_buf: Vec<RxCoreMsg>,
+    now_ms: u64,
+    mut vsr_effects: Vec<vsr.Effect>,
+    mut completed: Vec<CompletedReply>,
+) needs { std.sys.Poll, std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Stdio } {
+    let chs = channels.view_linear()
+    if st.core_id >= chs.len() {
+        return
+    }
+    inbox_buf.clear()
+    let got = std.sync.Channel.drain(chs[st.core_id], mut inbox_buf)
+    if got == 0u64 {
+        return
+    }
+    let dirty_clients: Vec<u64> = []
+    let msgs = std.mem.take(mut inbox_buf)
+    for msg in move msgs {
+        match move msg {
+            .ReqBatch { from_core, items } => {
+                for req in move items {
+                    rx_cluster_exec_for_slot(
+                        mut st,
+                        mut poll,
+                        opt_tune_ring,
+                        client_listen_raw,
+                        from_core,
+                        req.conn_id,
+                        req.seq,
+                        req.part_idx,
+                        req.resp3,
+                        req.cmd,
+                        now_ms,
+                        mut vsr_effects,
+                        mut dirty_clients,
+                    )
+                }
+            },
+            .RespBatch { items } => {
+                for resp in move items {
+                    if st.clients.remove(resp.conn_id) is .Some(c_raw) {
+                        let c = move c_raw
+                        rx_apply_reply_slot(
+                            mut c.pending_slots,
+                            mut c.write_buf,
+                            resp.seq,
+                            resp.part_idx,
+                            move resp.bytes,
+                        )
+                        st.clients.insert(resp.conn_id, move c)
+                        dirty_clients.push(resp.conn_id)
+                    }
+                }
+            },
+            .GroupPlacement { group_id, primary_node, voters } => {
+                let gidx = group_id.to_u64()
+                if gidx < st.node.placement.groups.len() && !st.node.owns_group(gidx) {
+                    st.node.placement.groups[gidx].primary_node = primary_node
+                    st.node.placement.groups[gidx].voters = move voters
+                    st.node.placement.epoch += 1u64
+                }
+            },
+            .RenameTake { .. } | .RenamePut { .. } => {},
+        }
+    }
+    if !dirty_clients.is_empty() {
+        rx_cluster_flush_dirty_clients(
+            mut st,
+            mut poll,
+            opt_tune_ring,
+            client_listen_raw,
+            dirty_clients,
+            now_ms,
+            mut vsr_effects,
+        )
+    }
+    rx_cluster_drain_outputs(mut st, mut poll, opt_tune_ring, client_listen_raw, now_ms, mut vsr_effects, mut completed)
+    rx_cluster_flush_mc_out(mut st, channels, peer_wakers, mut retry_queues)
+}
+
+priv fn rx_run_cluster_mc_worker(
+    core_id: u64,
+    num_cores: u64,
+    cfg: ServerConfig,
+    client_addr: std.sys.SocketAddr,
+    channels: Vec<std.sync.Channel<RxCoreMsg>>,
+    wakers_slot: Shared<Mutex<Vec<RxWakeEntry>>>,
+    stop_flag: Shared<Atomic<u32>>,
+    startup_err: Shared<Atomic<u32>>,
+    ready_barrier: std.sync.Barrier,
+) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Stdio } {
+    let core_cluster_port = cfg.cluster_port + core_id.to_u16()
+    let .Some(cluster_addr) = rx_resolve_addr(cfg.host, core_cluster_port) else {
+        std.sys.Stdio.eprintln("aorta[core $core_id]: failed to resolve cluster bus ${cfg.host}:$core_cluster_port")
+        rx_flag_set(startup_err)
+        rx_mc_publish_and_wait(core_id, RxWake.None, wakers_slot, ready_barrier)
+        return 1u8
+    }
+
+    let client_listen_raw = try {
+        rx_bind_listener(client_addr, true)?
+    } catch {
+        err => {
+            std.sys.Stdio.eprintln("aorta[core $core_id]: failed to bind client ${cfg.host}:${cfg.client_port}: $err")
+            rx_flag_set(startup_err)
+            rx_mc_publish_and_wait(core_id, RxWake.None, wakers_slot, ready_barrier)
+            return 1u8
+        },
+    }
+    let cluster_listen_raw = try {
+        rx_bind_listener(cluster_addr, false)?
+    } catch {
+        err => {
+            std.sys.Stdio.eprintln("aorta[core $core_id]: failed to bind cluster bus ${cfg.host}:$core_cluster_port: $err")
+            rx_close_fd(client_listen_raw)
+            rx_flag_set(startup_err)
+            rx_mc_publish_and_wait(core_id, RxWake.None, wakers_slot, ready_barrier)
+            return 1u8
+        },
+    }
+
+    let core_cfg = cfg.clone()
+    if core_cfg.maxmemory_bytes > 0u64 && num_cores > 0u64 {
+        let slice_mem = core_cfg.maxmemory_bytes / num_cores
+        core_cfg.maxmemory_bytes = if slice_mem == 0u64 { 1u64 } else { slice_mem }
+    }
+    let node = try {
+        AortaNode.new(core_cfg)?
+    } catch {
+        err => {
+            std.sys.Stdio.eprintln("aorta[core $core_id]: failed to initialize cluster node: $err")
+            rx_close_fd(cluster_listen_raw)
+            rx_close_fd(client_listen_raw)
+            rx_flag_set(startup_err)
+            rx_mc_publish_and_wait(core_id, RxWake.None, wakers_slot, ready_barrier)
+            return 1u8
+        },
+    }
+    node.core_id = core_id
+    node.shard_cores = num_cores
+
+    let wal_dir = if cfg.durability != DurabilityMode.QuorumRam {
+        "${cfg.data_dir}/core-$core_id"
+    } else {
+        ""
+    }
+    let wal = try {
+        WalStore.open(wal_dir, cfg.node_id, cfg.durability, cfg.num_groups)?
+    } catch {
+        err => {
+            std.sys.Stdio.eprintln("aorta[core $core_id]: failed to open cluster WAL: $err")
+            rx_close_fd(cluster_listen_raw)
+            rx_close_fd(client_listen_raw)
+            rx_flag_set(startup_err)
+            rx_mc_publish_and_wait(core_id, RxWake.None, wakers_slot, ready_barrier)
+            return 1u8
+        },
+    }
+
+    let clk = rx_clock_new()
+    let init_ms = rx_clock_now_ms(clk)
+    if wal.enabled {
+        match try wal.recover_into_node(mut node, init_ms) {
+            .Ok(_) => {},
+            .Err(err) => {
+                std.sys.Stdio.eprintln("aorta[core $core_id]: failed to recover cluster WAL: $err")
+                wal.close()
+                rx_close_fd(cluster_listen_raw)
+                rx_close_fd(client_listen_raw)
+                rx_flag_set(startup_err)
+                rx_mc_publish_and_wait(core_id, RxWake.None, wakers_slot, ready_barrier)
+                return 1u8
+            },
+        }
+    }
+    node.vsr_node.reset_liveness(init_ms)
+
+    let poll = try {
+        std.sys.Poll.open()?
+    } catch {
+        err => {
+            std.sys.Stdio.eprintln("aorta[core $core_id]: failed to open poller: $err")
+            wal.close()
+            rx_close_fd(cluster_listen_raw)
+            rx_close_fd(client_listen_raw)
+            rx_flag_set(startup_err)
+            rx_mc_publish_and_wait(core_id, RxWake.None, wakers_slot, ready_barrier)
+            return 1u8
+        },
+    }
+    let waker = try {
+        std.sys.Poller.waker(mut poll, std.sys.WAKE_TOKEN)?
+    } catch {
+        err => {
+            std.sys.Stdio.eprintln("aorta[core $core_id]: failed to create poll waker: $err")
+            std.sys.Poll.close(mut poll) ?? ()
+            wal.close()
+            rx_close_fd(cluster_listen_raw)
+            rx_close_fd(client_listen_raw)
+            rx_flag_set(startup_err)
+            rx_mc_publish_and_wait(core_id, RxWake.None, wakers_slot, ready_barrier)
+            return 1u8
+        },
+    }
+
+    let opt_tune_ring = rx_try_open_uring(client_listen_raw)
+
+    let reg_ok = rx_watch_fd(mut poll, client_listen_raw, RX_TOK_CLIENT_LISTEN, std.sys.Interest.of(.Readable))
+        && rx_watch_fd(mut poll, cluster_listen_raw, RX_TOK_CLUSTER_LISTEN, std.sys.Interest.of(.Readable))
+    if !reg_ok {
+        std.sys.Stdio.eprintln("aorta[core $core_id]: failed to register cluster listeners")
+        rx_close_opt_uring(move opt_tune_ring)
+        std.sys.Poll.close(mut poll) ?? ()
+        wal.close()
+        rx_close_fd(cluster_listen_raw)
+        rx_close_fd(client_listen_raw)
+        rx_flag_set(startup_err)
+        rx_mc_publish_and_wait(core_id, RxWake.Poll { waker: move waker }, wakers_slot, ready_barrier)
+        return 1u8
+    }
+
+    rx_mc_publish_and_wait(core_id, RxWake.Poll { waker: move waker }, wakers_slot, ready_barrier)
+    if rx_flag_load(startup_err) {
+        rx_close_opt_uring(move opt_tune_ring)
+        std.sys.Poll.deregister(mut poll, cluster_listen_raw) ?? ()
+        std.sys.Poll.deregister(mut poll, client_listen_raw) ?? ()
+        std.sys.Poll.close(mut poll) ?? ()
+        wal.close()
+        rx_close_fd(cluster_listen_raw)
+        rx_close_fd(client_listen_raw)
+        return 1u8
+    }
+    let peer_wakers = rx_snapshot_peer_wakers(num_cores, wakers_slot)
+
+    let peers_map: Map<u16, RxPeerConn> = Map.new()
+    for i in 0u64..cfg.peers.len() {
+        let p = cfg.peers[i]
+        if p.node_id != cfg.node_id {
+            peers_map.insert(p.node_id, rx_peer_conn_new(p))
+        }
+    }
+
+    let n_groups = node.vsr_node.groups.len()
+    let init_snap_ops: Vec<u64> = Vec.with_capacity<u64>(n_groups)
+    for g in 0u64..n_groups {
+        init_snap_ops.push(node.vsr_node.groups[g].checkpoint_op)
+    }
+    let out_reqs: Vec<Vec<RxCrossReq>> = Vec.with_capacity<Vec<RxCrossReq>>(num_cores)
+    let out_resps: Vec<Vec<RxCrossResp>> = Vec.with_capacity<Vec<RxCrossResp>>(num_cores)
+    let retry_queues: Vec<std.VecDeque<RxCoreMsg>> = Vec.with_capacity<std.VecDeque<RxCoreMsg>>(num_cores)
+    for _ in 0u64..num_cores {
+        out_reqs.push([])
+        out_resps.push([])
+        retry_queues.push(std.VecDeque.new<RxCoreMsg>())
+    }
+
+    let st = RxClusterState {
+        self_node_id: cfg.node_id,
+        core_id,
+        num_cores,
+        boot_ms: init_ms,
+        vsr_msgs_rx: 0u64,
+        peer_known_commit: Vec.filled<u64>(n_groups, 0u64),
+        last_snap_op: move init_snap_ops,
+        node: move node,
+        wal: move wal,
+        clients: Map.new(),
+        peers: move peers_map,
+        inbound_peers: Map.new(),
+        pending_cp: Map.new(),
+        group_swaps: Map.new(),
+        local_vsr_waiters: Map.new(),
+        local_proxy_waiters: Map.new(),
+        remote_proxy_waiters: Map.new(),
+        cross_fanouts: Map.new(),
+        out_reqs: move out_reqs,
+        out_resps: move out_resps,
+        extra_core_msgs: [],
+        next_conn_id: 1u64,
+        next_wait_id: 1u64,
+        next_inbound_id: 1u64,
+        next_proxy_req_id: 1u64,
+        next_proxy_conn_seq: 1u64,
+        next_cross_fanout_id: 1u64,
+        draining: false,
+        drain_start_ms: 0u64,
+        drain_deadline_ms: 0u64,
+    }
+
+    let init_pids = st.peers.keys()
+    for i in 0u64..init_pids.len() {
+        let pid = init_pids[i]
+        if st.peers.remove(pid) is .Some(p_raw) {
+            let p = move p_raw
+            if rx_peer_try_connect(mut poll, opt_tune_ring, mut p, core_id.to_u16(), init_ms) {
+                st.node.placement.on_pod_recovered(pid)
+            }
+            st.peers.insert(pid, move p)
+        }
+    }
+
+    let last_tick_ms = init_ms
+    let ready: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(std.sys.POLL_BATCH)
+    let inbox_buf: Vec<RxCoreMsg> = Vec.with_capacity<RxCoreMsg>(64u64)
+    let vsr_effects: Vec<vsr.Effect> = []
+    let completed: Vec<CompletedReply> = []
+    let exit_code: u8 = 0u8
+
+    loop {
+        ready.clear()
+        let wait_res = try std.sys.Poll.wait(mut poll, mut ready, .Some(RX_TICK_NS))
+        match wait_res {
+            .Err(err) => {
+                if !err.is_interrupted() {
+                    std.sys.Stdio.eprintln("aorta[core $core_id]: poll wait failed: $err")
+                    exit_code = 1u8
+                    break
+                }
+            },
+            .Ok(_) => {},
+        }
+
+        let now_ms = rx_clock_now_ms(clk)
+        let woken: bool = false
+        for ei in 0u64..ready.len() {
+            let ev = ready[ei]
+            let tok = ev.token.raw
+            if tok == std.sys.WAKE_TOKEN.raw {
+                woken = true
+            } else if tok == RX_TOK_CLIENT_LISTEN {
+                if !st.draining {
+                    loop {
+                        let .Some(cfd) = rx_accept_one(client_listen_raw) else { break }
+                        rx_maybe_tune_tcp(opt_tune_ring, cfd)
+                        let cid = ((core_id & 0xffu64) << 44u64) | (st.next_conn_id & 0x0fff_ffff_ffffu64)
+                        st.next_conn_id += 1u64
+                        let c = rx_cluster_client_new(cfd, cid)
+                        let (ok, wm) = rx_update_watch(
+                            mut poll,
+                            cfd,
+                            RX_TOK_CLIENT | cid,
+                            RX_WATCH_NONE,
+                            RX_WATCH_READ,
+                        )
+                        if ok {
+                            c.watched_mask = wm
+                            st.clients.insert(cid, move c)
+                        } else {
+                            rx_close_fd(cfd)
+                        }
+                    }
+                }
+            } else if tok == RX_TOK_CLUSTER_LISTEN {
+                loop {
+                    let .Some(pfd) = rx_accept_one(cluster_listen_raw) else { break }
+                    rx_maybe_tune_tcp(opt_tune_ring, pfd)
+                    let iid = st.next_inbound_id
+                    st.next_inbound_id += 1u64
+                    let inb = rx_inbound_peer_new(iid, pfd)
+                    let (ok, wm) = rx_update_watch(
+                        mut poll,
+                        pfd,
+                        RX_TOK_PEER_IN | iid,
+                        RX_WATCH_NONE,
+                        RX_WATCH_READ,
+                    )
+                    if ok {
+                        inb.watched_mask = wm
+                        st.inbound_peers.insert(iid, move inb)
+                    } else {
+                        rx_close_fd(pfd)
+                    }
+                }
+            } else if (tok & RX_TOK_MASK) == RX_TOK_CLIENT {
+                let cid = tok & RX_TOK_ID_MASK
+                let .Some(c) = st.clients.remove(cid) else { continue }
+                let alive: bool = true
+                let cfd = c.fd
+                if ev.error || (ev.hangup && !ev.readable) {
+                    alive = false
+                }
+                if alive && ev.readable && !c.closing {
+                    let iters: u64 = 0u64
+                    while iters < RX_MAX_READ_ITERS && alive && !c.closing {
+                        iters += 1u64
+                        if c.read_buf.len() >= MAX_CONN_READ_BUF {
+                            break
+                        }
+                        let space = MAX_CONN_READ_BUF - c.read_buf.len()
+                        let chunk = if space > RX_READ_CHUNK { RX_READ_CHUNK } else { space }
+                        match rx_read_some(cfd, mut c.read_buf, chunk) {
+                            .Moved { n } => {
+                                if n < chunk {
+                                    break
+                                }
+                            },
+                            .Blocked => break,
+                            .Ended | .Failed => {
+                                alive = false
+                                break
+                            },
+                        }
+                    }
+                    if alive && !c.read_buf.is_empty() {
+                        let cmds: Vec<RespCommand> = []
+                        let parsed = try parse_commands(c.read_buf.view_of(), mut cmds)
+                        match parsed {
+                            .Ok(consumed) => {
+                                if consumed > 0u64 {
+                                    c.read_buf.consume(consumed)
+                                }
+                                for cmd in move cmds {
+                                    c.pending_cmds.push_back(move cmd)
+                                }
+                            },
+                            .Err(perr) => {
+                                let eb = std.bytes.Bytes.new()
+                                rx_write_resp_parse_err(perr, mut eb)
+                                rx_cluster_emit_local_reply(mut c, eb.view_of())
+                                c.closing = true
+                            },
+                        }
+                    }
+                    if alive && !c.pending_cmds.is_empty() {
+                        alive = rx_cluster_drive_client(
+                            mut st,
+                            mut poll,
+                            opt_tune_ring,
+                            client_listen_raw,
+                            mut c,
+                            now_ms,
+                            mut vsr_effects,
+                        )
+                    }
+                }
+                rx_cluster_finish_client(mut st, mut poll, move c, alive)
+                rx_cluster_drain_outputs(mut st, mut poll, opt_tune_ring, client_listen_raw, now_ms, mut vsr_effects, mut completed)
+                rx_cluster_flush_mc_out(mut st, channels, peer_wakers, mut retry_queues)
+            } else if (tok & RX_TOK_MASK) == RX_TOK_PEER_OUT {
+                let pid = (tok & RX_TOK_ID_MASK).to_u16()
+                let .Some(p) = st.peers.remove(pid) else { continue }
+                let pfd = p.fd
+                let disconnected: bool = false
+                let was_connected: bool = false
+                let became_connected: bool = false
+                let decoded_frames: Vec<BusFrame> = []
+
+                if p.state == RxPeerState.Connecting {
+                    if ev.error || ev.hangup {
+                        was_connected = rx_peer_disconnect(mut poll, mut p, now_ms)
+                        disconnected = true
+                    } else if ev.writable {
+                        let f = std.os.from_raw(pfd)
+                        let fin_ok: bool = try {
+                            std.sys.Net.connect_finish(f)?
+                            true
+                        } catch {
+                            std.sys.IoError { .. } => false,
+                        }
+                        let _ = std.os.into_raw(move f)
+                        if !fin_ok {
+                            was_connected = rx_peer_disconnect(mut poll, mut p, now_ms)
+                            disconnected = true
+                        } else {
+                            p.state = RxPeerState.Connected
+                            p.connect_start_ms = 0u64
+                            became_connected = true
+                            if rx_peer_pending_write(p) > 0u64 {
+                                let off = p.write_off
+                                let (ok_w, new_off) = rx_flush_buf(pfd, mut p.write_buf, off)
+                                p.write_off = new_off
+                                if !ok_w {
+                                    was_connected = rx_peer_disconnect(mut poll, mut p, now_ms)
+                                    disconnected = true
+                                }
+                            }
+                            if !disconnected && !rx_peer_update_watch(mut poll, mut p) {
+                                was_connected = rx_peer_disconnect(mut poll, mut p, now_ms)
+                                disconnected = true
+                            }
+                        }
+                    }
+                } else if p.state == RxPeerState.Connected {
+                    if ev.error || (ev.hangup && !ev.readable) {
+                        was_connected = rx_peer_disconnect(mut poll, mut p, now_ms)
+                        disconnected = true
+                    }
+                    if !disconnected && ev.readable {
+                        let iters: u64 = 0u64
+                        while iters < RX_PEER_MAX_READ_ITERS && !disconnected {
+                            iters += 1u64
+                            if p.read_buf.len() >= RX_PEER_MAX_READ_BUF {
+                                break
+                            }
+                            let space = RX_PEER_MAX_READ_BUF - p.read_buf.len()
+                            let chunk = if space > RX_READ_CHUNK { RX_READ_CHUNK } else { space }
+                            match rx_read_some(pfd, mut p.read_buf, chunk) {
+                                .Moved { n } => {
+                                    if n < chunk {
+                                        break
+                                    }
+                                },
+                                .Blocked => break,
+                                .Ended | .Failed => {
+                                    was_connected = rx_peer_disconnect(mut poll, mut p, now_ms)
+                                    disconnected = true
+                                    break
+                                },
+                            }
+                        }
+                        if !disconnected && !p.read_buf.is_empty() {
+                            match try decode_bus_frames(p.read_buf.view_of(), mut decoded_frames) {
+                                .Ok(consumed) => {
+                                    if consumed > 0u64 {
+                                        p.read_buf.consume(consumed)
+                                    }
+                                },
+                                .Err(_) => {
+                                    was_connected = rx_peer_disconnect(mut poll, mut p, now_ms)
+                                    disconnected = true
+                                },
+                            }
+                        }
+                    }
+                    if !disconnected && rx_peer_pending_write(p) > 0u64 {
+                        let off = p.write_off
+                        let (ok_w, new_off) = rx_flush_buf(pfd, mut p.write_buf, off)
+                        p.write_off = new_off
+                        if !ok_w {
+                            was_connected = rx_peer_disconnect(mut poll, mut p, now_ms)
+                            disconnected = true
+                        }
+                    }
+                    if !disconnected && !rx_peer_update_watch(mut poll, mut p) {
+                        was_connected = rx_peer_disconnect(mut poll, mut p, now_ms)
+                        disconnected = true
+                    }
+                }
+
+                st.peers.insert(pid, move p)
+                if became_connected {
+                    st.node.placement.on_pod_recovered(pid)
+                }
+                if disconnected {
+                    if was_connected {
+                        let _ = st.node.placement.on_pod_crash(pid)
+                    }
+                    rx_cluster_fail_peer_proxies(mut st, mut poll, opt_tune_ring, client_listen_raw, pid, now_ms, mut vsr_effects)
+                    rx_cluster_drain_outputs(mut st, mut poll, opt_tune_ring, client_listen_raw, now_ms, mut vsr_effects, mut completed)
+                    rx_cluster_flush_mc_out(mut st, channels, peer_wakers, mut retry_queues)
+                }
+                if !decoded_frames.is_empty() {
+                    rx_cluster_handle_bus_frames(
+                        mut st,
+                        mut poll,
+                        opt_tune_ring,
+                        client_listen_raw,
+                        .None,
+                        move decoded_frames,
+                        now_ms,
+                        mut vsr_effects,
+                        mut completed,
+                    )
+                    rx_cluster_flush_mc_out(mut st, channels, peer_wakers, mut retry_queues)
+                }
+            } else if (tok & RX_TOK_MASK) == RX_TOK_PEER_IN {
+                let iid = tok & RX_TOK_ID_MASK
+                let .Some(inb) = st.inbound_peers.remove(iid) else { continue }
+                let alive: bool = true
+                let ifd = inb.fd
+                let decoded_frames: Vec<BusFrame> = []
+                if ev.error || (ev.hangup && !ev.readable) {
+                    alive = false
+                }
+                if alive && ev.readable {
+                    let iters: u64 = 0u64
+                    while iters < RX_PEER_MAX_READ_ITERS && alive {
+                        iters += 1u64
+                        if inb.read_buf.len() >= RX_PEER_MAX_READ_BUF {
+                            break
+                        }
+                        let space = RX_PEER_MAX_READ_BUF - inb.read_buf.len()
+                        let chunk = if space > RX_READ_CHUNK { RX_READ_CHUNK } else { space }
+                        match rx_read_some(ifd, mut inb.read_buf, chunk) {
+                            .Moved { n } => {
+                                if n < chunk {
+                                    break
+                                }
+                            },
+                            .Blocked => break,
+                            .Ended | .Failed => {
+                                alive = false
+                                break
+                            },
+                        }
+                    }
+                    if alive && !inb.read_buf.is_empty() {
+                        match try decode_bus_frames(inb.read_buf.view_of(), mut decoded_frames) {
+                            .Ok(consumed) => {
+                                if consumed > 0u64 {
+                                    inb.read_buf.consume(consumed)
+                                }
+                            },
+                            .Err(_) => {
+                                alive = false
+                            },
+                        }
+                    }
+                }
+                if alive && rx_inbound_pending_write(inb) > 0u64 {
+                    let off = inb.write_off
+                    let (ok_w, new_off) = rx_flush_buf(ifd, mut inb.write_buf, off)
+                    inb.write_off = new_off
+                    if !ok_w {
+                        alive = false
+                    }
+                }
+                if alive {
+                    let want = if rx_inbound_pending_write(inb) > 0u64 { RX_WATCH_RW } else { RX_WATCH_READ }
+                    let cur_wm = inb.watched_mask
+                    let (ok, wm) = rx_update_watch(mut poll, ifd, RX_TOK_PEER_IN | iid, cur_wm, want)
+                    if ok {
+                        inb.watched_mask = wm
+                        st.inbound_peers.insert(iid, move inb)
+                    } else {
+                        std.sys.Poll.deregister(mut poll, ifd) ?? ()
+                        rx_close_fd(ifd)
+                    }
+                } else {
+                    std.sys.Poll.deregister(mut poll, ifd) ?? ()
+                    rx_close_fd(ifd)
+                }
+                if !decoded_frames.is_empty() {
+                    rx_cluster_handle_bus_frames(
+                        mut st,
+                        mut poll,
+                        opt_tune_ring,
+                        client_listen_raw,
+                        .Some(iid),
+                        move decoded_frames,
+                        now_ms,
+                        mut vsr_effects,
+                        mut completed,
+                    )
+                    rx_cluster_flush_mc_out(mut st, channels, peer_wakers, mut retry_queues)
+                }
+            }
+        }
+
+        if woken || now_ms >= last_tick_ms + RX_TICK_MS {
+            rx_cluster_drain_inbox(
+                mut st,
+                mut poll,
+                opt_tune_ring,
+                client_listen_raw,
+                channels,
+                peer_wakers,
+                mut retry_queues,
+                mut inbox_buf,
+                now_ms,
+                mut vsr_effects,
+                mut completed,
+            )
+        }
+
+        if !st.draining && rx_flag_load(stop_flag) {
+            rx_cluster_start_drain(
+                mut st,
+                mut poll,
+                client_listen_raw,
+                now_ms,
+                "sibling shutdown flag set, draining core",
+            )
+        }
+
+        if now_ms >= last_tick_ms + RX_TICK_MS {
+            last_tick_ms = now_ms
+            st.node.on_tick(now_ms, mut vsr_effects, mut completed)
+            rx_cluster_drive_swaps(mut st, mut poll, opt_tune_ring, now_ms, mut vsr_effects, mut completed)
+            rx_cluster_drain_outputs(mut st, mut poll, opt_tune_ring, client_listen_raw, now_ms, mut vsr_effects, mut completed)
+            rx_cluster_flush_mc_out(mut st, channels, peer_wakers, mut retry_queues)
+
+            if st.wal.enabled && st.wal.durability == DurabilityMode.QuorumRamWalAsync && st.wal.has_pending() {
+                match try st.wal.flush_sync() {
+                    .Ok(_) => {},
+                    .Err(e) => std.sys.Stdio.eprintln("aorta[core $core_id]: async cluster WAL tick sync failed: $e"),
+                }
+            }
+
+            let timed_out_peers: Vec<u16> = []
+            let pids = st.peers.keys()
+            for pi in 0u64..pids.len() {
+                let pid = pids[pi]
+                if st.peers.remove(pid) is .Some(p_raw) {
+                    let p = move p_raw
+                    if p.state == RxPeerState.Disconnected && !st.draining {
+                        if rx_peer_try_connect(mut poll, opt_tune_ring, mut p, core_id.to_u16(), now_ms) {
+                            st.node.placement.on_pod_recovered(pid)
+                        }
+                    } else if p.state == RxPeerState.Connecting
+                        && p.connect_start_ms > 0u64
+                        && now_ms >= p.connect_start_ms + RX_PEER_CONNECT_TIMEOUT_MS
+                    {
+                        let _ = rx_peer_disconnect(mut poll, mut p, now_ms)
+                        timed_out_peers.push(pid)
+                    }
+                    st.peers.insert(pid, move p)
+                }
+            }
+            for ti in 0u64..timed_out_peers.len() {
+                rx_cluster_fail_peer_proxies(
+                    mut st,
+                    mut poll,
+                    opt_tune_ring,
+                    client_listen_raw,
+                    timed_out_peers[ti],
+                    now_ms,
+                    mut vsr_effects,
+                )
+            }
+            if !st.pending_cp.is_empty() {
+                let cp_gids = st.pending_cp.keys()
+                for ci in 0u64..cp_gids.len() {
+                    let gid = cp_gids[ci]
+                    let gidx = gid.to_u64()
+                    let .Some(pcp) = st.pending_cp.remove(gid) else { continue }
+                    if gidx < st.node.vsr_node.groups.len()
+                        && pcp.cp_op > 0u64
+                        && st.node.vsr_node.groups[gidx].commit_op >= pcp.cp_op
+                    {
+                        continue
+                    }
+                    let updated = pcp
+                    if now_ms >= updated.last_req_ms + RX_CP_RETRY_MS {
+                        updated.last_req_ms = now_ms
+                        let req_frame = BusFrame.CheckpointReq { group_id: gid, from_node: st.self_node_id }
+                        let sent_primary = rx_enqueue_peer_vsr_frame(
+                            mut st,
+                            mut poll,
+                            opt_tune_ring,
+                            updated.from_node,
+                            req_frame,
+                            now_ms,
+                        )
+                        if !sent_primary {
+                            let all_pids = st.peers.keys()
+                            for pi in 0u64..all_pids.len() {
+                                let alt = all_pids[pi]
+                                if alt != updated.from_node {
+                                    let _ = rx_enqueue_peer_vsr_frame(
+                                        mut st,
+                                        mut poll,
+                                        opt_tune_ring,
+                                        alt,
+                                        BusFrame.CheckpointReq { group_id: gid, from_node: st.self_node_id },
+                                        now_ms,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    st.pending_cp.insert(gid, updated)
+                }
+            }
+            rx_cluster_flush_all_peers(mut st, mut poll, opt_tune_ring, client_listen_raw, now_ms, mut vsr_effects)
+            rx_cluster_flush_mc_out(mut st, channels, peer_wakers, mut retry_queues)
+            if st.draining && !rx_flag_load(stop_flag) {
+                rx_flag_set(stop_flag)
+                rx_wake_all(peer_wakers)
+            }
+        }
+
+        if st.draining {
+            let pending_work: u64 = st.local_vsr_waiters.len() + st.local_proxy_waiters.len() + st.remote_proxy_waiters.len()
+            let cids = st.clients.keys()
+            for ci in 0u64..cids.len() {
+                if st.clients.get_view(cids[ci]) is .Some(cv) {
+                    pending_work += rx_cluster_client_pending_write(cv)
+                    if !cv.pending_slots.is_empty() {
+                        pending_work += 1u64
+                    }
+                }
+            }
+            let pids = st.peers.keys()
+            for pi in 0u64..pids.len() {
+                if st.peers.get_view(pids[pi]) is .Some(pv) {
+                    pending_work += rx_peer_pending_write(pv)
+                }
+            }
+            if now_ms >= st.drain_deadline_ms
+                || (pending_work == 0u64 && now_ms >= st.drain_start_ms + RX_DRAIN_MIN_FLUSH_MS)
+            {
+                break
+            }
+        }
+    }
+
+    if st.wal.enabled {
+        match try st.wal.flush_sync() {
+            .Ok(_) => {},
+            .Err(_) => {},
+        }
+        match try st.wal.persist_meta(st.node) {
+            .Ok(_) => {},
+            .Err(_) => {},
+        }
+        st.wal.close()
+    }
+    for (_, c) in move st.clients.into_entries() {
+        std.sys.Poll.deregister(mut poll, c.fd) ?? ()
+        rx_close_fd(c.fd)
+    }
+    for (_, p) in move st.peers.into_entries() {
+        if p.fd >= 0i32 {
+            std.sys.Poll.deregister(mut poll, p.fd) ?? ()
+            rx_close_fd(p.fd)
+        }
+    }
+    for (_, inb) in move st.inbound_peers.into_entries() {
+        std.sys.Poll.deregister(mut poll, inb.fd) ?? ()
+        rx_close_fd(inb.fd)
+    }
+    std.Vec.drain_with(move peer_wakers) { move w => rx_wake_release(move w) }
+    rx_close_opt_uring(move opt_tune_ring)
+    std.sys.Poll.deregister(mut poll, cluster_listen_raw) ?? ()
+    std.sys.Poll.deregister(mut poll, client_listen_raw) ?? ()
+    std.sys.Poll.close(mut poll) ?? ()
+    rx_close_fd(cluster_listen_raw)
+    rx_close_fd(client_listen_raw)
+    exit_code
+}
+
+priv fn rx_run_cluster_multicore(
+    cfg: ServerConfig,
+) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.tasks.Tasks, std.sys.Stdio } {
+    let .Some(client_addr) = rx_resolve_addr(cfg.host, cfg.client_port) else {
+        std.sys.Stdio.eprintln("aorta: failed to resolve client listen address '${cfg.host}:${cfg.client_port}'")
+        return 1u8
+    }
+
+    let num_cores = cfg.num_cores.to_u64()
+    let channels = Vec.new_linear<std.sync.Channel<RxCoreMsg>>()
+    for _ in 0u64..num_cores {
+        channels.push_linear(std.sync.Channel.new<RxCoreMsg>(RX_CORE_CHAN_CAP))
+    }
+    let wakers_slot = Shared.new_mutex(Vec.new_linear<RxWakeEntry>())
+    let stop_flag = Shared.new_atomic(0u32)
+    let startup_err = Shared.new_atomic(0u32)
+    let ready_barrier = std.sync.Barrier.new(num_cores)
+
+    let codes = std.tasks.run_workers(num_cores) { core_id =>
+        rx_run_cluster_mc_worker(
+            core_id,
+            num_cores,
+            cfg,
+            client_addr,
+            channels,
+            wakers_slot,
+            stop_flag,
+            startup_err,
+            ready_barrier,
+        )
+    }
+
+    Shared.release_mutex_with(move wakers_slot) { move ws =>
+        std.Vec.drain_with(move ws) { move e => rx_wake_entry_release(move e) }
+    }
+    Shared.release_atomic(move stop_flag)
+    Shared.release_atomic(move startup_err)
+    std.Vec.drain_with(move channels) { move ch => std.sync.Channel.release(move ch) }
+
+    for i in 0u64..codes.len() {
+        if codes[i] != 0u8 {
+            return codes[i]
+        }
+    }
+    0u8
+}
+
+// ---------------------------------------------------------------------------
 // Public Server Entrypoint
 // ---------------------------------------------------------------------------
 
 /// Runs the fused `aorta` server reactor according to `cfg`:
-/// - `NodeRole.Cluster`: fused poll reactor serving client `:6379` + inter-pod Multi-VSR+ bus `:16379`.
+/// - `NodeRole.Cluster` with `num_cores > 1`: `num_cores` shared-nothing `SO_REUSEPORT` cluster
+///   reactors sharding Multi-VSR+ groups `g % num_cores == core` with per-core peer bus `cluster_port + core`.
+/// - `NodeRole.Cluster` with `num_cores <= 1`: fused poll reactor serving client `:6379` + inter-pod bus `:16379`.
 /// - `NodeRole.Standalone` with `num_cores > 1`: `num_cores` shared-nothing `SO_REUSEPORT` fused
 ///   reactors (`std.sys.Uring` on Linux / `std.sys.Poll` on macOS) with pipeline-squashed cross-core routing.
 /// - `NodeRole.Standalone` with `num_cores <= 1`: single fused reactor (`std.sys.Uring` on Linux / `std.sys.Poll` fallback).
@@ -5571,9 +8279,12 @@ pub fn run_server(
     }
 
     if cfg.role == NodeRole.Cluster {
+        if cfg.num_cores > 1u16 {
+            return rx_run_cluster_multicore(cfg)
+        }
         return rx_run_cluster_poll(cfg)
     }
-    if cfg.num_cores > 1u16 {
+    if cfg.num_cores > 1u16 && cfg.durability == DurabilityMode.QuorumRam {
         return rx_run_standalone_multicore(cfg)
     }
 
@@ -5590,6 +8301,9 @@ pub fn run_server(
         },
     }
 
+    if cfg.durability != DurabilityMode.QuorumRam {
+        return rx_run_standalone_poll(cfg, listen_raw)
+    }
     let maybe_ring = rx_try_open_uring(listen_raw)
     match move maybe_ring {
         .Some(ring) => rx_run_standalone_uring(cfg, listen_raw, move ring),
