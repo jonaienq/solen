@@ -339,6 +339,107 @@ pub fn HashVal.get(h: HashVal, field: [u8], now_ms: u64) -> Option<Vec<u8>> {
     }
 }
 
+/// Writes the value of `field` (or RESP null if absent/expired) directly into `out` with zero heap allocation.
+pub fn HashVal.write_get_resp(
+    h: HashVal,
+    field: [u8],
+    now_ms: u64,
+    resp3: bool,
+    mut out: std.bytes.Bytes,
+) {
+    match h {
+        .Packed { blob, .. } => {
+            let b = blob.view_of()
+            if hv_packed_find(b, field) is .Some(found) {
+                if !hv_is_expired(found.2, now_ms) {
+                    resp_write_bulk(mut out, b[found.3..found.4])
+                    return
+                }
+            }
+            resp_write_null(mut out, resp3)
+        },
+        .Full { entries, .. } => {
+            if entries.index_of_slice_opt(field) is .Some(idx) {
+                let vals = entries.values_view()
+                if !hv_is_expired(vals[idx].expire_at_ms, now_ms) {
+                    resp_write_bulk(mut out, vals[idx].val.view_of())
+                    return
+                }
+            }
+            resp_write_null(mut out, resp3)
+        },
+    }
+}
+
+/// Writes `HGETALL`, `HKEYS`, or `HVALS` directly into `out` with zero intermediate `Vec` allocations.
+priv fn hash_write_all_resp(
+    h: HashVal,
+    now_ms: u64,
+    resp3: bool,
+    is_all: bool,
+    is_keys: bool,
+    mut out: std.bytes.Bytes,
+) {
+    let live = HashVal.len(h, now_ms)
+    if is_all {
+        resp_write_map_header(mut out, live, resp3)
+    } else {
+        resp_write_array_header(mut out, live)
+    }
+    if live == 0u64 {
+        return
+    }
+    match h {
+        .Packed { blob, .. } => {
+            let b = blob.view_of()
+            let n = b.len()
+            let off: u64 = 0u64
+            while off + 10u64 <= n {
+                let exp = std.bytes.load_u64_le(b, off)
+                let flen = std.bytes.load_u16_le(b, off + 8u64).to_u64()
+                let f_start = off + 10u64
+                let f_end = f_start + flen
+                if f_end + 2u64 > n {
+                    break
+                }
+                let vlen = std.bytes.load_u16_le(b, f_end).to_u64()
+                let v_start = f_end + 2u64
+                let v_end = v_start + vlen
+                if v_end > n {
+                    break
+                }
+                if !hv_is_expired(exp, now_ms) {
+                    if is_all {
+                        resp_write_bulk(mut out, b[f_start..f_end])
+                        resp_write_bulk(mut out, b[v_start..v_end])
+                    } else if is_keys {
+                        resp_write_bulk(mut out, b[f_start..f_end])
+                    } else {
+                        resp_write_bulk(mut out, b[v_start..v_end])
+                    }
+                }
+                off = v_end
+            }
+        },
+        .Full { entries, .. } => {
+            let keys = entries.keys_view()
+            let vals = entries.values_view()
+            for i in 0u64..keys.len() {
+                if !hv_is_expired(vals[i].expire_at_ms, now_ms) {
+                    if is_all {
+                        resp_write_bulk(mut out, keys[i].view_of())
+                        resp_write_bulk(mut out, vals[i].val.view_of())
+                    } else if is_keys {
+                        resp_write_bulk(mut out, keys[i].view_of())
+                    } else {
+                        resp_write_bulk(mut out, vals[i].val.view_of())
+                    }
+                }
+            }
+        },
+    }
+}
+
 /// Sets `field = val` (clearing any prior per-field TTL).
 /// Returns `true` if newly added (or overwriting an expired field), `false` if updating a live field.
 /// Atomically upgrades from T1 `Packed` to T2 `Full` when exceeding `T1_MAX_ELEMS` or `T1_MAX_BLOB_BYTES`.
@@ -708,26 +809,93 @@ pub fn HashVal.get_all(h: HashVal, now_ms: u64) -> Vec<(Vec<u8>, Vec<u8>)> {
 /// Redis `HINCRBY`: increments integer value stored at `field` by `delta` (starting from 0 if missing/expired),
 /// preserving any live per-field TTL. Fails closed on non-integer or `i64` overflow without mutating `h`.
 pub fn HashVal.hincrby(mut h: HashVal, field: [u8], delta: i64, now_ms: u64) -> Result<i64, str> {
-    let old_ttl = HashVal.hpttl(h, field, now_ms)
-    let next = match HashVal.get(h, field, now_ms) {
-        .None => delta,
-        .Some(raw) => {
-            let .Some(cur) = cv_parse_canonical_i64(raw.view_of()) else {
-                return .Err("ERR hash value is not an integer")
+    let cur = std.mem.replace(mut h, HashVal.Packed { count: 0u64, blob: [] })
+    match move cur {
+        .Packed { count, blob } => {
+            let buf = move blob
+            if hv_packed_find(buf.view_of(), field) is .Some(found) {
+                let exp = found.2
+                let v_start = found.3
+                let v_end = found.4
+                let old_exp = if !hv_is_expired(exp, now_ms) { exp } else { NO_EXPIRE }
+                let next = if !hv_is_expired(exp, now_ms) {
+                    let .Some(parsed) = cv_parse_canonical_i64(buf.view_of()[v_start..v_end]) else {
+                        h = HashVal.Packed { count, blob: move buf }
+                        return .Err("ERR hash value is not an integer")
+                    }
+                    try {
+                        std.i64.checked_add(parsed, delta)?
+                    } catch {
+                        std.Overflow {} => {
+                            h = HashVal.Packed { count, blob: move buf }
+                            return .Err("ERR increment or decrement would overflow")
+                        },
+                    }
+                } else {
+                    delta
+                }
+                let encoded = cv_i64_to_vec(next)
+                if encoded.len() == v_end - v_start && old_exp == exp {
+                    for bi in 0u64..encoded.len() {
+                        std.bytes.set_byte(mut buf, v_start + bi, encoded[bi])
+                    }
+                    h = HashVal.Packed { count, blob: move buf }
+                    return .Ok(next)
+                }
+                h = HashVal.Packed { count, blob: move buf }
+                let _ = HashVal.set_slice(mut h, field, encoded.view_of(), now_ms)
+                if old_exp != NO_EXPIRE {
+                    let _ = HashVal.hexpire(mut h, field, old_exp, now_ms)
+                }
+                return .Ok(next)
             }
-            try {
-                std.i64.checked_add(cur, delta)?
-            } catch {
-                std.Overflow {} => return .Err("ERR increment or decrement would overflow"),
+            h = HashVal.Packed { count, blob: move buf }
+            let encoded = cv_i64_to_vec(delta)
+            let _ = HashVal.set_slice(mut h, field, encoded.view_of(), now_ms)
+            .Ok(delta)
+        },
+        .Full { entries, payload_bytes } => {
+            let m = move entries
+            let pb = payload_bytes
+            if m.index_of_slice_opt(field) is .Some(idx) {
+                let old_exp = m.values_view()[idx].expire_at_ms
+                let is_live = !hv_is_expired(old_exp, now_ms)
+                let next = if is_live {
+                    let .Some(parsed) = cv_parse_canonical_i64(m.values_view()[idx].val.view_of()) else {
+                        h = HashVal.Full { entries: move m, payload_bytes: pb }
+                        return .Err("ERR hash value is not an integer")
+                    }
+                    try {
+                        std.i64.checked_add(parsed, delta)?
+                    } catch {
+                        std.Overflow {} => {
+                            h = HashVal.Full { entries: move m, payload_bytes: pb }
+                            return .Err("ERR increment or decrement would overflow")
+                        },
+                    }
+                } else {
+                    delta
+                }
+                let old_vlen = m.values_view()[idx].val.len()
+                let encoded = cv_i64_to_vec(next)
+                let new_vlen = encoded.len()
+                let keep_exp = if is_live { old_exp } else { NO_EXPIRE }
+                m.with_value_mut(idx) { mut fv =>
+                    fv.val.clear()
+                    fv.val.push_bytes(encoded.view_of())
+                    fv.expire_at_ms = keep_exp
+                }
+                pb = cv_sub_u64(pb, old_vlen) + new_vlen
+                h = HashVal.Full { entries: move m, payload_bytes: pb }
+                return .Ok(next)
             }
+            let encoded = cv_i64_to_vec(delta)
+            pb += field.len() + encoded.len()
+            m.insert(std.slice.to_vec(field), HashFieldVal { val: move encoded, expire_at_ms: NO_EXPIRE })
+            h = HashVal.Full { entries: move m, payload_bytes: pb }
+            .Ok(delta)
         },
     }
-    let encoded = cv_i64_to_vec(next)
-    let _ = HashVal.set_slice(mut h, field, encoded.view_of(), now_ms)
-    if old_ttl >= 0i64 {
-        let _ = HashVal.hexpire(mut h, field, now_ms + old_ttl.to_u64(), now_ms)
-    }
-    .Ok(next)
 }
 
 /// Redis `HINCRBYFLOAT`: increments float value stored at `field` by `delta` (starting from 0.0 if missing/expired),
@@ -1082,6 +1250,41 @@ pub fn SetVal.members(s: SetVal) -> Vec<Vec<u8>> {
     }
 }
 
+/// Writes all members of `s` directly as a RESP array into `out` with zero intermediate `Vec` allocations.
+pub fn SetVal.write_members_resp(s: SetVal, mut out: std.bytes.Bytes) {
+    match s {
+        .IntSet { items } => {
+            resp_write_array_header(mut out, items.len())
+            for i in 0u64..items.len() {
+                resp_write_bulk_i64(mut out, items[i])
+            }
+        },
+        .Packed { count, blob } => {
+            resp_write_array_header(mut out, count)
+            let b = blob.view_of()
+            let n = b.len()
+            let off: u64 = 0u64
+            while off + 2u64 <= n {
+                let mlen = std.bytes.load_u16_le(b, off).to_u64()
+                let m_start = off + 2u64
+                let m_end = m_start + mlen
+                if m_end > n {
+                    break
+                }
+                resp_write_bulk(mut out, b[m_start..m_end])
+                off = m_end
+            }
+        },
+        .Full { items, .. } => {
+            let view = items.items_view()
+            resp_write_array_header(mut out, view.len())
+            for i in 0u64..view.len() {
+                resp_write_bulk(mut out, view[i].view_of())
+            }
+        },
+    }
+}
+
 /// Deterministic SplitMix64 generator for reproducible `SPOP` and `SRANDMEMBER` sampling.
 @overflow(wrap)
 priv fn sv_prng_next(mut state: u64) -> u64 {
@@ -1092,33 +1295,112 @@ priv fn sv_prng_next(mut state: u64) -> u64 {
     z ^ (z >> 31u64)
 }
 
-/// Removes and returns up to `count` deterministically pseudo-random members from `s`.
+/// Removes and returns up to `count` deterministically pseudo-random members from `s` in O(count) time.
 pub fn SetVal.spop(mut s: SetVal, count: u64, seed: u64) -> Vec<Vec<u8>> {
     let total = SetVal.len(s)
     if count == 0u64 || total == 0u64 {
         return []
     }
-    let members = SetVal.members(s)
-    let n = members.len()
-    let want = if count < n { count } else { n }
     let rng = seed
-    for i in 0u64..want {
-        let r = sv_prng_next(mut rng)
-        let j = i + (r % (n - i))
-        if i != j {
-            members.swap(i, j)
+    if count >= total {
+        let members = SetVal.members(s)
+        let n = members.len()
+        for i in 0u64..n {
+            let r = sv_prng_next(mut rng)
+            let j = i + (r % (n - i))
+            if i != j {
+                members.swap(i, j)
+            }
         }
-    }
-    if want == n {
         s = SetVal.new()
         return members
     }
-    let out: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(want)
-    for i in 0u64..want {
-        let _ = SetVal.remove(mut s, members[i].view_of())
-        out.push(members[i].clone())
+
+    let cur = std.mem.replace(mut s, SetVal.IntSet { items: [] })
+    match move cur {
+        .IntSet { items } => {
+            let nums = move items
+            let out: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(count)
+            for _ in 0u64..count {
+                let n = nums.len()
+                let idx = sv_prng_next(mut rng) % n
+                let v = nums[idx]
+                let _ = nums.try_remove(idx)
+                out.push(cv_i64_to_vec(v))
+            }
+            s = SetVal.IntSet { items: move nums }
+            out
+        },
+        .Packed { count: cnt, blob } => {
+            if count == 1u64 {
+                let target = sv_prng_next(mut rng) % cnt
+                let b = blob.view_of()
+                let bn = b.len()
+                let off: u64 = 0u64
+                let cur_i: u64 = 0u64
+                while off + 2u64 <= bn {
+                    let mlen = std.bytes.load_u16_le(b, off).to_u64()
+                    let m_start = off + 2u64
+                    let m_end = m_start + mlen
+                    if m_end > bn {
+                        break
+                    }
+                    if cur_i == target {
+                        let chosen = std.slice.to_vec(b[m_start..m_end])
+                        let new_blob: Vec<u8> = Vec.with_capacity_u8(bn - (m_end - off))
+                        if off > 0u64 {
+                            new_blob.push_bytes(b[0u64..off])
+                        }
+                        if m_end < bn {
+                            new_blob.push_bytes(b[m_end..bn])
+                        }
+                        s = SetVal.Packed { count: cnt - 1u64, blob: move new_blob }
+                        return [move chosen]
+                    }
+                    cur_i += 1u64
+                    off = m_end
+                }
+                s = SetVal.Packed { count: cnt, blob: move blob }
+                return []
+            }
+            s = SetVal.Packed { count: cnt, blob: move blob }
+            let members = SetVal.members(s)
+            let n = members.len()
+            for i in 0u64..count {
+                let r = sv_prng_next(mut rng)
+                let j = i + (r % (n - i))
+                if i != j {
+                    members.swap(i, j)
+                }
+            }
+            let out: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(count)
+            for i in 0u64..count {
+                let _ = SetVal.remove(mut s, members[i].view_of())
+                out.push(members[i].clone())
+            }
+            out
+        },
+        .Full { items, payload_bytes } => {
+            let set = move items
+            let pb = payload_bytes
+            let out: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(count)
+            for _ in 0u64..count {
+                let n = set.len()
+                if n == 0u64 {
+                    break
+                }
+                let idx = sv_prng_next(mut rng) % n
+                let chosen = set.items_view()[idx].clone()
+                let clen = chosen.len()
+                if set.remove(chosen) {
+                    pb = cv_sub_u64(pb, clen)
+                }
+                out.push(move chosen)
+            }
+            s = SetVal.Full { items: move set, payload_bytes: pb }
+            out
+        },
     }
-    out
 }
 
 /// Returns pseudo-random members from `s` without removing them:
@@ -1486,14 +1768,17 @@ pub fn ListVal.rpop(mut l: ListVal) -> Option<Vec<u8>> {
     }
 }
 
-/// Returns inclusive `[start..=stop]` elements (supporting negative Redis indices).
-pub fn ListVal.lrange(l: ListVal, start: i64, stop: i64) -> Vec<Vec<u8>> {
+/// Writes inclusive `[start..=stop]` list elements directly into `out` with zero intermediate `Vec` allocations.
+pub fn ListVal.write_lrange_resp(l: ListVal, start: i64, stop: i64, mut out: std.bytes.Bytes) {
     let total = ListVal.len(l)
-    let .Some(bounds) = btree_normalize_range(total, start, stop) else { return [] }
+    let .Some(bounds) = btree_normalize_range(total, start, stop) else {
+        resp_write_array_header(mut out, 0u64)
+        return
+    }
     let lo = bounds.0
     let hi = bounds.1
     let want = hi - lo + 1u64
-    let out: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(want)
+    resp_write_array_header(mut out, want)
 
     match l {
         .Packed { blob, .. } => {
@@ -1509,20 +1794,18 @@ pub fn ListVal.lrange(l: ListVal, start: i64, stop: i64) -> Vec<Vec<u8>> {
                     break
                 }
                 if idx >= lo {
-                    out.push(std.slice.to_vec(b[e_start..e_end]))
+                    resp_write_bulk(mut out, b[e_start..e_end])
                 }
                 idx += 1u64
                 off = e_end
             }
-            out
         },
         .QuickList { items, .. } => {
             for idx in lo..=hi {
                 if items.get(idx) is .Some(v) {
-                    out.push(v.to_owned())
+                    resp_write_bulk(mut out, v.view_of())
                 }
             }
-            out
         },
     }
 }
@@ -2127,6 +2410,81 @@ pub fn ZSetVal.range(z: ZSetVal, start: i64, stop: i64, rev: bool) -> Vec<(Vec<u
             out
         },
         .Tree { tree } => BTreeZSet.range(tree, start, stop, rev),
+    }
+}
+
+/// Writes inclusive `[start..=stop]` ZSet range directly into `out` with zero intermediate allocations (ascending or Tree).
+priv fn zset_write_range_resp(
+    z: ZSetVal,
+    start: i64,
+    stop: i64,
+    rev: bool,
+    withscores: bool,
+    resp3: bool,
+    mut out: std.bytes.Bytes,
+) {
+    match z {
+        .Packed { count, blob } => {
+            let .Some(bounds) = btree_normalize_range(count, start, stop) else {
+                resp_write_array_header(mut out, 0u64)
+                return
+            }
+            let lo = bounds.0
+            let hi = bounds.1
+            let want = hi - lo + 1u64
+            if !rev {
+                if withscores && !resp3 {
+                    resp_write_array_header(mut out, want * 2u64)
+                } else {
+                    resp_write_array_header(mut out, want)
+                }
+                let b = blob.view_of()
+                let n = b.len()
+                let off: u64 = 0u64
+                let idx: u64 = 0u64
+                while off + 10u64 <= n && idx <= hi {
+                    let bits = std.bytes.load_u64_le(b, off)
+                    let mlen = std.bytes.load_u16_le(b, off + 8u64).to_u64()
+                    let m_start = off + 10u64
+                    let m_end = m_start + mlen
+                    if m_end > n {
+                        break
+                    }
+                    if idx >= lo {
+                        if withscores {
+                            if resp3 {
+                                resp_write_array_header(mut out, 2u64)
+                            }
+                            resp_write_bulk(mut out, b[m_start..m_end])
+                            resp_write_double(mut out, std.f64.from_bits(bits), resp3)
+                        } else {
+                            resp_write_bulk(mut out, b[m_start..m_end])
+                        }
+                    }
+                    idx += 1u64
+                    off = m_end
+                }
+            } else {
+                let pairs = ZSetVal.range(z, start, stop, true)
+                if withscores && !resp3 {
+                    resp_write_array_header(mut out, pairs.len() * 2u64)
+                } else {
+                    resp_write_array_header(mut out, pairs.len())
+                }
+                for i in 0u64..pairs.len() {
+                    if withscores {
+                        if resp3 {
+                            resp_write_array_header(mut out, 2u64)
+                        }
+                        resp_write_bulk(mut out, pairs[i].0.view_of())
+                        resp_write_double(mut out, pairs[i].1, resp3)
+                    } else {
+                        resp_write_bulk(mut out, pairs[i].0.view_of())
+                    }
+                }
+            }
+        },
+        .Tree { tree } => btree_zset_write_range_resp(tree, start, stop, rev, withscores, resp3, mut out),
     }
 }
 

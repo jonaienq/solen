@@ -55,6 +55,7 @@ priv const ENG_OP_ZREM: u8 = 21u8
 priv const ENG_OP_ZINCRBY: u8 = 22u8
 priv const ENG_OP_TX_BATCH: u8 = 23u8
 priv const ENG_OP_FLUSHDB: u8 = 24u8
+priv const ENG_OP_SETRANGE: u8 = 25u8
 
 /// Sub-item kind tags inside `ENG_OP_TX_BATCH`.
 priv const ENG_TX_SUB_OP: u8 = 1u8
@@ -538,6 +539,46 @@ priv fn eng_read_string_at(store: GroupStore, loc: (u64, u64, u64)) -> Vec<u8> f
     }
 }
 
+/// Writes substring `[start_i..=end_i]` of `bytes` directly as a RESP bulk string with zero allocation.
+priv fn eng_write_getrange_bytes(bytes: [u8], start_i: i64, end_i: i64, mut out: std.bytes.Bytes) {
+    let n = bytes.len()
+    if n == 0u64 {
+        resp_write_bulk(mut out, b"")
+        return
+    }
+    let ni = n.to_i64()
+    let s = if start_i < 0i64 { ni + start_i } else { start_i }
+    let e = if end_i < 0i64 { ni + end_i } else { end_i }
+    let lo = if s < 0i64 { 0i64 } else { s }
+    if e < 0i64 || lo >= ni || lo > e {
+        resp_write_bulk(mut out, b"")
+        return
+    }
+    let hi = if e >= ni { ni - 1i64 } else { e }
+    resp_write_bulk(mut out, bytes[lo.to_u64()..(hi.to_u64() + 1u64)])
+}
+
+/// Writes `GETRANGE` slice directly from `store` at `loc` with zero allocation for `Str` values.
+priv fn eng_write_getrange_at(
+    store: GroupStore,
+    loc: (u64, u64, u64),
+    start_i: i64,
+    end_i: i64,
+    mut out: std.bytes.Bytes,
+) {
+    match store.table.get_at_val(loc.0, loc.1, loc.2) {
+        .Some(v) => match v {
+            .Str { bytes } => eng_write_getrange_bytes(bytes.view_of(), start_i, end_i, mut out),
+            .Int { value } => {
+                let sb = cv_i64_to_vec(value)
+                eng_write_getrange_bytes(sb.view_of(), start_i, end_i, mut out)
+            },
+            _ => eng_write_kv_err(mut out, KvError.WrongType),
+        },
+        .None => resp_write_bulk(mut out, b""),
+    }
+}
+
 /// Writes string or inline-integer value at `(seg, bkt, slot)` directly into `out` with zero heap allocation.
 priv fn eng_write_string_bulk_at(
     store: GroupStore,
@@ -941,6 +982,106 @@ priv fn eng_apply_append(
     if want_reply {
         resp_write_int(mut out, elen.to_i64())
     }
+}
+
+priv fn eng_apply_setrange_direct(
+    mut store: GroupStore,
+    key: [u8],
+    offset: u64,
+    val_b: [u8],
+    ts_ms: u64,
+    want_reply: bool,
+    mut out: std.bytes.Bytes,
+) {
+    if offset > MAX_BITMAP_BYTES || val_b.len() > MAX_BITMAP_BYTES - offset {
+        if want_reply {
+            resp_write_error(mut out, "ERR string exceeds maximum allowed size")
+        }
+        return
+    }
+    let hash = hash_key(key)
+    let slot = vsr.redis_hash_slot(key)
+    if eng_store_locate_live_mut(mut store, key, hash, ts_ms) is .Some(loc) {
+        let meta = store.table.get_at_meta(loc.0, loc.1, loc.2)
+        if meta.val_type != ValueType.String {
+            if want_reply {
+                eng_write_kv_err(mut out, KvError.WrongType)
+            }
+            return
+        }
+        if val_b.is_empty() {
+            let cur_len: u64 = match store.table.get_at_val(loc.0, loc.1, loc.2) {
+                .Some(v) => match try v.strlen() {
+                    .Ok(n) => n,
+                    .Err(_) => 0u64,
+                },
+                .None => 0u64,
+            }
+            if want_reply {
+                resp_write_int(mut out, cur_len.to_i64())
+            }
+            return
+        }
+        let .Some(old_val) = store.table.take_at_val(loc.0, loc.1, loc.2) else { return }
+        let old_bytes = old_val.approx_bytes()
+        let buf: Vec<u8> = match move old_val {
+            .Str { bytes } => move bytes,
+            .Int { value } => cv_i64_to_vec(value),
+            other => {
+                store.table.put_at_val(loc.0, loc.1, loc.2, move other, old_bytes, old_bytes)
+                if want_reply {
+                    eng_write_kv_err(mut out, KvError.WrongType)
+                }
+                return
+            },
+        }
+        let end_pos = offset + val_b.len()
+        if end_pos > buf.len() {
+            buf.resize_u8(end_pos, 0u8)
+        }
+        for i in 0u64..val_b.len() {
+            std.bytes.set_byte(mut buf, offset + i, val_b[i])
+        }
+        let final_len = buf.len()
+        let updated = CompactVal.Str { bytes: move buf }
+        let new_bytes = updated.approx_bytes()
+        store.table.put_at_val(loc.0, loc.1, loc.2, move updated, old_bytes, new_bytes)
+        if want_reply {
+            resp_write_int(mut out, final_len.to_i64())
+        }
+        return
+    }
+
+    if val_b.is_empty() {
+        if want_reply {
+            resp_write_int(mut out, 0i64)
+        }
+        return
+    }
+    let end_pos = offset + val_b.len()
+    let buf = Vec.zeroed_u8(end_pos)
+    for i in 0u64..val_b.len() {
+        std.bytes.set_byte(mut buf, offset + i, val_b[i])
+    }
+    let cv = CompactVal.Str { bytes: move buf }
+    let meta = EntryMeta { expire_at_ms: NO_EXPIRE, slot, val_type: ValueType.String }
+    eng_store_put_val(mut store, std.slice.to_vec(key), hash, meta, move cv, ts_ms)
+    if want_reply {
+        resp_write_int(mut out, end_pos.to_i64())
+    }
+}
+
+priv fn eng_apply_setrange(
+    mut store: GroupStore,
+    mut r: std.bytes.Reader,
+    ts_ms: u64,
+    want_reply: bool,
+    mut out: std.bytes.Bytes,
+) {
+    let .Some(offset) = r.u64_le() else { return }
+    let .Some(key) = eng_read_len_vec(mut r) else { return }
+    let .Some(val_b) = eng_read_len_vec(mut r) else { return }
+    eng_apply_setrange_direct(mut store, key.view_of(), offset, val_b.view_of(), ts_ms, want_reply, mut out)
 }
 
 priv fn eng_apply_getdel(
@@ -2048,6 +2189,8 @@ priv fn eng_apply_non_tx_op(
         if want_reply {
             resp_write_ok(mut out)
         }
+    } else if opcode == ENG_OP_SETRANGE {
+        eng_apply_setrange(mut store, mut r, ts_ms, want_reply, mut out)
     } else {
         eng_ext_apply_op(mut store, opcode, mut r, ts_ms, resp3, want_reply, mut out)
     }
@@ -2116,6 +2259,35 @@ priv fn eng_exec_read_on_store(
             .Ok(n) => resp_write_int(mut out, n.to_i64()),
             .Err(e) => eng_write_kv_err(mut out, e),
         }
+        return true
+    }
+
+    if cmd_eq_ascii(name, "GETRANGE") {
+        if cmd.args.len() != 4u64 {
+            eng_write_kv_err(mut out, KvError.InvalidArgs)
+            return true
+        }
+        let .Ok(start_i) = try parse_i64_bytes(cmd.args[2u64].view_of()) else {
+            eng_write_kv_err(mut out, KvError.NotInteger)
+            return true
+        }
+        let .Ok(end_i) = try parse_i64_bytes(cmd.args[3u64].view_of()) else {
+            eng_write_kv_err(mut out, KvError.NotInteger)
+            return true
+        }
+        let key = cmd.args[1u64].view_of()
+        let h = hash_key(key)
+        let .Some(loc) = store.table.locate(key, h) else {
+            resp_write_bulk(mut out, b"")
+            return true
+        }
+        let meta = store.table.get_at_meta(loc.0, loc.1, loc.2)
+        if eng_is_expired(meta, now_ms) {
+            resp_write_bulk(mut out, b"")
+            return true
+        }
+        eng_write_getrange_at(store, loc, start_i, end_i, mut out)
+        store.table.touch(loc.0, loc.1, loc.2)
         return true
     }
 
@@ -2194,20 +2366,14 @@ priv fn eng_exec_read_on_store(
             eng_write_kv_err(mut out, KvError.WrongType)
             return true
         }
-        let found: Option<Vec<u8>> = match store.table.get_at_val(loc.0, loc.1, loc.2) {
-            .Some(v) => {
-                match v {
-                    .Hash { val } => val.get(field, now_ms),
-                    _ => .None,
-                }
+        match store.table.get_at_val(loc.0, loc.1, loc.2) {
+            .Some(v) => match v {
+                .Hash { val } => val.write_get_resp(field, now_ms, resp3, mut out),
+                _ => resp_write_null(mut out, resp3),
             },
-            .None => .None,
-        }
-        store.table.touch(loc.0, loc.1, loc.2)
-        match found {
-            .Some(b) => resp_write_bulk(mut out, b.view_of()),
             .None => resp_write_null(mut out, resp3),
         }
+        store.table.touch(loc.0, loc.1, loc.2)
         return true
     }
 
@@ -2310,33 +2476,26 @@ priv fn eng_exec_read_on_store(
             eng_write_kv_err(mut out, KvError.WrongType)
             return true
         }
-        let pairs: Vec<(Vec<u8>, Vec<u8>)> = match store.table.get_at_val(loc.0, loc.1, loc.2) {
-            .Some(v) => {
-                match v {
-                    .Hash { val } => val.get_all(now_ms),
-                    _ => [],
+        match store.table.get_at_val(loc.0, loc.1, loc.2) {
+            .Some(v) => match v {
+                .Hash { val } => hash_write_all_resp(val, now_ms, resp3, is_all, is_keys, mut out),
+                _ => {
+                    if is_all {
+                        resp_write_map_header(mut out, 0u64, resp3)
+                    } else {
+                        resp_write_array_header(mut out, 0u64)
+                    }
+                },
+            },
+            .None => {
+                if is_all {
+                    resp_write_map_header(mut out, 0u64, resp3)
+                } else {
+                    resp_write_array_header(mut out, 0u64)
                 }
             },
-            .None => [],
         }
         store.table.touch(loc.0, loc.1, loc.2)
-        if is_all {
-            resp_write_map_header(mut out, pairs.len(), resp3)
-            for i in 0u64..pairs.len() {
-                resp_write_bulk(mut out, pairs[i].0.view_of())
-                resp_write_bulk(mut out, pairs[i].1.view_of())
-            }
-        } else if is_keys {
-            resp_write_array_header(mut out, pairs.len())
-            for i in 0u64..pairs.len() {
-                resp_write_bulk(mut out, pairs[i].0.view_of())
-            }
-        } else {
-            resp_write_array_header(mut out, pairs.len())
-            for i in 0u64..pairs.len() {
-                resp_write_bulk(mut out, pairs[i].1.view_of())
-            }
-        }
         return true
     }
 
@@ -2367,28 +2526,27 @@ priv fn eng_exec_read_on_store(
             eng_write_kv_err(mut out, KvError.WrongType)
             return true
         }
-        let results: Vec<Option<Vec<u8>>> = Vec.with_capacity<Option<Vec<u8>>>(nfields)
+        resp_write_array_header(mut out, nfields)
         match store.table.get_at_val(loc.0, loc.1, loc.2) {
-            .Some(v) => {
-                match v {
-                    .Hash { val } => {
-                        for i in 2u64..cmd.args.len() {
-                            results.push(val.get(cmd.args[i].view_of(), now_ms))
-                        }
-                    },
-                    _ => {},
+            .Some(v) => match v {
+                .Hash { val } => {
+                    for i in 2u64..cmd.args.len() {
+                        val.write_get_resp(cmd.args[i].view_of(), now_ms, resp3, mut out)
+                    }
+                },
+                _ => {
+                    for _ in 0u64..nfields {
+                        resp_write_null(mut out, resp3)
+                    }
+                },
+            },
+            .None => {
+                for _ in 0u64..nfields {
+                    resp_write_null(mut out, resp3)
                 }
             },
-            .None => {},
         }
         store.table.touch(loc.0, loc.1, loc.2)
-        resp_write_array_header(mut out, results.len())
-        for i in 0u64..results.len() {
-            match results[i] {
-                .Some(b) => resp_write_bulk(mut out, b.view_of()),
-                .None => resp_write_null(mut out, resp3),
-            }
-        }
         return true
     }
 
@@ -2539,20 +2697,14 @@ priv fn eng_exec_read_on_store(
             eng_write_kv_err(mut out, KvError.WrongType)
             return true
         }
-        let mems: Vec<Vec<u8>> = match store.table.get_at_val(loc.0, loc.1, loc.2) {
-            .Some(v) => {
-                match v {
-                    .Set { val } => val.members(),
-                    _ => [],
-                }
+        match store.table.get_at_val(loc.0, loc.1, loc.2) {
+            .Some(v) => match v {
+                .Set { val } => val.write_members_resp(mut out),
+                _ => resp_write_array_header(mut out, 0u64),
             },
-            .None => [],
+            .None => resp_write_array_header(mut out, 0u64),
         }
         store.table.touch(loc.0, loc.1, loc.2)
-        resp_write_array_header(mut out, mems.len())
-        for i in 0u64..mems.len() {
-            resp_write_bulk(mut out, mems[i].view_of())
-        }
         return true
     }
 
@@ -2620,20 +2772,14 @@ priv fn eng_exec_read_on_store(
             eng_write_kv_err(mut out, KvError.WrongType)
             return true
         }
-        let elems: Vec<Vec<u8>> = match store.table.get_at_val(loc.0, loc.1, loc.2) {
-            .Some(v) => {
-                match v {
-                    .List { val } => val.lrange(start_i, stop_i),
-                    _ => [],
-                }
+        match store.table.get_at_val(loc.0, loc.1, loc.2) {
+            .Some(v) => match v {
+                .List { val } => val.write_lrange_resp(start_i, stop_i, mut out),
+                _ => resp_write_array_header(mut out, 0u64),
             },
-            .None => [],
+            .None => resp_write_array_header(mut out, 0u64),
         }
         store.table.touch(loc.0, loc.1, loc.2)
-        resp_write_array_header(mut out, elems.len())
-        for i in 0u64..elems.len() {
-            resp_write_bulk(mut out, elems[i].view_of())
-        }
         return true
     }
 
@@ -2832,17 +2978,14 @@ priv fn eng_exec_read_on_store(
             eng_write_kv_err(mut out, KvError.WrongType)
             return true
         }
-        let pairs: Vec<(Vec<u8>, f64)> = match store.table.get_at_val(loc.0, loc.1, loc.2) {
-            .Some(v) => {
-                match v {
-                    .ZSet { val } => val.range(start_i, stop_i, rev),
-                    _ => [],
-                }
+        match store.table.get_at_val(loc.0, loc.1, loc.2) {
+            .Some(v) => match v {
+                .ZSet { val } => zset_write_range_resp(val, start_i, stop_i, rev, with_scores, resp3, mut out),
+                _ => resp_write_array_header(mut out, 0u64),
             },
-            .None => [],
+            .None => resp_write_array_header(mut out, 0u64),
         }
         store.table.touch(loc.0, loc.1, loc.2)
-        eng_write_zrange_pairs(pairs.view_of(), with_scores, resp3, mut out)
         return true
     }
 
@@ -3239,6 +3382,29 @@ priv fn eng_encode_single_key_write(
         return (std.bytes.Bytes.into_vec(move b), 80u64 + cmd.args[1u64].len() + cmd.args[2u64].len())
     }
 
+    if cmd_eq_ascii(name, "SETRANGE") {
+        if cmd.args.len() != 4u64 {
+            fail EngEncodeErr.Msg { text: kv_error_message(KvError.InvalidArgs) }
+        }
+        let .Ok(off_i) = try parse_i64_bytes(cmd.args[2u64].view_of()) else {
+            fail EngEncodeErr.Msg { text: kv_error_message(KvError.NotInteger) }
+        }
+        if off_i < 0i64 {
+            fail EngEncodeErr.Msg { text: "ERR offset is out of range" }
+        }
+        let off = off_i.to_u64()
+        let vlen = cmd.args[3u64].len()
+        if off > MAX_BITMAP_BYTES || vlen > MAX_BITMAP_BYTES - off {
+            fail EngEncodeErr.Msg { text: "ERR string exceeds maximum allowed size" }
+        }
+        let b = std.bytes.Bytes.with_capacity(24u64 + cmd.args[1u64].len() + vlen)
+        eng_push_op_header(mut b, gid, ENG_OP_SETRANGE)
+        b.push_u64_le(off)
+        eng_push_len_bytes(mut b, cmd.args[1u64].view_of())
+        eng_push_len_bytes(mut b, cmd.args[3u64].view_of())
+        return (std.bytes.Bytes.into_vec(move b), 64u64 + cmd.args[1u64].len() + off + vlen)
+    }
+
     if cmd_eq_ascii(name, "GETDEL") {
         if cmd.args.len() != 2u64 {
             fail EngEncodeErr.Msg { text: kv_error_message(KvError.InvalidArgs) }
@@ -3624,6 +3790,7 @@ priv fn eng_is_single_key_write_cmd(name: [u8]) -> bool {
         || cmd_eq_ascii(name, "INCRBY")
         || cmd_eq_ascii(name, "DECRBY")
         || cmd_eq_ascii(name, "APPEND")
+        || cmd_eq_ascii(name, "SETRANGE")
         || cmd_eq_ascii(name, "GETDEL")
         || cmd_eq_ascii(name, "GETEX")
         || cmd_eq_ascii(name, "EXPIRE")
@@ -3649,6 +3816,7 @@ priv fn eng_is_single_key_write_cmd(name: [u8]) -> bool {
 priv fn eng_is_single_key_read_cmd(name: [u8]) -> bool {
     cmd_eq_ascii(name, "GET")
         || cmd_eq_ascii(name, "STRLEN")
+        || cmd_eq_ascii(name, "GETRANGE")
         || cmd_eq_ascii(name, "TTL")
         || cmd_eq_ascii(name, "PTTL")
         || cmd_eq_ascii(name, "TYPE")
@@ -4445,18 +4613,14 @@ priv fn eng_exec_hget_slice(
         eng_write_kv_err(mut reply_buf, KvError.WrongType)
         return ExecOutcome.Replied
     }
-    let found: Option<Vec<u8>> = match node.stores[gidx].table.get_at_val(loc.0, loc.1, loc.2) {
+    match node.stores[gidx].table.get_at_val(loc.0, loc.1, loc.2) {
         .Some(v) => match v {
-            .Hash { val } => val.get(field, now_ms),
-            _ => .None,
+            .Hash { val } => val.write_get_resp(field, now_ms, resp3, mut reply_buf),
+            _ => resp_write_null(mut reply_buf, resp3),
         },
-        .None => .None,
-    }
-    node.stores[gidx].table.touch(loc.0, loc.1, loc.2)
-    match found {
-        .Some(b) => resp_write_bulk(mut reply_buf, b.view_of()),
         .None => resp_write_null(mut reply_buf, resp3),
     }
+    node.stores[gidx].table.touch(loc.0, loc.1, loc.2)
     ExecOutcome.Replied
 }
 
@@ -4874,6 +5038,1992 @@ priv fn eng_rf1_zadd_one_slice(
     ExecOutcome.Replied
 }
 
+priv fn eng_exec_strlen_slice(
+    mut node: AortaNode,
+    conn_id: u64,
+    key: [u8],
+    now_ms: u64,
+    resp3: bool,
+    mut reply_buf: std.bytes.Bytes,
+) -> ExecOutcome {
+    let (gid, h) = match eng_check_read_gate(node, key, now_ms, mut reply_buf) {
+        .Ready { gid, hash } => (gid, hash),
+        .Fence { gid, op } => {
+            let cmd = RespCommand { args: [std.bytes.of_str("STRLEN"), std.slice.to_vec(key)] }
+            return eng_park_fenced_read(mut node, gid, op, conn_id, resp3, move cmd, mut reply_buf)
+        },
+        .Done { outcome } => return outcome,
+    }
+    let gidx = gid.to_u64()
+    let .Some(loc) = node.stores[gidx].table.locate(key, h) else {
+        resp_write_int(mut reply_buf, 0i64)
+        return ExecOutcome.Replied
+    }
+    let meta = node.stores[gidx].table.get_at_meta(loc.0, loc.1, loc.2)
+    if eng_is_expired(meta, now_ms) {
+        resp_write_int(mut reply_buf, 0i64)
+        return ExecOutcome.Replied
+    }
+    let res: Result<u64, KvError> = match node.stores[gidx].table.get_at_val(loc.0, loc.1, loc.2) {
+        .Some(v) => try v.strlen(),
+        .None => .Err(KvError.InternalError),
+    }
+    node.stores[gidx].table.touch(loc.0, loc.1, loc.2)
+    match res {
+        .Ok(n) => resp_write_int(mut reply_buf, n.to_i64()),
+        .Err(e) => eng_write_kv_err(mut reply_buf, e),
+    }
+    ExecOutcome.Replied
+}
+
+priv fn eng_exec_getrange_slice(
+    mut node: AortaNode,
+    conn_id: u64,
+    key: [u8],
+    start_b: [u8],
+    end_b: [u8],
+    now_ms: u64,
+    resp3: bool,
+    mut reply_buf: std.bytes.Bytes,
+) -> ExecOutcome {
+    let .Ok(start_i) = try parse_i64_bytes(start_b) else {
+        eng_write_kv_err(mut reply_buf, KvError.NotInteger)
+        return ExecOutcome.Replied
+    }
+    let .Ok(end_i) = try parse_i64_bytes(end_b) else {
+        eng_write_kv_err(mut reply_buf, KvError.NotInteger)
+        return ExecOutcome.Replied
+    }
+    let (gid, h) = match eng_check_read_gate(node, key, now_ms, mut reply_buf) {
+        .Ready { gid, hash } => (gid, hash),
+        .Fence { gid, op } => {
+            let cmd = RespCommand {
+                args: [std.bytes.of_str("GETRANGE"), std.slice.to_vec(key), std.slice.to_vec(start_b), std.slice.to_vec(end_b)],
+            }
+            return eng_park_fenced_read(mut node, gid, op, conn_id, resp3, move cmd, mut reply_buf)
+        },
+        .Done { outcome } => return outcome,
+    }
+    let gidx = gid.to_u64()
+    let .Some(loc) = node.stores[gidx].table.locate(key, h) else {
+        resp_write_bulk(mut reply_buf, b"")
+        return ExecOutcome.Replied
+    }
+    let meta = node.stores[gidx].table.get_at_meta(loc.0, loc.1, loc.2)
+    if eng_is_expired(meta, now_ms) {
+        resp_write_bulk(mut reply_buf, b"")
+        return ExecOutcome.Replied
+    }
+    eng_write_getrange_at(node.stores[gidx], loc, start_i, end_i, mut reply_buf)
+    node.stores[gidx].table.touch(loc.0, loc.1, loc.2)
+    ExecOutcome.Replied
+}
+
+priv fn eng_exec_exists_one_slice(
+    mut node: AortaNode,
+    conn_id: u64,
+    key: [u8],
+    now_ms: u64,
+    resp3: bool,
+    mut reply_buf: std.bytes.Bytes,
+) -> ExecOutcome {
+    let (gid, h) = match eng_check_read_gate(node, key, now_ms, mut reply_buf) {
+        .Ready { gid, hash } => (gid, hash),
+        .Fence { gid, op } => {
+            let cmd = RespCommand { args: [std.bytes.of_str("EXISTS"), std.slice.to_vec(key)] }
+            return eng_park_fenced_read(mut node, gid, op, conn_id, resp3, move cmd, mut reply_buf)
+        },
+        .Done { outcome } => return outcome,
+    }
+    let gidx = gid.to_u64()
+    if node.stores[gidx].table.locate(key, h) is .Some(loc) {
+        let meta = node.stores[gidx].table.get_at_meta(loc.0, loc.1, loc.2)
+        if !eng_is_expired(meta, now_ms) {
+            resp_write_int(mut reply_buf, 1i64)
+            return ExecOutcome.Replied
+        }
+    }
+    resp_write_int(mut reply_buf, 0i64)
+    ExecOutcome.Replied
+}
+
+priv fn eng_exec_type_slice(
+    mut node: AortaNode,
+    conn_id: u64,
+    key: [u8],
+    now_ms: u64,
+    resp3: bool,
+    mut reply_buf: std.bytes.Bytes,
+) -> ExecOutcome {
+    let (gid, h) = match eng_check_read_gate(node, key, now_ms, mut reply_buf) {
+        .Ready { gid, hash } => (gid, hash),
+        .Fence { gid, op } => {
+            let cmd = RespCommand { args: [std.bytes.of_str("TYPE"), std.slice.to_vec(key)] }
+            return eng_park_fenced_read(mut node, gid, op, conn_id, resp3, move cmd, mut reply_buf)
+        },
+        .Done { outcome } => return outcome,
+    }
+    let gidx = gid.to_u64()
+    let .Some(loc) = node.stores[gidx].table.locate(key, h) else {
+        resp_write_simple(mut reply_buf, "none")
+        return ExecOutcome.Replied
+    }
+    let meta = node.stores[gidx].table.get_at_meta(loc.0, loc.1, loc.2)
+    if eng_is_expired(meta, now_ms) {
+        resp_write_simple(mut reply_buf, "none")
+        return ExecOutcome.Replied
+    }
+    let tname = match node.stores[gidx].table.get_at_val(loc.0, loc.1, loc.2) {
+        .Some(v) => v.type_name(),
+        .None => value_type_name(meta.val_type),
+    }
+    resp_write_simple(mut reply_buf, tname)
+    ExecOutcome.Replied
+}
+
+priv fn eng_exec_ttl_slice(
+    mut node: AortaNode,
+    conn_id: u64,
+    key: [u8],
+    is_pttl: bool,
+    now_ms: u64,
+    resp3: bool,
+    mut reply_buf: std.bytes.Bytes,
+) -> ExecOutcome {
+    let (gid, h) = match eng_check_read_gate(node, key, now_ms, mut reply_buf) {
+        .Ready { gid, hash } => (gid, hash),
+        .Fence { gid, op } => {
+            let cmd = RespCommand {
+                args: [std.bytes.of_str(if is_pttl { "PTTL" } else { "TTL" }), std.slice.to_vec(key)],
+            }
+            return eng_park_fenced_read(mut node, gid, op, conn_id, resp3, move cmd, mut reply_buf)
+        },
+        .Done { outcome } => return outcome,
+    }
+    let gidx = gid.to_u64()
+    let .Some(loc) = node.stores[gidx].table.locate(key, h) else {
+        resp_write_int(mut reply_buf, -2i64)
+        return ExecOutcome.Replied
+    }
+    let meta = node.stores[gidx].table.get_at_meta(loc.0, loc.1, loc.2)
+    if eng_is_expired(meta, now_ms) {
+        resp_write_int(mut reply_buf, -2i64)
+        return ExecOutcome.Replied
+    }
+    if meta.expire_at_ms == NO_EXPIRE {
+        resp_write_int(mut reply_buf, -1i64)
+        return ExecOutcome.Replied
+    }
+    let rem_ms = meta.expire_at_ms - now_ms
+    if is_pttl {
+        resp_write_int(mut reply_buf, rem_ms.to_i64())
+    } else {
+        resp_write_int(mut reply_buf, ((rem_ms + 500u64) / 1000u64).to_i64())
+    }
+    ExecOutcome.Replied
+}
+
+priv fn eng_exec_hlen_slice(
+    mut node: AortaNode,
+    conn_id: u64,
+    key: [u8],
+    now_ms: u64,
+    resp3: bool,
+    mut reply_buf: std.bytes.Bytes,
+) -> ExecOutcome {
+    let (gid, h) = match eng_check_read_gate(node, key, now_ms, mut reply_buf) {
+        .Ready { gid, hash } => (gid, hash),
+        .Fence { gid, op } => {
+            let cmd = RespCommand { args: [std.bytes.of_str("HLEN"), std.slice.to_vec(key)] }
+            return eng_park_fenced_read(mut node, gid, op, conn_id, resp3, move cmd, mut reply_buf)
+        },
+        .Done { outcome } => return outcome,
+    }
+    let gidx = gid.to_u64()
+    let .Some(loc) = node.stores[gidx].table.locate(key, h) else {
+        resp_write_int(mut reply_buf, 0i64)
+        return ExecOutcome.Replied
+    }
+    let meta = node.stores[gidx].table.get_at_meta(loc.0, loc.1, loc.2)
+    if eng_is_expired(meta, now_ms) {
+        resp_write_int(mut reply_buf, 0i64)
+        return ExecOutcome.Replied
+    }
+    if meta.val_type != ValueType.Hash {
+        eng_write_kv_err(mut reply_buf, KvError.WrongType)
+        return ExecOutcome.Replied
+    }
+    let cnt: u64 = match node.stores[gidx].table.get_at_val(loc.0, loc.1, loc.2) {
+        .Some(v) => match v {
+            .Hash { val } => val.len(now_ms),
+            _ => 0u64,
+        },
+        .None => 0u64,
+    }
+    node.stores[gidx].table.touch(loc.0, loc.1, loc.2)
+    resp_write_int(mut reply_buf, cnt.to_i64())
+    ExecOutcome.Replied
+}
+
+priv fn eng_exec_hgetall_slice(
+    mut node: AortaNode,
+    conn_id: u64,
+    key: [u8],
+    now_ms: u64,
+    resp3: bool,
+    mut reply_buf: std.bytes.Bytes,
+) -> ExecOutcome {
+    let (gid, h) = match eng_check_read_gate(node, key, now_ms, mut reply_buf) {
+        .Ready { gid, hash } => (gid, hash),
+        .Fence { gid, op } => {
+            let cmd = RespCommand { args: [std.bytes.of_str("HGETALL"), std.slice.to_vec(key)] }
+            return eng_park_fenced_read(mut node, gid, op, conn_id, resp3, move cmd, mut reply_buf)
+        },
+        .Done { outcome } => return outcome,
+    }
+    let gidx = gid.to_u64()
+    let .Some(loc) = node.stores[gidx].table.locate(key, h) else {
+        resp_write_map_header(mut reply_buf, 0u64, resp3)
+        return ExecOutcome.Replied
+    }
+    let meta = node.stores[gidx].table.get_at_meta(loc.0, loc.1, loc.2)
+    if eng_is_expired(meta, now_ms) {
+        resp_write_map_header(mut reply_buf, 0u64, resp3)
+        return ExecOutcome.Replied
+    }
+    if meta.val_type != ValueType.Hash {
+        eng_write_kv_err(mut reply_buf, KvError.WrongType)
+        return ExecOutcome.Replied
+    }
+    match node.stores[gidx].table.get_at_val(loc.0, loc.1, loc.2) {
+        .Some(v) => match v {
+            .Hash { val } => hash_write_all_resp(val, now_ms, resp3, true, false, mut reply_buf),
+            _ => resp_write_map_header(mut reply_buf, 0u64, resp3),
+        },
+        .None => resp_write_map_header(mut reply_buf, 0u64, resp3),
+    }
+    node.stores[gidx].table.touch(loc.0, loc.1, loc.2)
+    ExecOutcome.Replied
+}
+
+priv fn eng_exec_hmget_spans(
+    mut node: AortaNode,
+    conn_id: u64,
+    buf: [u8],
+    spans: [RespSpan],
+    cmd: RespSliceCmd,
+    now_ms: u64,
+    resp3: bool,
+    mut reply_buf: std.bytes.Bytes,
+) -> ExecOutcome {
+    let base = cmd.arg_offset
+    let s1 = spans[base + 1u64]
+    let key = buf[s1.start..s1.end]
+    let nfields = cmd.arg_count - 2u64
+    let (gid, h) = match eng_check_read_gate(node, key, now_ms, mut reply_buf) {
+        .Ready { gid, hash } => (gid, hash),
+        .Fence { gid, op } => {
+            let owned = resp_materialize_slice_cmd(buf, spans, cmd)
+            return eng_park_fenced_read(mut node, gid, op, conn_id, resp3, move owned, mut reply_buf)
+        },
+        .Done { outcome } => return outcome,
+    }
+    let gidx = gid.to_u64()
+    let .Some(loc) = node.stores[gidx].table.locate(key, h) else {
+        resp_write_array_header(mut reply_buf, nfields)
+        for _ in 0u64..nfields {
+            resp_write_null(mut reply_buf, resp3)
+        }
+        return ExecOutcome.Replied
+    }
+    let meta = node.stores[gidx].table.get_at_meta(loc.0, loc.1, loc.2)
+    if eng_is_expired(meta, now_ms) {
+        resp_write_array_header(mut reply_buf, nfields)
+        for _ in 0u64..nfields {
+            resp_write_null(mut reply_buf, resp3)
+        }
+        return ExecOutcome.Replied
+    }
+    if meta.val_type != ValueType.Hash {
+        eng_write_kv_err(mut reply_buf, KvError.WrongType)
+        return ExecOutcome.Replied
+    }
+    resp_write_array_header(mut reply_buf, nfields)
+    match node.stores[gidx].table.get_at_val(loc.0, loc.1, loc.2) {
+        .Some(v) => match v {
+            .Hash { val } => {
+                for i in 2u64..cmd.arg_count {
+                    let sf = spans[base + i]
+                    val.write_get_resp(buf[sf.start..sf.end], now_ms, resp3, mut reply_buf)
+                }
+            },
+            _ => {
+                for _ in 0u64..nfields {
+                    resp_write_null(mut reply_buf, resp3)
+                }
+            },
+        },
+        .None => {
+            for _ in 0u64..nfields {
+                resp_write_null(mut reply_buf, resp3)
+            }
+        },
+    }
+    node.stores[gidx].table.touch(loc.0, loc.1, loc.2)
+    ExecOutcome.Replied
+}
+
+priv fn eng_exec_llen_slice(
+    mut node: AortaNode,
+    conn_id: u64,
+    key: [u8],
+    now_ms: u64,
+    resp3: bool,
+    mut reply_buf: std.bytes.Bytes,
+) -> ExecOutcome {
+    let (gid, h) = match eng_check_read_gate(node, key, now_ms, mut reply_buf) {
+        .Ready { gid, hash } => (gid, hash),
+        .Fence { gid, op } => {
+            let cmd = RespCommand { args: [std.bytes.of_str("LLEN"), std.slice.to_vec(key)] }
+            return eng_park_fenced_read(mut node, gid, op, conn_id, resp3, move cmd, mut reply_buf)
+        },
+        .Done { outcome } => return outcome,
+    }
+    let gidx = gid.to_u64()
+    let .Some(loc) = node.stores[gidx].table.locate(key, h) else {
+        resp_write_int(mut reply_buf, 0i64)
+        return ExecOutcome.Replied
+    }
+    let meta = node.stores[gidx].table.get_at_meta(loc.0, loc.1, loc.2)
+    if eng_is_expired(meta, now_ms) {
+        resp_write_int(mut reply_buf, 0i64)
+        return ExecOutcome.Replied
+    }
+    if meta.val_type != ValueType.List {
+        eng_write_kv_err(mut reply_buf, KvError.WrongType)
+        return ExecOutcome.Replied
+    }
+    let cnt: u64 = match node.stores[gidx].table.get_at_val(loc.0, loc.1, loc.2) {
+        .Some(v) => match v {
+            .List { val } => val.len(),
+            _ => 0u64,
+        },
+        .None => 0u64,
+    }
+    node.stores[gidx].table.touch(loc.0, loc.1, loc.2)
+    resp_write_int(mut reply_buf, cnt.to_i64())
+    ExecOutcome.Replied
+}
+
+priv fn eng_exec_lrange_slice(
+    mut node: AortaNode,
+    conn_id: u64,
+    key: [u8],
+    start_b: [u8],
+    stop_b: [u8],
+    now_ms: u64,
+    resp3: bool,
+    mut reply_buf: std.bytes.Bytes,
+) -> ExecOutcome {
+    let .Ok(start_i) = try parse_i64_bytes(start_b) else {
+        eng_write_kv_err(mut reply_buf, KvError.NotInteger)
+        return ExecOutcome.Replied
+    }
+    let .Ok(stop_i) = try parse_i64_bytes(stop_b) else {
+        eng_write_kv_err(mut reply_buf, KvError.NotInteger)
+        return ExecOutcome.Replied
+    }
+    let (gid, h) = match eng_check_read_gate(node, key, now_ms, mut reply_buf) {
+        .Ready { gid, hash } => (gid, hash),
+        .Fence { gid, op } => {
+            let cmd = RespCommand {
+                args: [std.bytes.of_str("LRANGE"), std.slice.to_vec(key), std.slice.to_vec(start_b), std.slice.to_vec(stop_b)],
+            }
+            return eng_park_fenced_read(mut node, gid, op, conn_id, resp3, move cmd, mut reply_buf)
+        },
+        .Done { outcome } => return outcome,
+    }
+    let gidx = gid.to_u64()
+    let .Some(loc) = node.stores[gidx].table.locate(key, h) else {
+        resp_write_array_header(mut reply_buf, 0u64)
+        return ExecOutcome.Replied
+    }
+    let meta = node.stores[gidx].table.get_at_meta(loc.0, loc.1, loc.2)
+    if eng_is_expired(meta, now_ms) {
+        resp_write_array_header(mut reply_buf, 0u64)
+        return ExecOutcome.Replied
+    }
+    if meta.val_type != ValueType.List {
+        eng_write_kv_err(mut reply_buf, KvError.WrongType)
+        return ExecOutcome.Replied
+    }
+    match node.stores[gidx].table.get_at_val(loc.0, loc.1, loc.2) {
+        .Some(v) => match v {
+            .List { val } => val.write_lrange_resp(start_i, stop_i, mut reply_buf),
+            _ => resp_write_array_header(mut reply_buf, 0u64),
+        },
+        .None => resp_write_array_header(mut reply_buf, 0u64),
+    }
+    node.stores[gidx].table.touch(loc.0, loc.1, loc.2)
+    ExecOutcome.Replied
+}
+
+priv fn eng_exec_sismember_slice(
+    mut node: AortaNode,
+    conn_id: u64,
+    key: [u8],
+    member: [u8],
+    now_ms: u64,
+    resp3: bool,
+    mut reply_buf: std.bytes.Bytes,
+) -> ExecOutcome {
+    let (gid, h) = match eng_check_read_gate(node, key, now_ms, mut reply_buf) {
+        .Ready { gid, hash } => (gid, hash),
+        .Fence { gid, op } => {
+            let cmd = RespCommand { args: [std.bytes.of_str("SISMEMBER"), std.slice.to_vec(key), std.slice.to_vec(member)] }
+            return eng_park_fenced_read(mut node, gid, op, conn_id, resp3, move cmd, mut reply_buf)
+        },
+        .Done { outcome } => return outcome,
+    }
+    let gidx = gid.to_u64()
+    let .Some(loc) = node.stores[gidx].table.locate(key, h) else {
+        resp_write_int(mut reply_buf, 0i64)
+        return ExecOutcome.Replied
+    }
+    let meta = node.stores[gidx].table.get_at_meta(loc.0, loc.1, loc.2)
+    if eng_is_expired(meta, now_ms) {
+        resp_write_int(mut reply_buf, 0i64)
+        return ExecOutcome.Replied
+    }
+    if meta.val_type != ValueType.Set {
+        eng_write_kv_err(mut reply_buf, KvError.WrongType)
+        return ExecOutcome.Replied
+    }
+    let has = match node.stores[gidx].table.get_at_val(loc.0, loc.1, loc.2) {
+        .Some(v) => match v {
+            .Set { val } => val.contains(member),
+            _ => false,
+        },
+        .None => false,
+    }
+    node.stores[gidx].table.touch(loc.0, loc.1, loc.2)
+    resp_write_int(mut reply_buf, if has { 1i64 } else { 0i64 })
+    ExecOutcome.Replied
+}
+
+priv fn eng_exec_scard_slice(
+    mut node: AortaNode,
+    conn_id: u64,
+    key: [u8],
+    now_ms: u64,
+    resp3: bool,
+    mut reply_buf: std.bytes.Bytes,
+) -> ExecOutcome {
+    let (gid, h) = match eng_check_read_gate(node, key, now_ms, mut reply_buf) {
+        .Ready { gid, hash } => (gid, hash),
+        .Fence { gid, op } => {
+            let cmd = RespCommand { args: [std.bytes.of_str("SCARD"), std.slice.to_vec(key)] }
+            return eng_park_fenced_read(mut node, gid, op, conn_id, resp3, move cmd, mut reply_buf)
+        },
+        .Done { outcome } => return outcome,
+    }
+    let gidx = gid.to_u64()
+    let .Some(loc) = node.stores[gidx].table.locate(key, h) else {
+        resp_write_int(mut reply_buf, 0i64)
+        return ExecOutcome.Replied
+    }
+    let meta = node.stores[gidx].table.get_at_meta(loc.0, loc.1, loc.2)
+    if eng_is_expired(meta, now_ms) {
+        resp_write_int(mut reply_buf, 0i64)
+        return ExecOutcome.Replied
+    }
+    if meta.val_type != ValueType.Set {
+        eng_write_kv_err(mut reply_buf, KvError.WrongType)
+        return ExecOutcome.Replied
+    }
+    let cnt: u64 = match node.stores[gidx].table.get_at_val(loc.0, loc.1, loc.2) {
+        .Some(v) => match v {
+            .Set { val } => val.len(),
+            _ => 0u64,
+        },
+        .None => 0u64,
+    }
+    node.stores[gidx].table.touch(loc.0, loc.1, loc.2)
+    resp_write_int(mut reply_buf, cnt.to_i64())
+    ExecOutcome.Replied
+}
+
+priv fn eng_exec_smembers_slice(
+    mut node: AortaNode,
+    conn_id: u64,
+    key: [u8],
+    now_ms: u64,
+    resp3: bool,
+    mut reply_buf: std.bytes.Bytes,
+) -> ExecOutcome {
+    let (gid, h) = match eng_check_read_gate(node, key, now_ms, mut reply_buf) {
+        .Ready { gid, hash } => (gid, hash),
+        .Fence { gid, op } => {
+            let cmd = RespCommand { args: [std.bytes.of_str("SMEMBERS"), std.slice.to_vec(key)] }
+            return eng_park_fenced_read(mut node, gid, op, conn_id, resp3, move cmd, mut reply_buf)
+        },
+        .Done { outcome } => return outcome,
+    }
+    let gidx = gid.to_u64()
+    let .Some(loc) = node.stores[gidx].table.locate(key, h) else {
+        resp_write_array_header(mut reply_buf, 0u64)
+        return ExecOutcome.Replied
+    }
+    let meta = node.stores[gidx].table.get_at_meta(loc.0, loc.1, loc.2)
+    if eng_is_expired(meta, now_ms) {
+        resp_write_array_header(mut reply_buf, 0u64)
+        return ExecOutcome.Replied
+    }
+    if meta.val_type != ValueType.Set {
+        eng_write_kv_err(mut reply_buf, KvError.WrongType)
+        return ExecOutcome.Replied
+    }
+    match node.stores[gidx].table.get_at_val(loc.0, loc.1, loc.2) {
+        .Some(v) => match v {
+            .Set { val } => val.write_members_resp(mut reply_buf),
+            _ => resp_write_array_header(mut reply_buf, 0u64),
+        },
+        .None => resp_write_array_header(mut reply_buf, 0u64),
+    }
+    node.stores[gidx].table.touch(loc.0, loc.1, loc.2)
+    ExecOutcome.Replied
+}
+
+priv fn eng_exec_zscore_slice(
+    mut node: AortaNode,
+    conn_id: u64,
+    key: [u8],
+    member: [u8],
+    now_ms: u64,
+    resp3: bool,
+    mut reply_buf: std.bytes.Bytes,
+) -> ExecOutcome {
+    let (gid, h) = match eng_check_read_gate(node, key, now_ms, mut reply_buf) {
+        .Ready { gid, hash } => (gid, hash),
+        .Fence { gid, op } => {
+            let cmd = RespCommand { args: [std.bytes.of_str("ZSCORE"), std.slice.to_vec(key), std.slice.to_vec(member)] }
+            return eng_park_fenced_read(mut node, gid, op, conn_id, resp3, move cmd, mut reply_buf)
+        },
+        .Done { outcome } => return outcome,
+    }
+    let gidx = gid.to_u64()
+    let .Some(loc) = node.stores[gidx].table.locate(key, h) else {
+        resp_write_null(mut reply_buf, resp3)
+        return ExecOutcome.Replied
+    }
+    let meta = node.stores[gidx].table.get_at_meta(loc.0, loc.1, loc.2)
+    if eng_is_expired(meta, now_ms) {
+        resp_write_null(mut reply_buf, resp3)
+        return ExecOutcome.Replied
+    }
+    if meta.val_type != ValueType.ZSet {
+        eng_write_kv_err(mut reply_buf, KvError.WrongType)
+        return ExecOutcome.Replied
+    }
+    let sc: Option<f64> = match node.stores[gidx].table.get_at_val(loc.0, loc.1, loc.2) {
+        .Some(v) => match v {
+            .ZSet { val } => val.score(member),
+            _ => .None,
+        },
+        .None => .None,
+    }
+    node.stores[gidx].table.touch(loc.0, loc.1, loc.2)
+    match sc {
+        .Some(s) => resp_write_double(mut reply_buf, s, resp3),
+        .None => resp_write_null(mut reply_buf, resp3),
+    }
+    ExecOutcome.Replied
+}
+
+priv fn eng_exec_zcard_slice(
+    mut node: AortaNode,
+    conn_id: u64,
+    key: [u8],
+    now_ms: u64,
+    resp3: bool,
+    mut reply_buf: std.bytes.Bytes,
+) -> ExecOutcome {
+    let (gid, h) = match eng_check_read_gate(node, key, now_ms, mut reply_buf) {
+        .Ready { gid, hash } => (gid, hash),
+        .Fence { gid, op } => {
+            let cmd = RespCommand { args: [std.bytes.of_str("ZCARD"), std.slice.to_vec(key)] }
+            return eng_park_fenced_read(mut node, gid, op, conn_id, resp3, move cmd, mut reply_buf)
+        },
+        .Done { outcome } => return outcome,
+    }
+    let gidx = gid.to_u64()
+    let .Some(loc) = node.stores[gidx].table.locate(key, h) else {
+        resp_write_int(mut reply_buf, 0i64)
+        return ExecOutcome.Replied
+    }
+    let meta = node.stores[gidx].table.get_at_meta(loc.0, loc.1, loc.2)
+    if eng_is_expired(meta, now_ms) {
+        resp_write_int(mut reply_buf, 0i64)
+        return ExecOutcome.Replied
+    }
+    if meta.val_type != ValueType.ZSet {
+        eng_write_kv_err(mut reply_buf, KvError.WrongType)
+        return ExecOutcome.Replied
+    }
+    let cnt: u64 = match node.stores[gidx].table.get_at_val(loc.0, loc.1, loc.2) {
+        .Some(v) => match v {
+            .ZSet { val } => val.len(),
+            _ => 0u64,
+        },
+        .None => 0u64,
+    }
+    node.stores[gidx].table.touch(loc.0, loc.1, loc.2)
+    resp_write_int(mut reply_buf, cnt.to_i64())
+    ExecOutcome.Replied
+}
+
+priv fn eng_exec_zrank_slice(
+    mut node: AortaNode,
+    conn_id: u64,
+    key: [u8],
+    member: [u8],
+    now_ms: u64,
+    resp3: bool,
+    mut reply_buf: std.bytes.Bytes,
+) -> ExecOutcome {
+    let (gid, h) = match eng_check_read_gate(node, key, now_ms, mut reply_buf) {
+        .Ready { gid, hash } => (gid, hash),
+        .Fence { gid, op } => {
+            let cmd = RespCommand { args: [std.bytes.of_str("ZRANK"), std.slice.to_vec(key), std.slice.to_vec(member)] }
+            return eng_park_fenced_read(mut node, gid, op, conn_id, resp3, move cmd, mut reply_buf)
+        },
+        .Done { outcome } => return outcome,
+    }
+    let gidx = gid.to_u64()
+    let .Some(loc) = node.stores[gidx].table.locate(key, h) else {
+        resp_write_null(mut reply_buf, resp3)
+        return ExecOutcome.Replied
+    }
+    let meta = node.stores[gidx].table.get_at_meta(loc.0, loc.1, loc.2)
+    if eng_is_expired(meta, now_ms) {
+        resp_write_null(mut reply_buf, resp3)
+        return ExecOutcome.Replied
+    }
+    if meta.val_type != ValueType.ZSet {
+        eng_write_kv_err(mut reply_buf, KvError.WrongType)
+        return ExecOutcome.Replied
+    }
+    let rk: Option<u64> = match node.stores[gidx].table.get_at_val(loc.0, loc.1, loc.2) {
+        .Some(v) => match v {
+            .ZSet { val } => val.rank(member),
+            _ => .None,
+        },
+        .None => .None,
+    }
+    node.stores[gidx].table.touch(loc.0, loc.1, loc.2)
+    match rk {
+        .Some(r) => resp_write_int(mut reply_buf, r.to_i64()),
+        .None => resp_write_null(mut reply_buf, resp3),
+    }
+    ExecOutcome.Replied
+}
+
+priv fn eng_exec_zrange_plain_slice(
+    mut node: AortaNode,
+    conn_id: u64,
+    key: [u8],
+    start_b: [u8],
+    stop_b: [u8],
+    now_ms: u64,
+    resp3: bool,
+    mut reply_buf: std.bytes.Bytes,
+) -> ExecOutcome {
+    let .Ok(start_i) = try parse_i64_bytes(start_b) else {
+        eng_write_kv_err(mut reply_buf, KvError.NotInteger)
+        return ExecOutcome.Replied
+    }
+    let .Ok(stop_i) = try parse_i64_bytes(stop_b) else {
+        eng_write_kv_err(mut reply_buf, KvError.NotInteger)
+        return ExecOutcome.Replied
+    }
+    let (gid, h) = match eng_check_read_gate(node, key, now_ms, mut reply_buf) {
+        .Ready { gid, hash } => (gid, hash),
+        .Fence { gid, op } => {
+            let cmd = RespCommand {
+                args: [std.bytes.of_str("ZRANGE"), std.slice.to_vec(key), std.slice.to_vec(start_b), std.slice.to_vec(stop_b)],
+            }
+            return eng_park_fenced_read(mut node, gid, op, conn_id, resp3, move cmd, mut reply_buf)
+        },
+        .Done { outcome } => return outcome,
+    }
+    let gidx = gid.to_u64()
+    let .Some(loc) = node.stores[gidx].table.locate(key, h) else {
+        resp_write_array_header(mut reply_buf, 0u64)
+        return ExecOutcome.Replied
+    }
+    let meta = node.stores[gidx].table.get_at_meta(loc.0, loc.1, loc.2)
+    if eng_is_expired(meta, now_ms) {
+        resp_write_array_header(mut reply_buf, 0u64)
+        return ExecOutcome.Replied
+    }
+    if meta.val_type != ValueType.ZSet {
+        eng_write_kv_err(mut reply_buf, KvError.WrongType)
+        return ExecOutcome.Replied
+    }
+    match node.stores[gidx].table.get_at_val(loc.0, loc.1, loc.2) {
+        .Some(v) => match v {
+            .ZSet { val } => zset_write_range_resp(val, start_i, stop_i, false, false, resp3, mut reply_buf),
+            _ => resp_write_array_header(mut reply_buf, 0u64),
+        },
+        .None => resp_write_array_header(mut reply_buf, 0u64),
+    }
+    node.stores[gidx].table.touch(loc.0, loc.1, loc.2)
+    ExecOutcome.Replied
+}
+
+priv fn eng_exec_xlen_slice(
+    mut node: AortaNode,
+    conn_id: u64,
+    key: [u8],
+    now_ms: u64,
+    resp3: bool,
+    mut reply_buf: std.bytes.Bytes,
+) -> ExecOutcome {
+    let (gid, h) = match eng_check_read_gate(node, key, now_ms, mut reply_buf) {
+        .Ready { gid, hash } => (gid, hash),
+        .Fence { gid, op } => {
+            let cmd = RespCommand { args: [std.bytes.of_str("XLEN"), std.slice.to_vec(key)] }
+            return eng_park_fenced_read(mut node, gid, op, conn_id, resp3, move cmd, mut reply_buf)
+        },
+        .Done { outcome } => return outcome,
+    }
+    let gidx = gid.to_u64()
+    let .Some(loc) = node.stores[gidx].table.locate(key, h) else {
+        resp_write_int(mut reply_buf, 0i64)
+        return ExecOutcome.Replied
+    }
+    let meta = node.stores[gidx].table.get_at_meta(loc.0, loc.1, loc.2)
+    if eng_is_expired(meta, now_ms) {
+        resp_write_int(mut reply_buf, 0i64)
+        return ExecOutcome.Replied
+    }
+    if meta.val_type != ValueType.Stream {
+        eng_write_kv_err(mut reply_buf, KvError.WrongType)
+        return ExecOutcome.Replied
+    }
+    let cnt: u64 = match node.stores[gidx].table.get_at_val(loc.0, loc.1, loc.2) {
+        .Some(v) => match v {
+            .Stream { val } => val.xlen(),
+            _ => 0u64,
+        },
+        .None => 0u64,
+    }
+    node.stores[gidx].table.touch(loc.0, loc.1, loc.2)
+    resp_write_int(mut reply_buf, cnt.to_i64())
+    ExecOutcome.Replied
+}
+
+priv fn eng_exec_xrange_slice(
+    mut node: AortaNode,
+    conn_id: u64,
+    key: [u8],
+    b1_raw: [u8],
+    b2_raw: [u8],
+    count_opt: Option<u64>,
+    now_ms: u64,
+    resp3: bool,
+    mut reply_buf: std.bytes.Bytes,
+) -> ExecOutcome {
+    let b1 = match parse_stream_range_bound(b1_raw, false) {
+        .Ok(id) => id,
+        .Err(msg) => {
+            resp_write_error(mut reply_buf, msg)
+            return ExecOutcome.Replied
+        },
+    }
+    let b2 = match parse_stream_range_bound(b2_raw, true) {
+        .Ok(id) => id,
+        .Err(msg) => {
+            resp_write_error(mut reply_buf, msg)
+            return ExecOutcome.Replied
+        },
+    }
+    let (gid, h) = match eng_check_read_gate(node, key, now_ms, mut reply_buf) {
+        .Ready { gid, hash } => (gid, hash),
+        .Fence { gid, op } => {
+            let args: Vec<Vec<u8>> = [std.bytes.of_str("XRANGE"), std.slice.to_vec(key), std.slice.to_vec(b1_raw), std.slice.to_vec(b2_raw)]
+            if count_opt is .Some(c) {
+                args.push(std.bytes.of_str("COUNT"))
+                let cs: str = ""
+                std.text.push_u64(mut cs, c)
+                args.push(std.bytes.of_str(cs))
+            }
+            return eng_park_fenced_read(mut node, gid, op, conn_id, resp3, RespCommand { args: move args }, mut reply_buf)
+        },
+        .Done { outcome } => return outcome,
+    }
+    let gidx = gid.to_u64()
+    let .Some(loc) = node.stores[gidx].table.locate(key, h) else {
+        resp_write_array_header(mut reply_buf, 0u64)
+        return ExecOutcome.Replied
+    }
+    let meta = node.stores[gidx].table.get_at_meta(loc.0, loc.1, loc.2)
+    if eng_is_expired(meta, now_ms) {
+        resp_write_array_header(mut reply_buf, 0u64)
+        return ExecOutcome.Replied
+    }
+    if meta.val_type != ValueType.Stream {
+        eng_write_kv_err(mut reply_buf, KvError.WrongType)
+        return ExecOutcome.Replied
+    }
+    match node.stores[gidx].table.get_at_val(loc.0, loc.1, loc.2) {
+        .Some(v) => match v {
+            .Stream { val } => val.write_xrange_resp(b1, b2, false, count_opt, mut reply_buf),
+            _ => resp_write_array_header(mut reply_buf, 0u64),
+        },
+        .None => resp_write_array_header(mut reply_buf, 0u64),
+    }
+    node.stores[gidx].table.touch(loc.0, loc.1, loc.2)
+    ExecOutcome.Replied
+}
+
+priv fn eng_exec_getbit_slice(
+    mut node: AortaNode,
+    conn_id: u64,
+    key: [u8],
+    off_b: [u8],
+    now_ms: u64,
+    resp3: bool,
+    mut reply_buf: std.bytes.Bytes,
+) -> ExecOutcome {
+    let off = match ext_parse_bit_offset(off_b) {
+        .Ok(v) => v,
+        .Err(msg) => {
+            resp_write_error(mut reply_buf, msg)
+            return ExecOutcome.Replied
+        },
+    }
+    let (gid, h) = match eng_check_read_gate(node, key, now_ms, mut reply_buf) {
+        .Ready { gid, hash } => (gid, hash),
+        .Fence { gid, op } => {
+            let cmd = RespCommand { args: [std.bytes.of_str("GETBIT"), std.slice.to_vec(key), std.slice.to_vec(off_b)] }
+            return eng_park_fenced_read(mut node, gid, op, conn_id, resp3, move cmd, mut reply_buf)
+        },
+        .Done { outcome } => return outcome,
+    }
+    let gidx = gid.to_u64()
+    let .Some(loc) = node.stores[gidx].table.locate(key, h) else {
+        resp_write_int(mut reply_buf, 0i64)
+        return ExecOutcome.Replied
+    }
+    let meta = node.stores[gidx].table.get_at_meta(loc.0, loc.1, loc.2)
+    if eng_is_expired(meta, now_ms) {
+        resp_write_int(mut reply_buf, 0i64)
+        return ExecOutcome.Replied
+    }
+    if meta.val_type != ValueType.String {
+        eng_write_kv_err(mut reply_buf, KvError.WrongType)
+        return ExecOutcome.Replied
+    }
+    let bit_out: i64 = match node.stores[gidx].table.get_at_val(loc.0, loc.1, loc.2) {
+        .Some(v) => match v {
+            .Str { bytes } => bitmap_getbit(bytes.view_of(), off).to_i64(),
+            .Int { value } => {
+                let sb = cv_i64_to_vec(value)
+                bitmap_getbit(sb.view_of(), off).to_i64()
+            },
+            _ => {
+                eng_write_kv_err(mut reply_buf, KvError.WrongType)
+                return ExecOutcome.Replied
+            },
+        },
+        .None => {
+            eng_write_kv_err(mut reply_buf, KvError.WrongType)
+            return ExecOutcome.Replied
+        },
+    }
+    node.stores[gidx].table.touch(loc.0, loc.1, loc.2)
+    resp_write_int(mut reply_buf, bit_out)
+    ExecOutcome.Replied
+}
+
+priv fn eng_exec_bitcount_plain_slice(
+    mut node: AortaNode,
+    conn_id: u64,
+    key: [u8],
+    now_ms: u64,
+    resp3: bool,
+    mut reply_buf: std.bytes.Bytes,
+) -> ExecOutcome {
+    let (gid, h) = match eng_check_read_gate(node, key, now_ms, mut reply_buf) {
+        .Ready { gid, hash } => (gid, hash),
+        .Fence { gid, op } => {
+            let cmd = RespCommand { args: [std.bytes.of_str("BITCOUNT"), std.slice.to_vec(key)] }
+            return eng_park_fenced_read(mut node, gid, op, conn_id, resp3, move cmd, mut reply_buf)
+        },
+        .Done { outcome } => return outcome,
+    }
+    let gidx = gid.to_u64()
+    let .Some(loc) = node.stores[gidx].table.locate(key, h) else {
+        resp_write_int(mut reply_buf, 0i64)
+        return ExecOutcome.Replied
+    }
+    let meta = node.stores[gidx].table.get_at_meta(loc.0, loc.1, loc.2)
+    if eng_is_expired(meta, now_ms) {
+        resp_write_int(mut reply_buf, 0i64)
+        return ExecOutcome.Replied
+    }
+    if meta.val_type != ValueType.String {
+        eng_write_kv_err(mut reply_buf, KvError.WrongType)
+        return ExecOutcome.Replied
+    }
+    let cnt_out: i64 = match node.stores[gidx].table.get_at_val(loc.0, loc.1, loc.2) {
+        .Some(v) => match v {
+            .Str { bytes } => bitmap_bitcount(bytes.view_of(), 0i64, -1i64, false).to_i64(),
+            .Int { value } => {
+                let sb = cv_i64_to_vec(value)
+                bitmap_bitcount(sb.view_of(), 0i64, -1i64, false).to_i64()
+            },
+            _ => {
+                eng_write_kv_err(mut reply_buf, KvError.WrongType)
+                return ExecOutcome.Replied
+            },
+        },
+        .None => {
+            eng_write_kv_err(mut reply_buf, KvError.WrongType)
+            return ExecOutcome.Replied
+        },
+    }
+    node.stores[gidx].table.touch(loc.0, loc.1, loc.2)
+    resp_write_int(mut reply_buf, cnt_out)
+    ExecOutcome.Replied
+}
+
+/// Zero-copy O(1) cached single-key `PFCOUNT` (caches cardinality into header bytes `8..16` on first read after mutation).
+priv fn eng_exec_pfcount_one_slice(
+    mut node: AortaNode,
+    key: [u8],
+    now_ms: u64,
+    mut reply_buf: std.bytes.Bytes,
+) -> ExecOutcome {
+    let (gid, h) = match eng_check_read_gate(node, key, now_ms, mut reply_buf) {
+        .Ready { gid, hash } => (gid, hash),
+        .Fence { .. } => {
+            resp_write_error(mut reply_buf, "TRYAGAIN Key has uncommitted write in flight")
+            return ExecOutcome.Replied
+        },
+        .Done { outcome } => return outcome,
+    }
+    let gidx = gid.to_u64()
+    let .Some(loc) = node.stores[gidx].table.locate(key, h) else {
+        resp_write_int(mut reply_buf, 0i64)
+        return ExecOutcome.Replied
+    }
+    let meta = node.stores[gidx].table.get_at_meta(loc.0, loc.1, loc.2)
+    if eng_is_expired(meta, now_ms) {
+        resp_write_int(mut reply_buf, 0i64)
+        return ExecOutcome.Replied
+    }
+    if meta.val_type != ValueType.String {
+        eng_write_kv_err(mut reply_buf, KvError.WrongType)
+        return ExecOutcome.Replied
+    }
+    let cached_state: i64 = match node.stores[gidx].table.get_at_val(loc.0, loc.1, loc.2) {
+        .Some(v) => match v {
+            .Str { bytes } => {
+                if !is_hll_bytes(bytes.view_of()) {
+                    -2i64
+                } else if hll_cached_count(bytes.view_of()) is .Some(c) {
+                    c.to_i64()
+                } else {
+                    -1i64
+                }
+            },
+            .Int { .. } => -2i64,
+            _ => -3i64,
+        },
+        .None => -3i64,
+    }
+    if cached_state >= 0i64 {
+        node.stores[gidx].table.touch(loc.0, loc.1, loc.2)
+        resp_write_int(mut reply_buf, cached_state)
+        return ExecOutcome.Replied
+    }
+    if cached_state == -2i64 {
+        resp_write_error(mut reply_buf, "WRONGTYPE Key is not a valid HyperLogLog string value.")
+        return ExecOutcome.Replied
+    }
+    if cached_state == -3i64 {
+        eng_write_kv_err(mut reply_buf, KvError.WrongType)
+        return ExecOutcome.Replied
+    }
+    // Cache miss (dirty flag set by PFADD/PFMERGE): compute once and cache in-place in header bytes 8..16.
+    let .Some(val) = node.stores[gidx].table.take_at_val(loc.0, loc.1, loc.2) else {
+        resp_write_int(mut reply_buf, 0i64)
+        return ExecOutcome.Replied
+    }
+    let old_bytes = val.approx_bytes()
+    match move val {
+        .Str { bytes } => {
+            let buf = move bytes
+            let est = hll_count_and_cache(mut buf)
+            let updated = CompactVal.Str { bytes: move buf }
+            node.stores[gidx].table.put_at_val(loc.0, loc.1, loc.2, move updated, old_bytes, old_bytes)
+            node.stores[gidx].table.touch(loc.0, loc.1, loc.2)
+            resp_write_int(mut reply_buf, est.to_i64())
+        },
+        other => {
+            node.stores[gidx].table.put_at_val(loc.0, loc.1, loc.2, move other, old_bytes, old_bytes)
+            eng_write_kv_err(mut reply_buf, KvError.WrongType)
+        },
+    }
+    ExecOutcome.Replied
+}
+
+priv fn eng_rf1_append_slice(
+    mut node: AortaNode,
+    key: [u8],
+    extra: [u8],
+    now_ms: u64,
+    mut reply_buf: std.bytes.Bytes,
+) -> ExecOutcome {
+    let slot = vsr.redis_hash_slot(key)
+    let gid = node.placement.group_for_slot(slot)
+    let gidx = gid.to_u64()
+    if gidx >= node.stores.len() {
+        eng_write_kv_err(mut reply_buf, KvError.InternalError)
+        return ExecOutcome.Replied
+    }
+    if node.config.maxmemory_bytes > 0u64 {
+        if !eng_ensure_memory(mut node, gid, 80u64 + key.len() + extra.len()) {
+            eng_write_kv_err(mut reply_buf, KvError.OutOfMemory)
+            return ExecOutcome.Replied
+        }
+    }
+    let kh = hash_key(key)
+    if eng_store_locate_live_mut(mut node.stores[gidx], key, kh, now_ms) is .Some(loc) {
+        if node.stores[gidx].table.get_at_meta(loc.0, loc.1, loc.2).val_type != ValueType.String {
+            eng_write_kv_err(mut reply_buf, KvError.WrongType)
+            return ExecOutcome.Replied
+        }
+        let .Some(val) = node.stores[gidx].table.take_at_val(loc.0, loc.1, loc.2) else {
+            eng_write_kv_err(mut reply_buf, KvError.InternalError)
+            return ExecOutcome.Replied
+        }
+        let old_bytes = val.approx_bytes()
+        let res = try val.append_bytes(extra)
+        let new_bytes = val.approx_bytes()
+        node.stores[gidx].table.put_at_val(loc.0, loc.1, loc.2, move val, old_bytes, new_bytes)
+        match res {
+            .Ok(nlen) => {
+                if !node.watched_keys.is_empty() {
+                    eng_touch_key_version(mut node, key)
+                }
+                resp_write_int(mut reply_buf, nlen.to_i64())
+            },
+            .Err(e) => eng_write_kv_err(mut reply_buf, e),
+        }
+        return ExecOutcome.Replied
+    }
+    let elen = extra.len()
+    let cv = CompactVal.from_string_bytes(std.slice.to_vec(extra))
+    let meta = EntryMeta { expire_at_ms: NO_EXPIRE, slot, val_type: ValueType.String }
+    eng_store_put_val(mut node.stores[gidx], std.slice.to_vec(key), kh, meta, move cv, now_ms)
+    if !node.watched_keys.is_empty() {
+        eng_touch_key_version(mut node, key)
+    }
+    resp_write_int(mut reply_buf, elen.to_i64())
+    ExecOutcome.Replied
+}
+
+priv fn eng_rf1_setrange_slice(
+    mut node: AortaNode,
+    key: [u8],
+    off_b: [u8],
+    val_b: [u8],
+    now_ms: u64,
+    mut reply_buf: std.bytes.Bytes,
+) -> ExecOutcome {
+    let .Ok(off_i) = try parse_i64_bytes(off_b) else {
+        eng_write_kv_err(mut reply_buf, KvError.NotInteger)
+        return ExecOutcome.Replied
+    }
+    if off_i < 0i64 {
+        resp_write_error(mut reply_buf, "ERR offset is out of range")
+        return ExecOutcome.Replied
+    }
+    let off = off_i.to_u64()
+    if off > MAX_BITMAP_BYTES || val_b.len() > MAX_BITMAP_BYTES - off {
+        resp_write_error(mut reply_buf, "ERR string exceeds maximum allowed size")
+        return ExecOutcome.Replied
+    }
+    let slot = vsr.redis_hash_slot(key)
+    let gid = node.placement.group_for_slot(slot)
+    let gidx = gid.to_u64()
+    if gidx >= node.stores.len() {
+        eng_write_kv_err(mut reply_buf, KvError.InternalError)
+        return ExecOutcome.Replied
+    }
+    if node.config.maxmemory_bytes > 0u64 && !val_b.is_empty() {
+        if !eng_ensure_memory(mut node, gid, 64u64 + key.len() + off + val_b.len()) {
+            eng_write_kv_err(mut reply_buf, KvError.OutOfMemory)
+            return ExecOutcome.Replied
+        }
+    }
+    eng_apply_setrange_direct(mut node.stores[gidx], key, off, val_b, now_ms, true, mut reply_buf)
+    if !node.watched_keys.is_empty() {
+        eng_touch_key_version(mut node, key)
+    }
+    ExecOutcome.Replied
+}
+
+priv fn eng_rf1_del_one_slice(
+    mut node: AortaNode,
+    key: [u8],
+    now_ms: u64,
+    mut reply_buf: std.bytes.Bytes,
+) -> ExecOutcome {
+    let gid = node.placement.group_for_slot(vsr.redis_hash_slot(key))
+    let gidx = gid.to_u64()
+    if gidx >= node.stores.len() {
+        eng_write_kv_err(mut reply_buf, KvError.InternalError)
+        return ExecOutcome.Replied
+    }
+    let deleted: i64 = if eng_store_delete_live(mut node.stores[gidx], key, hash_key(key), now_ms) { 1i64 } else { 0i64 }
+    if !node.watched_keys.is_empty() {
+        eng_touch_key_version(mut node, key)
+    }
+    resp_write_int(mut reply_buf, deleted)
+    ExecOutcome.Replied
+}
+
+priv fn eng_rf1_expire_simple_slice(
+    mut node: AortaNode,
+    key: [u8],
+    ttl_b: [u8],
+    is_ms: bool,
+    now_ms: u64,
+    mut reply_buf: std.bytes.Bytes,
+) -> ExecOutcome {
+    let .Ok(raw_t) = try parse_i64_bytes(ttl_b) else {
+        eng_write_kv_err(mut reply_buf, KvError.NotInteger)
+        return ExecOutcome.Replied
+    }
+    let gid = node.placement.group_for_slot(vsr.redis_hash_slot(key))
+    let gidx = gid.to_u64()
+    if gidx >= node.stores.len() {
+        eng_write_kv_err(mut reply_buf, KvError.InternalError)
+        return ExecOutcome.Replied
+    }
+    let kh = hash_key(key)
+    let .Some(loc) = eng_store_locate_live_mut(mut node.stores[gidx], key, kh, now_ms) else {
+        resp_write_int(mut reply_buf, 0i64)
+        return ExecOutcome.Replied
+    }
+    let meta = node.stores[gidx].table.get_at_meta(loc.0, loc.1, loc.2)
+    if raw_t <= 0i64 {
+        if node.stores[gidx].table.remove_at(loc.0, loc.1, loc.2, 0u64) is .Some(rm) {
+            node.stores[gidx].table.sub_bytes(rm.2.approx_bytes())
+        }
+    } else {
+        let scale_ms = if is_ms { 1u64 } else { 1000u64 }
+        let exp = try {
+            eng_calc_abs_expire(now_ms, raw_t.to_u64(), scale_ms, true)?
+        } catch {
+            std.Overflow {} => {
+                resp_write_error(mut reply_buf, "ERR invalid expire time in 'expire' command")
+                return ExecOutcome.Replied
+            },
+        }
+        node.stores[gidx].table.set_at_meta(
+            loc.0,
+            loc.1,
+            loc.2,
+            EntryMeta { expire_at_ms: exp, slot: meta.slot, val_type: meta.val_type },
+        )
+        node.stores[gidx].ttl.schedule(std.slice.to_vec(key), kh, exp, now_ms)
+    }
+    if !node.watched_keys.is_empty() {
+        eng_touch_key_version(mut node, key)
+    }
+    resp_write_int(mut reply_buf, 1i64)
+    ExecOutcome.Replied
+}
+
+priv fn eng_rf1_hincrby_slice(
+    mut node: AortaNode,
+    key: [u8],
+    field: [u8],
+    delta_b: [u8],
+    now_ms: u64,
+    mut reply_buf: std.bytes.Bytes,
+) -> ExecOutcome {
+    let .Ok(delta) = try parse_i64_bytes(delta_b) else {
+        eng_write_kv_err(mut reply_buf, KvError.NotInteger)
+        return ExecOutcome.Replied
+    }
+    let slot = vsr.redis_hash_slot(key)
+    let gid = node.placement.group_for_slot(slot)
+    let gidx = gid.to_u64()
+    if gidx >= node.stores.len() {
+        eng_write_kv_err(mut reply_buf, KvError.InternalError)
+        return ExecOutcome.Replied
+    }
+    if node.config.maxmemory_bytes > 0u64 {
+        if !eng_ensure_memory(mut node, gid, 96u64 + key.len() + field.len()) {
+            eng_write_kv_err(mut reply_buf, KvError.OutOfMemory)
+            return ExecOutcome.Replied
+        }
+    }
+    let kh = hash_key(key)
+    if eng_store_locate_live_mut(mut node.stores[gidx], key, kh, now_ms) is .Some(loc) {
+        if node.stores[gidx].table.get_at_meta(loc.0, loc.1, loc.2).val_type != ValueType.Hash {
+            eng_write_kv_err(mut reply_buf, KvError.WrongType)
+            return ExecOutcome.Replied
+        }
+        let .Some(val) = node.stores[gidx].table.take_at_val(loc.0, loc.1, loc.2) else {
+            eng_write_kv_err(mut reply_buf, KvError.InternalError)
+            return ExecOutcome.Replied
+        }
+        let old_bytes = val.approx_bytes()
+        match move val {
+            .Hash { val: hv } => {
+                let mhv = move hv
+                let res = mhv.hincrby(field, delta, now_ms)
+                let updated = CompactVal.Hash { val: move mhv }
+                let new_bytes = updated.approx_bytes()
+                node.stores[gidx].table.put_at_val(loc.0, loc.1, loc.2, move updated, old_bytes, new_bytes)
+                match res {
+                    .Ok(v) => {
+                        if !node.watched_keys.is_empty() {
+                            eng_touch_key_version(mut node, key)
+                        }
+                        resp_write_int(mut reply_buf, v)
+                    },
+                    .Err(msg) => resp_write_error(mut reply_buf, msg),
+                }
+            },
+            other => {
+                node.stores[gidx].table.put_at_val(loc.0, loc.1, loc.2, move other, old_bytes, old_bytes)
+                eng_write_kv_err(mut reply_buf, KvError.WrongType)
+            },
+        }
+        return ExecOutcome.Replied
+    }
+    let hv = HashVal.new()
+    match hv.hincrby(field, delta, now_ms) {
+        .Ok(v) => {
+            let cv = CompactVal.Hash { val: move hv }
+            let meta = EntryMeta { expire_at_ms: NO_EXPIRE, slot, val_type: ValueType.Hash }
+            eng_store_put_val(mut node.stores[gidx], std.slice.to_vec(key), kh, meta, move cv, now_ms)
+            if !node.watched_keys.is_empty() {
+                eng_touch_key_version(mut node, key)
+            }
+            resp_write_int(mut reply_buf, v)
+        },
+        .Err(msg) => resp_write_error(mut reply_buf, msg),
+    }
+    ExecOutcome.Replied
+}
+
+priv fn eng_rf1_hdel_one_slice(
+    mut node: AortaNode,
+    key: [u8],
+    field: [u8],
+    now_ms: u64,
+    mut reply_buf: std.bytes.Bytes,
+) -> ExecOutcome {
+    let gid = node.placement.group_for_slot(vsr.redis_hash_slot(key))
+    let gidx = gid.to_u64()
+    if gidx >= node.stores.len() {
+        eng_write_kv_err(mut reply_buf, KvError.InternalError)
+        return ExecOutcome.Replied
+    }
+    let kh = hash_key(key)
+    let .Some(loc) = eng_store_locate_live_mut(mut node.stores[gidx], key, kh, now_ms) else {
+        resp_write_int(mut reply_buf, 0i64)
+        return ExecOutcome.Replied
+    }
+    if node.stores[gidx].table.get_at_meta(loc.0, loc.1, loc.2).val_type != ValueType.Hash {
+        eng_write_kv_err(mut reply_buf, KvError.WrongType)
+        return ExecOutcome.Replied
+    }
+    let .Some(val) = node.stores[gidx].table.take_at_val(loc.0, loc.1, loc.2) else {
+        eng_write_kv_err(mut reply_buf, KvError.InternalError)
+        return ExecOutcome.Replied
+    }
+    let old_bytes = val.approx_bytes()
+    match move val {
+        .Hash { val: h } => {
+            let mh = move h
+            let removed: i64 = if mh.del(field, now_ms) { 1i64 } else { 0i64 }
+            if mh.len(now_ms) == 0u64 {
+                let _ = node.stores[gidx].table.remove_at(loc.0, loc.1, loc.2, 0u64)
+                node.stores[gidx].table.sub_bytes(old_bytes)
+            } else {
+                let updated = CompactVal.Hash { val: move mh }
+                let new_bytes = updated.approx_bytes()
+                node.stores[gidx].table.put_at_val(loc.0, loc.1, loc.2, move updated, old_bytes, new_bytes)
+            }
+            if !node.watched_keys.is_empty() {
+                eng_touch_key_version(mut node, key)
+            }
+            resp_write_int(mut reply_buf, removed)
+        },
+        other => {
+            node.stores[gidx].table.put_at_val(loc.0, loc.1, loc.2, move other, old_bytes, old_bytes)
+            eng_write_kv_err(mut reply_buf, KvError.WrongType)
+        },
+    }
+    ExecOutcome.Replied
+}
+
+priv fn eng_rf1_hexpire_one_slice(
+    mut node: AortaNode,
+    key: [u8],
+    sec_b: [u8],
+    field: [u8],
+    now_ms: u64,
+    mut reply_buf: std.bytes.Bytes,
+) -> ExecOutcome {
+    let .Ok(raw_t) = try parse_i64_bytes(sec_b) else {
+        eng_write_kv_err(mut reply_buf, KvError.NotInteger)
+        return ExecOutcome.Replied
+    }
+    let immediate = raw_t <= 0i64
+    let abs_exp: u64 = if immediate {
+        0u64
+    } else {
+        try {
+            eng_calc_abs_expire(now_ms, raw_t.to_u64(), 1000u64, true)?
+        } catch {
+            std.Overflow {} => {
+                resp_write_error(mut reply_buf, "ERR invalid expire time in 'hexpire' command")
+                return ExecOutcome.Replied
+            },
+        }
+    }
+    let gid = node.placement.group_for_slot(vsr.redis_hash_slot(key))
+    let gidx = gid.to_u64()
+    if gidx >= node.stores.len() {
+        eng_write_kv_err(mut reply_buf, KvError.InternalError)
+        return ExecOutcome.Replied
+    }
+    let kh = hash_key(key)
+    let .Some(loc) = eng_store_locate_live_mut(mut node.stores[gidx], key, kh, now_ms) else {
+        resp_write_array_header(mut reply_buf, 1u64)
+        resp_write_int(mut reply_buf, -2i64)
+        return ExecOutcome.Replied
+    }
+    if node.stores[gidx].table.get_at_meta(loc.0, loc.1, loc.2).val_type != ValueType.Hash {
+        eng_write_kv_err(mut reply_buf, KvError.WrongType)
+        return ExecOutcome.Replied
+    }
+    let .Some(val) = node.stores[gidx].table.take_at_val(loc.0, loc.1, loc.2) else {
+        eng_write_kv_err(mut reply_buf, KvError.InternalError)
+        return ExecOutcome.Replied
+    }
+    let old_bytes = val.approx_bytes()
+    match move val {
+        .Hash { val: h } => {
+            let mh = move h
+            let rc: i64 = if immediate {
+                if mh.del(field, now_ms) { 2i64 } else { -2i64 }
+            } else {
+                mh.hexpire(field, abs_exp, now_ms)
+            }
+            if mh.len(now_ms) == 0u64 {
+                let _ = node.stores[gidx].table.remove_at(loc.0, loc.1, loc.2, 0u64)
+                node.stores[gidx].table.sub_bytes(old_bytes)
+            } else {
+                let updated = CompactVal.Hash { val: move mh }
+                let new_bytes = updated.approx_bytes()
+                node.stores[gidx].table.put_at_val(loc.0, loc.1, loc.2, move updated, old_bytes, new_bytes)
+            }
+            if !node.watched_keys.is_empty() {
+                eng_touch_key_version(mut node, key)
+            }
+            resp_write_array_header(mut reply_buf, 1u64)
+            resp_write_int(mut reply_buf, rc)
+        },
+        other => {
+            node.stores[gidx].table.put_at_val(loc.0, loc.1, loc.2, move other, old_bytes, old_bytes)
+            eng_write_kv_err(mut reply_buf, KvError.WrongType)
+        },
+    }
+    ExecOutcome.Replied
+}
+
+priv fn eng_rf1_lpop_rpop_one_slice(
+    mut node: AortaNode,
+    key: [u8],
+    is_left: bool,
+    now_ms: u64,
+    resp3: bool,
+    mut reply_buf: std.bytes.Bytes,
+) -> ExecOutcome {
+    let gid = node.placement.group_for_slot(vsr.redis_hash_slot(key))
+    let gidx = gid.to_u64()
+    if gidx >= node.stores.len() {
+        eng_write_kv_err(mut reply_buf, KvError.InternalError)
+        return ExecOutcome.Replied
+    }
+    let kh = hash_key(key)
+    let .Some(loc) = eng_store_locate_live_mut(mut node.stores[gidx], key, kh, now_ms) else {
+        resp_write_null(mut reply_buf, resp3)
+        return ExecOutcome.Replied
+    }
+    if node.stores[gidx].table.get_at_meta(loc.0, loc.1, loc.2).val_type != ValueType.List {
+        eng_write_kv_err(mut reply_buf, KvError.WrongType)
+        return ExecOutcome.Replied
+    }
+    let .Some(val) = node.stores[gidx].table.take_at_val(loc.0, loc.1, loc.2) else {
+        eng_write_kv_err(mut reply_buf, KvError.InternalError)
+        return ExecOutcome.Replied
+    }
+    let old_bytes = val.approx_bytes()
+    match move val {
+        .List { val: l } => {
+            let ml = move l
+            let popped = if is_left { ml.lpop() } else { ml.rpop() }
+            if ml.len() == 0u64 {
+                let _ = node.stores[gidx].table.remove_at(loc.0, loc.1, loc.2, 0u64)
+                node.stores[gidx].table.sub_bytes(old_bytes)
+            } else {
+                let updated = CompactVal.List { val: move ml }
+                let new_bytes = updated.approx_bytes()
+                node.stores[gidx].table.put_at_val(loc.0, loc.1, loc.2, move updated, old_bytes, new_bytes)
+            }
+            if !node.watched_keys.is_empty() {
+                eng_touch_key_version(mut node, key)
+            }
+            match popped {
+                .Some(elem) => resp_write_bulk(mut reply_buf, elem.view_of()),
+                .None => resp_write_null(mut reply_buf, resp3),
+            }
+        },
+        other => {
+            node.stores[gidx].table.put_at_val(loc.0, loc.1, loc.2, move other, old_bytes, old_bytes)
+            eng_write_kv_err(mut reply_buf, KvError.WrongType)
+        },
+    }
+    ExecOutcome.Replied
+}
+
+priv fn eng_rf1_srem_one_slice(
+    mut node: AortaNode,
+    key: [u8],
+    member: [u8],
+    now_ms: u64,
+    mut reply_buf: std.bytes.Bytes,
+) -> ExecOutcome {
+    let gid = node.placement.group_for_slot(vsr.redis_hash_slot(key))
+    let gidx = gid.to_u64()
+    if gidx >= node.stores.len() {
+        eng_write_kv_err(mut reply_buf, KvError.InternalError)
+        return ExecOutcome.Replied
+    }
+    let kh = hash_key(key)
+    let .Some(loc) = eng_store_locate_live_mut(mut node.stores[gidx], key, kh, now_ms) else {
+        resp_write_int(mut reply_buf, 0i64)
+        return ExecOutcome.Replied
+    }
+    if node.stores[gidx].table.get_at_meta(loc.0, loc.1, loc.2).val_type != ValueType.Set {
+        eng_write_kv_err(mut reply_buf, KvError.WrongType)
+        return ExecOutcome.Replied
+    }
+    let .Some(val) = node.stores[gidx].table.take_at_val(loc.0, loc.1, loc.2) else {
+        eng_write_kv_err(mut reply_buf, KvError.InternalError)
+        return ExecOutcome.Replied
+    }
+    let old_bytes = val.approx_bytes()
+    match move val {
+        .Set { val: s } => {
+            let ms = move s
+            let removed: i64 = if ms.remove(member) { 1i64 } else { 0i64 }
+            if ms.len() == 0u64 {
+                let _ = node.stores[gidx].table.remove_at(loc.0, loc.1, loc.2, 0u64)
+                node.stores[gidx].table.sub_bytes(old_bytes)
+            } else {
+                let updated = CompactVal.Set { val: move ms }
+                let new_bytes = updated.approx_bytes()
+                node.stores[gidx].table.put_at_val(loc.0, loc.1, loc.2, move updated, old_bytes, new_bytes)
+            }
+            if !node.watched_keys.is_empty() {
+                eng_touch_key_version(mut node, key)
+            }
+            resp_write_int(mut reply_buf, removed)
+        },
+        other => {
+            node.stores[gidx].table.put_at_val(loc.0, loc.1, loc.2, move other, old_bytes, old_bytes)
+            eng_write_kv_err(mut reply_buf, KvError.WrongType)
+        },
+    }
+    ExecOutcome.Replied
+}
+
+priv fn eng_rf1_spop_slice(
+    mut node: AortaNode,
+    key: [u8],
+    has_count: bool,
+    count_b: [u8],
+    now_ms: u64,
+    resp3: bool,
+    mut reply_buf: std.bytes.Bytes,
+) -> ExecOutcome {
+    let count: u64 = 1u64
+    if has_count {
+        let .Ok(c) = try parse_u64_bytes(count_b) else {
+            resp_write_error(mut reply_buf, "ERR value is out of range, must be positive")
+            return ExecOutcome.Replied
+        }
+        count = c
+    }
+    let gid = node.placement.group_for_slot(vsr.redis_hash_slot(key))
+    let gidx = gid.to_u64()
+    if gidx >= node.stores.len() {
+        eng_write_kv_err(mut reply_buf, KvError.InternalError)
+        return ExecOutcome.Replied
+    }
+    let kh = hash_key(key)
+    let .Some(loc) = eng_store_locate_live_mut(mut node.stores[gidx], key, kh, now_ms) else {
+        if has_count {
+            resp_write_array_header(mut reply_buf, 0u64)
+        } else {
+            resp_write_null(mut reply_buf, resp3)
+        }
+        return ExecOutcome.Replied
+    }
+    if node.stores[gidx].table.get_at_meta(loc.0, loc.1, loc.2).val_type != ValueType.Set {
+        eng_write_kv_err(mut reply_buf, KvError.WrongType)
+        return ExecOutcome.Replied
+    }
+    let .Some(val) = node.stores[gidx].table.take_at_val(loc.0, loc.1, loc.2) else {
+        eng_write_kv_err(mut reply_buf, KvError.InternalError)
+        return ExecOutcome.Replied
+    }
+    let old_bytes = val.approx_bytes()
+    match move val {
+        .Set { val: s } => {
+            let ms = move s
+            let seed = now_ms ^ node.total_commands
+            let popped = ms.spop(if has_count { count } else { 1u64 }, seed)
+            if ms.len() == 0u64 {
+                let _ = node.stores[gidx].table.remove_at(loc.0, loc.1, loc.2, 0u64)
+                node.stores[gidx].table.sub_bytes(old_bytes)
+            } else {
+                let updated = CompactVal.Set { val: move ms }
+                let new_bytes = updated.approx_bytes()
+                node.stores[gidx].table.put_at_val(loc.0, loc.1, loc.2, move updated, old_bytes, new_bytes)
+            }
+            if !node.watched_keys.is_empty() {
+                eng_touch_key_version(mut node, key)
+            }
+            if !has_count {
+                if popped.is_empty() {
+                    resp_write_null(mut reply_buf, resp3)
+                } else {
+                    resp_write_bulk(mut reply_buf, popped[0u64].view_of())
+                }
+            } else {
+                resp_write_array_header(mut reply_buf, popped.len())
+                for i in 0u64..popped.len() {
+                    resp_write_bulk(mut reply_buf, popped[i].view_of())
+                }
+            }
+        },
+        other => {
+            node.stores[gidx].table.put_at_val(loc.0, loc.1, loc.2, move other, old_bytes, old_bytes)
+            eng_write_kv_err(mut reply_buf, KvError.WrongType)
+        },
+    }
+    ExecOutcome.Replied
+}
+
+priv fn eng_rf1_zincrby_slice(
+    mut node: AortaNode,
+    key: [u8],
+    delta_b: [u8],
+    member: [u8],
+    now_ms: u64,
+    resp3: bool,
+    mut reply_buf: std.bytes.Bytes,
+) -> ExecOutcome {
+    let .Ok(delta) = try parse_f64_bytes(delta_b) else {
+        eng_write_kv_err(mut reply_buf, KvError.NotFloat)
+        return ExecOutcome.Replied
+    }
+    let slot = vsr.redis_hash_slot(key)
+    let gid = node.placement.group_for_slot(slot)
+    let gidx = gid.to_u64()
+    if gidx >= node.stores.len() {
+        eng_write_kv_err(mut reply_buf, KvError.InternalError)
+        return ExecOutcome.Replied
+    }
+    if node.config.maxmemory_bytes > 0u64 {
+        if !eng_ensure_memory(mut node, gid, 72u64 + member.len()) {
+            eng_write_kv_err(mut reply_buf, KvError.OutOfMemory)
+            return ExecOutcome.Replied
+        }
+    }
+    let kh = hash_key(key)
+    if eng_store_locate_live_mut(mut node.stores[gidx], key, kh, now_ms) is .Some(loc) {
+        if node.stores[gidx].table.get_at_meta(loc.0, loc.1, loc.2).val_type != ValueType.ZSet {
+            eng_write_kv_err(mut reply_buf, KvError.WrongType)
+            return ExecOutcome.Replied
+        }
+        let .Some(val) = node.stores[gidx].table.take_at_val(loc.0, loc.1, loc.2) else {
+            eng_write_kv_err(mut reply_buf, KvError.InternalError)
+            return ExecOutcome.Replied
+        }
+        let old_bytes = val.approx_bytes()
+        match move val {
+            .ZSet { val: z } => {
+                let mz = move z
+                let old_s = mz.score(member) ?? 0.0f64
+                if std.f64.is_nan(old_s + delta) {
+                    let restored = CompactVal.ZSet { val: move mz }
+                    node.stores[gidx].table.put_at_val(loc.0, loc.1, loc.2, move restored, old_bytes, old_bytes)
+                    resp_write_error(mut reply_buf, "ERR resulting score is not a number (NaN)")
+                    return ExecOutcome.Replied
+                }
+                let next_s = mz.incr_by(delta, std.slice.to_vec(member))
+                let updated = CompactVal.ZSet { val: move mz }
+                let new_bytes = updated.approx_bytes()
+                node.stores[gidx].table.put_at_val(loc.0, loc.1, loc.2, move updated, old_bytes, new_bytes)
+                if !node.watched_keys.is_empty() {
+                    eng_touch_key_version(mut node, key)
+                }
+                resp_write_double(mut reply_buf, next_s, resp3)
+            },
+            other => {
+                node.stores[gidx].table.put_at_val(loc.0, loc.1, loc.2, move other, old_bytes, old_bytes)
+                eng_write_kv_err(mut reply_buf, KvError.WrongType)
+            },
+        }
+        return ExecOutcome.Replied
+    }
+    if std.f64.is_nan(delta) {
+        resp_write_error(mut reply_buf, "ERR resulting score is not a number (NaN)")
+        return ExecOutcome.Replied
+    }
+    let z = ZSetVal.new()
+    let next_s = z.incr_by(delta, std.slice.to_vec(member))
+    let cv = CompactVal.ZSet { val: move z }
+    let meta = EntryMeta { expire_at_ms: NO_EXPIRE, slot, val_type: ValueType.ZSet }
+    eng_store_put_val(mut node.stores[gidx], std.slice.to_vec(key), kh, meta, move cv, now_ms)
+    if !node.watched_keys.is_empty() {
+        eng_touch_key_version(mut node, key)
+    }
+    resp_write_double(mut reply_buf, next_s, resp3)
+    ExecOutcome.Replied
+}
+
+priv fn eng_rf1_zpop_slice(
+    mut node: AortaNode,
+    key: [u8],
+    is_max: bool,
+    has_count: bool,
+    count_b: [u8],
+    now_ms: u64,
+    resp3: bool,
+    mut reply_buf: std.bytes.Bytes,
+) -> ExecOutcome {
+    let count: u64 = 1u64
+    if has_count {
+        let .Ok(c) = try parse_u64_bytes(count_b) else {
+            resp_write_error(mut reply_buf, "ERR value is out of range, must be positive")
+            return ExecOutcome.Replied
+        }
+        count = c
+    }
+    let gid = node.placement.group_for_slot(vsr.redis_hash_slot(key))
+    let gidx = gid.to_u64()
+    if gidx >= node.stores.len() {
+        eng_write_kv_err(mut reply_buf, KvError.InternalError)
+        return ExecOutcome.Replied
+    }
+    let kh = hash_key(key)
+    let .Some(loc) = eng_store_locate_live_mut(mut node.stores[gidx], key, kh, now_ms) else {
+        resp_write_array_header(mut reply_buf, 0u64)
+        return ExecOutcome.Replied
+    }
+    if node.stores[gidx].table.get_at_meta(loc.0, loc.1, loc.2).val_type != ValueType.ZSet {
+        eng_write_kv_err(mut reply_buf, KvError.WrongType)
+        return ExecOutcome.Replied
+    }
+    let .Some(val) = node.stores[gidx].table.take_at_val(loc.0, loc.1, loc.2) else {
+        eng_write_kv_err(mut reply_buf, KvError.InternalError)
+        return ExecOutcome.Replied
+    }
+    let old_bytes = val.approx_bytes()
+    match move val {
+        .ZSet { val: z } => {
+            let mz = move z
+            let popped = if is_max { mz.zpopmax(count) } else { mz.zpopmin(count) }
+            if mz.len() == 0u64 {
+                let _ = node.stores[gidx].table.remove_at(loc.0, loc.1, loc.2, 0u64)
+                node.stores[gidx].table.sub_bytes(old_bytes)
+            } else {
+                let updated = CompactVal.ZSet { val: move mz }
+                let new_bytes = updated.approx_bytes()
+                node.stores[gidx].table.put_at_val(loc.0, loc.1, loc.2, move updated, old_bytes, new_bytes)
+            }
+            if !node.watched_keys.is_empty() {
+                eng_touch_key_version(mut node, key)
+            }
+            eng_write_zrange_pairs(popped.view_of(), true, resp3, mut reply_buf)
+        },
+        other => {
+            node.stores[gidx].table.put_at_val(loc.0, loc.1, loc.2, move other, old_bytes, old_bytes)
+            eng_write_kv_err(mut reply_buf, KvError.WrongType)
+        },
+    }
+    ExecOutcome.Replied
+}
+
+priv fn eng_rf1_xadd_one_field_slice(
+    mut node: AortaNode,
+    key: [u8],
+    id_b: [u8],
+    field: [u8],
+    val_b: [u8],
+    now_ms: u64,
+    mut reply_buf: std.bytes.Bytes,
+) -> ExecOutcome {
+    let id_opt = match parse_stream_id(id_b) {
+        .Ok(opt) => opt,
+        .Err(msg) => {
+            resp_write_error(mut reply_buf, msg)
+            return ExecOutcome.Replied
+        },
+    }
+    let slot = vsr.redis_hash_slot(key)
+    let gid = node.placement.group_for_slot(slot)
+    let gidx = gid.to_u64()
+    if gidx >= node.stores.len() {
+        eng_write_kv_err(mut reply_buf, KvError.InternalError)
+        return ExecOutcome.Replied
+    }
+    if node.config.maxmemory_bytes > 0u64 {
+        if !eng_ensure_memory(mut node, gid, 176u64 + key.len() + field.len() + val_b.len()) {
+            eng_write_kv_err(mut reply_buf, KvError.OutOfMemory)
+            return ExecOutcome.Replied
+        }
+    }
+    let fields: Vec<(Vec<u8>, Vec<u8>)> = [(std.slice.to_vec(field), std.slice.to_vec(val_b))]
+    let kh = hash_key(key)
+    if eng_store_locate_live_mut(mut node.stores[gidx], key, kh, now_ms) is .Some(loc) {
+        if node.stores[gidx].table.get_at_meta(loc.0, loc.1, loc.2).val_type != ValueType.Stream {
+            eng_write_kv_err(mut reply_buf, KvError.WrongType)
+            return ExecOutcome.Replied
+        }
+        let .Some(val) = node.stores[gidx].table.take_at_val(loc.0, loc.1, loc.2) else {
+            eng_write_kv_err(mut reply_buf, KvError.InternalError)
+            return ExecOutcome.Replied
+        }
+        let old_bytes = val.approx_bytes()
+        match move val {
+            .Stream { val: st } => {
+                let mst = move st
+                let res = mst.xadd(id_opt, now_ms, move fields, .None)
+                let updated = CompactVal.Stream { val: move mst }
+                let new_bytes = updated.approx_bytes()
+                node.stores[gidx].table.put_at_val(loc.0, loc.1, loc.2, move updated, old_bytes, new_bytes)
+                match res {
+                    .Ok(new_id) => {
+                        if !node.watched_keys.is_empty() {
+                            eng_touch_key_version(mut node, key)
+                        }
+                        StreamId.write_bulk(new_id, mut reply_buf)
+                    },
+                    .Err(msg) => resp_write_error(mut reply_buf, msg),
+                }
+            },
+            other => {
+                node.stores[gidx].table.put_at_val(loc.0, loc.1, loc.2, move other, old_bytes, old_bytes)
+                eng_write_kv_err(mut reply_buf, KvError.WrongType)
+            },
+        }
+        return ExecOutcome.Replied
+    }
+    let st = StreamVal.new()
+    match st.xadd(id_opt, now_ms, move fields, .None) {
+        .Ok(new_id) => {
+            let cv = CompactVal.Stream { val: move st }
+            let meta = EntryMeta { expire_at_ms: NO_EXPIRE, slot, val_type: ValueType.Stream }
+            eng_store_put_val(mut node.stores[gidx], std.slice.to_vec(key), kh, meta, move cv, now_ms)
+            if !node.watched_keys.is_empty() {
+                eng_touch_key_version(mut node, key)
+            }
+            StreamId.write_bulk(new_id, mut reply_buf)
+        },
+        .Err(msg) => resp_write_error(mut reply_buf, msg),
+    }
+    ExecOutcome.Replied
+}
+
+priv fn eng_rf1_setbit_slice(
+    mut node: AortaNode,
+    key: [u8],
+    off_b: [u8],
+    bit_b: [u8],
+    now_ms: u64,
+    mut reply_buf: std.bytes.Bytes,
+) -> ExecOutcome {
+    let off = match ext_parse_bit_offset(off_b) {
+        .Ok(v) => v,
+        .Err(msg) => {
+            resp_write_error(mut reply_buf, msg)
+            return ExecOutcome.Replied
+        },
+    }
+    let bit_v = match ext_parse_bit_val(bit_b) {
+        .Ok(v) => v,
+        .Err(msg) => {
+            resp_write_error(mut reply_buf, msg)
+            return ExecOutcome.Replied
+        },
+    }
+    let slot = vsr.redis_hash_slot(key)
+    let gid = node.placement.group_for_slot(slot)
+    let gidx = gid.to_u64()
+    if gidx >= node.stores.len() {
+        eng_write_kv_err(mut reply_buf, KvError.InternalError)
+        return ExecOutcome.Replied
+    }
+    if node.config.maxmemory_bytes > 0u64 {
+        if !eng_ensure_memory(mut node, gid, 64u64 + key.len() + (off / 8u64) + 1u64) {
+            eng_write_kv_err(mut reply_buf, KvError.OutOfMemory)
+            return ExecOutcome.Replied
+        }
+    }
+    let bit = bit_v == 1u8
+    let kh = hash_key(key)
+    if eng_store_locate_live_mut(mut node.stores[gidx], key, kh, now_ms) is .Some(loc) {
+        if node.stores[gidx].table.get_at_meta(loc.0, loc.1, loc.2).val_type != ValueType.String {
+            eng_write_kv_err(mut reply_buf, KvError.WrongType)
+            return ExecOutcome.Replied
+        }
+        let .Some(val) = node.stores[gidx].table.take_at_val(loc.0, loc.1, loc.2) else {
+            eng_write_kv_err(mut reply_buf, KvError.InternalError)
+            return ExecOutcome.Replied
+        }
+        let old_bytes = val.approx_bytes()
+        match move val {
+            .Str { bytes } => {
+                let buf = move bytes
+                let old_bit = bitmap_setbit(mut buf, off, bit)
+                let updated = CompactVal.Str { bytes: move buf }
+                let new_bytes = updated.approx_bytes()
+                node.stores[gidx].table.put_at_val(loc.0, loc.1, loc.2, move updated, old_bytes, new_bytes)
+                if !node.watched_keys.is_empty() {
+                    eng_touch_key_version(mut node, key)
+                }
+                resp_write_int(mut reply_buf, old_bit.to_i64())
+            },
+            .Int { value } => {
+                let buf = cv_i64_to_vec(value)
+                let old_bit = bitmap_setbit(mut buf, off, bit)
+                let updated = CompactVal.Str { bytes: move buf }
+                let new_bytes = updated.approx_bytes()
+                node.stores[gidx].table.put_at_val(loc.0, loc.1, loc.2, move updated, old_bytes, new_bytes)
+                if !node.watched_keys.is_empty() {
+                    eng_touch_key_version(mut node, key)
+                }
+                resp_write_int(mut reply_buf, old_bit.to_i64())
+            },
+            other => {
+                node.stores[gidx].table.put_at_val(loc.0, loc.1, loc.2, move other, old_bytes, old_bytes)
+                eng_write_kv_err(mut reply_buf, KvError.WrongType)
+            },
+        }
+        return ExecOutcome.Replied
+    }
+    let buf: Vec<u8> = []
+    let old_bit = bitmap_setbit(mut buf, off, bit)
+    let cv = CompactVal.Str { bytes: move buf }
+    let meta = EntryMeta { expire_at_ms: NO_EXPIRE, slot, val_type: ValueType.String }
+    eng_store_put_val(mut node.stores[gidx], std.slice.to_vec(key), kh, meta, move cv, now_ms)
+    if !node.watched_keys.is_empty() {
+        eng_touch_key_version(mut node, key)
+    }
+    resp_write_int(mut reply_buf, old_bit.to_i64())
+    ExecOutcome.Replied
+}
+
+priv fn eng_rf1_pfadd_one_slice(
+    mut node: AortaNode,
+    key: [u8],
+    elem: [u8],
+    now_ms: u64,
+    mut reply_buf: std.bytes.Bytes,
+) -> ExecOutcome {
+    let slot = vsr.redis_hash_slot(key)
+    let gid = node.placement.group_for_slot(slot)
+    let gidx = gid.to_u64()
+    if gidx >= node.stores.len() {
+        eng_write_kv_err(mut reply_buf, KvError.InternalError)
+        return ExecOutcome.Replied
+    }
+    if node.config.maxmemory_bytes > 0u64 {
+        if !eng_ensure_memory(mut node, gid, HLL_DENSE_LEN + 64u64) {
+            eng_write_kv_err(mut reply_buf, KvError.OutOfMemory)
+            return ExecOutcome.Replied
+        }
+    }
+    let kh = hash_key(key)
+    if eng_store_locate_live_mut(mut node.stores[gidx], key, kh, now_ms) is .Some(loc) {
+        if node.stores[gidx].table.get_at_meta(loc.0, loc.1, loc.2).val_type != ValueType.String {
+            eng_write_kv_err(mut reply_buf, KvError.WrongType)
+            return ExecOutcome.Replied
+        }
+        let .Some(val) = node.stores[gidx].table.take_at_val(loc.0, loc.1, loc.2) else {
+            eng_write_kv_err(mut reply_buf, KvError.InternalError)
+            return ExecOutcome.Replied
+        }
+        let old_bytes = val.approx_bytes()
+        match move val {
+            .Str { bytes } => {
+                let buf = move bytes
+                if !is_hll_bytes(buf.view_of()) {
+                    let restored = CompactVal.Str { bytes: move buf }
+                    node.stores[gidx].table.put_at_val(loc.0, loc.1, loc.2, move restored, old_bytes, old_bytes)
+                    resp_write_error(mut reply_buf, "WRONGTYPE Key is not a valid HyperLogLog string value.")
+                    return ExecOutcome.Replied
+                }
+                let changed = hll_add(mut buf, elem)
+                let updated = CompactVal.Str { bytes: move buf }
+                node.stores[gidx].table.put_at_val(loc.0, loc.1, loc.2, move updated, old_bytes, old_bytes)
+                if changed && !node.watched_keys.is_empty() {
+                    eng_touch_key_version(mut node, key)
+                }
+                resp_write_int(mut reply_buf, if changed { 1i64 } else { 0i64 })
+            },
+            .Int { value } => {
+                let restored = CompactVal.Int { value }
+                node.stores[gidx].table.put_at_val(loc.0, loc.1, loc.2, move restored, old_bytes, old_bytes)
+                resp_write_error(mut reply_buf, "WRONGTYPE Key is not a valid HyperLogLog string value.")
+            },
+            other => {
+                node.stores[gidx].table.put_at_val(loc.0, loc.1, loc.2, move other, old_bytes, old_bytes)
+                eng_write_kv_err(mut reply_buf, KvError.WrongType)
+            },
+        }
+        return ExecOutcome.Replied
+    }
+    let buf = hll_new()
+    let _ = hll_add(mut buf, elem)
+    let cv = CompactVal.Str { bytes: move buf }
+    let meta = EntryMeta { expire_at_ms: NO_EXPIRE, slot, val_type: ValueType.String }
+    eng_store_put_val(mut node.stores[gidx], std.slice.to_vec(key), kh, meta, move cv, now_ms)
+    if !node.watched_keys.is_empty() {
+        eng_touch_key_version(mut node, key)
+    }
+    resp_write_int(mut reply_buf, 1i64)
+    ExecOutcome.Replied
+}
+
 priv fn eng_exec_single(
     mut node: AortaNode,
     conn_id: u64,
@@ -4891,6 +7041,7 @@ priv fn eng_exec_single(
     let nlen = name.len()
 
     // ---- Ultra-hot fast dispatch (checked before cold admin verbs) ----
+    let is_rf1 = eng_is_rf1_ephemeral(node)
     if nlen == 3u64 {
         let c0 = name[0u64] | 32u8
         if c0 == 'g' && cmd_eq_ascii(name, "GET") {
@@ -4900,19 +7051,25 @@ priv fn eng_exec_single(
             }
             return eng_exec_get_slice(mut node, conn_id, cmd.args[1u64].view_of(), now_ms, resp3, mut reply_buf)
         }
-        if c0 == 's' && argc == 3u64 && cmd_eq_ascii(name, "SET") && eng_is_rf1_ephemeral(node) {
+        if c0 == 's' && argc == 3u64 && cmd_eq_ascii(name, "SET") && is_rf1 {
             return eng_rf1_set_plain(mut node, cmd.args[1u64].view_of(), cmd.args[2u64].view_of(), now_ms, mut reply_buf)
+        }
+        if c0 == 'd' && argc == 2u64 && cmd_eq_ascii(name, "DEL") && is_rf1 {
+            return eng_rf1_del_one_slice(mut node, cmd.args[1u64].view_of(), now_ms, mut reply_buf)
+        }
+        if c0 == 't' && argc == 2u64 && cmd_eq_ascii(name, "TTL") {
+            return eng_exec_ttl_slice(mut node, conn_id, cmd.args[1u64].view_of(), false, now_ms, resp3, mut reply_buf)
         }
     } else if nlen == 4u64 {
         let c0 = name[0u64] | 32u8
-        if c0 == 'i' && argc == 2u64 && cmd_eq_ascii(name, "INCR") && eng_is_rf1_ephemeral(node) {
+        if c0 == 'i' && argc == 2u64 && cmd_eq_ascii(name, "INCR") && is_rf1 {
             return eng_rf1_incrby_slice(mut node, cmd.args[1u64].view_of(), 1i64, now_ms, mut reply_buf)
         }
-        if c0 == 'd' && argc == 2u64 && cmd_eq_ascii(name, "DECR") && eng_is_rf1_ephemeral(node) {
+        if c0 == 'd' && argc == 2u64 && cmd_eq_ascii(name, "DECR") && is_rf1 {
             return eng_rf1_incrby_slice(mut node, cmd.args[1u64].view_of(), -1i64, now_ms, mut reply_buf)
         }
         if c0 == 'h' {
-            if argc == 4u64 && cmd_eq_ascii(name, "HSET") && eng_is_rf1_ephemeral(node) {
+            if argc == 4u64 && cmd_eq_ascii(name, "HSET") && is_rf1 {
                 return eng_rf1_hset_pair_slice(
                     mut node,
                     cmd.args[1u64].view_of(),
@@ -4933,8 +7090,25 @@ priv fn eng_exec_single(
                     mut reply_buf,
                 )
             }
+            if argc == 2u64 && cmd_eq_ascii(name, "HLEN") {
+                return eng_exec_hlen_slice(mut node, conn_id, cmd.args[1u64].view_of(), now_ms, resp3, mut reply_buf)
+            }
+            if argc == 3u64 && cmd_eq_ascii(name, "HDEL") && is_rf1 {
+                return eng_rf1_hdel_one_slice(mut node, cmd.args[1u64].view_of(), cmd.args[2u64].view_of(), now_ms, mut reply_buf)
+            }
         }
-        if c0 == 'z' && argc == 4u64 && cmd_eq_ascii(name, "ZADD") && eng_is_rf1_ephemeral(node) {
+        if c0 == 'l' {
+            if argc == 2u64 && cmd_eq_ascii(name, "LLEN") {
+                return eng_exec_llen_slice(mut node, conn_id, cmd.args[1u64].view_of(), now_ms, resp3, mut reply_buf)
+            }
+            if argc == 2u64 && cmd_eq_ascii(name, "LPOP") && is_rf1 {
+                return eng_rf1_lpop_rpop_one_slice(mut node, cmd.args[1u64].view_of(), true, now_ms, resp3, mut reply_buf)
+            }
+        }
+        if c0 == 'r' && argc == 2u64 && cmd_eq_ascii(name, "RPOP") && is_rf1 {
+            return eng_rf1_lpop_rpop_one_slice(mut node, cmd.args[1u64].view_of(), false, now_ms, resp3, mut reply_buf)
+        }
+        if c0 == 'z' && argc == 4u64 && cmd_eq_ascii(name, "ZADD") && is_rf1 {
             return eng_rf1_zadd_one_slice(
                 mut node,
                 cmd.args[1u64].view_of(),
@@ -4944,23 +7118,187 @@ priv fn eng_exec_single(
                 mut reply_buf,
             )
         }
-        if c0 == 's' && argc == 3u64 && cmd_eq_ascii(name, "SADD") && eng_is_rf1_ephemeral(node) {
-            return eng_rf1_sadd_one_slice(
-                mut node,
-                cmd.args[1u64].view_of(),
-                cmd.args[2u64].view_of(),
-                now_ms,
-                mut reply_buf,
-            )
+        if c0 == 's' {
+            if argc == 3u64 && cmd_eq_ascii(name, "SADD") && is_rf1 {
+                return eng_rf1_sadd_one_slice(
+                    mut node,
+                    cmd.args[1u64].view_of(),
+                    cmd.args[2u64].view_of(),
+                    now_ms,
+                    mut reply_buf,
+                )
+            }
+            if argc == 3u64 && cmd_eq_ascii(name, "SREM") && is_rf1 {
+                return eng_rf1_srem_one_slice(mut node, cmd.args[1u64].view_of(), cmd.args[2u64].view_of(), now_ms, mut reply_buf)
+            }
+            if (argc == 2u64 || argc == 3u64) && cmd_eq_ascii(name, "SPOP") && is_rf1 {
+                let cnt_b = if argc == 3u64 { cmd.args[2u64].view_of() } else { b"" }
+                return eng_rf1_spop_slice(mut node, cmd.args[1u64].view_of(), argc == 3u64, cnt_b, now_ms, resp3, mut reply_buf)
+            }
         }
-    } else if nlen == 5u64 && argc == 3u64 && eng_is_rf1_ephemeral(node) {
+        if c0 == 't' && argc == 2u64 && cmd_eq_ascii(name, "TYPE") {
+            return eng_exec_type_slice(mut node, conn_id, cmd.args[1u64].view_of(), now_ms, resp3, mut reply_buf)
+        }
+        if c0 == 'x' {
+            if argc == 2u64 && cmd_eq_ascii(name, "XLEN") {
+                return eng_exec_xlen_slice(mut node, conn_id, cmd.args[1u64].view_of(), now_ms, resp3, mut reply_buf)
+            }
+            if argc == 5u64 && cmd_eq_ascii(name, "XADD") && is_rf1 {
+                return eng_rf1_xadd_one_field_slice(
+                    mut node,
+                    cmd.args[1u64].view_of(),
+                    cmd.args[2u64].view_of(),
+                    cmd.args[3u64].view_of(),
+                    cmd.args[4u64].view_of(),
+                    now_ms,
+                    mut reply_buf,
+                )
+            }
+        }
+        if c0 == 'p' && argc == 2u64 && cmd_eq_ascii(name, "PTTL") {
+            return eng_exec_ttl_slice(mut node, conn_id, cmd.args[1u64].view_of(), true, now_ms, resp3, mut reply_buf)
+        }
+    } else if nlen == 5u64 {
         let c0 = name[0u64] | 32u8
-        if c0 == 'l' && cmd_eq_ascii(name, "LPUSH") {
+        if c0 == 'l' && argc == 3u64 && cmd_eq_ascii(name, "LPUSH") && is_rf1 {
             return eng_rf1_lpush_rpush_one_slice(mut node, cmd.args[1u64].view_of(), cmd.args[2u64].view_of(), true, now_ms, mut reply_buf)
         }
-        if c0 == 'r' && cmd_eq_ascii(name, "RPUSH") {
+        if c0 == 'r' && argc == 3u64 && cmd_eq_ascii(name, "RPUSH") && is_rf1 {
             return eng_rf1_lpush_rpush_one_slice(mut node, cmd.args[1u64].view_of(), cmd.args[2u64].view_of(), false, now_ms, mut reply_buf)
         }
+        if c0 == 's' && argc == 2u64 && cmd_eq_ascii(name, "SCARD") {
+            return eng_exec_scard_slice(mut node, conn_id, cmd.args[1u64].view_of(), now_ms, resp3, mut reply_buf)
+        }
+        if c0 == 'z' {
+            if argc == 2u64 && cmd_eq_ascii(name, "ZCARD") {
+                return eng_exec_zcard_slice(mut node, conn_id, cmd.args[1u64].view_of(), now_ms, resp3, mut reply_buf)
+            }
+            if argc == 3u64 && cmd_eq_ascii(name, "ZRANK") {
+                return eng_exec_zrank_slice(mut node, conn_id, cmd.args[1u64].view_of(), cmd.args[2u64].view_of(), now_ms, resp3, mut reply_buf)
+            }
+        }
+        if c0 == 'p' && argc == 3u64 && cmd_eq_ascii(name, "PFADD") && is_rf1 {
+            return eng_rf1_pfadd_one_slice(mut node, cmd.args[1u64].view_of(), cmd.args[2u64].view_of(), now_ms, mut reply_buf)
+        }
+    } else if nlen == 6u64 {
+        let c0 = name[0u64] | 32u8
+        if c0 == 'i' && argc == 3u64 && cmd_eq_ascii(name, "INCRBY") && is_rf1 {
+            let .Ok(d) = try parse_i64_bytes(cmd.args[2u64].view_of()) else {
+                eng_write_kv_err(mut reply_buf, KvError.NotInteger)
+                return ExecOutcome.Replied
+            }
+            return eng_rf1_incrby_slice(mut node, cmd.args[1u64].view_of(), d, now_ms, mut reply_buf)
+        }
+        if c0 == 'd' && argc == 3u64 && cmd_eq_ascii(name, "DECRBY") && is_rf1 {
+            let .Ok(raw_d) = try parse_i64_bytes(cmd.args[2u64].view_of()) else {
+                eng_write_kv_err(mut reply_buf, KvError.NotInteger)
+                return ExecOutcome.Replied
+            }
+            let .Ok(d) = try std.i64.checked_neg(raw_d) else {
+                eng_write_kv_err(mut reply_buf, KvError.NotInteger)
+                return ExecOutcome.Replied
+            }
+            return eng_rf1_incrby_slice(mut node, cmd.args[1u64].view_of(), d, now_ms, mut reply_buf)
+        }
+        if c0 == 'a' && argc == 3u64 && cmd_eq_ascii(name, "APPEND") && is_rf1 {
+            return eng_rf1_append_slice(mut node, cmd.args[1u64].view_of(), cmd.args[2u64].view_of(), now_ms, mut reply_buf)
+        }
+        if c0 == 's' {
+            if argc == 2u64 && cmd_eq_ascii(name, "STRLEN") {
+                return eng_exec_strlen_slice(mut node, conn_id, cmd.args[1u64].view_of(), now_ms, resp3, mut reply_buf)
+            }
+            if argc == 4u64 && cmd_eq_ascii(name, "SETBIT") && is_rf1 {
+                return eng_rf1_setbit_slice(mut node, cmd.args[1u64].view_of(), cmd.args[2u64].view_of(), cmd.args[3u64].view_of(), now_ms, mut reply_buf)
+            }
+        }
+        if c0 == 'e' {
+            if argc == 2u64 && cmd_eq_ascii(name, "EXISTS") {
+                return eng_exec_exists_one_slice(mut node, conn_id, cmd.args[1u64].view_of(), now_ms, resp3, mut reply_buf)
+            }
+            if argc == 3u64 && cmd_eq_ascii(name, "EXPIRE") && is_rf1 {
+                return eng_rf1_expire_simple_slice(mut node, cmd.args[1u64].view_of(), cmd.args[2u64].view_of(), false, now_ms, mut reply_buf)
+            }
+        }
+        if c0 == 'l' && argc == 4u64 && cmd_eq_ascii(name, "LRANGE") {
+            return eng_exec_lrange_slice(mut node, conn_id, cmd.args[1u64].view_of(), cmd.args[2u64].view_of(), cmd.args[3u64].view_of(), now_ms, resp3, mut reply_buf)
+        }
+        if c0 == 'z' {
+            if argc == 3u64 && cmd_eq_ascii(name, "ZSCORE") {
+                return eng_exec_zscore_slice(mut node, conn_id, cmd.args[1u64].view_of(), cmd.args[2u64].view_of(), now_ms, resp3, mut reply_buf)
+            }
+            if argc == 4u64 && cmd_eq_ascii(name, "ZRANGE") {
+                return eng_exec_zrange_plain_slice(mut node, conn_id, cmd.args[1u64].view_of(), cmd.args[2u64].view_of(), cmd.args[3u64].view_of(), now_ms, resp3, mut reply_buf)
+            }
+        }
+        if c0 == 'g' && argc == 3u64 && cmd_eq_ascii(name, "GETBIT") {
+            return eng_exec_getbit_slice(mut node, conn_id, cmd.args[1u64].view_of(), cmd.args[2u64].view_of(), now_ms, resp3, mut reply_buf)
+        }
+        if c0 == 'x' && (argc == 4u64 || argc == 6u64) && cmd_eq_ascii(name, "XRANGE") {
+            if argc == 4u64 {
+                return eng_exec_xrange_slice(mut node, conn_id, cmd.args[1u64].view_of(), cmd.args[2u64].view_of(), cmd.args[3u64].view_of(), .None, now_ms, resp3, mut reply_buf)
+            }
+            if cmd_eq_ascii(cmd.args[4u64].view_of(), "COUNT") {
+                if (try parse_u64_bytes(cmd.args[5u64].view_of())) is .Ok(c) {
+                    return eng_exec_xrange_slice(mut node, conn_id, cmd.args[1u64].view_of(), cmd.args[2u64].view_of(), cmd.args[3u64].view_of(), .Some(c), now_ms, resp3, mut reply_buf)
+                }
+            }
+        }
+    } else if nlen == 7u64 {
+        let c0 = name[0u64] | 32u8
+        if c0 == 'h' {
+            if argc == 2u64 && cmd_eq_ascii(name, "HGETALL") {
+                return eng_exec_hgetall_slice(mut node, conn_id, cmd.args[1u64].view_of(), now_ms, resp3, mut reply_buf)
+            }
+            if argc == 4u64 && cmd_eq_ascii(name, "HINCRBY") && is_rf1 {
+                return eng_rf1_hincrby_slice(mut node, cmd.args[1u64].view_of(), cmd.args[2u64].view_of(), cmd.args[3u64].view_of(), now_ms, mut reply_buf)
+            }
+            if argc == 6u64 && cmd_eq_ascii(name, "HEXPIRE") && is_rf1
+                && cmd_eq_ascii(cmd.args[3u64].view_of(), "FIELDS")
+                && cmd.args[4u64].len() == 1u64
+                && cmd.args[4u64][0u64] == '1'
+            {
+                return eng_rf1_hexpire_one_slice(mut node, cmd.args[1u64].view_of(), cmd.args[2u64].view_of(), cmd.args[5u64].view_of(), now_ms, mut reply_buf)
+            }
+        }
+        if c0 == 'z' {
+            if argc == 4u64 && cmd_eq_ascii(name, "ZINCRBY") && is_rf1 {
+                return eng_rf1_zincrby_slice(mut node, cmd.args[1u64].view_of(), cmd.args[2u64].view_of(), cmd.args[3u64].view_of(), now_ms, resp3, mut reply_buf)
+            }
+            if (argc == 2u64 || argc == 3u64) && cmd_eq_ascii(name, "ZPOPMIN") && is_rf1 {
+                let cnt_b = if argc == 3u64 { cmd.args[2u64].view_of() } else { b"" }
+                return eng_rf1_zpop_slice(mut node, cmd.args[1u64].view_of(), false, argc == 3u64, cnt_b, now_ms, resp3, mut reply_buf)
+            }
+            if (argc == 2u64 || argc == 3u64) && cmd_eq_ascii(name, "ZPOPMAX") && is_rf1 {
+                let cnt_b = if argc == 3u64 { cmd.args[2u64].view_of() } else { b"" }
+                return eng_rf1_zpop_slice(mut node, cmd.args[1u64].view_of(), true, argc == 3u64, cnt_b, now_ms, resp3, mut reply_buf)
+            }
+        }
+        if c0 == 'p' {
+            if argc == 2u64 && cmd_eq_ascii(name, "PFCOUNT") {
+                return eng_exec_pfcount_one_slice(mut node, cmd.args[1u64].view_of(), now_ms, mut reply_buf)
+            }
+            if argc == 3u64 && cmd_eq_ascii(name, "PEXPIRE") && is_rf1 {
+                return eng_rf1_expire_simple_slice(mut node, cmd.args[1u64].view_of(), cmd.args[2u64].view_of(), true, now_ms, mut reply_buf)
+            }
+        }
+    } else if nlen == 8u64 {
+        let c0 = name[0u64] | 32u8
+        if c0 == 'g' && argc == 4u64 && cmd_eq_ascii(name, "GETRANGE") {
+            return eng_exec_getrange_slice(mut node, conn_id, cmd.args[1u64].view_of(), cmd.args[2u64].view_of(), cmd.args[3u64].view_of(), now_ms, resp3, mut reply_buf)
+        }
+        if c0 == 's' {
+            if argc == 4u64 && cmd_eq_ascii(name, "SETRANGE") && is_rf1 {
+                return eng_rf1_setrange_slice(mut node, cmd.args[1u64].view_of(), cmd.args[2u64].view_of(), cmd.args[3u64].view_of(), now_ms, mut reply_buf)
+            }
+            if argc == 2u64 && cmd_eq_ascii(name, "SMEMBERS") {
+                return eng_exec_smembers_slice(mut node, conn_id, cmd.args[1u64].view_of(), now_ms, resp3, mut reply_buf)
+            }
+        }
+        if c0 == 'b' && argc == 2u64 && cmd_eq_ascii(name, "BITCOUNT") {
+            return eng_exec_bitcount_plain_slice(mut node, conn_id, cmd.args[1u64].view_of(), now_ms, resp3, mut reply_buf)
+        }
+    } else if nlen == 9u64 && argc == 3u64 && (name[0u64] | 32u8) == 's' && cmd_eq_ascii(name, "SISMEMBER") {
+        return eng_exec_sismember_slice(mut node, conn_id, cmd.args[1u64].view_of(), cmd.args[2u64].view_of(), now_ms, resp3, mut reply_buf)
     }
 
     // ---- Server & Cluster Commands ----
@@ -6249,117 +8587,454 @@ pub fn AortaNode.exec_slice(
         let s0 = spans[base]
         let name = buf[s0.start..s0.end]
         let nlen = name.len()
+        let is_rf1 = eng_is_rf1_ephemeral(node)
         if nlen == 3u64 {
             let c0 = name[0u64] | 32u8
             if c0 == 'g' && argc == 2u64 && cmd_eq_ascii(name, "GET") {
                 node.total_commands += 1u64
-                node.metrics.hot_get += 1u64
+                node.metrics.record_hot_idx(MET_HOT_GET)
                 let s1 = spans[base + 1u64]
                 return eng_exec_get_slice(mut node, conn_id, buf[s1.start..s1.end], now_ms, resp3, mut reply_buf)
             }
-            if c0 == 's' && argc == 3u64 && cmd_eq_ascii(name, "SET") && eng_is_rf1_ephemeral(node) {
+            if c0 == 's' && argc == 3u64 && cmd_eq_ascii(name, "SET") && is_rf1 {
                 node.total_commands += 1u64
-                node.metrics.hot_set += 1u64
+                node.metrics.record_hot_idx(MET_HOT_SET)
                 let s1 = spans[base + 1u64]
                 let s2 = spans[base + 2u64]
                 return eng_rf1_set_plain(mut node, buf[s1.start..s1.end], buf[s2.start..s2.end], now_ms, mut reply_buf)
             }
+            if c0 == 'd' && argc == 2u64 && cmd_eq_ascii(name, "DEL") && is_rf1 {
+                node.total_commands += 1u64
+                node.metrics.record_hot_idx(MET_HOT_DEL)
+                let s1 = spans[base + 1u64]
+                return eng_rf1_del_one_slice(mut node, buf[s1.start..s1.end], now_ms, mut reply_buf)
+            }
+            if c0 == 't' && argc == 2u64 && cmd_eq_ascii(name, "TTL") {
+                node.total_commands += 1u64
+                node.metrics.record_hot_idx(MET_HOT_TTL)
+                let s1 = spans[base + 1u64]
+                return eng_exec_ttl_slice(mut node, conn_id, buf[s1.start..s1.end], false, now_ms, resp3, mut reply_buf)
+            }
         } else if nlen == 4u64 {
             let c0 = name[0u64] | 32u8
-            if c0 == 'p' && argc == 1u64 && cmd_eq_ascii(name, "PING") {
-                node.total_commands += 1u64
-                node.metrics.hot_ping += 1u64
-                resp_write_pong(mut reply_buf)
-                return ExecOutcome.Replied
+            if c0 == 'p' {
+                if argc == 1u64 && cmd_eq_ascii(name, "PING") {
+                    node.total_commands += 1u64
+                    node.metrics.record_hot_idx(MET_HOT_PING)
+                    resp_write_pong(mut reply_buf)
+                    return ExecOutcome.Replied
+                }
+                if argc == 2u64 && cmd_eq_ascii(name, "PTTL") {
+                    node.total_commands += 1u64
+                    node.metrics.record_hot_idx(MET_HOT_PTTL)
+                    let s1 = spans[base + 1u64]
+                    return eng_exec_ttl_slice(mut node, conn_id, buf[s1.start..s1.end], true, now_ms, resp3, mut reply_buf)
+                }
             }
-            if c0 == 'i' && argc == 2u64 && cmd_eq_ascii(name, "INCR") && eng_is_rf1_ephemeral(node) {
+            if c0 == 'i' && argc == 2u64 && cmd_eq_ascii(name, "INCR") && is_rf1 {
                 node.total_commands += 1u64
-                node.metrics.hot_incr += 1u64
+                node.metrics.record_hot_idx(MET_HOT_INCR)
                 let s1 = spans[base + 1u64]
                 return eng_rf1_incrby_slice(mut node, buf[s1.start..s1.end], 1i64, now_ms, mut reply_buf)
             }
-            if c0 == 'd' && argc == 2u64 && cmd_eq_ascii(name, "DECR") && eng_is_rf1_ephemeral(node) {
+            if c0 == 'd' && argc == 2u64 && cmd_eq_ascii(name, "DECR") && is_rf1 {
                 node.total_commands += 1u64
-                node.metrics.hot_decr += 1u64
+                node.metrics.record_hot_idx(MET_HOT_DECR)
                 let s1 = spans[base + 1u64]
                 return eng_rf1_incrby_slice(mut node, buf[s1.start..s1.end], -1i64, now_ms, mut reply_buf)
             }
             if c0 == 'h' {
-                if argc == 4u64 && cmd_eq_ascii(name, "HSET") && eng_is_rf1_ephemeral(node) {
+                if argc == 4u64 && cmd_eq_ascii(name, "HSET") && is_rf1 {
                     node.total_commands += 1u64
-                    node.metrics.hot_hset += 1u64
+                    node.metrics.record_hot_idx(MET_HOT_HSET)
                     let s1 = spans[base + 1u64]
                     let s2 = spans[base + 2u64]
                     let s3 = spans[base + 3u64]
-                    return eng_rf1_hset_pair_slice(
-                        mut node,
-                        buf[s1.start..s1.end],
-                        buf[s2.start..s2.end],
-                        buf[s3.start..s3.end],
-                        now_ms,
-                        mut reply_buf,
-                    )
+                    return eng_rf1_hset_pair_slice(mut node, buf[s1.start..s1.end], buf[s2.start..s2.end], buf[s3.start..s3.end], now_ms, mut reply_buf)
                 }
                 if argc == 3u64 && cmd_eq_ascii(name, "HGET") {
                     node.total_commands += 1u64
-                    node.metrics.hot_hget += 1u64
+                    node.metrics.record_hot_idx(MET_HOT_HGET)
                     let s1 = spans[base + 1u64]
                     let s2 = spans[base + 2u64]
-                    return eng_exec_hget_slice(
-                        mut node,
-                        conn_id,
-                        buf[s1.start..s1.end],
-                        buf[s2.start..s2.end],
-                        now_ms,
-                        resp3,
-                        mut reply_buf,
-                    )
+                    return eng_exec_hget_slice(mut node, conn_id, buf[s1.start..s1.end], buf[s2.start..s2.end], now_ms, resp3, mut reply_buf)
+                }
+                if argc == 2u64 && cmd_eq_ascii(name, "HLEN") {
+                    node.total_commands += 1u64
+                    node.metrics.record_hot_idx(MET_HOT_HLEN)
+                    let s1 = spans[base + 1u64]
+                    return eng_exec_hlen_slice(mut node, conn_id, buf[s1.start..s1.end], now_ms, resp3, mut reply_buf)
+                }
+                if argc == 3u64 && cmd_eq_ascii(name, "HDEL") && is_rf1 {
+                    node.total_commands += 1u64
+                    node.metrics.record_hot_idx(MET_HOT_HDEL)
+                    let s1 = spans[base + 1u64]
+                    let s2 = spans[base + 2u64]
+                    return eng_rf1_hdel_one_slice(mut node, buf[s1.start..s1.end], buf[s2.start..s2.end], now_ms, mut reply_buf)
                 }
             }
-            if c0 == 'z' && argc == 4u64 && cmd_eq_ascii(name, "ZADD") && eng_is_rf1_ephemeral(node) {
+            if c0 == 'l' {
+                if argc == 2u64 && cmd_eq_ascii(name, "LLEN") {
+                    node.total_commands += 1u64
+                    node.metrics.record_hot_idx(MET_HOT_LLEN)
+                    let s1 = spans[base + 1u64]
+                    return eng_exec_llen_slice(mut node, conn_id, buf[s1.start..s1.end], now_ms, resp3, mut reply_buf)
+                }
+                if argc == 2u64 && cmd_eq_ascii(name, "LPOP") && is_rf1 {
+                    node.total_commands += 1u64
+                    node.metrics.record_hot_idx(MET_HOT_LPOP)
+                    let s1 = spans[base + 1u64]
+                    return eng_rf1_lpop_rpop_one_slice(mut node, buf[s1.start..s1.end], true, now_ms, resp3, mut reply_buf)
+                }
+            }
+            if c0 == 'r' && argc == 2u64 && cmd_eq_ascii(name, "RPOP") && is_rf1 {
                 node.total_commands += 1u64
-                node.metrics.hot_zadd += 1u64
+                node.metrics.record_hot_idx(MET_HOT_RPOP)
+                let s1 = spans[base + 1u64]
+                return eng_rf1_lpop_rpop_one_slice(mut node, buf[s1.start..s1.end], false, now_ms, resp3, mut reply_buf)
+            }
+            if c0 == 'z' && argc == 4u64 && cmd_eq_ascii(name, "ZADD") && is_rf1 {
+                node.total_commands += 1u64
+                node.metrics.record_hot_idx(MET_HOT_ZADD)
                 let s1 = spans[base + 1u64]
                 let s2 = spans[base + 2u64]
                 let s3 = spans[base + 3u64]
-                return eng_rf1_zadd_one_slice(
-                    mut node,
-                    buf[s1.start..s1.end],
-                    buf[s2.start..s2.end],
-                    buf[s3.start..s3.end],
-                    now_ms,
-                    mut reply_buf,
-                )
+                return eng_rf1_zadd_one_slice(mut node, buf[s1.start..s1.end], buf[s2.start..s2.end], buf[s3.start..s3.end], now_ms, mut reply_buf)
             }
-            if c0 == 's' && argc == 3u64 && cmd_eq_ascii(name, "SADD") && eng_is_rf1_ephemeral(node) {
+            if c0 == 's' {
+                if argc == 3u64 && cmd_eq_ascii(name, "SADD") && is_rf1 {
+                    node.total_commands += 1u64
+                    node.metrics.record_hot_idx(MET_HOT_SADD)
+                    let s1 = spans[base + 1u64]
+                    let s2 = spans[base + 2u64]
+                    return eng_rf1_sadd_one_slice(mut node, buf[s1.start..s1.end], buf[s2.start..s2.end], now_ms, mut reply_buf)
+                }
+                if argc == 3u64 && cmd_eq_ascii(name, "SREM") && is_rf1 {
+                    node.total_commands += 1u64
+                    node.metrics.record_hot_idx(MET_HOT_SREM)
+                    let s1 = spans[base + 1u64]
+                    let s2 = spans[base + 2u64]
+                    return eng_rf1_srem_one_slice(mut node, buf[s1.start..s1.end], buf[s2.start..s2.end], now_ms, mut reply_buf)
+                }
+                if (argc == 2u64 || argc == 3u64) && cmd_eq_ascii(name, "SPOP") && is_rf1 {
+                    node.total_commands += 1u64
+                    node.metrics.record_hot_idx(MET_HOT_SPOP)
+                    let s1 = spans[base + 1u64]
+                    let cnt_b = if argc == 3u64 {
+                        let s2 = spans[base + 2u64]
+                        buf[s2.start..s2.end]
+                    } else {
+                        b""
+                    }
+                    return eng_rf1_spop_slice(mut node, buf[s1.start..s1.end], argc == 3u64, cnt_b, now_ms, resp3, mut reply_buf)
+                }
+            }
+            if c0 == 't' && argc == 2u64 && cmd_eq_ascii(name, "TYPE") {
                 node.total_commands += 1u64
-                node.metrics.hot_sadd += 1u64
+                node.metrics.record_hot_idx(MET_HOT_TYPE)
                 let s1 = spans[base + 1u64]
-                let s2 = spans[base + 2u64]
-                return eng_rf1_sadd_one_slice(
-                    mut node,
-                    buf[s1.start..s1.end],
-                    buf[s2.start..s2.end],
-                    now_ms,
-                    mut reply_buf,
-                )
+                return eng_exec_type_slice(mut node, conn_id, buf[s1.start..s1.end], now_ms, resp3, mut reply_buf)
             }
-        } else if nlen == 5u64 && argc == 3u64 && eng_is_rf1_ephemeral(node) {
+            if c0 == 'x' {
+                if argc == 2u64 && cmd_eq_ascii(name, "XLEN") {
+                    node.total_commands += 1u64
+                    node.metrics.record_hot_idx(MET_HOT_XLEN)
+                    let s1 = spans[base + 1u64]
+                    return eng_exec_xlen_slice(mut node, conn_id, buf[s1.start..s1.end], now_ms, resp3, mut reply_buf)
+                }
+                if argc == 5u64 && cmd_eq_ascii(name, "XADD") && is_rf1 {
+                    node.total_commands += 1u64
+                    node.metrics.record_hot_idx(MET_HOT_XADD)
+                    let s1 = spans[base + 1u64]
+                    let s2 = spans[base + 2u64]
+                    let s3 = spans[base + 3u64]
+                    let s4 = spans[base + 4u64]
+                    return eng_rf1_xadd_one_field_slice(mut node, buf[s1.start..s1.end], buf[s2.start..s2.end], buf[s3.start..s3.end], buf[s4.start..s4.end], now_ms, mut reply_buf)
+                }
+            }
+        } else if nlen == 5u64 {
             let c0 = name[0u64] | 32u8
-            if c0 == 'l' && cmd_eq_ascii(name, "LPUSH") {
+            if c0 == 'l' && argc == 3u64 && cmd_eq_ascii(name, "LPUSH") && is_rf1 {
                 node.total_commands += 1u64
-                node.metrics.hot_lpush += 1u64
+                node.metrics.record_hot_idx(MET_HOT_LPUSH)
                 let s1 = spans[base + 1u64]
                 let s2 = spans[base + 2u64]
                 return eng_rf1_lpush_rpush_one_slice(mut node, buf[s1.start..s1.end], buf[s2.start..s2.end], true, now_ms, mut reply_buf)
             }
-            if c0 == 'r' && cmd_eq_ascii(name, "RPUSH") {
+            if c0 == 'r' && argc == 3u64 && cmd_eq_ascii(name, "RPUSH") && is_rf1 {
                 node.total_commands += 1u64
-                node.metrics.hot_rpush += 1u64
+                node.metrics.record_hot_idx(MET_HOT_RPUSH)
                 let s1 = spans[base + 1u64]
                 let s2 = spans[base + 2u64]
                 return eng_rf1_lpush_rpush_one_slice(mut node, buf[s1.start..s1.end], buf[s2.start..s2.end], false, now_ms, mut reply_buf)
             }
+            if c0 == 'h' && argc >= 3u64 && cmd_eq_ascii(name, "HMGET") {
+                node.total_commands += 1u64
+                node.metrics.record_hot_idx(MET_HOT_HMGET)
+                return eng_exec_hmget_spans(mut node, conn_id, buf, spans, cmd, now_ms, resp3, mut reply_buf)
+            }
+            if c0 == 's' && argc == 2u64 && cmd_eq_ascii(name, "SCARD") {
+                node.total_commands += 1u64
+                node.metrics.record_hot_idx(MET_HOT_SCARD)
+                let s1 = spans[base + 1u64]
+                return eng_exec_scard_slice(mut node, conn_id, buf[s1.start..s1.end], now_ms, resp3, mut reply_buf)
+            }
+            if c0 == 'z' {
+                if argc == 2u64 && cmd_eq_ascii(name, "ZCARD") {
+                    node.total_commands += 1u64
+                    node.metrics.record_hot_idx(MET_HOT_ZCARD)
+                    let s1 = spans[base + 1u64]
+                    return eng_exec_zcard_slice(mut node, conn_id, buf[s1.start..s1.end], now_ms, resp3, mut reply_buf)
+                }
+                if argc == 3u64 && cmd_eq_ascii(name, "ZRANK") {
+                    node.total_commands += 1u64
+                    node.metrics.record_hot_idx(MET_HOT_ZRANK)
+                    let s1 = spans[base + 1u64]
+                    let s2 = spans[base + 2u64]
+                    return eng_exec_zrank_slice(mut node, conn_id, buf[s1.start..s1.end], buf[s2.start..s2.end], now_ms, resp3, mut reply_buf)
+                }
+            }
+            if c0 == 'p' && argc == 3u64 && cmd_eq_ascii(name, "PFADD") && is_rf1 {
+                node.total_commands += 1u64
+                node.metrics.record_hot_idx(MET_HOT_PFADD)
+                let s1 = spans[base + 1u64]
+                let s2 = spans[base + 2u64]
+                return eng_rf1_pfadd_one_slice(mut node, buf[s1.start..s1.end], buf[s2.start..s2.end], now_ms, mut reply_buf)
+            }
+        } else if nlen == 6u64 {
+            let c0 = name[0u64] | 32u8
+            if c0 == 'i' && argc == 3u64 && cmd_eq_ascii(name, "INCRBY") && is_rf1 {
+                node.total_commands += 1u64
+                node.metrics.record_hot_idx(MET_HOT_INCRBY)
+                let s1 = spans[base + 1u64]
+                let s2 = spans[base + 2u64]
+                let .Ok(d) = try parse_i64_bytes(buf[s2.start..s2.end]) else {
+                    eng_write_kv_err(mut reply_buf, KvError.NotInteger)
+                    return ExecOutcome.Replied
+                }
+                return eng_rf1_incrby_slice(mut node, buf[s1.start..s1.end], d, now_ms, mut reply_buf)
+            }
+            if c0 == 'd' && argc == 3u64 && cmd_eq_ascii(name, "DECRBY") && is_rf1 {
+                node.total_commands += 1u64
+                node.metrics.record_hot_idx(MET_HOT_DECRBY)
+                let s1 = spans[base + 1u64]
+                let s2 = spans[base + 2u64]
+                let .Ok(raw_d) = try parse_i64_bytes(buf[s2.start..s2.end]) else {
+                    eng_write_kv_err(mut reply_buf, KvError.NotInteger)
+                    return ExecOutcome.Replied
+                }
+                let .Ok(d) = try std.i64.checked_neg(raw_d) else {
+                    eng_write_kv_err(mut reply_buf, KvError.NotInteger)
+                    return ExecOutcome.Replied
+                }
+                return eng_rf1_incrby_slice(mut node, buf[s1.start..s1.end], d, now_ms, mut reply_buf)
+            }
+            if c0 == 'a' && argc == 3u64 && cmd_eq_ascii(name, "APPEND") && is_rf1 {
+                node.total_commands += 1u64
+                node.metrics.record_hot_idx(MET_HOT_APPEND)
+                let s1 = spans[base + 1u64]
+                let s2 = spans[base + 2u64]
+                return eng_rf1_append_slice(mut node, buf[s1.start..s1.end], buf[s2.start..s2.end], now_ms, mut reply_buf)
+            }
+            if c0 == 's' {
+                if argc == 2u64 && cmd_eq_ascii(name, "STRLEN") {
+                    node.total_commands += 1u64
+                    node.metrics.record_hot_idx(MET_HOT_STRLEN)
+                    let s1 = spans[base + 1u64]
+                    return eng_exec_strlen_slice(mut node, conn_id, buf[s1.start..s1.end], now_ms, resp3, mut reply_buf)
+                }
+                if argc == 4u64 && cmd_eq_ascii(name, "SETBIT") && is_rf1 {
+                    node.total_commands += 1u64
+                    node.metrics.record_hot_idx(MET_HOT_SETBIT)
+                    let s1 = spans[base + 1u64]
+                    let s2 = spans[base + 2u64]
+                    let s3 = spans[base + 3u64]
+                    return eng_rf1_setbit_slice(mut node, buf[s1.start..s1.end], buf[s2.start..s2.end], buf[s3.start..s3.end], now_ms, mut reply_buf)
+                }
+            }
+            if c0 == 'e' {
+                if argc == 2u64 && cmd_eq_ascii(name, "EXISTS") {
+                    node.total_commands += 1u64
+                    node.metrics.record_hot_idx(MET_HOT_EXISTS)
+                    let s1 = spans[base + 1u64]
+                    return eng_exec_exists_one_slice(mut node, conn_id, buf[s1.start..s1.end], now_ms, resp3, mut reply_buf)
+                }
+                if argc == 3u64 && cmd_eq_ascii(name, "EXPIRE") && is_rf1 {
+                    node.total_commands += 1u64
+                    node.metrics.record_hot_idx(MET_HOT_EXPIRE)
+                    let s1 = spans[base + 1u64]
+                    let s2 = spans[base + 2u64]
+                    return eng_rf1_expire_simple_slice(mut node, buf[s1.start..s1.end], buf[s2.start..s2.end], false, now_ms, mut reply_buf)
+                }
+            }
+            if c0 == 'l' && argc == 4u64 && cmd_eq_ascii(name, "LRANGE") {
+                node.total_commands += 1u64
+                node.metrics.record_hot_idx(MET_HOT_LRANGE)
+                let s1 = spans[base + 1u64]
+                let s2 = spans[base + 2u64]
+                let s3 = spans[base + 3u64]
+                return eng_exec_lrange_slice(mut node, conn_id, buf[s1.start..s1.end], buf[s2.start..s2.end], buf[s3.start..s3.end], now_ms, resp3, mut reply_buf)
+            }
+            if c0 == 'z' {
+                if argc == 3u64 && cmd_eq_ascii(name, "ZSCORE") {
+                    node.total_commands += 1u64
+                    node.metrics.record_hot_idx(MET_HOT_ZSCORE)
+                    let s1 = spans[base + 1u64]
+                    let s2 = spans[base + 2u64]
+                    return eng_exec_zscore_slice(mut node, conn_id, buf[s1.start..s1.end], buf[s2.start..s2.end], now_ms, resp3, mut reply_buf)
+                }
+                if argc == 4u64 && cmd_eq_ascii(name, "ZRANGE") {
+                    node.total_commands += 1u64
+                    node.metrics.record_hot_idx(MET_HOT_ZRANGE)
+                    let s1 = spans[base + 1u64]
+                    let s2 = spans[base + 2u64]
+                    let s3 = spans[base + 3u64]
+                    return eng_exec_zrange_plain_slice(mut node, conn_id, buf[s1.start..s1.end], buf[s2.start..s2.end], buf[s3.start..s3.end], now_ms, resp3, mut reply_buf)
+                }
+            }
+            if c0 == 'g' && argc == 3u64 && cmd_eq_ascii(name, "GETBIT") {
+                node.total_commands += 1u64
+                node.metrics.record_hot_idx(MET_HOT_GETBIT)
+                let s1 = spans[base + 1u64]
+                let s2 = spans[base + 2u64]
+                return eng_exec_getbit_slice(mut node, conn_id, buf[s1.start..s1.end], buf[s2.start..s2.end], now_ms, resp3, mut reply_buf)
+            }
+            if c0 == 'x' && (argc == 4u64 || argc == 6u64) && cmd_eq_ascii(name, "XRANGE") {
+                let s1 = spans[base + 1u64]
+                let s2 = spans[base + 2u64]
+                let s3 = spans[base + 3u64]
+                if argc == 4u64 {
+                    node.total_commands += 1u64
+                    node.metrics.record_hot_idx(MET_HOT_XRANGE)
+                    return eng_exec_xrange_slice(mut node, conn_id, buf[s1.start..s1.end], buf[s2.start..s2.end], buf[s3.start..s3.end], .None, now_ms, resp3, mut reply_buf)
+                }
+                let s4 = spans[base + 4u64]
+                let s5 = spans[base + 5u64]
+                if cmd_eq_ascii(buf[s4.start..s4.end], "COUNT") {
+                    if (try parse_u64_bytes(buf[s5.start..s5.end])) is .Ok(c) {
+                        node.total_commands += 1u64
+                        node.metrics.record_hot_idx(MET_HOT_XRANGE)
+                        return eng_exec_xrange_slice(mut node, conn_id, buf[s1.start..s1.end], buf[s2.start..s2.end], buf[s3.start..s3.end], .Some(c), now_ms, resp3, mut reply_buf)
+                    }
+                }
+            }
+        } else if nlen == 7u64 {
+            let c0 = name[0u64] | 32u8
+            if c0 == 'h' {
+                if argc == 2u64 && cmd_eq_ascii(name, "HGETALL") {
+                    node.total_commands += 1u64
+                    node.metrics.record_hot_idx(MET_HOT_HGETALL)
+                    let s1 = spans[base + 1u64]
+                    return eng_exec_hgetall_slice(mut node, conn_id, buf[s1.start..s1.end], now_ms, resp3, mut reply_buf)
+                }
+                if argc == 4u64 && cmd_eq_ascii(name, "HINCRBY") && is_rf1 {
+                    node.total_commands += 1u64
+                    node.metrics.record_hot_idx(MET_HOT_HINCRBY)
+                    let s1 = spans[base + 1u64]
+                    let s2 = spans[base + 2u64]
+                    let s3 = spans[base + 3u64]
+                    return eng_rf1_hincrby_slice(mut node, buf[s1.start..s1.end], buf[s2.start..s2.end], buf[s3.start..s3.end], now_ms, mut reply_buf)
+                }
+                if argc == 6u64 && cmd_eq_ascii(name, "HEXPIRE") && is_rf1 {
+                    let s3 = spans[base + 3u64]
+                    let s4 = spans[base + 4u64]
+                    if cmd_eq_ascii(buf[s3.start..s3.end], "FIELDS") && (s4.end - s4.start) == 1u64 && buf[s4.start] == '1' {
+                        node.total_commands += 1u64
+                        node.metrics.record_hot_idx(MET_HOT_HEXPIRE)
+                        let s1 = spans[base + 1u64]
+                        let s2 = spans[base + 2u64]
+                        let s5 = spans[base + 5u64]
+                        return eng_rf1_hexpire_one_slice(mut node, buf[s1.start..s1.end], buf[s2.start..s2.end], buf[s5.start..s5.end], now_ms, mut reply_buf)
+                    }
+                }
+            }
+            if c0 == 'z' {
+                if argc == 4u64 && cmd_eq_ascii(name, "ZINCRBY") && is_rf1 {
+                    node.total_commands += 1u64
+                    node.metrics.record_hot_idx(MET_HOT_ZINCRBY)
+                    let s1 = spans[base + 1u64]
+                    let s2 = spans[base + 2u64]
+                    let s3 = spans[base + 3u64]
+                    return eng_rf1_zincrby_slice(mut node, buf[s1.start..s1.end], buf[s2.start..s2.end], buf[s3.start..s3.end], now_ms, resp3, mut reply_buf)
+                }
+                if (argc == 2u64 || argc == 3u64) && cmd_eq_ascii(name, "ZPOPMIN") && is_rf1 {
+                    node.total_commands += 1u64
+                    node.metrics.record_hot_idx(MET_HOT_ZPOPMIN)
+                    let s1 = spans[base + 1u64]
+                    let cnt_b = if argc == 3u64 {
+                        let s2 = spans[base + 2u64]
+                        buf[s2.start..s2.end]
+                    } else {
+                        b""
+                    }
+                    return eng_rf1_zpop_slice(mut node, buf[s1.start..s1.end], false, argc == 3u64, cnt_b, now_ms, resp3, mut reply_buf)
+                }
+                if (argc == 2u64 || argc == 3u64) && cmd_eq_ascii(name, "ZPOPMAX") && is_rf1 {
+                    node.total_commands += 1u64
+                    node.metrics.record_hot_idx(MET_HOT_ZPOPMAX)
+                    let s1 = spans[base + 1u64]
+                    let cnt_b = if argc == 3u64 {
+                        let s2 = spans[base + 2u64]
+                        buf[s2.start..s2.end]
+                    } else {
+                        b""
+                    }
+                    return eng_rf1_zpop_slice(mut node, buf[s1.start..s1.end], true, argc == 3u64, cnt_b, now_ms, resp3, mut reply_buf)
+                }
+            }
+            if c0 == 'p' {
+                if argc == 2u64 && cmd_eq_ascii(name, "PFCOUNT") {
+                    node.total_commands += 1u64
+                    node.metrics.record_hot_idx(MET_HOT_PFCOUNT)
+                    let s1 = spans[base + 1u64]
+                    return eng_exec_pfcount_one_slice(mut node, buf[s1.start..s1.end], now_ms, mut reply_buf)
+                }
+                if argc == 3u64 && cmd_eq_ascii(name, "PEXPIRE") && is_rf1 {
+                    node.total_commands += 1u64
+                    node.metrics.record_hot_idx(MET_HOT_PEXPIRE)
+                    let s1 = spans[base + 1u64]
+                    let s2 = spans[base + 2u64]
+                    return eng_rf1_expire_simple_slice(mut node, buf[s1.start..s1.end], buf[s2.start..s2.end], true, now_ms, mut reply_buf)
+                }
+            }
+        } else if nlen == 8u64 {
+            let c0 = name[0u64] | 32u8
+            if c0 == 'g' && argc == 4u64 && cmd_eq_ascii(name, "GETRANGE") {
+                node.total_commands += 1u64
+                node.metrics.record_hot_idx(MET_HOT_GETRANGE)
+                let s1 = spans[base + 1u64]
+                let s2 = spans[base + 2u64]
+                let s3 = spans[base + 3u64]
+                return eng_exec_getrange_slice(mut node, conn_id, buf[s1.start..s1.end], buf[s2.start..s2.end], buf[s3.start..s3.end], now_ms, resp3, mut reply_buf)
+            }
+            if c0 == 's' {
+                if argc == 4u64 && cmd_eq_ascii(name, "SETRANGE") && is_rf1 {
+                    node.total_commands += 1u64
+                    node.metrics.record_hot_idx(MET_HOT_SETRANGE)
+                    let s1 = spans[base + 1u64]
+                    let s2 = spans[base + 2u64]
+                    let s3 = spans[base + 3u64]
+                    return eng_rf1_setrange_slice(mut node, buf[s1.start..s1.end], buf[s2.start..s2.end], buf[s3.start..s3.end], now_ms, mut reply_buf)
+                }
+                if argc == 2u64 && cmd_eq_ascii(name, "SMEMBERS") {
+                    node.total_commands += 1u64
+                    node.metrics.record_hot_idx(MET_HOT_SMEMBERS)
+                    let s1 = spans[base + 1u64]
+                    return eng_exec_smembers_slice(mut node, conn_id, buf[s1.start..s1.end], now_ms, resp3, mut reply_buf)
+                }
+            }
+            if c0 == 'b' && argc == 2u64 && cmd_eq_ascii(name, "BITCOUNT") {
+                node.total_commands += 1u64
+                node.metrics.record_hot_idx(MET_HOT_BITCOUNT)
+                let s1 = spans[base + 1u64]
+                return eng_exec_bitcount_plain_slice(mut node, conn_id, buf[s1.start..s1.end], now_ms, resp3, mut reply_buf)
+            }
+        } else if nlen == 9u64 && argc == 3u64 && (name[0u64] | 32u8) == 's' && cmd_eq_ascii(name, "SISMEMBER") {
+            node.total_commands += 1u64
+            node.metrics.record_hot_idx(MET_HOT_SISMEMBER)
+            let s1 = spans[base + 1u64]
+            let s2 = spans[base + 2u64]
+            return eng_exec_sismember_slice(mut node, conn_id, buf[s1.start..s1.end], buf[s2.start..s2.end], now_ms, resp3, mut reply_buf)
         }
     }
     let owned = resp_materialize_slice_cmd(buf, spans, cmd)

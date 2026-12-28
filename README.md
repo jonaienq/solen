@@ -4,20 +4,43 @@ High-performance, drop-in Redis/Valkey/DragonflyDB KV store written in [Blood](h
 
 ## Benchmarks
 
-### Standalone 4-core vs Valkey 8.1 and DragonflyDB
+### 56-Command Benchmark vs Redis 8.12, Valkey 8.1, and DragonflyDB 2.2
 
-Apple M1 (Arch Linux ARM64), identical Docker `--network host` containers, 4 parallel `valkey-benchmark` processes (`-c 50 -P 16 -n 500000 -d 64 -r 10000` = 2,000,000 ops/command):
+Apple M1 Max (Arch Linux ARM64), identical Docker `--network host` containers with pinned P-cores (`--server-cpus 2-5`, `--client-cpus 6-9`), 4 cores/threads per server, 4 parallel workers × 8 pipelined clients (`-P 16`), measured via [scripts/bench_all_cmds.py](scripts/bench_all_cmds.py):
 
-| Command | `aorta` (4 cores, Blood + `io_uring`) | Valkey 8.1 (4 io-threads) | DragonflyDB (4 threads) | vs Valkey | vs DragonflyDB |
-|---|---:|---:|---:|---:|---:|
-| **SET** | **1,458,670 rps** (p50 1.26ms, p99 4.19ms) | 1,001,757 rps (2.78ms / 10.01ms) | 1,217,914 rps (1.56ms / 11.16ms) | **+46%** | **+20%** |
-| **GET** | **1,599,367 rps** (p50 1.18ms, p99 3.52ms) | 1,261,296 rps (1.98ms / 7.58ms) | 1,267,081 rps (1.61ms / 9.58ms) | **+27%** | **+26%** |
-| **INCR** | **1,626,493 rps** (p50 1.12ms, p99 3.84ms) | 1,392,875 rps (1.94ms / 6.35ms) | 1,166,590 rps (1.68ms / 11.33ms) | **+17%** | **+39%** |
-| **LPUSH** | **2,049,303 rps** (p50 1.31ms, p99 4.31ms) | 458,799 rps (6.75ms / 15.38ms) | 1,044,280 rps (2.31ms / 13.83ms) | **4.47×** | **1.96×** |
-| **HSET** | **1,373,422 rps** (p50 1.98ms, p99 6.66ms) | 1,135,013 rps (2.55ms / 8.14ms) | 561,285 rps (4.60ms / 17.34ms) | **+21%** | **2.45×** |
-| **ZADD** | **902,769 rps** (p50 3.40ms, p99 6.79ms) | 673,063 rps (4.52ms / 10.22ms) | 415,436 rps (6.34ms / 18.33ms) | **+34%** | **2.17×** |
+- **Beats Valkey 8.1.13 on 54 / 55 commands** (`HEXPIRE` is unsupported on Valkey 8.1)
+- **Beats DragonflyDB df-v2.2.1 on 35 / 56 commands**
+- **Beats Redis 8.12.2 on 24 / 56 commands** (**#1 overall on 15 / 56 commands**)
 
-Native host 4-core `aorta` (`-O3 --lto thin`, 256-entry CRC16 LUT, same 2M ops/verb workload): **`SET 2,657,863 rps`** (p50 `0.67ms`) | **`GET 3,179,350 rps`** (p50 `0.58ms`).
+| Command | `aorta` (4c, Blood + `io_uring`) | Redis 8.12.2 (4 io-threads) | Valkey 8.1.13 (4 io-threads) | DragonflyDB 2.2.1 (4 proactors) | vs Redis | vs Valkey | vs DragonflyDB |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **PING** | **5,948,200** | 5,634,362 | 4,306,654 | 1,939,436 | **+6%** | **+38%** | **3.07×** |
+| **SET** | **2,802,266** | 3,695,844 | 1,951,220 | 613,032 | -24% | **+44%** | **4.57×** |
+| **GET** | **3,240,707** | 4,523,698 | 2,572,374 | 1,007,957 | -28% | **+26%** | **3.22×** |
+| **INCR** | **3,423,296** | 4,221,958 | 2,605,891 | 1,785,494 | -19% | **+31%** | **+92%** |
+| **EXPIRE** | **3,452,326** | 2,576,510 | 1,867,189 | 3,341,860 | **+34%** | **+85%** | **+3%** |
+| **HGET** | **3,743,010** | 4,473,792 | 2,500,146 | 3,213,921 | -16% | **+50%** | **+16%** |
+| **HMGET (4f)** | **2,624,108** | 2,517,092 | 1,550,411 | 2,046,906 | **+4%** | **+69%** | **+28%** |
+| **HEXPIRE** | **2,817,181** | 2,139,343 | N/A | 2,760,328 | **+32%** | — | **+2%** |
+| **LPUSH** | **2,862,797** | 638,469 | 473,388 | 2,749,173 | **4.48×** | **6.05×** | **+4%** |
+| **LPOP** | **3,239,344** | 552,679 | 394,817 | 2,580,914 | **5.86×** | **8.20×** | **+26%** |
+| **SADD** | **3,025,667** | 1,960,784 | 689,985 | 2,993,271 | **+54%** | **4.39×** | **+1%** |
+| **SPOP** | **2,247,297** | 1,428,571 | 550,592 | 2,681,258 | **+57%** | **4.08×** | -16% |
+| **ZRANK** | **3,831,140** | 3,047,652 | 2,061,993 | 3,548,279 | **+26%** | **+86%** | **+8%** |
+| **ZINCRBY** | **2,305,687** | 1,114,206 | 346,472 | 2,130,624 | **2.07×** | **6.65×** | **+8%** |
+| **XADD** | **2,858,006** | 1,810,065 | 269,121 | 2,598,052 | **+58%** | **10.62×** | **+10%** |
+| **XLEN** | **4,041,829** | 4,763,593 | 475,230 | 4,375,598 | -15% | **8.51×** | -8% |
+| **XREAD (5)** | **1,081,144** | 568,380 | 177,050 | 597,761 | **+90%** | **6.11×** | **+81%** |
+| **PFADD** | **3,292,683** | 1,509,629 | 1,207,588 | 2,424,688 | **2.18×** | **2.73×** | **+36%** |
+| **PFCOUNT** | **3,463,632** | 2,042,774 | 2,745,343 | 107,871 | **+70%** | **+26%** | **32.11×** |
+| **PUBLISH** | **6,015,378** | 1,773,023 | 2,703,498 | 2,676,334 | **3.39×** | **2.23×** | **2.25×** |
+| **EVALSHA (INCR)** | **972,058** | 862,069 | 705,478 | 1,324,532 | **+13%** | **+38%** | -27% |
+
+Reproduce the full 56-command suite on any Linux host with Docker:
+
+```sh
+python3 scripts/bench_all_cmds.py --aorta-bin ./target/aorta --server-cpus 2-5 --client-cpus 6-9 --out bench_results.json
+```
 
 ### 3-Pod RF=3 Active-Active Multi-VSR+ Cluster (12 Consensus Groups)
 

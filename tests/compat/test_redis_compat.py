@@ -981,12 +981,22 @@ def test_strings_core(ctx: TestCtx) -> None:
     assert _b(c.cmd("GETDEL", k3)) == b"ttlval2"
     assert c.cmd("GET", k3) is None
 
-    # APPEND & STRLEN
+    # APPEND, STRLEN, GETRANGE, SETRANGE
     kapp = ctx.k("app", tag="str")
     assert _as_int(c.cmd("APPEND", kapp, "foo")) == 3
     assert _as_int(c.cmd("APPEND", kapp, "bar!")) == 7
     assert _as_int(c.cmd("STRLEN", kapp)) == 7
     assert _b(c.cmd("GET", kapp)) == b"foobar!"
+    assert _b(c.cmd("GETRANGE", kapp, "0", "2")) == b"foo"
+    assert _b(c.cmd("GETRANGE", kapp, "-4", "-1")) == b"bar!"
+    assert _b(c.cmd("GETRANGE", kapp, "10", "2")) == b""
+    assert _as_int(c.cmd("SETRANGE", kapp, "3", "BAZ")) == 7
+    assert _b(c.cmd("GET", kapp)) == b"fooBAZ!"
+    kpad = ctx.k("pad", tag="str")
+    assert _as_int(c.cmd("SETRANGE", kpad, "4", "")) == 0
+    assert _as_int(c.cmd("EXISTS", kpad)) == 0
+    assert _as_int(c.cmd("SETRANGE", kpad, "3", "xy")) == 5
+    assert _b(c.cmd("GETRANGE", kpad, "3", "4")) == b"xy"
 
     # INCR / DECR / INCRBY / DECRBY
     assert _as_int(c.cmd("INCR", knum)) == 1
