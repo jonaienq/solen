@@ -99,6 +99,40 @@ pub fn OperatorRuntimeConfig.from_env() -> OperatorRuntimeConfig needs { std.sys
     }
 }
 
+/// Formats `wall` as whole-second UTC RFC 3339 (`YYYY-MM-DDTHH:MM:SSZ`) for Kubernetes `metav1.Time`.
+priv fn format_k8s_rfc3339_sec(wall: std.time.Timestamp) -> str {
+    let whole_sec = wall.ns / 1_000_000_000i64
+    std.time.format_rfc3339(std.time.Timestamp { ns: whole_sec * 1_000_000_000i64 })
+}
+
+/// Formats `wall` as exact 6-digit UTC microsecond RFC 3339 (`YYYY-MM-DDTHH:MM:SS.ddddddZ`)
+/// as strictly required by Kubernetes `coordination.k8s.io/v1` `Lease` (`metav1.MicroTime`).
+priv fn format_k8s_microtime(wall: std.time.Timestamp) -> str {
+    let whole_sec = wall.ns / 1_000_000_000i64
+    let rem_ns = wall.ns - whole_sec * 1_000_000_000i64
+    let us: u64 = if rem_ns < 0i64 { 0u64 } else { (rem_ns / 1_000i64).to_u64() }
+    let base = std.time.format_rfc3339(std.time.Timestamp { ns: whole_sec * 1_000_000_000i64 })
+    let raw = std.bytes.of_str(base)
+    let prefix_len = if raw.len() > 0u64 && raw[raw.len() - 1u64] == 'Z' { raw.len() - 1u64 } else { raw.len() }
+    let out = std.bytes.Bytes.with_capacity(prefix_len + 8u64)
+    out.push_bytes(raw.view_of()[0u64..prefix_len])
+    out.push_byte('.')
+    let d5 = (us / 100_000u64) % 10u64
+    let d4 = (us / 10_000u64) % 10u64
+    let d3 = (us / 1_000u64) % 10u64
+    let d2 = (us / 100u64) % 10u64
+    let d1 = (us / 10u64) % 10u64
+    let d0 = us % 10u64
+    out.push_byte(48u8 + d5.to_u8())
+    out.push_byte(48u8 + d4.to_u8())
+    out.push_byte(48u8 + d3.to_u8())
+    out.push_byte(48u8 + d2.to_u8())
+    out.push_byte(48u8 + d1.to_u8())
+    out.push_byte(48u8 + d0.to_u8())
+    out.push_byte('Z')
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
 priv fn build_k8s_client_config(rcfg: OperatorRuntimeConfig) -> Result<K8sClientConfig, K8sError> needs { std.sys.Env, std.sys.Fs } {
     if !rcfg.api_host_override.is_empty() {
         let port = if rcfg.api_port_override == 0u16 {
@@ -191,6 +225,12 @@ priv fn run_operator_loop(
     let last_rv = ""
     let sync_interval_ms = rcfg.sync_interval_sec * 1_000u64
     let last_sync_ms: u64 = 0u64
+    let fast_requeue = false
+    let max_watch_sec: u64 = if rcfg.renew_deadline_sec > 4u32 {
+        (rcfg.renew_deadline_sec / 2u32).to_u64()
+    } else {
+        2u64
+    }
 
     scope {
         let srv_reg = engine.metrics.registry.share()
@@ -223,19 +263,25 @@ priv fn run_operator_loop(
 
                 let now_mono_ms = std.sys.Clock.now() / 1_000_000u64
                 let wall = std.sys.Clock.wall()
-                let now_rfc3339 = std.time.format_rfc3339(wall)
+                let now_rfc3339 = format_k8s_rfc3339_sec(wall)
+                let now_micro_rfc3339 = format_k8s_microtime(wall)
                 let now_epoch_sec = if wall.ns > 0i64 { (wall.ns / 1_000_000_000i64).to_u64() } else { 0u64 }
 
-                let lease_state = elector.step(now_mono_ms, now_rfc3339)
+                let lease_state = elector.step(now_mono_ms, now_micro_rfc3339)
                 match lease_state {
                     .Leader => {
                         engine.metrics.leader_active.set(1i64)
-                        if last_sync_ms == 0u64 || (now_mono_ms - last_sync_ms) >= sync_interval_ms {
+                        let effective_sync_ms = if fast_requeue { 2_000u64 } else { sync_interval_ms }
+                        if last_sync_ms == 0u64 || (now_mono_ms - last_sync_ms) >= effective_sync_ms {
                             match engine.reconcile_all(now_mono_ms, now_epoch_sec, now_rfc3339) {
                                 .Ok(sweep) => {
                                     if !sweep.resource_version.is_empty() {
                                         last_rv = sweep.resource_version
                                     }
+                                    for ei in 0u64..sweep.error_messages.len() {
+                                        std.sys.Stdio.eprintln("solen-operator: reconcile error: ${sweep.error_messages[ei]}")
+                                    }
+                                    fast_requeue = sweep.transitioning > 0u64 || sweep.errors > 0u64
                                     backoff.reset()
                                     last_sync_ms = now_mono_ms
                                 },
@@ -256,26 +302,30 @@ priv fn run_operator_loop(
                             }
                         }
 
-                        // Run bounded streaming watch window; on cluster mutation break out and reconcile immediately.
+                        // Run bounded streaming watch window (< renew_deadline/2 so Lease stays fresh);
+                        // on cluster mutation break out and reconcile immediately.
+                        let watch_timeout_sec = if fast_requeue { 2u64 } else { max_watch_sec }
                         let watch_exit = watch_clusters_once(
                             k8s_cfg,
                             rcfg.watch_namespace,
                             mut last_rv,
                             cancel_src.token(),
-                        ) { ev =>
-                            let trigger = match ev.kind {
-                                .Added => true,
-                                .Modified => true,
-                                .Deleted => true,
-                                .Bookmark => false,
-                                .Error => false,
-                            }
-                            if trigger {
-                                false
-                            } else {
-                                !Shared.with_mutex<HttpServerFlags, bool>(flags, { f => f.stop })
-                            }
-                        }
+                            { ev =>
+                                let trigger = match ev.kind {
+                                    .Added => true,
+                                    .Modified => true,
+                                    .Deleted => true,
+                                    .Bookmark => false,
+                                    .Error => false,
+                                }
+                                if trigger {
+                                    false
+                                } else {
+                                    !Shared.with_mutex<HttpServerFlags, bool>(flags, { f => f.stop })
+                                }
+                            },
+                            watch_timeout_sec,
+                        )
                         match watch_exit {
                             .StoppedByCallback => {
                                 last_sync_ms = 0u64

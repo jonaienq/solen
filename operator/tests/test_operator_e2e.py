@@ -4,7 +4,7 @@
 Boots a local mock Kubernetes API server and spawns the compiled native
 `solen-operator` binary against it, verifying:
   1. Leader Lease creation (`coordination.k8s.io/v1`)
-  2. Server-Side Apply (`application/apply-patch+json`, `fieldManager=solen-operator&force=true`)
+  2. Server-Side Apply (`application/apply-patch+yaml`, `fieldManager=solen-operator&force=true`)
      for Headless Service (`publishNotReadyAddresses: true`), Client Service, PDB (`maxUnavailable: 1`),
      and hardened `OnDelete` / `Parallel` StatefulSet (PSS Restricted + `preStop --send-drain`)
   3. `/status` merge-patch updates on `SolenCluster`
@@ -175,7 +175,7 @@ def make_handler(store: MockK8sStore):
             ct = self.headers.get("Content-Type", "")
             body = json.loads(self._read_body().decode("utf-8"))
             with store.lock:
-                if "apply-patch+json" in ct:
+                if "apply-patch+yaml" in ct:
                     store.ssa_headers.append(f"{self.path}|{ct}")
                 if self.path.startswith("/api/v1/namespaces/prod/services/"):
                     name = self.path.split("/services/")[1].split("?")[0]

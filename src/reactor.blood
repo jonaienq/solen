@@ -14871,6 +14871,7 @@ priv struct RxClusterState {
     cluster_tls_cli_ctx: Option<TlsClientCtx>
     tls_reload_ticks: u64
     wal_io_failed: bool
+    last_drain_reconcile_ms: u64
 }
 
 priv fn rx_peer_prepend_bus_auth(
@@ -15428,12 +15429,17 @@ priv fn rx_cluster_register_peer(
         return
     }
     let nid = spec.node_id
-    let in_pt = for i in 0u64..st.node.placement.nodes.len() {
+    let in_pt = false
+    for i in 0u64..st.node.placement.nodes.len() {
         if st.node.placement.nodes[i].spec.node_id == nid {
-            break true
+            in_pt = true
+            if st.node.placement.nodes[i].status != NodeStatus.Active {
+                st.node.placement.nodes[i].spec = spec.clone()
+                st.node.placement.nodes[i].status = NodeStatus.Active
+                st.node.placement.epoch += 1u64
+            }
+            break
         }
-    } else {
-        false
     }
     if !in_pt {
         st.node.placement.nodes.push(ClusterNode {
@@ -15626,6 +15632,10 @@ priv fn rx_cluster_plan_and_dispatch_swaps(
         if !st.node.owns_group(g) {
             continue
         }
+        let gid = g.to_u16()
+        if st.group_swaps.contains(gid) {
+            continue
+        }
         let cur_v = st.node.placement.groups[g].voters.clone()
         let want_v: Vec<u16> = Vec.with_capacity<u16>(rf)
         for k in 0u64..rf {
@@ -15644,16 +15654,47 @@ priv fn rx_cluster_plan_and_dispatch_swaps(
             }
         }
         let pairs = if to_add.len() < to_rem.len() { to_add.len() } else { to_rem.len() }
-        if pairs == 0u64 {
+        if pairs == 0u64 && to_rem.is_empty() {
             continue
         }
-        total_swaps += pairs
-        let gid = g.to_u16()
         let prim = if g < st.node.vsr_node.groups.len() && !st.node.vsr_node.groups[g].retired {
             st.node.vsr_node.groups[g].primary_node_id()
         } else {
             st.node.placement.groups[g].primary_node
         }
+        if pairs == 0u64 {
+            // Group already holds every desired voter (e.g. expanded RF+1 after a leadership handoff);
+            // remove one surplus voter safely via REMOVEVOTER.
+            total_swaps += 1u64
+            let rem0 = to_rem[0u64]
+            if prim == st.self_node_id {
+                let stage = if rem0 == st.self_node_id {
+                    RxSwapStage.TransferringPrimary
+                } else {
+                    RxSwapStage.RemovingVoter
+                }
+                let sw = RxGroupSwap {
+                    group_id: gid,
+                    add_node: st.self_node_id,
+                    remove_node: rem0,
+                    stage,
+                    stage_since_ms: now_ms,
+                    last_action_ms: 0u64,
+                    queued_swaps: std.VecDeque.new<(u16, u16)>(),
+                }
+                st.group_swaps.insert(gid, move sw)
+            } else {
+                let args: Vec<Vec<u8>> = [
+                    rx_vec_copy(b"CLUSTER"),
+                    rx_vec_copy(b"REMOVEVOTER"),
+                    rx_u16_to_bytes(gid),
+                    rx_u16_to_bytes(rem0),
+                ]
+                rx_cluster_send_control_cmd(mut st, mut poll, opt_tune_ring, prim, RespCommand { args: move args }, now_ms)
+            }
+            continue
+        }
+        total_swaps += pairs
         if prim == st.self_node_id {
             let q = std.VecDeque.new<(u16, u16)>()
             for pi in 1u64..pairs {
@@ -15870,6 +15911,9 @@ priv fn rx_cluster_try_handle_admin(
             }
             return .Some(rx_vec_copy(b"+OK\r\n"))
         }
+        if st.group_swaps.contains(gid) {
+            return .Some(rx_vec_copy(b"+OK\r\n"))
+        }
         let pairs = (cmd.args.len() - 3u64) / 2u64
         let q = std.VecDeque.new<(u16, u16)>()
         let first_add: u16 = 0u16
@@ -15914,6 +15958,9 @@ priv fn rx_cluster_try_handle_admin(
         if gidx >= st.node.vsr_node.groups.len() {
             return .Some(rx_vec_copy(b"-ERR group out of range\r\n"))
         }
+        if st.group_swaps.contains(gid) {
+            return .Some(rx_vec_copy(b"+OK\r\n"))
+        }
         let q = std.VecDeque.new<(u16, u16)>()
         let extra = (cmd.args.len() - 4u64) / 2u64
         for pi in 0u64..extra {
@@ -15923,11 +15970,17 @@ priv fn rx_cluster_try_handle_admin(
                 }
             }
         }
+        let rem_nid = rem_u64.to_u16()
+        let init_stage = if st.node.vsr_node.groups[gidx].is_primary() && rem_nid == st.self_node_id {
+            RxSwapStage.TransferringPrimary
+        } else {
+            RxSwapStage.RemovingVoter
+        }
         let sw = RxGroupSwap {
             group_id: gid,
             add_node: st.self_node_id,
-            remove_node: rem_u64.to_u16(),
-            stage: RxSwapStage.RemovingVoter,
+            remove_node: rem_nid,
+            stage: init_stage,
             stage_since_ms: now_ms,
             last_action_ms: 0u64,
             queued_swaps: move q,
@@ -15940,6 +15993,100 @@ priv fn rx_cluster_try_handle_admin(
     .None
 }
 
+/// Self-heals stalled drains (re-dispatching any draining voter left stranded by a leadership change
+/// or packet drop) and prunes fully evacuated, disconnected draining pods from placement/peers.
+priv fn rx_cluster_reconcile_draining(
+    mut st: RxClusterState,
+    mut poll: std.sys.Poller,
+    opt_tune_ring: Option<std.sys.Uring>,
+    now_ms: u64,
+) needs { std.sys.Poll, std.sys.Net, std.sys.Dns, OpenSslTls } {
+    if now_ms < st.last_drain_reconcile_ms + 1500u64 {
+        return
+    }
+    st.last_drain_reconcile_ms = now_ms
+
+    let draining_nids: Vec<u16> = []
+    let active_nids: Vec<u16> = []
+    for ni in 0u64..st.node.placement.nodes.len() {
+        let cn = st.node.placement.nodes[ni]
+        if cn.status == NodeStatus.Draining {
+            draining_nids.push(cn.spec.node_id)
+        } else if cn.status == NodeStatus.Active {
+            active_nids.push(cn.spec.node_id)
+        }
+    }
+    if draining_nids.is_empty() {
+        return
+    }
+
+    let need_replan = false
+    for g in 0u64..st.node.placement.groups.len() {
+        if !st.node.owns_group(g) || st.group_swaps.contains(g.to_u16()) {
+            continue
+        }
+        let vs = st.node.placement.groups[g].voters.view_of()
+        for di in 0u64..draining_nids.len() {
+            if rx_vec_contains_u16(vs, draining_nids[di]) {
+                need_replan = true
+                break
+            }
+        }
+        if need_replan {
+            break
+        }
+    }
+    let rf = st.node.placement.replication_factor.to_u64()
+    if need_replan && active_nids.len() >= rf {
+        active_nids.sort()
+        let _ = rx_cluster_plan_and_dispatch_swaps(mut st, mut poll, opt_tune_ring, active_nids, now_ms)
+        return
+    }
+
+    // Prune fully evacuated & disconnected draining peers (after K8s shrinks the StatefulSet).
+    let keep_nodes: Vec<ClusterNode> = Vec.with_capacity<ClusterNode>(st.node.placement.nodes.len())
+    let pruned_any = false
+    for ni in 0u64..st.node.placement.nodes.len() {
+        let cn = st.node.placement.nodes[ni].clone()
+        let dnid = cn.spec.node_id
+        if cn.status == NodeStatus.Draining && dnid != st.self_node_id {
+            let hosted = for g in 0u64..st.node.placement.groups.len() {
+                if st.node.owns_group(g) && rx_vec_contains_u16(st.node.placement.groups[g].voters.view_of(), dnid) {
+                    break true
+                }
+            } else {
+                false
+            }
+            let in_swap = {
+                let sk = st.group_swaps.keys()
+                for si in 0u64..sk.len() {
+                    if st.group_swaps.get_view(sk[si]) is .Some(sw) {
+                        if sw.add_node == dnid || sw.remove_node == dnid {
+                            break true
+                        }
+                    }
+                } else {
+                    false
+                }
+            }
+            let disconnected = match st.peers.get_view(dnid) {
+                .Some(pv) => pv.state == RxPeerState.Disconnected && pv.fd < 0i32,
+                .None => true,
+            }
+            if !hosted && !in_swap && disconnected {
+                let _ = st.peers.remove(dnid)
+                pruned_any = true
+                continue
+            }
+        }
+        keep_nodes.push(move cn)
+    }
+    if pruned_any {
+        st.node.placement.nodes = move keep_nodes
+        st.node.placement.epoch += 1u64
+    }
+}
+
 /// Advances all active two-step Ongaro §4.1 (`3 -> 4 -> 3`) group swaps hosted on this pod.
 priv fn rx_cluster_drive_swaps(
     mut st: RxClusterState,
@@ -15949,6 +16096,7 @@ priv fn rx_cluster_drive_swaps(
     mut vsr_effects: Vec<vsr.Effect>,
     mut completed: Vec<CompletedReply>,
 ) needs { std.sys.Poll, std.sys.Net, std.sys.Dns, OpenSslTls } {
+    rx_cluster_reconcile_draining(mut st, mut poll, opt_tune_ring, now_ms)
     if st.group_swaps.is_empty() {
         return
     }
@@ -16010,9 +16158,44 @@ priv fn rx_cluster_drive_swaps(
         }
 
         if !st.node.vsr_node.groups[gidx].is_primary() {
-            // Wait briefly if leadership is still settling after REMOVEVOTER handoff.
-            if sw.stage == RxSwapStage.RemovingVoter && now_ms < sw.stage_since_ms + 2000u64 {
+            // Wait briefly if leadership is still settling after REMOVEVOTER handoff, then forward
+            // the remaining swap to the current primary instead of dropping it on leadership change.
+            if sw.stage == RxSwapStage.RemovingVoter && now_ms < sw.stage_since_ms + 800u64 {
                 st.group_swaps.insert(gid, move sw)
+                continue
+            }
+            let grp = st.node.vsr_node.groups[gidx]
+            let new_prim = if !grp.retired {
+                grp.primary_node_id()
+            } else {
+                st.node.placement.groups[gidx].primary_node
+            }
+            if new_prim != st.self_node_id {
+                let already_added = sw.stage == RxSwapStage.RemovingVoter
+                    || rx_vec_contains_u16(grp.voters.view_of(), sw.add_node)
+                let args: Vec<Vec<u8>> = if already_added {
+                    [
+                        rx_vec_copy(b"CLUSTER"),
+                        rx_vec_copy(b"REMOVEVOTER"),
+                        rx_u16_to_bytes(gid),
+                        rx_u16_to_bytes(sw.remove_node),
+                    ]
+                } else {
+                    [
+                        rx_vec_copy(b"CLUSTER"),
+                        rx_vec_copy(b"SWAP"),
+                        rx_u16_to_bytes(gid),
+                        rx_u16_to_bytes(sw.add_node),
+                        rx_u16_to_bytes(sw.remove_node),
+                    ]
+                }
+                while !sw.queued_swaps.is_empty() {
+                    if sw.queued_swaps.pop_front() is .Some(pair) {
+                        args.push(rx_u16_to_bytes(pair.0))
+                        args.push(rx_u16_to_bytes(pair.1))
+                    }
+                }
+                rx_cluster_send_control_cmd(mut st, mut poll, opt_tune_ring, new_prim, RespCommand { args: move args }, now_ms)
             }
             continue
         }
@@ -16074,7 +16257,12 @@ priv fn rx_cluster_drive_swaps(
             }
             st.group_swaps.insert(gid, move sw)
         } else if sw.stage == RxSwapStage.RemovingVoter {
-            if !rx_vec_contains_u16(cur_voters.view_of(), sw.remove_node) {
+            if sw.remove_node == st.self_node_id {
+                sw.stage = RxSwapStage.TransferringPrimary
+                sw.stage_since_ms = now_ms
+                sw.last_action_ms = 0u64
+                st.group_swaps.insert(gid, move sw)
+            } else if !rx_vec_contains_u16(cur_voters.view_of(), sw.remove_node) {
                 // Step 2 committed! Advance to next queued swap for this group if any.
                 if sw.queued_swaps.pop_front() is .Some(next_pair) {
                     sw.add_node = next_pair.0
@@ -19135,6 +19323,7 @@ priv fn rx_run_cluster_poll(
         cluster_tls_cli_ctx: move cluster_tls_cli_ctx,
         tls_reload_ticks: 0u64,
         wal_io_failed: false,
+        last_drain_reconcile_ms: 0u64,
     }
 
     // Initiate lazy non-blocking outbound connections to all configured peers.
@@ -20292,6 +20481,7 @@ priv fn rx_run_cluster_mc_worker(
         cluster_tls_cli_ctx: move cluster_tls_cli_ctx,
         tls_reload_ticks: 0u64,
         wal_io_failed: false,
+        last_drain_reconcile_ms: 0u64,
     }
 
     let init_pids = st.peers.keys()
