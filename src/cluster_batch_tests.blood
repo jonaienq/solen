@@ -1,0 +1,377 @@
+namespace aorta
+
+priv fn cbt_make_op(gid: u16, seed: u8, payload_len: u64, conn_id: u64, keys: [u64]) -> BatchedWriteOp {
+    let b = std.bytes.Bytes.with_capacity(4u64 + payload_len)
+    eng_push_op_header(mut b, gid, ENG_OP_SET)
+    for i in 0u64..payload_len {
+        let v = ((seed.to_u64() + i) & 0xffu64).to_u8()
+        b.push_byte(v)
+    }
+    let kh: Vec<u64> = Vec.with_capacity<u64>(keys.len())
+    for i in 0u64..keys.len() {
+        kh.push(keys[i])
+    }
+    BatchedWriteOp {
+        sub_op_payload: std.bytes.Bytes.into_vec(move b),
+        key_hashes: move kh,
+        conn_id,
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn cbt_assert_decode_none_zero_alloc(payload: [u8]) {
+    assert decode_batched_ops(payload).is_none()
+}
+
+test "cluster_batch_constants_uring_config_and_should_flush" {
+    // ENG_OP_BATCH must not collide with any existing replicated opcode (1..=24).
+    assert ENG_OP_BATCH == 0x7fu8
+    assert ENG_OP_BATCH > ENG_OP_FLUSHDB
+    assert CLUSTER_MAX_BATCH_OPS == 64u64
+    assert CLUSTER_MAX_BATCH_BYTES == 256u64 * 1024u64
+
+    let def = ClusterUringConfig {}
+    assert def.ring_entries == 512u32
+    assert def.buf_ring_count == 128u16
+    assert def.buf_size == 16_384u32
+
+    let custom = ClusterUringConfig {
+        ring_entries: 1024u32,
+        buf_ring_count: 256u16,
+        buf_size: 8192u32,
+    }
+    assert custom.ring_entries == 1024u32
+    assert custom.buf_ring_count == 256u16
+    assert custom.buf_size == 8192u32
+
+    // Empty batches never flush regardless of byte count or elapsed time.
+    assert !cluster_batch_should_flush(0u64, 0u64, 0u64)
+    assert !cluster_batch_should_flush(0u64, CLUSTER_MAX_BATCH_BYTES, CLUSTER_BATCH_WINDOW_US)
+
+    // Below all thresholds: wait to coalesce more writes.
+    assert !cluster_batch_should_flush(1u64, 64u64, 0u64)
+    assert !cluster_batch_should_flush(
+        CLUSTER_MAX_BATCH_OPS - 1u64,
+        CLUSTER_MAX_BATCH_BYTES - 1u64,
+        CLUSTER_BATCH_WINDOW_US - 1u64,
+    )
+
+    // Flush immediately on op-cap, byte-cap, or window expiry.
+    assert cluster_batch_should_flush(CLUSTER_MAX_BATCH_OPS, 1u64, 0u64)
+    assert cluster_batch_should_flush(1u64, CLUSTER_MAX_BATCH_BYTES, 0u64)
+    assert cluster_batch_should_flush(1u64, 1u64, CLUSTER_BATCH_WINDOW_US)
+    assert cluster_batch_should_flush(1u64, 1u64, CLUSTER_BATCH_WINDOW_US + 500u64)
+}
+
+test "cluster_batch_encode_decode_roundtrip_and_wal_group_peek" {
+    // High group ID with distinct low/high bytes verifies little-endian framing.
+    let gid: u16 = 0x1234u16
+    let ops: Vec<BatchedWriteOp> = []
+    ops.push(cbt_make_op(gid, 1u8, 12u64, 101u64, [11u64]))
+    ops.push(BatchedWriteOp {
+        sub_op_payload: [],
+        key_hashes: [],
+        conn_id: 102u64,
+    })
+    ops.push(BatchedWriteOp {
+        sub_op_payload: [0u8, '\r', '\n', 0xffu8, ENG_OP_MAGIC, ENG_OP_BATCH],
+        key_hashes: [22u64, 33u64],
+        conn_id: 103u64,
+    })
+
+    let encoded = std.bytes.Bytes.new()
+    encode_batched_ops(gid, ops.view_of(), mut encoded)
+
+    // Standard 4-byte header means WAL & VSR routing peek the exact group_id with zero changes.
+    assert eng_peek_op_group_id(encoded.view_of()) == .Some(gid)
+    assert encoded.byte(0u64) == ENG_OP_MAGIC
+    assert encoded.byte(3u64) == ENG_OP_BATCH
+
+    let .Some(decoded) = decode_batched_ops(encoded.view_of()) else {
+        assert false
+        return
+    }
+    let (dec_gid, dec_ops) = move decoded
+    assert dec_gid == gid
+    assert dec_ops.len() == 3u64
+    assert dec_ops[0u64] == ops[0u64].sub_op_payload
+    assert dec_ops[1u64].is_empty()
+    assert dec_ops[2u64] == ops[2u64].sub_op_payload
+
+    // Exact max-cap batch (`CLUSTER_MAX_BATCH_OPS == 64`) roundtrips cleanly.
+    let max_ops: Vec<BatchedWriteOp> = Vec.with_capacity<BatchedWriteOp>(CLUSTER_MAX_BATCH_OPS)
+    for i in 0u64..CLUSTER_MAX_BATCH_OPS {
+        max_ops.push(cbt_make_op(7u16, i.to_u8(), 8u64, 1000u64 + i, [i + 1u64]))
+    }
+    let max_buf = std.bytes.Bytes.new()
+    encode_batched_ops(7u16, max_ops.view_of(), mut max_buf)
+    assert eng_peek_op_group_id(max_buf.view_of()) == .Some(7u16)
+    let .Some(max_dec) = decode_batched_ops(max_buf.view_of()) else {
+        assert false
+        return
+    }
+    assert max_dec.0 == 7u16
+    assert max_dec.1.len() == CLUSTER_MAX_BATCH_OPS
+    for i in 0u64..CLUSTER_MAX_BATCH_OPS {
+        assert max_dec.1[i] == max_ops[i].sub_op_payload
+    }
+
+    // Empty batch roundtrips cleanly.
+    let empty_ops: Vec<BatchedWriteOp> = []
+    let empty_buf = std.bytes.Bytes.new()
+    encode_batched_ops(0u16, empty_ops.view_of(), mut empty_buf)
+    assert empty_buf.len() == CLUSTER_BATCH_HEADER_BYTES
+    assert eng_peek_op_group_id(empty_buf.view_of()) == .Some(0u16)
+    let .Some(empty_dec) = decode_batched_ops(empty_buf.view_of()) else {
+        assert false
+        return
+    }
+    assert empty_dec.0 == 0u16
+    assert empty_dec.1.is_empty()
+
+    // Appending onto a non-empty buffer preserves existing prefix bytes.
+    let prefixed = std.bytes.Bytes.new()
+    prefixed.push_str("HDR:")
+    encode_batched_ops(gid, ops.view_of(), mut prefixed)
+    assert prefixed.view_range(0u64, 4u64) == b"HDR:"
+    let .Some(pref_dec) = decode_batched_ops(prefixed.view_range(4u64, prefixed.len())) else {
+        assert false
+        return
+    }
+    assert pref_dec.0 == gid
+    assert pref_dec.1.len() == 3u64
+
+    // Single large write (> 256 KiB flush trigger, <= 64 MiB frame cap) still decodes cleanly.
+    let big_len = CLUSTER_MAX_BATCH_BYTES + 4096u64
+    let big_payload: Vec<u8> = Vec.with_capacity<u8>(big_len)
+    for i in 0u64..big_len {
+        big_payload.push((i & 0xffu64).to_u8())
+    }
+    let big_ops: Vec<BatchedWriteOp> = [
+        BatchedWriteOp {
+            sub_op_payload: move big_payload,
+            key_hashes: [999u64],
+            conn_id: 5u64,
+        },
+    ]
+    let big_buf = std.bytes.Bytes.new()
+    encode_batched_ops(3u16, big_ops.view_of(), mut big_buf)
+    let .Some(big_dec) = decode_batched_ops(big_buf.view_of()) else {
+        assert false
+        return
+    }
+    assert big_dec.0 == 3u16
+    assert big_dec.1.len() == 1u64
+    assert big_dec.1[0u64].len() == big_len
+}
+
+test "cluster_batch_decode_fail_closed_truncated_corrupted_and_over_cap" {
+    let ops: Vec<BatchedWriteOp> = [
+        cbt_make_op(2u16, 10u8, 6u64, 1u64, [1u64]),
+        cbt_make_op(2u16, 20u8, 10u64, 2u64, [2u64]),
+    ]
+    let valid = std.bytes.Bytes.new()
+    encode_batched_ops(2u16, ops.view_of(), mut valid)
+    let valid_view = valid.view_of()
+
+    // Every strict prefix (0 .. valid.len() - 1) must fail closed with zero heap allocations.
+    for cut in 0u64..valid_view.len() {
+        cbt_assert_decode_none_zero_alloc(valid_view[0u64..cut])
+    }
+
+    // Trailing garbage byte breaks exact length framing and fails closed.
+    let trailing = std.bytes.Bytes.with_capacity(valid.len() + 1u64)
+    trailing.push_bytes(valid_view)
+    trailing.push_byte(0u8)
+    cbt_assert_decode_none_zero_alloc(trailing.view_of())
+
+    // Corrupted magic byte fails closed.
+    let bad_magic = std.bytes.Bytes.with_capacity(valid.len())
+    bad_magic.push_bytes(valid_view)
+    bad_magic.set(0u64, 0x00u8)
+    cbt_assert_decode_none_zero_alloc(bad_magic.view_of())
+
+    // Wrong opcode (`ENG_OP_SET` / `ENG_OP_TX_BATCH`) fails closed.
+    let bad_op = std.bytes.Bytes.with_capacity(valid.len())
+    bad_op.push_bytes(valid_view)
+    bad_op.set(3u64, ENG_OP_SET)
+    cbt_assert_decode_none_zero_alloc(bad_op.view_of())
+    bad_op.set(3u64, ENG_OP_TX_BATCH)
+    cbt_assert_decode_none_zero_alloc(bad_op.view_of())
+
+    // Over-cap count (`CLUSTER_MAX_BATCH_OPS + 1` == 65) fails closed even if framed accurately.
+    let over_ops: Vec<BatchedWriteOp> = Vec.with_capacity<BatchedWriteOp>(CLUSTER_MAX_BATCH_OPS + 1u64)
+    for i in 0u64..(CLUSTER_MAX_BATCH_OPS + 1u64) {
+        over_ops.push(cbt_make_op(1u16, i.to_u8(), 2u64, i, [i]))
+    }
+    let over_buf = std.bytes.Bytes.new()
+    encode_batched_ops(1u16, over_ops.view_of(), mut over_buf)
+    cbt_assert_decode_none_zero_alloc(over_buf.view_of())
+
+    // Malicious huge `count = u32::MAX` fails closed with zero allocations.
+    let huge_cnt = std.bytes.Bytes.new()
+    eng_push_op_header(mut huge_cnt, 1u16, ENG_OP_BATCH)
+    huge_cnt.push_u32_le(std.u32.MAX)
+    cbt_assert_decode_none_zero_alloc(huge_cnt.view_of())
+
+    // Malicious huge `sub_len = u32::MAX` or `MAX_RESP_BULK_BYTES + 1` fails closed without allocating.
+    let huge_sub = std.bytes.Bytes.new()
+    eng_push_op_header(mut huge_sub, 1u16, ENG_OP_BATCH)
+    huge_sub.push_u32_le(1u32)
+    huge_sub.push_u32_le(std.u32.MAX)
+    huge_sub.push_str("abcd")
+    cbt_assert_decode_none_zero_alloc(huge_sub.view_of())
+
+    let over_bulk = std.bytes.Bytes.new()
+    eng_push_op_header(mut over_bulk, 1u16, ENG_OP_BATCH)
+    over_bulk.push_u32_le(1u32)
+    over_bulk.push_u32_le((MAX_RESP_BULK_BYTES + 1u64).to_u32())
+    cbt_assert_decode_none_zero_alloc(over_bulk.view_of())
+
+    // Second sub-op truncated or claiming overflow length after a valid first sub-op fails closed.
+    let bad_second = std.bytes.Bytes.new()
+    eng_push_op_header(mut bad_second, 1u16, ENG_OP_BATCH)
+    bad_second.push_u32_le(2u32)
+    bad_second.push_u32_le(3u32)
+    bad_second.push_str("abc")
+    bad_second.push_u32_le(std.u32.MAX)
+    bad_second.push_str("z")
+    cbt_assert_decode_none_zero_alloc(bad_second.view_of())
+}
+
+test "cluster_batch_group_write_batcher_thresholds_and_draining" {
+    let zero_b = GroupWriteBatcher.new(0u16)
+    assert !zero_b.has_pending()
+    assert zero_b.pending_groups().is_empty()
+    assert !zero_b.push(0u16, cbt_make_op(0u16, 1u8, 4u64, 1u64, [1u64]))
+    assert zero_b.take_group(0u16).is_empty()
+
+    let b = GroupWriteBatcher.new(12u16)
+    assert !b.has_pending()
+    assert b.pending_groups().is_empty()
+
+    // Out-of-range group IDs fail safely without mutating state.
+    assert !b.push(12u16, cbt_make_op(12u16, 1u8, 4u64, 1u64, [1u64]))
+    assert !b.push(999u16, cbt_make_op(999u16, 1u8, 4u64, 2u64, [2u64]))
+    assert !b.has_pending()
+    assert b.take_group(12u16).is_empty()
+
+    // Multi-group accumulation preserves ascending pending_groups order and independent draining.
+    assert !b.push(7u16, cbt_make_op(7u16, 1u8, 10u64, 11u64, [101u64]))
+    assert !b.push(2u16, cbt_make_op(2u16, 2u8, 20u64, 12u64, [102u64]))
+    assert !b.push(11u16, cbt_make_op(11u16, 3u8, 30u64, 13u64, [103u64]))
+    assert !b.push(7u16, cbt_make_op(7u16, 4u8, 10u64, 14u64, [104u64]))
+
+    assert b.has_pending()
+    let pg = b.pending_groups()
+    assert pg.len() == 3u64
+    assert pg[0u64] == 2u16
+    assert pg[1u64] == 7u16
+    assert pg[2u64] == 11u16
+
+    let g7 = b.take_group(7u16)
+    assert g7.len() == 2u64
+    assert g7[0u64].conn_id == 11u64
+    assert g7[1u64].conn_id == 14u64
+    assert b.take_group(7u16).is_empty()
+    assert b.has_pending()
+
+    let _ = b.take_group(2u16)
+    let _ = b.take_group(11u16)
+    assert !b.has_pending()
+    assert b.pending_groups().is_empty()
+
+    // Op-count flush trigger at exactly `CLUSTER_MAX_BATCH_OPS` (64).
+    for i in 0u64..(CLUSTER_MAX_BATCH_OPS - 1u64) {
+        let trig = b.push(4u16, cbt_make_op(4u16, i.to_u8(), 4u64, i, [i]))
+        assert !trig
+    }
+    let trig64 = b.push(4u16, cbt_make_op(4u16, 63u8, 4u64, 63u64, [63u64]))
+    assert trig64
+    let drained64 = b.take_group(4u16)
+    assert drained64.len() == CLUSTER_MAX_BATCH_OPS
+    assert !b.has_pending()
+
+    // Byte-cap flush trigger at exactly `CLUSTER_MAX_BATCH_BYTES` (256 KiB).
+    let almost_full: Vec<u8> = Vec.with_capacity<u8>(CLUSTER_MAX_BATCH_BYTES - 1u64)
+    for _ in 0u64..(CLUSTER_MAX_BATCH_BYTES - 1u64) {
+        almost_full.push(1u8)
+    }
+    let trig_under = b.push(5u16, BatchedWriteOp {
+        sub_op_payload: move almost_full,
+        key_hashes: [1u64],
+        conn_id: 500u64,
+    })
+    assert !trig_under
+
+    let trig_hit = b.push(5u16, BatchedWriteOp {
+        sub_op_payload: [2u8],
+        key_hashes: [2u64],
+        conn_id: 501u64,
+    })
+    assert trig_hit
+    let drained_bytes = b.take_group(5u16)
+    assert drained_bytes.len() == 2u64
+    assert !b.has_pending()
+
+    // Single oversized write (>= CLUSTER_MAX_BATCH_BYTES) triggers flush on the very first push.
+    let single_big: Vec<u8> = Vec.with_capacity<u8>(CLUSTER_MAX_BATCH_BYTES)
+    for _ in 0u64..CLUSTER_MAX_BATCH_BYTES {
+        single_big.push(3u8)
+    }
+    assert b.push(6u16, BatchedWriteOp {
+        sub_op_payload: move single_big,
+        key_hashes: [3u64],
+        conn_id: 600u64,
+    })
+    assert b.take_group(6u16).len() == 1u64
+    assert !b.has_pending()
+}
+
+test "cluster_batch_collect_key_hashes_dedup_and_cap" {
+    let empty_ops: Vec<BatchedWriteOp> = []
+    assert collect_batch_key_hashes(empty_ops.view_of()).is_empty()
+
+    // Small-batch linear path (<= 32 raw hashes): deduplicates preserving first-seen order.
+    let small: Vec<BatchedWriteOp> = [
+        BatchedWriteOp { sub_op_payload: [], key_hashes: [0u64, 42u64, 7u64, 42u64], conn_id: 1u64 },
+        BatchedWriteOp { sub_op_payload: [], key_hashes: [7u64, 99u64, 0u64], conn_id: 2u64 },
+        BatchedWriteOp { sub_op_payload: [], key_hashes: [], conn_id: 3u64 },
+    ]
+    let small_kh = collect_batch_key_hashes(small.view_of())
+    assert small_kh.len() == 4u64
+    assert small_kh[0u64] == 0u64
+    assert small_kh[1u64] == 42u64
+    assert small_kh[2u64] == 7u64
+    assert small_kh[3u64] == 99u64
+
+    // Set-backed dedup path (> 32 raw hashes) with overlap across 64 ops.
+    let med: Vec<BatchedWriteOp> = []
+    for i in 0u64..64u64 {
+        med.push(BatchedWriteOp {
+            sub_op_payload: [],
+            key_hashes: [i % 20u64, (i + 10u64) % 20u64],
+            conn_id: i,
+        })
+    }
+    let med_kh = collect_batch_key_hashes(med.view_of())
+    assert med_kh.len() == 20u64
+
+    // Never-OOM bound: more than `CLUSTER_MAX_BATCH_KEY_HASHES` unique hashes is strictly capped.
+    let huge: Vec<BatchedWriteOp> = []
+    for g in 0u64..15u64 {
+        let ks: Vec<u64> = Vec.with_capacity<u64>(100u64)
+        for j in 0u64..100u64 {
+            ks.push(g * 100u64 + j + 1u64)
+        }
+        huge.push(BatchedWriteOp {
+            sub_op_payload: [],
+            key_hashes: move ks,
+            conn_id: g,
+        })
+    }
+    let capped_kh = collect_batch_key_hashes(huge.view_of())
+    assert capped_kh.len() == CLUSTER_MAX_BATCH_KEY_HASHES
+    assert capped_kh[0u64] == 1u64
+    assert capped_kh[CLUSTER_MAX_BATCH_KEY_HASHES - 1u64] == CLUSTER_MAX_BATCH_KEY_HASHES
+}

@@ -1,0 +1,717 @@
+namespace aorta
+
+/// Minimum possible Redis Stream entry identifier (`0-0`).
+pub const STREAM_ID_ZERO: StreamId = StreamId { ms: 0u64, seq: 0u64 }
+
+/// Maximum possible Redis Stream entry identifier (`u64::MAX-u64::MAX`).
+pub const STREAM_ID_MAX: StreamId = StreamId { ms: std.u64.MAX, seq: std.u64.MAX }
+
+/// Base per-stream memory overhead in bytes for memory budgeting.
+priv const STREAM_BASE_BYTES: u64 = 64u64
+
+/// Unique monotonically increasing Redis Stream entry identifier (`<ms>-<seq>`).
+@derive(Copy, Eq, Show)
+pub struct StreamId {
+    pub ms: u64
+    pub seq: u64
+}
+
+/// One field-value entry inside a Redis Stream.
+@derive(Eq, Show)
+pub struct StreamEntry {
+    pub id: StreamId
+    pub fields: Vec<(Vec<u8>, Vec<u8>)>
+}
+
+/// Pending Entries List (PEL) tracking record for an unacknowledged delivery.
+@derive(Eq, Show)
+pub struct StreamPelEntry {
+    pub id: StreamId
+    pub consumer: Vec<u8>
+    pub delivery_ms: u64
+    pub delivery_count: u64
+}
+
+/// Consumer group state attached to a `StreamVal`.
+@derive(Eq, Show)
+pub struct StreamConsumerGroup {
+    pub name: Vec<u8>
+    pub last_delivered_id: StreamId
+    pub pel: Vec<StreamPelEntry>
+}
+
+/// Redis/Valkey Stream value holding monotonic entries and consumer groups.
+pub struct StreamVal {
+    pub last_id: StreamId
+    pub entries: Vec<StreamEntry>
+    pub groups: Vec<StreamConsumerGroup>
+    pub approx_bytes: u64
+}
+
+priv fn st_sub_u64(a: u64, b: u64) -> u64 {
+    if a >= b { a - b } else { 0u64 }
+}
+
+/// Strictly parses ASCII base-10 digits into a `u64` (no signs, whitespace, or trailing bytes).
+priv fn st_parse_u64_strict(bytes: [u8]) -> Option<u64> {
+    let n = bytes.len()
+    if n == 0u64 || n > 20u64 {
+        return .None
+    }
+    for i in 0u64..n {
+        let c = bytes[i]
+        if c < '0' || c > '9' {
+            return .None
+        }
+    }
+    let at: u64 = 0u64
+    try {
+        let v = std.bytes.parse_u64(bytes, 10u8, mut at)?
+        if at == n { .Some(v) } else { .None }
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow {} => .None,
+    }
+}
+
+/// Returns `StreamId { ms: 0, seq: 0 }`.
+pub fn StreamId.zero() -> StreamId {
+    STREAM_ID_ZERO
+}
+
+/// Returns `StreamId { ms: u64::MAX, seq: u64::MAX }`.
+pub fn StreamId.max() -> StreamId {
+    STREAM_ID_MAX
+}
+
+/// Total ordering on `StreamId` comparing `ms` then `seq`.
+pub fn StreamId.cmp(a: StreamId, b: StreamId) -> Ordering {
+    if a.ms < b.ms {
+        Ordering.Less
+    } else if a.ms > b.ms {
+        Ordering.Greater
+    } else if a.seq < b.seq {
+        Ordering.Less
+    } else if a.seq > b.seq {
+        Ordering.Greater
+    } else {
+        Ordering.Equal
+    }
+}
+
+/// Formats `id` as ASCII `"<ms>-<seq>"` bytes.
+pub fn StreamId.to_bytes(id: StreamId) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity_u8(41u64)
+    out.push_u64(id.ms)
+    out.push_byte('-')
+    out.push_u64(id.seq)
+    out
+}
+
+priv fn st_find_dash(raw: [u8]) -> Option<u64> {
+    for i in 0u64..raw.len() {
+        if raw[i] == '-' {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Parses a Redis Stream ID argument supporting `"*"` (`.Ok(.None)`), `"-"` (`0-0`),
+/// `"+"` (`MAX-MAX`), `"ms"` (`ms-0`), and `"ms-seq"`.
+pub fn parse_stream_id(raw: [u8]) -> Result<Option<StreamId>, str> {
+    let n = raw.len()
+    if n == 0u64 {
+        return .Err("ERR Invalid stream ID specified as stream command argument")
+    }
+    if n == 1u64 {
+        let b = raw[0u64]
+        if b == '*' {
+            return .Ok(.None)
+        }
+        if b == '-' {
+            return .Ok(.Some(STREAM_ID_ZERO))
+        }
+        if b == '+' {
+            return .Ok(.Some(STREAM_ID_MAX))
+        }
+    }
+    let dash_opt = st_find_dash(raw)
+    match dash_opt {
+        .None => {
+            let .Some(ms) = st_parse_u64_strict(raw) else {
+                return .Err("ERR Invalid stream ID specified as stream command argument")
+            }
+            .Ok(.Some(StreamId { ms, seq: 0u64 }))
+        },
+        .Some(dash) => {
+            let .Some(ms) = st_parse_u64_strict(raw[0u64..dash]) else {
+                return .Err("ERR Invalid stream ID specified as stream command argument")
+            }
+            let .Some(seq) = st_parse_u64_strict(raw[(dash + 1u64)..n]) else {
+                return .Err("ERR Invalid stream ID specified as stream command argument")
+            }
+            .Ok(.Some(StreamId { ms, seq }))
+        },
+    }
+}
+
+/// Parses a range boundary ID for `XRANGE`/`XREVRANGE`, setting `seq` to `0` (`is_end == false`)
+/// or `u64::MAX` (`is_end == true`) when only `"ms"` is provided. Rejects `"*"`.
+pub fn parse_stream_range_bound(raw: [u8], is_end: bool) -> Result<StreamId, str> {
+    let n = raw.len()
+    if n == 0u64 {
+        return .Err("ERR Invalid stream ID specified as stream command argument")
+    }
+    if n == 1u64 {
+        let b = raw[0u64]
+        if b == '-' {
+            return .Ok(STREAM_ID_ZERO)
+        }
+        if b == '+' {
+            return .Ok(STREAM_ID_MAX)
+        }
+        if b == '*' {
+            return .Err("ERR Invalid stream ID specified as stream command argument")
+        }
+    }
+    let dash_opt = st_find_dash(raw)
+    match dash_opt {
+        .None => {
+            let .Some(ms) = st_parse_u64_strict(raw) else {
+                return .Err("ERR Invalid stream ID specified as stream command argument")
+            }
+            let seq = if is_end { std.u64.MAX } else { 0u64 }
+            .Ok(StreamId { ms, seq })
+        },
+        .Some(dash) => {
+            let .Some(ms) = st_parse_u64_strict(raw[0u64..dash]) else {
+                return .Err("ERR Invalid stream ID specified as stream command argument")
+            }
+            let .Some(seq) = st_parse_u64_strict(raw[(dash + 1u64)..n]) else {
+                return .Err("ERR Invalid stream ID specified as stream command argument")
+            }
+            .Ok(StreamId { ms, seq })
+        },
+    }
+}
+
+/// Deep-clones a `StreamEntry`.
+pub fn StreamEntry.duplicate(e: StreamEntry) -> StreamEntry {
+    let out: Vec<(Vec<u8>, Vec<u8>)> = Vec.with_capacity<(Vec<u8>, Vec<u8>)>(e.fields.len())
+    for i in 0u64..e.fields.len() {
+        out.push((e.fields[i].0.clone(), e.fields[i].1.clone()))
+    }
+    StreamEntry { id: e.id, fields: move out }
+}
+
+priv fn st_entry_bytes(e: StreamEntry) -> u64 {
+    let bytes: u64 = 48u64
+    for i in 0u64..e.fields.len() {
+        bytes += 48u64 + e.fields[i].0.len() + e.fields[i].1.len()
+    }
+    bytes
+}
+
+priv fn st_pel_bytes(p: StreamPelEntry) -> u64 {
+    48u64 + p.consumer.len()
+}
+
+priv fn st_group_bytes(g: StreamConsumerGroup) -> u64 {
+    let bytes: u64 = 64u64 + g.name.len()
+    for i in 0u64..g.pel.len() {
+        bytes += st_pel_bytes(g.pel[i])
+    }
+    bytes
+}
+
+/// First index `i` in sorted `entries` with `entries[i].id >= target`.
+priv fn st_lower_bound(entries: [StreamEntry], target: StreamId) -> u64 {
+    let lo: u64 = 0u64
+    let hi: u64 = entries.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if StreamId.cmp(entries[mid].id, target) is .Less {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+/// First index `i` in sorted `entries` with `entries[i].id > target`.
+priv fn st_upper_bound(entries: [StreamEntry], target: StreamId) -> u64 {
+    let lo: u64 = 0u64
+    let hi: u64 = entries.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if StreamId.cmp(entries[mid].id, target) is .Greater {
+            hi = mid
+        } else {
+            lo = mid + 1u64
+        }
+    }
+    lo
+}
+
+/// Locates a consumer group by name inside `s.groups`.
+priv fn st_find_group(groups: [StreamConsumerGroup], group: [u8]) -> Option<u64> {
+    for i in 0u64..groups.len() {
+        if std.bytes.eq(groups[i].name.view_of(), group) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Creates an empty `StreamVal`.
+pub fn StreamVal.new() -> StreamVal {
+    StreamVal {
+        last_id: STREAM_ID_ZERO,
+        entries: [],
+        groups: [],
+        approx_bytes: STREAM_BASE_BYTES,
+    }
+}
+
+/// Appends one entry to `s`, auto-generating a monotonic ID when `id_opt` is `.None` (`"*"`),
+/// validating strict monotonicity against `s.last_id` when explicit, and optionally trimming to `maxlen_opt`.
+pub fn StreamVal.xadd(
+    mut s: StreamVal,
+    id_opt: Option<StreamId>,
+    now_ms: u64,
+    move fields: Vec<(Vec<u8>, Vec<u8>)>,
+    maxlen_opt: Option<u64>,
+) -> Result<StreamId, str> {
+    let new_id = match id_opt {
+        .None => {
+            if now_ms > s.last_id.ms {
+                StreamId { ms: now_ms, seq: 0u64 }
+            } else {
+                if s.last_id.seq == std.u64.MAX {
+                    return .Err("ERR The stream has exhausted the last possible ID, unable to add more items")
+                }
+                StreamId { ms: s.last_id.ms, seq: s.last_id.seq + 1u64 }
+            }
+        },
+        .Some(explicit) => {
+            if explicit.ms == 0u64 && explicit.seq == 0u64 {
+                return .Err("ERR The ID specified in XADD must be greater than 0-0")
+            }
+            if !(StreamId.cmp(explicit, s.last_id) is .Greater) {
+                return .Err("ERR The ID specified in XADD is equal or smaller than the target stream top item")
+            }
+            explicit
+        },
+    }
+
+    let entry = StreamEntry { id: new_id, fields: move fields }
+    let ebytes = st_entry_bytes(entry)
+    s.entries.push(move entry)
+    s.last_id = new_id
+    s.approx_bytes += ebytes
+
+    if maxlen_opt is .Some(maxlen) {
+        let _ = StreamVal.xtrim_maxlen(mut s, maxlen)
+    }
+
+    .Ok(new_id)
+}
+
+/// Returns the number of entries currently stored in `s`.
+pub fn StreamVal.xlen(s: StreamVal) -> u64 {
+    s.entries.len()
+}
+
+/// Returns entries with `start <= id <= end` in ascending order, capped by `count_opt`.
+pub fn StreamVal.xrange(
+    s: StreamVal,
+    start: StreamId,
+    end: StreamId,
+    count_opt: Option<u64>,
+) -> Vec<StreamEntry> {
+    if StreamId.cmp(start, end) is .Greater {
+        return []
+    }
+    if count_opt is .Some(0u64) {
+        return []
+    }
+    let lo = st_lower_bound(s.entries.view_of(), start)
+    let hi = st_upper_bound(s.entries.view_of(), end)
+    if lo >= hi {
+        return []
+    }
+    let avail = hi - lo
+    let take = match count_opt {
+        .Some(c) => if c < avail { c } else { avail },
+        .None => avail,
+    }
+    let out: Vec<StreamEntry> = Vec.with_capacity<StreamEntry>(take)
+    for i in 0u64..take {
+        out.push(StreamEntry.duplicate(s.entries[lo + i]))
+    }
+    out
+}
+
+/// Returns entries with `start <= id <= end` in descending order (Redis `XREVRANGE key end start` order),
+/// capped by `count_opt`.
+pub fn StreamVal.xrevrange(
+    s: StreamVal,
+    end: StreamId,
+    start: StreamId,
+    count_opt: Option<u64>,
+) -> Vec<StreamEntry> {
+    if StreamId.cmp(start, end) is .Greater {
+        return []
+    }
+    if count_opt is .Some(0u64) {
+        return []
+    }
+    let lo = st_lower_bound(s.entries.view_of(), start)
+    let hi = st_upper_bound(s.entries.view_of(), end)
+    if lo >= hi {
+        return []
+    }
+    let avail = hi - lo
+    let take = match count_opt {
+        .Some(c) => if c < avail { c } else { avail },
+        .None => avail,
+    }
+    let out: Vec<StreamEntry> = Vec.with_capacity<StreamEntry>(take)
+    for i in 0u64..take {
+        let idx = hi - 1u64 - i
+        out.push(StreamEntry.duplicate(s.entries[idx]))
+    }
+    out
+}
+
+/// Returns entries strictly greater than `after` (`id > after`) in ascending order, capped by `count_opt`.
+pub fn StreamVal.xread_after(
+    s: StreamVal,
+    after: StreamId,
+    count_opt: Option<u64>,
+) -> Vec<StreamEntry> {
+    if count_opt is .Some(0u64) {
+        return []
+    }
+    let lo = st_upper_bound(s.entries.view_of(), after)
+    let n = s.entries.len()
+    if lo >= n {
+        return []
+    }
+    let avail = n - lo
+    let take = match count_opt {
+        .Some(c) => if c < avail { c } else { avail },
+        .None => avail,
+    }
+    let out: Vec<StreamEntry> = Vec.with_capacity<StreamEntry>(take)
+    for i in 0u64..take {
+        out.push(StreamEntry.duplicate(s.entries[lo + i]))
+    }
+    out
+}
+
+/// Deletes entries matching `ids` from `s` without altering `s.last_id`, returning the count removed.
+pub fn StreamVal.xdel(mut s: StreamVal, ids: [StreamId]) -> u64 {
+    let deleted: u64 = 0u64
+    for i in 0u64..ids.len() {
+        let target = ids[i]
+        let pos = st_lower_bound(s.entries.view_of(), target)
+        if pos < s.entries.len() && s.entries[pos].id == target {
+            if s.entries.try_remove(pos) is .Some(removed) {
+                let rb = st_entry_bytes(removed)
+                s.approx_bytes = st_sub_u64(s.approx_bytes, rb)
+                deleted += 1u64
+            }
+        }
+    }
+    deleted
+}
+
+/// Trims oldest entries so at most `maxlen` remain, returning the number of evicted entries.
+pub fn StreamVal.xtrim_maxlen(mut s: StreamVal, maxlen: u64) -> u64 {
+    let cur_len = s.entries.len()
+    if cur_len <= maxlen {
+        return 0u64
+    }
+    let drop_count = cur_len - maxlen
+    let drop_bytes: u64 = 0u64
+    for i in 0u64..drop_count {
+        drop_bytes += st_entry_bytes(s.entries[i])
+    }
+    s.entries.drop_front(drop_count)
+    s.approx_bytes = st_sub_u64(s.approx_bytes, drop_bytes)
+    drop_count
+}
+
+/// Creates a consumer group starting at `start_id`, failing if `group` already exists.
+pub fn StreamVal.xgroup_create(
+    mut s: StreamVal,
+    group: [u8],
+    start_id: StreamId,
+) -> Result<(), str> {
+    if st_find_group(s.groups.view_of(), group) is .Some(_) {
+        return .Err("BUSYGROUP Consumer Group name already exists")
+    }
+    let g = StreamConsumerGroup {
+        name: std.slice.to_vec(group),
+        last_delivered_id: start_id,
+        pel: [],
+    }
+    let gbytes = st_group_bytes(g)
+    s.groups.push(move g)
+    s.approx_bytes += gbytes
+    .Ok(())
+}
+
+/// Reads entries for `consumer` in `group`.
+/// - `after_new == true` (`>`): delivers undelivered entries strictly after `group.last_delivered_id`,
+///   advances `last_delivered_id`, and appends each entry to the group's PEL.
+/// - `after_new == false` (`0`): replays pending PEL entries owned by `consumer`, bumping `delivery_count`.
+pub fn StreamVal.xreadgroup(
+    mut s: StreamVal,
+    group: [u8],
+    consumer: [u8],
+    after_new: bool,
+    count_opt: Option<u64>,
+    now_ms: u64,
+) -> Result<Vec<StreamEntry>, str> {
+    let .Some(gidx) = st_find_group(s.groups.view_of(), group) else {
+        return .Err("NOGROUP No such key or consumer group")
+    }
+    if count_opt is .Some(0u64) {
+        return .Ok([])
+    }
+
+    if after_new {
+        let last_deliv = s.groups[gidx].last_delivered_id
+        let lo = st_upper_bound(s.entries.view_of(), last_deliv)
+        let n = s.entries.len()
+        if lo >= n {
+            return .Ok([])
+        }
+        let avail = n - lo
+        let take = match count_opt {
+            .Some(c) => if c < avail { c } else { avail },
+            .None => avail,
+        }
+        let out: Vec<StreamEntry> = Vec.with_capacity<StreamEntry>(take)
+        for i in 0u64..take {
+            let eid = s.entries[lo + i].id
+            out.push(StreamEntry.duplicate(s.entries[lo + i]))
+            s.groups[gidx].last_delivered_id = eid
+            let pel_entry = StreamPelEntry {
+                id: eid,
+                consumer: std.slice.to_vec(consumer),
+                delivery_ms: now_ms,
+                delivery_count: 1u64,
+            }
+            let pbytes = st_pel_bytes(pel_entry)
+            s.groups[gidx].pel.push(move pel_entry)
+            s.approx_bytes += pbytes
+        }
+        return .Ok(move out)
+    }
+
+    // Pending replay (`0`): return existing PEL entries belonging to `consumer`.
+    let out: Vec<StreamEntry> = []
+    let pel_len = s.groups[gidx].pel.len()
+    for i in 0u64..pel_len {
+        if count_opt is .Some(limit) {
+            if out.len() >= limit {
+                break
+            }
+        }
+        if std.bytes.eq(s.groups[gidx].pel[i].consumer.view_of(), consumer) {
+            let target_id = s.groups[gidx].pel[i].id
+            let pos = st_lower_bound(s.entries.view_of(), target_id)
+            if pos < s.entries.len() && s.entries[pos].id == target_id {
+                s.groups[gidx].pel[i].delivery_count += 1u64
+                s.groups[gidx].pel[i].delivery_ms = now_ms
+                out.push(StreamEntry.duplicate(s.entries[pos]))
+            }
+        }
+    }
+    .Ok(move out)
+}
+
+/// Acknowledges and removes `ids` from `group`'s PEL, returning the count acknowledged.
+pub fn StreamVal.xack(mut s: StreamVal, group: [u8], ids: [StreamId]) -> u64 {
+    let .Some(gidx) = st_find_group(s.groups.view_of(), group) else {
+        return 0u64
+    }
+    let acked: u64 = 0u64
+    for i in 0u64..ids.len() {
+        let target = ids[i]
+        let found_idx: Option<u64> = .None
+        let pel_len = s.groups[gidx].pel.len()
+        for j in 0u64..pel_len {
+            if s.groups[gidx].pel[j].id == target {
+                found_idx = .Some(j)
+                break
+            }
+        }
+        if found_idx is .Some(j) {
+            if s.groups[gidx].pel.try_remove(j) is .Some(removed) {
+                let pb = st_pel_bytes(removed)
+                s.approx_bytes = st_sub_u64(s.approx_bytes, pb)
+                acked += 1u64
+            }
+        }
+    }
+    acked
+}
+
+/// Returns the number of pending unacknowledged entries for `group`, or `.None` if no such group exists.
+pub fn StreamVal.xpending_count(s: StreamVal, group: [u8]) -> Option<u64> {
+    let .Some(gidx) = st_find_group(s.groups.view_of(), group) else {
+        return .None
+    }
+    .Some(s.groups[gidx].pel.len())
+}
+
+/// Approximate memory usage in bytes (O(1)).
+pub fn StreamVal.approx_bytes(s: StreamVal) -> u64 {
+    s.approx_bytes
+}
+
+/// Serializes `s` into `out` in canonical binary format for snapshots and VSR checkpoints.
+pub fn StreamVal.encode_into(s: StreamVal, mut out: std.bytes.Bytes) {
+    out.push_u64_le(s.last_id.ms)
+    out.push_u64_le(s.last_id.seq)
+
+    out.push_u32_le(s.entries.len().to_u32())
+    for i in 0u64..s.entries.len() {
+        out.push_u64_le(s.entries[i].id.ms)
+        out.push_u64_le(s.entries[i].id.seq)
+        let fcnt = s.entries[i].fields.len()
+        out.push_u32_le(fcnt.to_u32())
+        for j in 0u64..fcnt {
+            let k = s.entries[i].fields[j].0.view_of()
+            let v = s.entries[i].fields[j].1.view_of()
+            out.push_u32_le(k.len().to_u32())
+            out.push_bytes(k)
+            out.push_u32_le(v.len().to_u32())
+            out.push_bytes(v)
+        }
+    }
+
+    out.push_u32_le(s.groups.len().to_u32())
+    for i in 0u64..s.groups.len() {
+        let gname = s.groups[i].name.view_of()
+        out.push_u32_le(gname.len().to_u32())
+        out.push_bytes(gname)
+        out.push_u64_le(s.groups[i].last_delivered_id.ms)
+        out.push_u64_le(s.groups[i].last_delivered_id.seq)
+        let pcnt = s.groups[i].pel.len()
+        out.push_u32_le(pcnt.to_u32())
+        for j in 0u64..pcnt {
+            out.push_u64_le(s.groups[i].pel[j].id.ms)
+            out.push_u64_le(s.groups[i].pel[j].id.seq)
+            let cname = s.groups[i].pel[j].consumer.view_of()
+            out.push_u32_le(cname.len().to_u32())
+            out.push_bytes(cname)
+            out.push_u64_le(s.groups[i].pel[j].delivery_ms)
+            out.push_u64_le(s.groups[i].pel[j].delivery_count)
+        }
+    }
+}
+
+priv fn st_read_vec(mut r: std.bytes.Reader, len: u64) -> Option<Vec<u8>> {
+    if len > MAX_RESP_BULK_BYTES {
+        return .None
+    }
+    let .Some(slice) = r.take(len) else { return .None }
+    .Some(std.slice.to_vec(slice))
+}
+
+/// Decodes one `StreamVal` starting at `buf[off..]`, advancing `off` on success.
+/// Fails closed (returns `.None`) on truncation or lengths exceeding Never-OOM bounds.
+pub fn StreamVal.decode_from(buf: [u8], mut off: u64) -> Option<StreamVal> {
+    if off > buf.len() {
+        return .None
+    }
+    let r = std.bytes.Reader.new(buf[off..buf.len()])
+    let .Some(last_ms) = r.u64_le() else { return .None }
+    let .Some(last_seq) = r.u64_le() else { return .None }
+    let .Some(ecnt_u32) = r.u32_le() else { return .None }
+    let ecnt = ecnt_u32.to_u64()
+    if ecnt > MAX_RESP_ARRAY_LEN {
+        return .None
+    }
+
+    let entries: Vec<StreamEntry> = Vec.with_capacity<StreamEntry>(ecnt)
+    let total_bytes: u64 = STREAM_BASE_BYTES
+    for _ in 0u64..ecnt {
+        let .Some(ems) = r.u64_le() else { return .None }
+        let .Some(eseq) = r.u64_le() else { return .None }
+        let .Some(fcnt_u32) = r.u32_le() else { return .None }
+        let fcnt = fcnt_u32.to_u64()
+        if fcnt > MAX_RESP_ARRAY_LEN {
+            return .None
+        }
+        let fields: Vec<(Vec<u8>, Vec<u8>)> = Vec.with_capacity<(Vec<u8>, Vec<u8>)>(fcnt)
+        for _ in 0u64..fcnt {
+            let .Some(klen_u32) = r.u32_le() else { return .None }
+            let .Some(k) = st_read_vec(mut r, klen_u32.to_u64()) else { return .None }
+            let .Some(vlen_u32) = r.u32_le() else { return .None }
+            let .Some(v) = st_read_vec(mut r, vlen_u32.to_u64()) else { return .None }
+            fields.push((move k, move v))
+        }
+        let e = StreamEntry {
+            id: StreamId { ms: ems, seq: eseq },
+            fields: move fields,
+        }
+        total_bytes += st_entry_bytes(e)
+        entries.push(move e)
+    }
+
+    let .Some(gcnt_u32) = r.u32_le() else { return .None }
+    let gcnt = gcnt_u32.to_u64()
+    if gcnt > MAX_RESP_ARRAY_LEN {
+        return .None
+    }
+    let groups: Vec<StreamConsumerGroup> = Vec.with_capacity<StreamConsumerGroup>(gcnt)
+    for _ in 0u64..gcnt {
+        let .Some(nlen_u32) = r.u32_le() else { return .None }
+        let .Some(gname) = st_read_vec(mut r, nlen_u32.to_u64()) else { return .None }
+        let .Some(dms) = r.u64_le() else { return .None }
+        let .Some(dseq) = r.u64_le() else { return .None }
+        let .Some(pcnt_u32) = r.u32_le() else { return .None }
+        let pcnt = pcnt_u32.to_u64()
+        if pcnt > MAX_RESP_ARRAY_LEN {
+            return .None
+        }
+        let pel: Vec<StreamPelEntry> = Vec.with_capacity<StreamPelEntry>(pcnt)
+        for _ in 0u64..pcnt {
+            let .Some(pms) = r.u64_le() else { return .None }
+            let .Some(pseq) = r.u64_le() else { return .None }
+            let .Some(clen_u32) = r.u32_le() else { return .None }
+            let .Some(cname) = st_read_vec(mut r, clen_u32.to_u64()) else { return .None }
+            let .Some(delivery_ms) = r.u64_le() else { return .None }
+            let .Some(delivery_count) = r.u64_le() else { return .None }
+            pel.push(StreamPelEntry {
+                id: StreamId { ms: pms, seq: pseq },
+                consumer: move cname,
+                delivery_ms,
+                delivery_count,
+            })
+        }
+        let g = StreamConsumerGroup {
+            name: move gname,
+            last_delivered_id: StreamId { ms: dms, seq: dseq },
+            pel: move pel,
+        }
+        total_bytes += st_group_bytes(g)
+        groups.push(move g)
+    }
+
+    off += r.pos()
+    .Some(StreamVal {
+        last_id: StreamId { ms: last_ms, seq: last_seq },
+        entries: move entries,
+        groups: move groups,
+        approx_bytes: total_bytes,
+    })
+}

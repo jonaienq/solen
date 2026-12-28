@@ -1,0 +1,342 @@
+namespace aorta
+
+/// Hard Never-OOM cap for Redis Bitmap byte allocations (16 MiB = 134,217,728 bits).
+pub const MAX_BITMAP_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+
+/// HyperLogLog register precision (`p = 14`, `m = 16,384` registers, ~0.81% std error).
+pub const HLL_P: u64 = 14u64
+
+/// Number of HyperLogLog registers (`2^14 = 16,384`).
+pub const HLL_REGISTERS: u64 = 16384u64
+
+/// Fixed 16-byte Redis-compatible HyperLogLog header length (`"HYLL"` magic + metadata).
+pub const HLL_HDR_SIZE: u64 = 16u64
+
+/// Total serialized dense HyperLogLog byte length (`16 + 16,384 = 16,400` bytes).
+pub const HLL_DENSE_LEN: u64 = 16400u64
+
+// ---------------------------------------------------------------------------
+// Redis-compatible Bitmap helpers (MSB-first bit numbering within each byte)
+// ---------------------------------------------------------------------------
+
+/// Sets or clears bit `bit_offset` in `buf` (zero-extending up to `MAX_BITMAP_BYTES`),
+/// returning the previous bit value (`0` or `1`).
+/// Fails closed without mutating `buf` if `bit_offset / 8 >= MAX_BITMAP_BYTES`.
+pub fn bitmap_setbit(mut buf: Vec<u8>, bit_offset: u64, bit: bool) -> u8 {
+    let byte_idx = bit_offset / 8u64
+    if byte_idx >= MAX_BITMAP_BYTES {
+        return 0u8
+    }
+    if byte_idx >= buf.len() {
+        buf.resize_u8(byte_idx + 1u64, 0u8)
+    }
+    let mask: u8 = 0x80u8 >> (bit_offset & 7u64).to_u8()
+    let cur = buf[byte_idx]
+    let old: u8 = if (cur & mask) != 0u8 { 1u8 } else { 0u8 }
+    let next: u8 = if bit { cur | mask } else { cur & (mask ^ 0xffu8) }
+    std.bytes.set_byte(mut buf, byte_idx, next)
+    old
+}
+
+/// Returns the bit at `bit_offset` (`0` or `1`), treating out-of-bounds offsets as `0`.
+pub fn bitmap_getbit(buf: [u8], bit_offset: u64) -> u8 {
+    let byte_idx = bit_offset / 8u64
+    if byte_idx >= buf.len() {
+        return 0u8
+    }
+    let mask: u8 = 0x80u8 >> (bit_offset & 7u64).to_u8()
+    if (buf[byte_idx] & mask) != 0u8 { 1u8 } else { 0u8 }
+}
+
+/// Counts set bits in byte slice `buf[lo..hi)` using 64-bit hardware popcount words.
+priv fn bm_popcount_bytes(buf: [u8], lo: u64, hi: u64) -> u64 {
+    let total: u64 = 0u64
+    let i = lo
+    while i + 8u64 <= hi {
+        let word = std.bytes.load_u64_le(buf, i)
+        total += std.u64.popcount(word)
+        i += 8u64
+    }
+    while i < hi {
+        total += std.u8.popcount(buf[i]).to_u64()
+        i += 1u64
+    }
+    total
+}
+
+/// Normalizes inclusive Redis range `[start, end]` (supporting negative indices) over `len`.
+priv fn bm_normalize_range(len: u64, start: i64, end: i64) -> Option<(u64, u64)> {
+    if len == 0u64 {
+        return .None
+    }
+    let n = len.to_i64()
+    let s = if start < 0i64 { n + start } else { start }
+    let e = if end < 0i64 { n + end } else { end }
+    let lo = if s < 0i64 { 0i64 } else { s }
+    if e < 0i64 || lo >= n || lo > e {
+        return .None
+    }
+    let hi = if e >= n { n - 1i64 } else { e }
+    .Some((lo.to_u64(), hi.to_u64()))
+}
+
+/// Counts set bits in inclusive range `[start..=end]` indexed by bytes (`use_bit_index == false`)
+/// or individual MSB-first bits (`use_bit_index == true`, Redis 7+ `BITCOUNT ... BIT`).
+pub fn bitmap_bitcount(buf: [u8], start: i64, end: i64, use_bit_index: bool) -> u64 {
+    let n = buf.len()
+    if n == 0u64 {
+        return 0u64
+    }
+    if !use_bit_index {
+        let .Some(bounds) = bm_normalize_range(n, start, end) else { return 0u64 }
+        return bm_popcount_bytes(buf, bounds.0, bounds.1 + 1u64)
+    }
+
+    let total_bits = n * 8u64
+    let .Some(bounds) = bm_normalize_range(total_bits, start, end) else { return 0u64 }
+    let lo_bit = bounds.0
+    let hi_bit = bounds.1
+    let first_byte = lo_bit / 8u64
+    let last_byte = hi_bit / 8u64
+    let first_off = (lo_bit & 7u64).to_u8()
+    let last_off = (hi_bit & 7u64).to_u8()
+
+    let lo_mask: u8 = 0xffu8 >> first_off
+    let hi_mask: u8 = ((0xffu32 << (7u32 - last_off.to_u32())) & 0xffu32).to_u8()
+
+    if first_byte == last_byte {
+        return std.u8.popcount(buf[first_byte] & lo_mask & hi_mask).to_u64()
+    }
+
+    let count: u64 = std.u8.popcount(buf[first_byte] & lo_mask).to_u64()
+    if first_byte + 1u64 < last_byte {
+        count += bm_popcount_bytes(buf, first_byte + 1u64, last_byte)
+    }
+    count += std.u8.popcount(buf[last_byte] & hi_mask).to_u64()
+    count
+}
+
+/// Returns the MSB-first bit offset of the first `bit` (`true` = 1, `false` = 0) within
+/// inclusive byte range `[start..=end]`, or `-1` if no matching bit exists in that range.
+pub fn bitmap_bitpos(buf: [u8], bit: bool, start: i64, end: i64) -> i64 {
+    let .Some(bounds) = bm_normalize_range(buf.len(), start, end) else { return -1i64 }
+    let lo = bounds.0
+    let hi = bounds.1
+    for i in lo..=hi {
+        let b = if bit { buf[i] } else { buf[i] ^ 0xffu8 }
+        if b != 0u8 {
+            let lead = std.u8.leading_zeros(b).to_u64()
+            return (i * 8u64 + lead).to_i64()
+        }
+    }
+    -1i64
+}
+
+/// Case-insensitive ASCII byte slice equality helper.
+priv fn bm_eq_ascii_ci(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0u64..a.len() {
+        let ca = a[i]
+        let cb = b[i]
+        let la = if ca >= 'A' && ca <= 'Z' { ca + 32u8 } else { ca }
+        let lb = if cb >= 'A' && cb <= 'Z' { cb + 32u8 } else { cb }
+        if la != lb {
+            return false
+        }
+    }
+    true
+}
+
+/// Executes Redis `BITOP` (`AND`, `OR`, `XOR`, `NOT`) over `srcs` with zero-padding to max length.
+pub fn bitmap_bitop(op: [u8], srcs: [Vec<u8>]) -> Vec<u8> {
+    if srcs.is_empty() {
+        return []
+    }
+    if bm_eq_ascii_ci(op, b"NOT") {
+        let s0 = srcs[0u64].view_of()
+        let n = s0.len()
+        if n == 0u64 {
+            return []
+        }
+        let out = Vec.zeroed_u8(n)
+        for i in 0u64..n {
+            std.bytes.set_byte(mut out, i, s0[i] ^ 0xffu8)
+        }
+        return out
+    }
+
+    let max_len: u64 = 0u64
+    let min_len: u64 = srcs[0u64].len()
+    for k in 0u64..srcs.len() {
+        let slen = srcs[k].len()
+        if slen > max_len {
+            max_len = slen
+        }
+        if slen < min_len {
+            min_len = slen
+        }
+    }
+    if max_len == 0u64 {
+        return []
+    }
+
+    if bm_eq_ascii_ci(op, b"AND") {
+        let out = Vec.zeroed_u8(max_len)
+        for i in 0u64..min_len {
+            let acc = srcs[0u64][i]
+            for k in 1u64..srcs.len() {
+                acc = acc & srcs[k][i]
+            }
+            std.bytes.set_byte(mut out, i, acc)
+        }
+        return out
+    }
+
+    if bm_eq_ascii_ci(op, b"OR") {
+        let out = Vec.zeroed_u8(max_len)
+        for k in 0u64..srcs.len() {
+            let s = srcs[k].view_of()
+            for i in 0u64..s.len() {
+                let merged = out[i] | s[i]
+                std.bytes.set_byte(mut out, i, merged)
+            }
+        }
+        return out
+    }
+
+    if bm_eq_ascii_ci(op, b"XOR") {
+        let out = Vec.zeroed_u8(max_len)
+        for k in 0u64..srcs.len() {
+            let s = srcs[k].view_of()
+            for i in 0u64..s.len() {
+                let merged = out[i] ^ s[i]
+                std.bytes.set_byte(mut out, i, merged)
+            }
+        }
+        return out
+    }
+
+    []
+}
+
+// ---------------------------------------------------------------------------
+// Redis-compatible HyperLogLog (p = 14, 16,384 dense registers, "HYLL" header)
+// ---------------------------------------------------------------------------
+
+/// Returns `true` if `buf` is a valid dense `"HYLL"` HyperLogLog payload.
+pub fn is_hll_bytes(buf: [u8]) -> bool {
+    buf.len() == HLL_DENSE_LEN
+        && buf[0u64] == 'H'
+        && buf[1u64] == 'Y'
+        && buf[2u64] == 'L'
+        && buf[3u64] == 'L'
+        && buf[4u64] == 0u8
+}
+
+/// Allocates a fresh empty dense HyperLogLog byte buffer with the 16-byte `"HYLL"` header.
+pub fn hll_new() -> Vec<u8> {
+    let buf = Vec.zeroed_u8(HLL_DENSE_LEN)
+    std.bytes.set_byte(mut buf, 0u64, 'H')
+    std.bytes.set_byte(mut buf, 1u64, 'Y')
+    std.bytes.set_byte(mut buf, 2u64, 'L')
+    std.bytes.set_byte(mut buf, 3u64, 'L')
+    std.bytes.set_byte(mut buf, 4u64, 0u8)
+    buf
+}
+
+/// Observes `elem` in HyperLogLog `buf` (initializing `buf` if empty).
+/// Returns `true` if the target register increased, `false` otherwise.
+pub fn hll_add(mut buf: Vec<u8>, elem: [u8]) -> bool {
+    if buf.is_empty() {
+        buf = hll_new()
+    } else if !is_hll_bytes(buf.view_of()) {
+        return false
+    }
+    let h = hash_key(elem)
+    let idx = h & (HLL_REGISTERS - 1u64)
+    let w = h >> HLL_P
+    let sentinel: u64 = 1u64 << (64u64 - HLL_P)
+    let rho: u8 = (std.u64.trailing_zeros(w | sentinel) + 1u64).to_u8()
+    let pos = HLL_HDR_SIZE + idx
+    if rho > buf[pos] {
+        std.bytes.set_byte(mut buf, pos, rho)
+        std.bytes.set_byte(mut buf, 15u64, 0x80u8)
+        return true
+    }
+    false
+}
+
+/// Computes HyperLogLog cardinality from one dense `"HYLL"` register payload using
+/// harmonic mean estimation with Linear Counting small-range correction.
+priv fn hll_estimate_dense(buf: [u8]) -> u64 {
+    if !is_hll_bytes(buf) {
+        return 0u64
+    }
+    let histo: Vec<u64> = Vec.with_capacity<u64>(52u64)
+    for _ in 0u64..52u64 {
+        histo.push(0u64)
+    }
+    for i in 0u64..HLL_REGISTERS {
+        let r = buf[HLL_HDR_SIZE + i].to_u64()
+        let clamped = if r > 51u64 { 51u64 } else { r }
+        histo[clamped] += 1u64
+    }
+
+    let zeros = histo[0u64]
+    let sum: f64 = 0.0f64
+    let weight: f64 = 1.0f64
+    for r in 0u64..52u64 {
+        if histo[r] > 0u64 {
+            sum += histo[r].to_f64() * weight
+        }
+        weight = weight * 0.5f64
+    }
+
+    let m: f64 = 16384.0f64
+    let alpha_m: f64 = 0.7213f64 / (1.0f64 + 1.079f64 / m)
+    let raw_est = (alpha_m * m * m) / sum
+    let est = if raw_est <= 2.5f64 * m && zeros > 0u64 {
+        m * std.f64.ln(m / zeros.to_f64())
+    } else {
+        raw_est
+    }
+    if est <= 0.0f64 {
+        0u64
+    } else {
+        std.f64.round(est).to_u64()
+    }
+}
+
+/// Merges `srcs` HyperLogLog buffers by taking element-wise maximum of each of the 16,384 registers.
+pub fn hll_merge(srcs: [Vec<u8>]) -> Vec<u8> {
+    let dst = hll_new()
+    for k in 0u64..srcs.len() {
+        let s = srcs[k].view_of()
+        if !is_hll_bytes(s) {
+            continue
+        }
+        for i in 0u64..HLL_REGISTERS {
+            let pos = HLL_HDR_SIZE + i
+            let sv = s[pos]
+            if sv > dst[pos] {
+                std.bytes.set_byte(mut dst, pos, sv)
+            }
+        }
+    }
+    std.bytes.set_byte(mut dst, 15u64, 0x80u8)
+    dst
+}
+
+/// Estimates the approximate cardinality of one or more HyperLogLog buffers (`PFCOUNT`).
+pub fn hll_count(bufs: [Vec<u8>]) -> u64 {
+    if bufs.is_empty() {
+        return 0u64
+    }
+    if bufs.len() == 1u64 {
+        return hll_estimate_dense(bufs[0u64].view_of())
+    }
+    let merged = hll_merge(bufs)
+    hll_estimate_dense(merged.view_of())
+}

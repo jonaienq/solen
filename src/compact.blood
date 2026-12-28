@@ -13,6 +13,7 @@ priv const CV_TAG_HASH: u8 = 3u8
 priv const CV_TAG_SET: u8 = 4u8
 priv const CV_TAG_LIST: u8 = 5u8
 priv const CV_TAG_ZSET: u8 = 6u8
+priv const CV_TAG_STREAM: u8 = 7u8
 
 // ---------------------------------------------------------------------------
 // Shared internal helpers
@@ -81,6 +82,34 @@ priv fn cv_i64_to_vec(x: i64) -> Vec<u8> {
     let out: Vec<u8> = Vec.with_capacity_u8(20u64)
     out.push_i64(x)
     out
+}
+
+priv fn cv_is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 11u8 || b == 12u8
+}
+
+/// Strictly parses a finite Redis float (rejecting leading/trailing whitespace, NaN, and Inf).
+priv fn cv_parse_redis_f64(bytes: [u8]) -> Option<f64> {
+    let n = bytes.len()
+    if n == 0u64 || cv_is_ascii_ws(bytes[0u64]) || cv_is_ascii_ws(bytes[n - 1u64]) {
+        return .None
+    }
+    let parsed = try {
+        std.num.parse_f64_bytes(bytes)?
+    } catch {
+        std.Malformed { .. } => return .None,
+    }
+    if !std.f64.is_finite(parsed) {
+        return .None
+    }
+    .Some(parsed)
+}
+
+/// Formats a finite `f64` using shortest compact decimal notation (omitting trailing `.0`).
+priv fn cv_f64_to_vec(x: f64) -> Vec<u8> {
+    let s: str = ""
+    std.text.push_f64_shortest_compact(mut s, x)
+    std.bytes.of_str(s)
 }
 
 // ---------------------------------------------------------------------------
@@ -676,6 +705,84 @@ pub fn HashVal.get_all(h: HashVal, now_ms: u64) -> Vec<(Vec<u8>, Vec<u8>)> {
     }
 }
 
+/// Redis `HINCRBY`: increments integer value stored at `field` by `delta` (starting from 0 if missing/expired),
+/// preserving any live per-field TTL. Fails closed on non-integer or `i64` overflow without mutating `h`.
+pub fn HashVal.hincrby(mut h: HashVal, field: [u8], delta: i64, now_ms: u64) -> Result<i64, str> {
+    let old_ttl = HashVal.hpttl(h, field, now_ms)
+    let next = match HashVal.get(h, field, now_ms) {
+        .None => delta,
+        .Some(raw) => {
+            let .Some(cur) = cv_parse_canonical_i64(raw.view_of()) else {
+                return .Err("ERR hash value is not an integer")
+            }
+            try {
+                std.i64.checked_add(cur, delta)?
+            } catch {
+                std.Overflow {} => return .Err("ERR increment or decrement would overflow"),
+            }
+        },
+    }
+    let encoded = cv_i64_to_vec(next)
+    let _ = HashVal.set_slice(mut h, field, encoded.view_of(), now_ms)
+    if old_ttl >= 0i64 {
+        let _ = HashVal.hexpire(mut h, field, now_ms + old_ttl.to_u64(), now_ms)
+    }
+    .Ok(next)
+}
+
+/// Redis `HINCRBYFLOAT`: increments float value stored at `field` by `delta` (starting from 0.0 if missing/expired),
+/// preserving any live per-field TTL. Fails closed on non-float, NaN, or Infinity without mutating `h`.
+pub fn HashVal.hincrbyfloat(mut h: HashVal, field: [u8], delta: f64, now_ms: u64) -> Result<f64, str> {
+    if !std.f64.is_finite(delta) {
+        return .Err("ERR increment would produce NaN or Infinity")
+    }
+    let old_ttl = HashVal.hpttl(h, field, now_ms)
+    let cur = match HashVal.get(h, field, now_ms) {
+        .None => 0.0f64,
+        .Some(raw) => {
+            let .Some(parsed) = cv_parse_redis_f64(raw.view_of()) else {
+                return .Err("ERR hash value is not a float")
+            }
+            parsed
+        },
+    }
+    let raw_next = cur + delta
+    if !std.f64.is_finite(raw_next) {
+        return .Err("ERR increment would produce NaN or Infinity")
+    }
+    let next = if raw_next == 0.0f64 { 0.0f64 } else { raw_next }
+    let encoded = cv_f64_to_vec(next)
+    let _ = HashVal.set_slice(mut h, field, encoded.view_of(), now_ms)
+    if old_ttl >= 0i64 {
+        let _ = HashVal.hexpire(mut h, field, now_ms + old_ttl.to_u64(), now_ms)
+    }
+    .Ok(next)
+}
+
+/// Cursor-paginated scan returning `(next_cursor, pairs)` of live `(field, val)` pairs (`0` terminates).
+pub fn HashVal.hscan(
+    h: HashVal,
+    cursor: u64,
+    count: u64,
+    now_ms: u64,
+) -> (u64, Vec<(Vec<u8>, Vec<u8>)>) {
+    let step = if count == 0u64 { 10u64 } else { count }
+    let all = HashVal.get_all(h, now_ms)
+    let n = all.len()
+    if cursor >= n {
+        return (0u64, [])
+    }
+    let rem = n - cursor
+    let take = if step < rem { step } else { rem }
+    let end = cursor + take
+    let out: Vec<(Vec<u8>, Vec<u8>)> = Vec.with_capacity<(Vec<u8>, Vec<u8>)>(take)
+    for i in cursor..end {
+        out.push((all[i].0.clone(), all[i].1.clone()))
+    }
+    let next_cursor = if end >= n { 0u64 } else { end }
+    (next_cursor, move out)
+}
+
 /// Approximate memory usage in bytes (O(1)).
 pub fn HashVal.approx_bytes(h: HashVal) -> u64 {
     match h {
@@ -973,6 +1080,180 @@ pub fn SetVal.members(s: SetVal) -> Vec<Vec<u8>> {
             out
         },
     }
+}
+
+/// Deterministic SplitMix64 generator for reproducible `SPOP` and `SRANDMEMBER` sampling.
+@overflow(wrap)
+priv fn sv_prng_next(mut state: u64) -> u64 {
+    state = state + 0x9e37_79b9_7f4a_7c15u64
+    let z = state
+    z = (z ^ (z >> 30u64)) * 0xbf58_476d_1ce4_e5b9u64
+    z = (z ^ (z >> 27u64)) * 0x94d0_49bb_1331_11ebu64
+    z ^ (z >> 31u64)
+}
+
+/// Removes and returns up to `count` deterministically pseudo-random members from `s`.
+pub fn SetVal.spop(mut s: SetVal, count: u64, seed: u64) -> Vec<Vec<u8>> {
+    let total = SetVal.len(s)
+    if count == 0u64 || total == 0u64 {
+        return []
+    }
+    let members = SetVal.members(s)
+    let n = members.len()
+    let want = if count < n { count } else { n }
+    let rng = seed
+    for i in 0u64..want {
+        let r = sv_prng_next(mut rng)
+        let j = i + (r % (n - i))
+        if i != j {
+            members.swap(i, j)
+        }
+    }
+    if want == n {
+        s = SetVal.new()
+        return members
+    }
+    let out: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(want)
+    for i in 0u64..want {
+        let _ = SetVal.remove(mut s, members[i].view_of())
+        out.push(members[i].clone())
+    }
+    out
+}
+
+/// Returns pseudo-random members from `s` without removing them:
+/// - `count > 0`: up to `min(count, len)` distinct members.
+/// - `count < 0`: `|count|` members sampled with replacement (duplicates allowed).
+pub fn SetVal.srandmember(s: SetVal, count: i64, seed: u64) -> Vec<Vec<u8>> {
+    let total = SetVal.len(s)
+    if count == 0i64 || total == 0u64 {
+        return []
+    }
+    let members = SetVal.members(s)
+    let n = members.len()
+    let rng = seed
+    if count > 0i64 {
+        let want_raw = count.to_u64()
+        let want = if want_raw < n { want_raw } else { n }
+        for i in 0u64..want {
+            let r = sv_prng_next(mut rng)
+            let j = i + (r % (n - i))
+            if i != j {
+                members.swap(i, j)
+            }
+        }
+        let out: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(want)
+        for i in 0u64..want {
+            out.push(members[i].clone())
+        }
+        return out
+    }
+
+    let abs_want = if count == std.i64.MIN {
+        MAX_RESP_ARRAY_LEN
+    } else {
+        (-count).to_u64()
+    }
+    let want = if abs_want > MAX_RESP_ARRAY_LEN { MAX_RESP_ARRAY_LEN } else { abs_want }
+    let out: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(want)
+    for _ in 0u64..want {
+        let idx = sv_prng_next(mut rng) % n
+        out.push(members[idx].clone())
+    }
+    out
+}
+
+/// Cursor-paginated scan returning `(next_cursor, batch)` of members (`0` terminates).
+pub fn SetVal.sscan(s: SetVal, cursor: u64, count: u64) -> (u64, Vec<Vec<u8>>) {
+    let step = if count == 0u64 { 10u64 } else { count }
+    let all = SetVal.members(s)
+    let n = all.len()
+    if cursor >= n {
+        return (0u64, [])
+    }
+    let rem = n - cursor
+    let take = if step < rem { step } else { rem }
+    let end = cursor + take
+    let out: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(take)
+    for i in cursor..end {
+        out.push(all[i].clone())
+    }
+    let next_cursor = if end >= n { 0u64 } else { end }
+    (next_cursor, move out)
+}
+
+/// Returns the deduplicated union of all members across `sets` (`SUNION`).
+pub fn set_union(sets: [SetVal]) -> Vec<Vec<u8>> {
+    let seen: Set<Vec<u8>> = Set.new()
+    let out: Vec<Vec<u8>> = []
+    for i in 0u64..sets.len() {
+        let ms = SetVal.members(sets[i])
+        for j in 0u64..ms.len() {
+            if seen.insert(ms[j].clone()) {
+                out.push(ms[j].clone())
+            }
+        }
+    }
+    out
+}
+
+/// Returns members present in every set of `sets` (`SINTER`).
+pub fn set_inter(sets: [SetVal]) -> Vec<Vec<u8>> {
+    if sets.is_empty() {
+        return []
+    }
+    let min_idx: u64 = 0u64
+    let min_len = SetVal.len(sets[0u64])
+    if min_len == 0u64 {
+        return []
+    }
+    for i in 1u64..sets.len() {
+        let slen = SetVal.len(sets[i])
+        if slen == 0u64 {
+            return []
+        }
+        if slen < min_len {
+            min_len = slen
+            min_idx = i
+        }
+    }
+    let base = SetVal.members(sets[min_idx])
+    let out: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(base.len())
+    for j in 0u64..base.len() {
+        let in_all = for k in 0u64..sets.len() {
+            if k != min_idx && !SetVal.contains(sets[k], base[j].view_of()) {
+                break false
+            }
+        } else {
+            true
+        }
+        if in_all {
+            out.push(base[j].clone())
+        }
+    }
+    out
+}
+
+/// Returns members in `first` that are absent from every set in `others` (`SDIFF`).
+pub fn set_diff(first: SetVal, others: [SetVal]) -> Vec<Vec<u8>> {
+    if SetVal.len(first) == 0u64 {
+        return []
+    }
+    let base = SetVal.members(first)
+    let out: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(base.len())
+    for j in 0u64..base.len() {
+        let excluded = for k in 0u64..others.len() {
+            if SetVal.contains(others[k], base[j].view_of()) {
+                break true
+            }
+        } else {
+            false
+        }
+        if !excluded {
+            out.push(base[j].clone())
+        }
+    }
+    out
 }
 
 /// Approximate memory usage in bytes (O(1)).
@@ -1288,6 +1569,317 @@ pub fn ListVal.lindex(l: ListVal, idx: i64) -> Option<Vec<u8>> {
     }
 }
 
+/// Trims `l` in place to keep only inclusive range `[start..=stop]` (supporting negative indices).
+pub fn ListVal.ltrim(mut l: ListVal, start: i64, stop: i64) {
+    let total = ListVal.len(l)
+    let bounds_opt = btree_normalize_range(total, start, stop)
+    let cur = std.mem.replace(mut l, ListVal.Packed { count: 0u64, blob: [] })
+    let .Some(bounds) = bounds_opt else {
+        return
+    }
+    let lo = bounds.0
+    let hi = bounds.1
+    if lo == 0u64 && hi + 1u64 == total {
+        l = move cur
+        return
+    }
+    match move cur {
+        .Packed { blob, .. } => {
+            let b = blob.view_of()
+            let n = b.len()
+            let new_blob: Vec<u8> = []
+            let off: u64 = 0u64
+            let idx: u64 = 0u64
+            while off + 2u64 <= n && idx <= hi {
+                let elen = std.bytes.load_u16_le(b, off).to_u64()
+                let e_end = off + 2u64 + elen
+                if e_end > n {
+                    break
+                }
+                if idx >= lo {
+                    new_blob.push_bytes(b[off..e_end])
+                }
+                idx += 1u64
+                off = e_end
+            }
+            l = ListVal.Packed { count: hi - lo + 1u64, blob: move new_blob }
+        },
+        .QuickList { items, payload_bytes } => {
+            let dq = move items
+            let pb = payload_bytes
+            for _ in 0u64..lo {
+                if dq.pop_front() is .Some(v) {
+                    pb = cv_sub_u64(pb, v.len())
+                }
+            }
+            let drop_tail = total - 1u64 - hi
+            for _ in 0u64..drop_tail {
+                if dq.pop_back() is .Some(v) {
+                    pb = cv_sub_u64(pb, v.len())
+                }
+            }
+            l = ListVal.QuickList { items: move dq, payload_bytes: pb }
+        },
+    }
+}
+
+/// Redis `LREM`: removes occurrences of `elem` (`count > 0` from head, `count < 0` from tail,
+/// `count == 0` all occurrences), returning the number of elements removed.
+pub fn ListVal.lrem(mut l: ListVal, count: i64, elem: [u8]) -> u64 {
+    let remove_all = count == 0i64
+    let from_tail = count < 0i64
+    let limit: u64 = if count == 0i64 {
+        0u64
+    } else if count > 0i64 {
+        count.to_u64()
+    } else if count == std.i64.MIN {
+        (std.i64.MAX).to_u64() + 1u64
+    } else {
+        (-count).to_u64()
+    }
+
+    let cur = std.mem.replace(mut l, ListVal.Packed { count: 0u64, blob: [] })
+    match move cur {
+        .Packed { count: cnt, blob } => {
+            let b = blob.view_of()
+            let n = b.len()
+            let total_matches: u64 = 0u64
+            if from_tail {
+                let scan: u64 = 0u64
+                while scan + 2u64 <= n {
+                    let elen = std.bytes.load_u16_le(b, scan).to_u64()
+                    let e_start = scan + 2u64
+                    let e_end = e_start + elen
+                    if e_end > n {
+                        break
+                    }
+                    if std.bytes.eq(b[e_start..e_end], elem) {
+                        total_matches += 1u64
+                    }
+                    scan = e_end
+                }
+                if total_matches == 0u64 {
+                    l = ListVal.Packed { count: cnt, blob: move blob }
+                    return 0u64
+                }
+            }
+            let keep_matches = if from_tail {
+                let to_drop = if limit < total_matches { limit } else { total_matches }
+                total_matches - to_drop
+            } else {
+                0u64
+            }
+
+            let new_blob: Vec<u8> = Vec.with_capacity_u8(n)
+            let new_count: u64 = 0u64
+            let removed: u64 = 0u64
+            let seen_matches: u64 = 0u64
+            let off: u64 = 0u64
+            while off + 2u64 <= n {
+                let elen = std.bytes.load_u16_le(b, off).to_u64()
+                let e_start = off + 2u64
+                let e_end = e_start + elen
+                if e_end > n {
+                    break
+                }
+                let is_match = std.bytes.eq(b[e_start..e_end], elem)
+                let should_drop = if !is_match {
+                    false
+                } else if remove_all {
+                    true
+                } else if from_tail {
+                    if seen_matches < keep_matches {
+                        seen_matches += 1u64
+                        false
+                    } else {
+                        true
+                    }
+                } else {
+                    removed < limit
+                }
+                if should_drop {
+                    removed += 1u64
+                } else {
+                    new_blob.push_bytes(b[off..e_end])
+                    new_count += 1u64
+                }
+                off = e_end
+            }
+            l = ListVal.Packed { count: new_count, blob: move new_blob }
+            removed
+        },
+        .QuickList { items, payload_bytes } => {
+            let dq = move items
+            let pb = payload_bytes
+            let dq_len = dq.len()
+            let total_matches: u64 = 0u64
+            if from_tail {
+                for i in 0u64..dq_len {
+                    if dq.get(i) is .Some(v) {
+                        if std.bytes.eq(v.view_of(), elem) {
+                            total_matches += 1u64
+                        }
+                    }
+                }
+                if total_matches == 0u64 {
+                    l = ListVal.QuickList { items: move dq, payload_bytes: pb }
+                    return 0u64
+                }
+            }
+            let keep_matches = if from_tail {
+                let to_drop = if limit < total_matches { limit } else { total_matches }
+                total_matches - to_drop
+            } else {
+                0u64
+            }
+
+            let new_dq = std.VecDeque.with_capacity<Vec<u8>>(dq_len)
+            let removed: u64 = 0u64
+            let seen_matches: u64 = 0u64
+            while dq.pop_front() is .Some(v) {
+                let is_match = std.bytes.eq(v.view_of(), elem)
+                let should_drop = if !is_match {
+                    false
+                } else if remove_all {
+                    true
+                } else if from_tail {
+                    if seen_matches < keep_matches {
+                        seen_matches += 1u64
+                        false
+                    } else {
+                        true
+                    }
+                } else {
+                    removed < limit
+                }
+                if should_drop {
+                    pb = cv_sub_u64(pb, v.len())
+                    removed += 1u64
+                } else {
+                    new_dq.push_back(move v)
+                }
+            }
+            l = ListVal.QuickList { items: move new_dq, payload_bytes: pb }
+            removed
+        },
+    }
+}
+
+/// Replaces the element at `idx` (supporting negative Redis indices), returning an error if out of range.
+pub fn ListVal.lset(mut l: ListVal, idx: i64, move elem: Vec<u8>) -> Result<(), str> {
+    let total = ListVal.len(l)
+    if total == 0u64 {
+        return .Err("ERR index out of range")
+    }
+    let n = total.to_i64()
+    let pos = if idx < 0i64 { n + idx } else { idx }
+    if pos < 0i64 || pos >= n {
+        return .Err("ERR index out of range")
+    }
+    let target = pos.to_u64()
+
+    let cur = std.mem.replace(mut l, ListVal.Packed { count: 0u64, blob: [] })
+    match move cur {
+        .Packed { count, blob } => {
+            let b = blob.view_of()
+            let bn = b.len()
+            let off: u64 = 0u64
+            let cur_i: u64 = 0u64
+            let rec_start: u64 = 0u64
+            let rec_end: u64 = 0u64
+            let found = false
+            while off + 2u64 <= bn {
+                let elen = std.bytes.load_u16_le(b, off).to_u64()
+                let e_end = off + 2u64 + elen
+                if e_end > bn {
+                    break
+                }
+                if cur_i == target {
+                    rec_start = off
+                    rec_end = e_end
+                    found = true
+                    break
+                }
+                cur_i += 1u64
+                off = e_end
+            }
+            if !found {
+                l = ListVal.Packed { count, blob: move blob }
+                return .Err("ERR index out of range")
+            }
+
+            let new_elen = elem.len()
+            let new_bytes = bn - (rec_end - rec_start) + 2u64 + new_elen
+            let fits_t1 = (new_bytes <= T1_MAX_BLOB_BYTES) && (new_elen <= CV_MAX_PACKED_ITEM_LEN)
+            if fits_t1 {
+                let new_blob: Vec<u8> = Vec.with_capacity_u8(new_bytes)
+                if rec_start > 0u64 {
+                    new_blob.push_bytes(b[0u64..rec_start])
+                }
+                new_blob.push_u16_le(new_elen.to_u16())
+                new_blob.push_bytes(elem.view_of())
+                if rec_end < bn {
+                    new_blob.push_bytes(b[rec_end..bn])
+                }
+                l = ListVal.Packed { count, blob: move new_blob }
+                return .Ok(())
+            }
+
+            // Exceeds T1 bounds: upgrade to `QuickList` while substituting `target`.
+            let dq = std.VecDeque.with_capacity<Vec<u8>>(count + 16u64)
+            let pb: u64 = 0u64
+            let p1: u64 = 0u64
+            while p1 + 2u64 <= rec_start {
+                let elen = std.bytes.load_u16_le(b, p1).to_u64()
+                let e_start = p1 + 2u64
+                let e_end = e_start + elen
+                if e_end > rec_start {
+                    break
+                }
+                dq.push_back(std.slice.to_vec(b[e_start..e_end]))
+                pb += elen
+                p1 = e_end
+            }
+            pb += new_elen
+            dq.push_back(move elem)
+            let p2 = rec_end
+            while p2 + 2u64 <= bn {
+                let elen = std.bytes.load_u16_le(b, p2).to_u64()
+                let e_start = p2 + 2u64
+                let e_end = e_start + elen
+                if e_end > bn {
+                    break
+                }
+                dq.push_back(std.slice.to_vec(b[e_start..e_end]))
+                pb += elen
+                p2 = e_end
+            }
+            l = ListVal.QuickList { items: move dq, payload_bytes: pb }
+            .Ok(())
+        },
+        .QuickList { items, payload_bytes } => {
+            let dq = move items
+            let pb = payload_bytes
+            let new_dq = std.VecDeque.with_capacity<Vec<u8>>(dq.len())
+            for _ in 0u64..target {
+                if dq.pop_front() is .Some(v) {
+                    new_dq.push_back(move v)
+                }
+            }
+            if dq.pop_front() is .Some(old) {
+                pb = cv_sub_u64(pb, old.len())
+            }
+            pb += elem.len()
+            new_dq.push_back(move elem)
+            while dq.pop_front() is .Some(v) {
+                new_dq.push_back(move v)
+            }
+            l = ListVal.QuickList { items: move new_dq, payload_bytes: pb }
+            .Ok(())
+        },
+    }
+}
+
 /// Approximate memory usage in bytes (O(1)).
 pub fn ListVal.approx_bytes(l: ListVal) -> u64 {
     match l {
@@ -1572,6 +2164,251 @@ pub fn ZSetVal.range_by_score(z: ZSetVal, min_s: f64, max_s: f64) -> Vec<(Vec<u8
     }
 }
 
+/// Reads up to `want` leading records from a packed sorted ZSET blob, returning `(entries, bytes_consumed)`.
+priv fn zv_packed_take_front(b: [u8], want: u64) -> (Vec<(Vec<u8>, f64)>, u64) {
+    let out: Vec<(Vec<u8>, f64)> = Vec.with_capacity<(Vec<u8>, f64)>(want)
+    let n = b.len()
+    let off: u64 = 0u64
+    let taken: u64 = 0u64
+    while off + 10u64 <= n && taken < want {
+        let bits = std.bytes.load_u64_le(b, off)
+        let mlen = std.bytes.load_u16_le(b, off + 8u64).to_u64()
+        let m_start = off + 10u64
+        let m_end = m_start + mlen
+        if m_end > n {
+            break
+        }
+        out.push((std.slice.to_vec(b[m_start..m_end]), std.f64.from_bits(bits)))
+        off = m_end
+        taken += 1u64
+    }
+    (move out, off)
+}
+
+/// Reads trailing records past index `keep` from a packed sorted ZSET blob in descending order,
+/// returning `(entries_desc, truncate_offset)`.
+priv fn zv_packed_take_back(b: [u8], keep: u64) -> (Vec<(Vec<u8>, f64)>, u64) {
+    let out: Vec<(Vec<u8>, f64)> = []
+    let n = b.len()
+    let off: u64 = 0u64
+    let idx: u64 = 0u64
+    let cut_off: u64 = 0u64
+    while off + 10u64 <= n {
+        let bits = std.bytes.load_u64_le(b, off)
+        let mlen = std.bytes.load_u16_le(b, off + 8u64).to_u64()
+        let m_start = off + 10u64
+        let m_end = m_start + mlen
+        if m_end > n {
+            break
+        }
+        if idx < keep {
+            cut_off = m_end
+        } else {
+            out.push((std.slice.to_vec(b[m_start..m_end]), std.f64.from_bits(bits)))
+        }
+        idx += 1u64
+        off = m_end
+    }
+    out.reverse()
+    (move out, cut_off)
+}
+
+/// Removes and returns up to `count` lowest-scoring `(member, score)` entries in ascending order.
+pub fn ZSetVal.zpopmin(mut z: ZSetVal, count: u64) -> Vec<(Vec<u8>, f64)> {
+    let cur = std.mem.replace(mut z, ZSetVal.Packed { count: 0u64, blob: [] })
+    match move cur {
+        .Packed { count: cnt, blob } => {
+            let buf = move blob
+            if count == 0u64 || cnt == 0u64 {
+                z = ZSetVal.Packed { count: cnt, blob: move buf }
+                return []
+            }
+            let want = if count < cnt { count } else { cnt }
+            let (out, consumed) = zv_packed_take_front(buf.view_of(), want)
+            let taken = out.len()
+            if consumed >= buf.len() {
+                buf.clear()
+            } else {
+                buf.consume(consumed)
+            }
+            z = ZSetVal.Packed { count: cv_sub_u64(cnt, taken), blob: move buf }
+            out
+        },
+        .Tree { tree } => {
+            let t = move tree
+            let out = BTreeZSet.zpopmin(mut t, count)
+            z = ZSetVal.Tree { tree: move t }
+            out
+        },
+    }
+}
+
+/// Removes and returns up to `count` highest-scoring `(member, score)` entries in descending order.
+pub fn ZSetVal.zpopmax(mut z: ZSetVal, count: u64) -> Vec<(Vec<u8>, f64)> {
+    let cur = std.mem.replace(mut z, ZSetVal.Packed { count: 0u64, blob: [] })
+    match move cur {
+        .Packed { count: cnt, blob } => {
+            let buf = move blob
+            if count == 0u64 || cnt == 0u64 {
+                z = ZSetVal.Packed { count: cnt, blob: move buf }
+                return []
+            }
+            let want = if count < cnt { count } else { cnt }
+            let keep = cnt - want
+            let (out, cut_off) = zv_packed_take_back(buf.view_of(), keep)
+            buf.truncate(cut_off)
+            z = ZSetVal.Packed { count: keep, blob: move buf }
+            out
+        },
+        .Tree { tree } => {
+            let t = move tree
+            let out = BTreeZSet.zpopmax(mut t, count)
+            z = ZSetVal.Tree { tree: move t }
+            out
+        },
+    }
+}
+
+/// Counts members whose score lies in inclusive `[min_s, max_s]`.
+pub fn ZSetVal.zcount(z: ZSetVal, min_s: f64, max_s: f64) -> u64 {
+    match z {
+        .Packed { blob, .. } => {
+            if std.f64.is_nan(min_s) || std.f64.is_nan(max_s) || min_s > max_s {
+                return 0u64
+            }
+            let total: u64 = 0u64
+            let b = blob.view_of()
+            let n = b.len()
+            let off: u64 = 0u64
+            while off + 10u64 <= n {
+                let bits = std.bytes.load_u64_le(b, off)
+                let sc = std.f64.from_bits(bits)
+                let mlen = std.bytes.load_u16_le(b, off + 8u64).to_u64()
+                let m_end = off + 10u64 + mlen
+                if m_end > n {
+                    break
+                }
+                if sc > max_s {
+                    break
+                }
+                if sc >= min_s {
+                    total += 1u64
+                }
+                off = m_end
+            }
+            total
+        },
+        .Tree { tree } => BTreeZSet.zcount(tree, min_s, max_s),
+    }
+}
+
+/// Removes all members with score in inclusive `[min_s, max_s]`, returning the number removed.
+pub fn ZSetVal.zremrangebyscore(mut z: ZSetVal, min_s: f64, max_s: f64) -> u64 {
+    if std.f64.is_nan(min_s) || std.f64.is_nan(max_s) || min_s > max_s {
+        return 0u64
+    }
+    let cur = std.mem.replace(mut z, ZSetVal.Packed { count: 0u64, blob: [] })
+    match move cur {
+        .Packed { count: cnt, blob } => {
+            let b = blob.view_of()
+            let n = b.len()
+            let new_blob: Vec<u8> = Vec.with_capacity_u8(n)
+            let removed: u64 = 0u64
+            let kept: u64 = 0u64
+            let off: u64 = 0u64
+            while off + 10u64 <= n {
+                let bits = std.bytes.load_u64_le(b, off)
+                let sc = std.f64.from_bits(bits)
+                let mlen = std.bytes.load_u16_le(b, off + 8u64).to_u64()
+                let m_end = off + 10u64 + mlen
+                if m_end > n {
+                    break
+                }
+                if sc >= min_s && sc <= max_s {
+                    removed += 1u64
+                } else {
+                    new_blob.push_bytes(b[off..m_end])
+                    kept += 1u64
+                }
+                off = m_end
+            }
+            if removed == 0u64 {
+                z = ZSetVal.Packed { count: cnt, blob: move blob }
+            } else {
+                z = ZSetVal.Packed { count: kept, blob: move new_blob }
+            }
+            removed
+        },
+        .Tree { tree } => {
+            let t = move tree
+            let removed = BTreeZSet.zremrangebyscore(mut t, min_s, max_s)
+            z = ZSetVal.Tree { tree: move t }
+            removed
+        },
+    }
+}
+
+/// Removes all members within inclusive rank range `[start..=stop]` (supporting negative indices),
+/// returning the number removed.
+pub fn ZSetVal.zremrangebyrank(mut z: ZSetVal, start: i64, stop: i64) -> u64 {
+    let cur = std.mem.replace(mut z, ZSetVal.Packed { count: 0u64, blob: [] })
+    match move cur {
+        .Packed { count: cnt, blob } => {
+            let .Some(bounds) = btree_normalize_range(cnt, start, stop) else {
+                z = ZSetVal.Packed { count: cnt, blob: move blob }
+                return 0u64
+            }
+            let lo = bounds.0
+            let hi = bounds.1
+            let b = blob.view_of()
+            let n = b.len()
+            let new_blob: Vec<u8> = Vec.with_capacity_u8(n)
+            let removed: u64 = 0u64
+            let kept: u64 = 0u64
+            let idx: u64 = 0u64
+            let off: u64 = 0u64
+            while off + 10u64 <= n {
+                let mlen = std.bytes.load_u16_le(b, off + 8u64).to_u64()
+                let m_end = off + 10u64 + mlen
+                if m_end > n {
+                    break
+                }
+                if idx >= lo && idx <= hi {
+                    removed += 1u64
+                } else {
+                    new_blob.push_bytes(b[off..m_end])
+                    kept += 1u64
+                }
+                idx += 1u64
+                off = m_end
+            }
+            z = ZSetVal.Packed { count: kept, blob: move new_blob }
+            removed
+        },
+        .Tree { tree } => {
+            let t = move tree
+            let removed = BTreeZSet.zremrangebyrank(mut t, start, stop)
+            z = ZSetVal.Tree { tree: move t }
+            removed
+        },
+    }
+}
+
+/// Cursor-paginated scan returning `(next_cursor, batch)` of `(member, score)` pairs (`0` terminates).
+pub fn ZSetVal.zscan(z: ZSetVal, cursor: u64, count: u64) -> (u64, Vec<(Vec<u8>, f64)>) {
+    let total = ZSetVal.len(z)
+    let step = if count == 0u64 { 10u64 } else { count }
+    if cursor >= total {
+        return (0u64, [])
+    }
+    let rem = total - cursor
+    let take = if step < rem { step } else { rem }
+    let end = cursor + take
+    let batch = ZSetVal.range(z, cursor.to_i64(), (end - 1u64).to_i64(), false)
+    let next_cursor = if end >= total { 0u64 } else { end }
+    (next_cursor, move batch)
+}
+
 /// Approximate memory usage in bytes.
 pub fn ZSetVal.approx_bytes(z: ZSetVal) -> u64 {
     match z {
@@ -1592,6 +2429,7 @@ pub enum CompactVal {
     Set { val: SetVal }
     List { val: ListVal }
     ZSet { val: ZSetVal }
+    Stream { val: StreamVal }
 }
 
 /// Builds a `CompactVal` from raw string bytes, storing canonical decimal `i64` values inline as `Int`
@@ -1604,7 +2442,21 @@ pub fn CompactVal.from_string_bytes(move raw: Vec<u8>) -> CompactVal {
     }
 }
 
+/// Returns the Redis/Valkey `TYPE` string (`"string"`, `"hash"`, `"set"`, `"list"`, `"zset"`, `"stream"`).
+pub fn CompactVal.type_name(v: CompactVal) -> str {
+    match v {
+        .Int { .. } => "string",
+        .Str { .. } => "string",
+        .Hash { .. } => "hash",
+        .Set { .. } => "set",
+        .List { .. } => "list",
+        .ZSet { .. } => "zset",
+        .Stream { .. } => "stream",
+    }
+}
+
 /// Returns the Redis/Valkey high-level `ValueType` for `v`.
+/// Returns the high-level `ValueType` for `v`.
 pub fn CompactVal.value_type(v: CompactVal) -> ValueType {
     match v {
         .Int { .. } => ValueType.String,
@@ -1613,6 +2465,7 @@ pub fn CompactVal.value_type(v: CompactVal) -> ValueType {
         .Set { .. } => ValueType.Set,
         .List { .. } => ValueType.List,
         .ZSet { .. } => ValueType.ZSet,
+        .Stream { .. } => ValueType.Stream,
     }
 }
 
@@ -1703,6 +2556,7 @@ pub fn CompactVal.approx_bytes(v: CompactVal) -> u64 {
         .Set { val } => 16u64 + SetVal.approx_bytes(val),
         .List { val } => 16u64 + ListVal.approx_bytes(val),
         .ZSet { val } => 16u64 + ZSetVal.approx_bytes(val),
+        .Stream { val } => 16u64 + StreamVal.approx_bytes(val),
     }
 }
 
@@ -1865,6 +2719,10 @@ pub fn encode_compact_val(v: CompactVal, mut out: std.bytes.Bytes) {
                 },
             }
         },
+        .Stream { val } => {
+            out.push_byte(CV_TAG_STREAM)
+            StreamVal.encode_into(val, mut out)
+        },
     }
 }
 
@@ -1956,6 +2814,14 @@ pub fn decode_compact_val(data: [u8]) -> (CompactVal, u64) fails { KvError } {
             let _ = z.add(std.f64.from_bits(bits), move m_vec)
         }
         return (CompactVal.ZSet { val: move z }, r.pos())
+    }
+
+    if tag == CV_TAG_STREAM {
+        let off = r.pos()
+        let .Some(st) = StreamVal.decode_from(data, mut off) else {
+            fail KvError.InternalError
+        }
+        return (CompactVal.Stream { val: move st }, off)
     }
 
     fail KvError.InternalError

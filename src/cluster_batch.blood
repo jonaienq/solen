@@ -1,0 +1,265 @@
+namespace aorta
+
+/// Replicated operation opcode for multi-client VSR write batches (`0x7f`; distinct from `ENG_OP_SET=1..ENG_OP_FLUSHDB=24`).
+pub const ENG_OP_BATCH: u8 = 0x7fu8
+
+/// Maximum number of individual write sub-ops packed into a single VSR batch frame.
+pub const CLUSTER_MAX_BATCH_OPS: u64 = 64u64
+
+/// Maximum aggregate payload bytes accumulated before flushing a group's VSR write batch (256 KiB).
+pub const CLUSTER_MAX_BATCH_BYTES: u64 = 256u64 * 1024u64
+
+/// Micro-batching flush window in microseconds before flushing partial group batches.
+pub const CLUSTER_BATCH_WINDOW_US: u64 = 100u64
+
+/// Never-OOM cap on deduplicated key hashes collected per VSR batch for `DirtyKeyTracker`.
+pub const CLUSTER_MAX_BATCH_KEY_HASHES: u64 = 1024u64
+
+/// Fixed binary header size for an `ENG_OP_BATCH` frame:
+/// `ENG_OP_MAGIC` (1B) + `group_id` (2B LE) + `ENG_OP_BATCH` (1B) + `count` (4B LE).
+pub const CLUSTER_BATCH_HEADER_BYTES: u64 = 8u64
+
+/// Linux `io_uring` sizing profile for cluster reactors (aligned with `std.sys.Uring` defaults).
+@derive(Copy, Eq, Show)
+pub struct ClusterUringConfig {
+    pub ring_entries: u32 = 512u32
+    pub buf_ring_count: u16 = 128u16
+    pub buf_size: u32 = 16_384u32
+}
+
+/// Returns `true` when a group's pending write batch should flush immediately to Multi-VSR+.
+/// Never flushes an empty batch (`pending_ops == 0`); flushes immediately once `pending_ops` hits
+/// `CLUSTER_MAX_BATCH_OPS`, `pending_bytes` hits `CLUSTER_MAX_BATCH_BYTES`, or the micro-batching
+/// window (`CLUSTER_BATCH_WINDOW_US`) expires.
+pub fn cluster_batch_should_flush(pending_ops: u64, pending_bytes: u64, elapsed_us: u64) -> bool {
+    if pending_ops == 0u64 {
+        return false
+    }
+    pending_ops >= CLUSTER_MAX_BATCH_OPS
+        || pending_bytes >= CLUSTER_MAX_BATCH_BYTES
+        || elapsed_us >= CLUSTER_BATCH_WINDOW_US
+}
+
+/// One client write sub-op queued for Multi-VSR+ group batching.
+@derive(Eq, Show)
+pub struct BatchedWriteOp {
+    pub sub_op_payload: Vec<u8>
+    pub key_hashes: Vec<u64>
+    pub conn_id: u64
+}
+
+/// Per-consensus-group accumulator slot stored inside `GroupWriteBatcher`.
+priv struct GroupBatchSlot {
+    ops: Vec<BatchedWriteOp>
+    bytes: u64
+}
+
+/// Per-group write batcher coalescing concurrent client writes into single Multi-VSR+ proposals.
+pub struct GroupWriteBatcher {
+    priv groups: Vec<GroupBatchSlot>
+    priv total_pending_ops: u64
+}
+
+/// Creates a per-group write batcher pre-sized for `num_groups` consensus groups.
+pub fn GroupWriteBatcher.new(num_groups: u16) -> GroupWriteBatcher {
+    let n = num_groups.to_u64()
+    let groups: Vec<GroupBatchSlot> = Vec.with_capacity<GroupBatchSlot>(n)
+    for _ in 0u64..n {
+        groups.push(GroupBatchSlot { ops: [], bytes: 0u64 })
+    }
+    GroupWriteBatcher {
+        groups: move groups,
+        total_pending_ops: 0u64,
+    }
+}
+
+/// Appends `op` to `group_id`'s pending batch.
+/// Returns `true` when `group_id` has reached `CLUSTER_MAX_BATCH_OPS` or `CLUSTER_MAX_BATCH_BYTES`
+/// and should be flushed immediately; returns `false` (fail-safe) if `group_id` is out of range.
+pub fn GroupWriteBatcher.push(
+    mut b: GroupWriteBatcher,
+    group_id: u16,
+    move op: BatchedWriteOp,
+) -> bool {
+    let gidx = group_id.to_u64()
+    if gidx >= b.groups.len() {
+        return false
+    }
+    let add_bytes = op.sub_op_payload.len()
+    let cur_bytes = b.groups[gidx].bytes
+    let new_bytes = if add_bytes > std.u64.MAX - cur_bytes {
+        std.u64.MAX
+    } else {
+        cur_bytes + add_bytes
+    }
+    b.groups[gidx].bytes = new_bytes
+    b.groups[gidx].ops.push(move op)
+    b.total_pending_ops += 1u64
+    cluster_batch_should_flush(b.groups[gidx].ops.len(), new_bytes, 0u64)
+}
+
+/// Returns `true` if any consensus group has at least one pending batched write op.
+pub fn GroupWriteBatcher.has_pending(b: GroupWriteBatcher) -> bool {
+    b.total_pending_ops > 0u64
+}
+
+/// Drains and returns all pending `BatchedWriteOp`s for `group_id`, resetting its byte counter.
+/// Returns an empty `Vec` if `group_id` is out of range or has no pending ops.
+pub fn GroupWriteBatcher.take_group(mut b: GroupWriteBatcher, group_id: u16) -> Vec<BatchedWriteOp> {
+    let gidx = group_id.to_u64()
+    if gidx >= b.groups.len() {
+        return []
+    }
+    let taken = std.mem.take(mut b.groups[gidx].ops)
+    let cnt = taken.len()
+    b.groups[gidx].bytes = 0u64
+    if cnt >= b.total_pending_ops {
+        b.total_pending_ops = 0u64
+    } else {
+        b.total_pending_ops -= cnt
+    }
+    taken
+}
+
+/// Returns the deterministic ascending list of group IDs that currently have pending writes.
+pub fn GroupWriteBatcher.pending_groups(b: GroupWriteBatcher) -> Vec<u16> {
+    let out: Vec<u16> = []
+    for i in 0u64..b.groups.len() {
+        if !b.groups[i].ops.is_empty() {
+            out.push(i.to_u16())
+        }
+    }
+    out
+}
+
+/// Encodes `ops` targeting `group_id` into a binary `ENG_OP_BATCH` replicated op frame onto `out`.
+/// Layout: `[ENG_OP_MAGIC: u8, group_id: u16 LE, ENG_OP_BATCH: u8, count: u32 LE]` followed by
+/// `count` entries of `[sub_len: u32 LE, sub_op_payload[0..sub_len]]`.
+/// Uses the standard 4-byte `eng_push_op_header` so `eng_peek_op_group_id` routes WAL and VSR
+/// entries transparently with zero changes.
+pub fn encode_batched_ops(group_id: u16, ops: [BatchedWriteOp], mut out: std.bytes.Bytes) {
+    let cnt = ops.len()
+    if cnt > std.u32.MAX.to_u64() {
+        return
+    }
+    let frame_bytes: u64 = CLUSTER_BATCH_HEADER_BYTES
+    for i in 0u64..cnt {
+        let slen = ops[i].sub_op_payload.len()
+        if slen > std.u32.MAX.to_u64() {
+            return
+        }
+        let entry_bytes = 4u64 + slen
+        if entry_bytes > std.u64.MAX - frame_bytes {
+            return
+        }
+        frame_bytes += entry_bytes
+    }
+    if frame_bytes > std.u64.MAX - out.len() {
+        return
+    }
+    out.reserve(frame_bytes)
+    eng_push_op_header(mut out, group_id, ENG_OP_BATCH)
+    out.push_u32_le(cnt.to_u32())
+    for i in 0u64..cnt {
+        let sub = ops[i].sub_op_payload.view_of()
+        out.push_u32_le(sub.len().to_u32())
+        out.push_bytes(sub)
+    }
+}
+
+/// Decodes an `ENG_OP_BATCH` binary frame into `(group_id, sub_op_payloads)`.
+/// Fail-closed with zero heap allocations on malformed, truncated, over-cap, or trailing-byte frames:
+/// validates `payload.len() >= 8`, `payload[0] == ENG_OP_MAGIC`, `payload[3] == ENG_OP_BATCH`,
+/// `count <= CLUSTER_MAX_BATCH_OPS`, bounded sub-op sizes, and exact length framing.
+pub fn decode_batched_ops(payload: [u8]) -> Option<(u16, Vec<Vec<u8>>)> {
+    if payload.len() < CLUSTER_BATCH_HEADER_BYTES {
+        return .None
+    }
+    if payload[0u64] != ENG_OP_MAGIC || payload[3u64] != ENG_OP_BATCH {
+        return .None
+    }
+    let group_id = std.bytes.load_u16_le(payload, 1u64)
+    let count = std.bytes.load_u32_le(payload, 4u64).to_u64()
+    if count > CLUSTER_MAX_BATCH_OPS {
+        return .None
+    }
+
+    // Pass 1 (zero heap allocations): validate every length prefix, Never-OOM caps, and exact EOF.
+    let scan = std.bytes.Reader.new(payload)
+    let .Some(_) = scan.skip(CLUSTER_BATCH_HEADER_BYTES) else { return .None }
+    let total_sub_bytes: u64 = 0u64
+    for _ in 0u64..count {
+        let .Some(sub_len_u32) = scan.u32_le() else { return .None }
+        let sub_len = sub_len_u32.to_u64()
+        if sub_len > MAX_RESP_BULK_BYTES {
+            return .None
+        }
+        if sub_len > BUS_MAX_FRAME_BYTES - total_sub_bytes {
+            return .None
+        }
+        total_sub_bytes += sub_len
+        let .Some(_) = scan.skip(sub_len) else { return .None }
+    }
+    if scan.remaining() != 0u64 {
+        return .None
+    }
+
+    // Pass 2: framing is fully validated; materialize tightly sized sub-op vectors.
+    let r = std.bytes.Reader.new(payload)
+    let .Some(_) = r.skip(CLUSTER_BATCH_HEADER_BYTES) else { return .None }
+    let items: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(count)
+    for _ in 0u64..count {
+        let .Some(sub_len_u32) = r.u32_le() else { return .None }
+        let .Some(slice) = r.take(sub_len_u32.to_u64()) else { return .None }
+        items.push(std.slice.to_vec(slice))
+    }
+    .Some((group_id, move items))
+}
+
+/// Computes the deduplicated, order-preserving, bounded union of key hashes across `ops` for
+/// registration in VSR's `DirtyKeyTracker` (capped at `CLUSTER_MAX_BATCH_KEY_HASHES`).
+pub fn collect_batch_key_hashes(ops: [BatchedWriteOp]) -> Vec<u64> {
+    let raw_count: u64 = 0u64
+    for i in 0u64..ops.len() {
+        let kh_len = ops[i].key_hashes.len()
+        if kh_len > 33u64 - raw_count {
+            raw_count = 33u64
+            break
+        }
+        raw_count += kh_len
+    }
+    if raw_count == 0u64 {
+        return []
+    }
+
+    // Fast path for small batches (<= 32 raw hashes): linear dedup avoids hash-set allocation.
+    if raw_count <= 32u64 {
+        let out: Vec<u64> = Vec.with_capacity<u64>(raw_count)
+        for i in 0u64..ops.len() {
+            let ks = ops[i].key_hashes.view_of()
+            for j in 0u64..ks.len() {
+                let h = ks[j]
+                if !out.contains(h) {
+                    out.push(h)
+                }
+            }
+        }
+        return out
+    }
+
+    let seen = Set.new<u64>()
+    let out: Vec<u64> = []
+    for i in 0u64..ops.len() {
+        let ks = ops[i].key_hashes.view_of()
+        for j in 0u64..ks.len() {
+            if out.len() >= CLUSTER_MAX_BATCH_KEY_HASHES {
+                return out
+            }
+            let h = ks[j]
+            if seen.insert(h) {
+                out.push(h)
+            }
+        }
+    }
+    out
+}

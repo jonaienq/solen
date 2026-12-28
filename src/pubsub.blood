@@ -1,0 +1,882 @@
+namespace aorta
+
+/// Hard cap on total distinct active channels + patterns + shard channels (Never-OOM).
+pub const MAX_PUBSUB_CHANNELS: u64 = 65536u64
+
+/// Hard cap on total subscriptions held simultaneously by a single client connection (Never-OOM).
+pub const MAX_SUBS_PER_CONN: u64 = 1024u64
+
+/// Pre-encoded RESP2 or RESP3 push message ready for direct enqueue onto a client write buffer.
+@derive(Eq, Show)
+pub struct PubSubDelivery {
+    pub conn_id: u64
+    pub payload: Vec<u8>
+}
+
+/// Per-connection subscription membership index for O(k) unsubscribe and disconnect cleanup.
+priv struct PsConnSubs {
+    resp3: bool
+    channels: Set<Vec<u8>>
+    patterns: Set<Vec<u8>>
+    shard_channels: Set<Vec<u8>>
+}
+
+/// Bounded Classic + Sharded Pub/Sub router with binary-safe glob matching and RESP2/RESP3 framing.
+pub struct PubSubHub {
+    priv channels: Map<Vec<u8>, Vec<u64>>
+    priv patterns: Map<Vec<u8>, Vec<u64>>
+    priv shard_channels: Map<Vec<u8>, Vec<u64>>
+    priv conns: Map<u64, PsConnSubs>
+    pub total_published: u64
+    pub total_delivered: u64
+}
+
+/// Lexicographic byte comparison for deterministic channel listing order.
+priv fn ps_cmp_bytes(a: [u8], b: [u8]) -> Ordering {
+    let min_len = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0u64..min_len {
+        if a[i] < b[i] {
+            return Ordering.Less
+        }
+        if a[i] > b[i] {
+            return Ordering.Greater
+        }
+    }
+    if a.len() < b.len() {
+        Ordering.Less
+    } else if a.len() > b.len() {
+        Ordering.Greater
+    } else {
+        Ordering.Equal
+    }
+}
+
+/// Evaluates a single `[...]` character class starting immediately after `'['` at `start`.
+/// Supports negation (`[^...]`), ranges (`[a-z]`, `[z-a]`), and `\` escapes (`[\]]`, `[a\-z]`).
+/// Returns `(matched, next_pattern_index)` without recursion or out-of-bounds reads.
+priv fn ps_match_char_class(pat: [u8], start: u64, ch: u8) -> (bool, u64) {
+    let plen = pat.len()
+    let i: u64 = start
+    let negated: bool = false
+    if i < plen && pat[i] == '^' {
+        negated = true
+        i += 1u64
+    }
+    let matched: bool = false
+    while i < plen {
+        if pat[i] == ']' {
+            i += 1u64
+            break
+        }
+        let c1: u8 = if pat[i] == '\\' && i + 1u64 < plen {
+            let esc = pat[i + 1u64]
+            i += 2u64
+            esc
+        } else {
+            let lit = pat[i]
+            i += 1u64
+            lit
+        }
+        if i + 1u64 < plen && pat[i] == '-' && pat[i + 1u64] != ']' {
+            i += 1u64
+            let c2: u8 = if pat[i] == '\\' && i + 1u64 < plen {
+                let esc2 = pat[i + 1u64]
+                i += 2u64
+                esc2
+            } else {
+                let lit2 = pat[i]
+                i += 1u64
+                lit2
+            }
+            let lo = if c1 <= c2 { c1 } else { c2 }
+            let hi = if c1 <= c2 { c2 } else { c1 }
+            if ch >= lo && ch <= hi {
+                matched = true
+            }
+        } else if ch == c1 {
+            matched = true
+        }
+    }
+    let final_match = if negated { !matched } else { matched }
+    (final_match, i)
+}
+
+/// Iterative, O(1)-stack, binary-safe Redis glob matcher supporting `*`, `?`, `[abc]`, `[^a]`,
+/// `[a-z]`, and `\x` escapes. Never recurses and cannot overflow the call stack.
+pub fn pubsub_glob_match(pattern: [u8], text: [u8]) -> bool {
+    let plen = pattern.len()
+    let tlen = text.len()
+    let pi: u64 = 0u64
+    let ti: u64 = 0u64
+    let star_pi: u64 = std.u64.MAX
+    let star_ti: u64 = 0u64
+
+    while ti < tlen {
+        if pi < plen && pattern[pi] == '*' {
+            while pi + 1u64 < plen && pattern[pi + 1u64] == '*' {
+                pi += 1u64
+            }
+            star_pi = pi
+            star_ti = ti
+            pi += 1u64
+        } else if pi < plen && pattern[pi] == '?' {
+            pi += 1u64
+            ti += 1u64
+        } else if pi < plen && pattern[pi] == '[' {
+            let (ok, next_pi) = ps_match_char_class(pattern, pi + 1u64, text[ti])
+            if ok {
+                pi = next_pi
+                ti += 1u64
+            } else if star_pi != std.u64.MAX {
+                pi = star_pi + 1u64
+                star_ti += 1u64
+                ti = star_ti
+            } else {
+                return false
+            }
+        } else if pi < plen && pattern[pi] == '\\' {
+            let expected: u8 = if pi + 1u64 < plen {
+                pattern[pi + 1u64]
+            } else {
+                '\\'
+            }
+            let step: u64 = if pi + 1u64 < plen { 2u64 } else { 1u64 }
+            if text[ti] == expected {
+                pi += step
+                ti += 1u64
+            } else if star_pi != std.u64.MAX {
+                pi = star_pi + 1u64
+                star_ti += 1u64
+                ti = star_ti
+            } else {
+                return false
+            }
+        } else if pi < plen && pattern[pi] == text[ti] {
+            pi += 1u64
+            ti += 1u64
+        } else if star_pi != std.u64.MAX {
+            pi = star_pi + 1u64
+            star_ti += 1u64
+            ti = star_ti
+        } else {
+            return false
+        }
+    }
+
+    while pi < plen && pattern[pi] == '*' {
+        pi += 1u64
+    }
+    pi == plen
+}
+
+/// Writes a RESP3 push header (`><len>\r\n`) or RESP2 array header (`*<len>\r\n`).
+pub fn pubsub_write_push_header(mut out: std.bytes.Bytes, len: u64, resp3: bool) {
+    if resp3 {
+        out.push_byte('>')
+    } else {
+        out.push_byte('*')
+    }
+    out.push_u64(len)
+    out.push_str("\r\n")
+}
+
+/// Encodes a 3-element subscription ack frame (`subscribe`/`unsubscribe`/`psubscribe`/
+/// `punsubscribe`/`ssubscribe`/`sunsubscribe`) in RESP3 push or RESP2 array format.
+pub fn pubsub_write_ack(
+    mut out: std.bytes.Bytes,
+    kind: str,
+    target: [u8],
+    count: u64,
+    resp3: bool,
+) {
+    pubsub_write_push_header(mut out, 3u64, resp3)
+    resp_write_bulk_str(mut out, kind)
+    resp_write_bulk(mut out, target)
+    resp_write_int(mut out, count.to_i64())
+}
+
+/// Encodes a 3-element empty-unsubscribe ack frame (`[kind, null, count]`).
+pub fn pubsub_write_ack_null(
+    mut out: std.bytes.Bytes,
+    kind: str,
+    count: u64,
+    resp3: bool,
+) {
+    pubsub_write_push_header(mut out, 3u64, resp3)
+    resp_write_bulk_str(mut out, kind)
+    resp_write_null(mut out, resp3)
+    resp_write_int(mut out, count.to_i64())
+}
+
+/// Encodes a classic `message` delivery frame (`["message", channel, payload]`).
+pub fn pubsub_write_message(
+    mut out: std.bytes.Bytes,
+    channel: [u8],
+    payload: [u8],
+    resp3: bool,
+) {
+    pubsub_write_push_header(mut out, 3u64, resp3)
+    resp_write_bulk_str(mut out, "message")
+    resp_write_bulk(mut out, channel)
+    resp_write_bulk(mut out, payload)
+}
+
+/// Encodes a pattern `pmessage` delivery frame (`["pmessage", pattern, channel, payload]`).
+pub fn pubsub_write_pmessage(
+    mut out: std.bytes.Bytes,
+    pattern: [u8],
+    channel: [u8],
+    payload: [u8],
+    resp3: bool,
+) {
+    pubsub_write_push_header(mut out, 4u64, resp3)
+    resp_write_bulk_str(mut out, "pmessage")
+    resp_write_bulk(mut out, pattern)
+    resp_write_bulk(mut out, channel)
+    resp_write_bulk(mut out, payload)
+}
+
+/// Encodes a sharded `smessage` delivery frame (`["smessage", channel, payload]`).
+pub fn pubsub_write_smessage(
+    mut out: std.bytes.Bytes,
+    channel: [u8],
+    payload: [u8],
+    resp3: bool,
+) {
+    pubsub_write_push_header(mut out, 3u64, resp3)
+    resp_write_bulk_str(mut out, "smessage")
+    resp_write_bulk(mut out, channel)
+    resp_write_bulk(mut out, payload)
+}
+
+/// Creates a new empty `PubSubHub`.
+pub fn PubSubHub.new() -> PubSubHub {
+    PubSubHub {
+        channels: Map.new<Vec<u8>, Vec<u64>>(),
+        patterns: Map.new<Vec<u8>, Vec<u64>>(),
+        shard_channels: Map.new<Vec<u8>, Vec<u64>>(),
+        conns: Map.new<u64, PsConnSubs>(),
+        total_published: 0u64,
+        total_delivered: 0u64,
+    }
+}
+
+/// Returns total distinct active channels across classic channels, patterns, and shard channels.
+priv fn ps_total_channel_entries(hub: PubSubHub) -> u64 {
+    hub.channels.len() + hub.patterns.len() + hub.shard_channels.len()
+}
+
+/// Returns total subscriptions (classic channels + patterns + shard channels) for `cs`.
+priv fn ps_conn_total_subs(cs: PsConnSubs) -> u64 {
+    cs.channels.len() + cs.patterns.len() + cs.shard_channels.len()
+}
+
+/// Returns classic subscription count (`channels + patterns`) for `conn_id`.
+pub fn PubSubHub.classic_sub_count(hub: PubSubHub, conn_id: u64) -> u64 {
+    if hub.conns.index_of_opt(conn_id) is .Some(idx) {
+        let vals = hub.conns.values_view()
+        vals[idx].channels.len() + vals[idx].patterns.len()
+    } else {
+        0u64
+    }
+}
+
+/// Returns sharded subscription count (`shard_channels`) for `conn_id`.
+pub fn PubSubHub.shard_sub_count(hub: PubSubHub, conn_id: u64) -> u64 {
+    if hub.conns.index_of_opt(conn_id) is .Some(idx) {
+        hub.conns.values_view()[idx].shard_channels.len()
+    } else {
+        0u64
+    }
+}
+
+/// Returns total active subscriptions (classic + pattern + sharded) for `conn_id`.
+pub fn PubSubHub.sub_count(hub: PubSubHub, conn_id: u64) -> u64 {
+    if hub.conns.index_of_opt(conn_id) is .Some(idx) {
+        ps_conn_total_subs(hub.conns.values_view()[idx])
+    } else {
+        0u64
+    }
+}
+
+/// Returns `true` if `conn_id` currently holds at least one classic, pattern, or sharded subscription.
+pub fn PubSubHub.is_subscribed(hub: PubSubHub, conn_id: u64) -> bool {
+    hub.sub_count(conn_id) > 0u64
+}
+
+/// Updates the stored RESP protocol flag (`true` = RESP3 push `>`, `false` = RESP2 array `*`) for `conn_id`.
+pub fn PubSubHub.set_conn_resp3(mut hub: PubSubHub, conn_id: u64, resp3: bool) {
+    if hub.conns.index_of_opt(conn_id) is .Some(idx) {
+        hub.conns.with_value_mut(idx) { mut cs => cs.resp3 = resp3 }
+    }
+}
+
+/// Returns whether `conn_id` speaks RESP3 (defaults to `false` if untracked).
+priv fn ps_conn_is_resp3(hub: PubSubHub, conn_id: u64) -> bool {
+    if hub.conns.index_of_opt(conn_id) is .Some(idx) {
+        hub.conns.values_view()[idx].resp3
+    } else {
+        false
+    }
+}
+
+/// Removes `conn_id` from a subscriber list inside `table[key]`, deleting `key` when the list empties.
+priv fn ps_table_remove_conn(mut table: Map<Vec<u8>, Vec<u64>>, key: [u8], conn_id: u64) {
+    let .Some(idx) = table.index_of_slice_opt(key) else {
+        return
+    }
+    table.with_value_mut(idx) { mut subs =>
+        let i: u64 = 0u64
+        while i < subs.len() {
+            if subs[i] == conn_id {
+                let _ = subs.try_remove(i)
+                break
+            }
+            i += 1u64
+        }
+    }
+    let now_empty = table.values_view()[idx].is_empty()
+    if now_empty {
+        let _ = table.remove(std.slice.to_vec(key))
+    }
+}
+
+/// Adds `conn_id` to `table[key]` if not already present.
+priv fn ps_table_add_conn(mut table: Map<Vec<u8>, Vec<u64>>, key: [u8], conn_id: u64) {
+    if table.index_of_slice_opt(key) is .Some(idx) {
+        table.with_value_mut(idx) { mut subs =>
+            if !subs.contains(conn_id) {
+                subs.push(conn_id)
+            }
+        }
+    } else {
+        let subs: Vec<u64> = Vec.with_capacity<u64>(4u64)
+        subs.push(conn_id)
+        table.insert(std.slice.to_vec(key), move subs)
+    }
+}
+
+/// Ensures a `PsConnSubs` entry exists for `conn_id` and updates its `resp3` flag, returning its index.
+priv fn ps_ensure_conn(mut hub: PubSubHub, conn_id: u64, resp3: bool) -> u64 {
+    if hub.conns.index_of_opt(conn_id) is .Some(idx) {
+        hub.conns.with_value_mut(idx) { mut cs => cs.resp3 = resp3 }
+        return idx
+    }
+    hub.conns.put(
+        conn_id,
+        PsConnSubs {
+            resp3,
+            channels: Set.new<Vec<u8>>(),
+            patterns: Set.new<Vec<u8>>(),
+            shard_channels: Set.new<Vec<u8>>(),
+        },
+    )
+}
+
+/// Deletes `conn_id` from `hub.conns` if it holds zero subscriptions across all three tables.
+priv fn ps_gc_conn_if_empty(mut hub: PubSubHub, conn_id: u64) {
+    if hub.conns.index_of_opt(conn_id) is .Some(idx) {
+        if ps_conn_total_subs(hub.conns.values_view()[idx]) == 0u64 {
+            let _ = hub.conns.remove(conn_id)
+        }
+    }
+}
+
+/// Pre-validates bounded capacity caps for a batch subscribe operation (`kind`: 0=channel, 1=pattern, 2=shard).
+priv fn ps_can_add_batch(hub: PubSubHub, conn_id: u64, kind: u8, targets: [Vec<u8>]) -> bool {
+    let cur_conn_subs = hub.sub_count(conn_id)
+    let cur_global = ps_total_channel_entries(hub)
+    let seen: Set<Vec<u8>> = Set.new<Vec<u8>>()
+    let new_conn: u64 = 0u64
+    let new_global: u64 = 0u64
+
+    let cidx_opt = hub.conns.index_of_opt(conn_id)
+    for i in 0u64..targets.len() {
+        let t = targets[i].view_of()
+        let tv = std.slice.to_vec(t)
+        if !seen.insert(move tv) {
+            continue
+        }
+        let already_in_conn: bool = if cidx_opt is .Some(cidx) {
+            let vals = hub.conns.values_view()
+            let key_copy = std.slice.to_vec(t)
+            if kind == 0u8 {
+                vals[cidx].channels.contains(key_copy)
+            } else if kind == 1u8 {
+                vals[cidx].patterns.contains(key_copy)
+            } else {
+                vals[cidx].shard_channels.contains(key_copy)
+            }
+        } else {
+            false
+        }
+        if !already_in_conn {
+            new_conn += 1u64
+        }
+        let already_global: bool = if kind == 0u8 {
+            hub.channels.index_of_slice_opt(t).is_some()
+        } else if kind == 1u8 {
+            hub.patterns.index_of_slice_opt(t).is_some()
+        } else {
+            hub.shard_channels.index_of_slice_opt(t).is_some()
+        }
+        if !already_global {
+            new_global += 1u64
+        }
+    }
+
+    cur_conn_subs + new_conn <= MAX_SUBS_PER_CONN && cur_global + new_global <= MAX_PUBSUB_CHANNELS
+}
+
+/// Subscribes `conn_id` to classic exact `chans`, appending one RESP2/RESP3 `subscribe` ack per
+/// channel into `reply`. Fails closed with a RESP error and returns `false` if caps would be exceeded.
+pub fn PubSubHub.subscribe(
+    mut hub: PubSubHub,
+    conn_id: u64,
+    resp3: bool,
+    chans: [Vec<u8>],
+    mut reply: std.bytes.Bytes,
+) -> bool {
+    if chans.is_empty() {
+        return true
+    }
+    if !ps_can_add_batch(hub, conn_id, 0u8, chans) {
+        resp_write_error(mut reply, "ERR max pubsub subscriptions exceeded")
+        return false
+    }
+    let cidx = ps_ensure_conn(mut hub, conn_id, resp3)
+    for i in 0u64..chans.len() {
+        let ch = chans[i].view_of()
+        hub.conns.with_value_mut(cidx) { mut cs =>
+            let _ = cs.channels.insert(std.slice.to_vec(ch))
+        }
+        ps_table_add_conn(mut hub.channels, ch, conn_id)
+        let cnt = hub.classic_sub_count(conn_id)
+        pubsub_write_ack(mut reply, "subscribe", ch, cnt, resp3)
+    }
+    true
+}
+
+/// Unsubscribes `conn_id` from classic `chans` (or all classic channels when `chans` is empty),
+/// appending `unsubscribe` acks into `reply`.
+pub fn PubSubHub.unsubscribe(
+    mut hub: PubSubHub,
+    conn_id: u64,
+    resp3: bool,
+    chans: [Vec<u8>],
+    mut reply: std.bytes.Bytes,
+) {
+    if chans.is_empty() {
+        let to_remove: Vec<Vec<u8>> = if hub.conns.index_of_opt(conn_id) is .Some(idx) {
+            hub.conns.values_view()[idx].channels.items()
+        } else {
+            []
+        }
+        if to_remove.is_empty() {
+            let cnt = hub.classic_sub_count(conn_id)
+            pubsub_write_ack_null(mut reply, "unsubscribe", cnt, resp3)
+            return
+        }
+        for i in 0u64..to_remove.len() {
+            let ch = to_remove[i].view_of()
+            if hub.conns.index_of_opt(conn_id) is .Some(idx) {
+                hub.conns.with_value_mut(idx) { mut cs =>
+                    let _ = cs.channels.remove(std.slice.to_vec(ch))
+                }
+            }
+            ps_table_remove_conn(mut hub.channels, ch, conn_id)
+            let cnt = hub.classic_sub_count(conn_id)
+            pubsub_write_ack(mut reply, "unsubscribe", ch, cnt, resp3)
+        }
+        ps_gc_conn_if_empty(mut hub, conn_id)
+        return
+    }
+
+    for i in 0u64..chans.len() {
+        let ch = chans[i].view_of()
+        if hub.conns.index_of_opt(conn_id) is .Some(idx) {
+            hub.conns.with_value_mut(idx) { mut cs =>
+                let _ = cs.channels.remove(std.slice.to_vec(ch))
+            }
+        }
+        ps_table_remove_conn(mut hub.channels, ch, conn_id)
+        let cnt = hub.classic_sub_count(conn_id)
+        pubsub_write_ack(mut reply, "unsubscribe", ch, cnt, resp3)
+    }
+    ps_gc_conn_if_empty(mut hub, conn_id)
+}
+
+/// Subscribes `conn_id` to glob `pats`, appending one RESP2/RESP3 `psubscribe` ack per pattern.
+/// Fails closed with a RESP error and returns `false` if caps would be exceeded.
+pub fn PubSubHub.psubscribe(
+    mut hub: PubSubHub,
+    conn_id: u64,
+    resp3: bool,
+    pats: [Vec<u8>],
+    mut reply: std.bytes.Bytes,
+) -> bool {
+    if pats.is_empty() {
+        return true
+    }
+    if !ps_can_add_batch(hub, conn_id, 1u8, pats) {
+        resp_write_error(mut reply, "ERR max pubsub subscriptions exceeded")
+        return false
+    }
+    let cidx = ps_ensure_conn(mut hub, conn_id, resp3)
+    for i in 0u64..pats.len() {
+        let pat = pats[i].view_of()
+        hub.conns.with_value_mut(cidx) { mut cs =>
+            let _ = cs.patterns.insert(std.slice.to_vec(pat))
+        }
+        ps_table_add_conn(mut hub.patterns, pat, conn_id)
+        let cnt = hub.classic_sub_count(conn_id)
+        pubsub_write_ack(mut reply, "psubscribe", pat, cnt, resp3)
+    }
+    true
+}
+
+/// Unsubscribes `conn_id` from glob `pats` (or all patterns when `pats` is empty),
+/// appending `punsubscribe` acks into `reply`.
+pub fn PubSubHub.punsubscribe(
+    mut hub: PubSubHub,
+    conn_id: u64,
+    resp3: bool,
+    pats: [Vec<u8>],
+    mut reply: std.bytes.Bytes,
+) {
+    if pats.is_empty() {
+        let to_remove: Vec<Vec<u8>> = if hub.conns.index_of_opt(conn_id) is .Some(idx) {
+            hub.conns.values_view()[idx].patterns.items()
+        } else {
+            []
+        }
+        if to_remove.is_empty() {
+            let cnt = hub.classic_sub_count(conn_id)
+            pubsub_write_ack_null(mut reply, "punsubscribe", cnt, resp3)
+            return
+        }
+        for i in 0u64..to_remove.len() {
+            let pat = to_remove[i].view_of()
+            if hub.conns.index_of_opt(conn_id) is .Some(idx) {
+                hub.conns.with_value_mut(idx) { mut cs =>
+                    let _ = cs.patterns.remove(std.slice.to_vec(pat))
+                }
+            }
+            ps_table_remove_conn(mut hub.patterns, pat, conn_id)
+            let cnt = hub.classic_sub_count(conn_id)
+            pubsub_write_ack(mut reply, "punsubscribe", pat, cnt, resp3)
+        }
+        ps_gc_conn_if_empty(mut hub, conn_id)
+        return
+    }
+
+    for i in 0u64..pats.len() {
+        let pat = pats[i].view_of()
+        if hub.conns.index_of_opt(conn_id) is .Some(idx) {
+            hub.conns.with_value_mut(idx) { mut cs =>
+                let _ = cs.patterns.remove(std.slice.to_vec(pat))
+            }
+        }
+        ps_table_remove_conn(mut hub.patterns, pat, conn_id)
+        let cnt = hub.classic_sub_count(conn_id)
+        pubsub_write_ack(mut reply, "punsubscribe", pat, cnt, resp3)
+    }
+    ps_gc_conn_if_empty(mut hub, conn_id)
+}
+
+/// Subscribes `conn_id` to sharded `chans`, appending one RESP2/RESP3 `ssubscribe` ack per channel.
+/// Fails closed with a RESP error and returns `false` if caps would be exceeded.
+pub fn PubSubHub.ssubscribe(
+    mut hub: PubSubHub,
+    conn_id: u64,
+    resp3: bool,
+    chans: [Vec<u8>],
+    mut reply: std.bytes.Bytes,
+) -> bool {
+    if chans.is_empty() {
+        return true
+    }
+    if !ps_can_add_batch(hub, conn_id, 2u8, chans) {
+        resp_write_error(mut reply, "ERR max pubsub subscriptions exceeded")
+        return false
+    }
+    let cidx = ps_ensure_conn(mut hub, conn_id, resp3)
+    for i in 0u64..chans.len() {
+        let ch = chans[i].view_of()
+        hub.conns.with_value_mut(cidx) { mut cs =>
+            let _ = cs.shard_channels.insert(std.slice.to_vec(ch))
+        }
+        ps_table_add_conn(mut hub.shard_channels, ch, conn_id)
+        let cnt = hub.shard_sub_count(conn_id)
+        pubsub_write_ack(mut reply, "ssubscribe", ch, cnt, resp3)
+    }
+    true
+}
+
+/// Unsubscribes `conn_id` from sharded `chans` (or all sharded channels when `chans` is empty),
+/// appending `sunsubscribe` acks into `reply`.
+pub fn PubSubHub.sunsubscribe(
+    mut hub: PubSubHub,
+    conn_id: u64,
+    resp3: bool,
+    chans: [Vec<u8>],
+    mut reply: std.bytes.Bytes,
+) {
+    if chans.is_empty() {
+        let to_remove: Vec<Vec<u8>> = if hub.conns.index_of_opt(conn_id) is .Some(idx) {
+            hub.conns.values_view()[idx].shard_channels.items()
+        } else {
+            []
+        }
+        if to_remove.is_empty() {
+            let cnt = hub.shard_sub_count(conn_id)
+            pubsub_write_ack_null(mut reply, "sunsubscribe", cnt, resp3)
+            return
+        }
+        for i in 0u64..to_remove.len() {
+            let ch = to_remove[i].view_of()
+            if hub.conns.index_of_opt(conn_id) is .Some(idx) {
+                hub.conns.with_value_mut(idx) { mut cs =>
+                    let _ = cs.shard_channels.remove(std.slice.to_vec(ch))
+                }
+            }
+            ps_table_remove_conn(mut hub.shard_channels, ch, conn_id)
+            let cnt = hub.shard_sub_count(conn_id)
+            pubsub_write_ack(mut reply, "sunsubscribe", ch, cnt, resp3)
+        }
+        ps_gc_conn_if_empty(mut hub, conn_id)
+        return
+    }
+
+    for i in 0u64..chans.len() {
+        let ch = chans[i].view_of()
+        if hub.conns.index_of_opt(conn_id) is .Some(idx) {
+            hub.conns.with_value_mut(idx) { mut cs =>
+                let _ = cs.shard_channels.remove(std.slice.to_vec(ch))
+            }
+        }
+        ps_table_remove_conn(mut hub.shard_channels, ch, conn_id)
+        let cnt = hub.shard_sub_count(conn_id)
+        pubsub_write_ack(mut reply, "sunsubscribe", ch, cnt, resp3)
+    }
+    ps_gc_conn_if_empty(mut hub, conn_id)
+}
+
+/// Publishes `message` to classic `channel` (exact channel subscribers plus matching pattern
+/// subscribers), appending pre-encoded RESP2/RESP3 `PubSubDelivery` frames to `out`.
+/// Returns total delivery count.
+pub fn PubSubHub.publish(
+    mut hub: PubSubHub,
+    channel: [u8],
+    message: [u8],
+    mut out: Vec<PubSubDelivery>,
+) -> u64 {
+    let delivered: u64 = 0u64
+    hub.total_published += 1u64
+
+    // 1. Exact channel subscribers.
+    if hub.channels.index_of_slice_opt(channel) is .Some(idx) {
+        let subs = hub.channels.values_view()[idx].view_of()
+        let enc_r2 = std.bytes.Bytes.new()
+        let enc_r3 = std.bytes.Bytes.new()
+        for i in 0u64..subs.len() {
+            let cid = subs[i]
+            let is_r3 = ps_conn_is_resp3(hub, cid)
+            if is_r3 {
+                if enc_r3.is_empty() {
+                    pubsub_write_message(mut enc_r3, channel, message, true)
+                }
+                out.push(PubSubDelivery {
+                    conn_id: cid,
+                    payload: std.slice.to_vec(enc_r3.view_of()),
+                })
+            } else {
+                if enc_r2.is_empty() {
+                    pubsub_write_message(mut enc_r2, channel, message, false)
+                }
+                out.push(PubSubDelivery {
+                    conn_id: cid,
+                    payload: std.slice.to_vec(enc_r2.view_of()),
+                })
+            }
+            delivered += 1u64
+        }
+    }
+
+    // 2. Pattern subscribers.
+    let pkeys = hub.patterns.keys_view()
+    let pvals = hub.patterns.values_view()
+    for pi in 0u64..pkeys.len() {
+        let pat = pkeys[pi].view_of()
+        if !pubsub_glob_match(pat, channel) {
+            continue
+        }
+        let subs = pvals[pi].view_of()
+        let enc_r2 = std.bytes.Bytes.new()
+        let enc_r3 = std.bytes.Bytes.new()
+        for si in 0u64..subs.len() {
+            let cid = subs[si]
+            let is_r3 = ps_conn_is_resp3(hub, cid)
+            if is_r3 {
+                if enc_r3.is_empty() {
+                    pubsub_write_pmessage(mut enc_r3, pat, channel, message, true)
+                }
+                out.push(PubSubDelivery {
+                    conn_id: cid,
+                    payload: std.slice.to_vec(enc_r3.view_of()),
+                })
+            } else {
+                if enc_r2.is_empty() {
+                    pubsub_write_pmessage(mut enc_r2, pat, channel, message, false)
+                }
+                out.push(PubSubDelivery {
+                    conn_id: cid,
+                    payload: std.slice.to_vec(enc_r2.view_of()),
+                })
+            }
+            delivered += 1u64
+        }
+    }
+
+    hub.total_delivered += delivered
+    delivered
+}
+
+/// Publishes `message` to sharded `channel` (`SSUBSCRIBE` subscribers only), appending
+/// pre-encoded RESP2/RESP3 `smessage` deliveries to `out`. Returns total delivery count.
+pub fn PubSubHub.spublish(
+    mut hub: PubSubHub,
+    channel: [u8],
+    message: [u8],
+    mut out: Vec<PubSubDelivery>,
+) -> u64 {
+    let delivered: u64 = 0u64
+    hub.total_published += 1u64
+
+    if hub.shard_channels.index_of_slice_opt(channel) is .Some(idx) {
+        let subs = hub.shard_channels.values_view()[idx].view_of()
+        let enc_r2 = std.bytes.Bytes.new()
+        let enc_r3 = std.bytes.Bytes.new()
+        for i in 0u64..subs.len() {
+            let cid = subs[i]
+            let is_r3 = ps_conn_is_resp3(hub, cid)
+            if is_r3 {
+                if enc_r3.is_empty() {
+                    pubsub_write_smessage(mut enc_r3, channel, message, true)
+                }
+                out.push(PubSubDelivery {
+                    conn_id: cid,
+                    payload: std.slice.to_vec(enc_r3.view_of()),
+                })
+            } else {
+                if enc_r2.is_empty() {
+                    pubsub_write_smessage(mut enc_r2, channel, message, false)
+                }
+                out.push(PubSubDelivery {
+                    conn_id: cid,
+                    payload: std.slice.to_vec(enc_r2.view_of()),
+                })
+            }
+            delivered += 1u64
+        }
+    }
+
+    hub.total_delivered += delivered
+    delivered
+}
+
+/// Lists active classic channels matching `pat_opt` (or all active classic channels when `.None`),
+/// sorted lexicographically for deterministic responses.
+pub fn PubSubHub.channels(hub: PubSubHub, pat_opt: Option<[u8]>) -> Vec<Vec<u8>> {
+    let keys = hub.channels.keys_view()
+    let out: Vec<Vec<u8>> = []
+    for i in 0u64..keys.len() {
+        let ch = keys[i].view_of()
+        let ok = if pat_opt is .Some(pat) {
+            pubsub_glob_match(pat, ch)
+        } else {
+            true
+        }
+        if ok {
+            out.push(std.slice.to_vec(ch))
+        }
+    }
+    out.sort_by { a, b => ps_cmp_bytes(a.view_of(), b.view_of()) }
+    out
+}
+
+/// Returns `(channel, subscriber_count)` for each requested classic channel in `chans`.
+pub fn PubSubHub.numsub(hub: PubSubHub, chans: [Vec<u8>]) -> Vec<(Vec<u8>, u64)> {
+    let out: Vec<(Vec<u8>, u64)> = Vec.with_capacity<(Vec<u8>, u64)>(chans.len())
+    let vals = hub.channels.values_view()
+    for i in 0u64..chans.len() {
+        let ch = chans[i].view_of()
+        let cnt = if hub.channels.index_of_slice_opt(ch) is .Some(idx) {
+            vals[idx].len()
+        } else {
+            0u64
+        }
+        out.push((std.slice.to_vec(ch), cnt))
+    }
+    out
+}
+
+/// Returns the number of active unique subscribed patterns (`PUBSUB NUMPAT`).
+pub fn PubSubHub.numpat(hub: PubSubHub) -> u64 {
+    hub.patterns.len()
+}
+
+/// Lists active sharded channels matching `pat_opt` (or all active sharded channels when `.None`),
+/// sorted lexicographically for deterministic responses.
+pub fn PubSubHub.shard_channels(hub: PubSubHub, pat_opt: Option<[u8]>) -> Vec<Vec<u8>> {
+    let keys = hub.shard_channels.keys_view()
+    let out: Vec<Vec<u8>> = []
+    for i in 0u64..keys.len() {
+        let ch = keys[i].view_of()
+        let ok = if pat_opt is .Some(pat) {
+            pubsub_glob_match(pat, ch)
+        } else {
+            true
+        }
+        if ok {
+            out.push(std.slice.to_vec(ch))
+        }
+    }
+    out.sort_by { a, b => ps_cmp_bytes(a.view_of(), b.view_of()) }
+    out
+}
+
+/// Returns `(channel, subscriber_count)` for each requested sharded channel in `chans`.
+pub fn PubSubHub.shard_numsub(hub: PubSubHub, chans: [Vec<u8>]) -> Vec<(Vec<u8>, u64)> {
+    let out: Vec<(Vec<u8>, u64)> = Vec.with_capacity<(Vec<u8>, u64)>(chans.len())
+    let vals = hub.shard_channels.values_view()
+    for i in 0u64..chans.len() {
+        let ch = chans[i].view_of()
+        let cnt = if hub.shard_channels.index_of_slice_opt(ch) is .Some(idx) {
+            vals[idx].len()
+        } else {
+            0u64
+        }
+        out.push((std.slice.to_vec(ch), cnt))
+    }
+    out
+}
+
+/// Cleans up all classic, pattern, and sharded subscriptions held by a disconnected client.
+pub fn PubSubHub.on_disconnect(mut hub: PubSubHub, conn_id: u64) {
+    let .Some(cs) = hub.conns.remove(conn_id) else {
+        return
+    }
+    let chs = cs.channels.items()
+    for i in 0u64..chs.len() {
+        ps_table_remove_conn(mut hub.channels, chs[i].view_of(), conn_id)
+    }
+    let pats = cs.patterns.items()
+    for i in 0u64..pats.len() {
+        ps_table_remove_conn(mut hub.patterns, pats[i].view_of(), conn_id)
+    }
+    let schs = cs.shard_channels.items()
+    for i in 0u64..schs.len() {
+        ps_table_remove_conn(mut hub.shard_channels, schs[i].view_of(), conn_id)
+    }
+}

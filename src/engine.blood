@@ -95,6 +95,7 @@ pub enum ExecOutcome {
     ProxyTo { node_id: u16, slot: u16 },
     SwitchProtocol { resp3: bool },
     StartDrain,
+    Blocked,
 }
 
 /// Completed RESP reply produced asynchronously when quorum commits a pending write.
@@ -156,6 +157,11 @@ pub struct AortaNode {
     pub placement: PlacementTable
     pub vsr_node: vsr.MultiVsr
     pub stores: Vec<GroupStore>
+    pub auth: AuthConfig
+    pub scripts: ScriptCache
+    pub metrics: MetricsRegistry
+    pub pubsub: PubSubHub
+    pub blocking: BlockQueue
     pub total_commands: u64
     pub total_evictions: u64
     pub total_expired: u64
@@ -164,6 +170,12 @@ pub struct AortaNode {
     priv pending: Vec<PendingWaiter>
     priv pending_reads: Vec<PendingReadWaiter>
     priv multi_queues: Map<u64, Vec<RespCommand>>
+    priv pending_pubsub: Vec<PubSubDelivery>
+    priv pending_async_replies: Vec<CompletedReply>
+    priv watched_keys: Map<u64, Vec<(Vec<u8>, u64)>>
+    priv key_versions: Map<Vec<u8>, u64>
+    priv pending_batches: Vec<PendingBatchWaiter>
+    priv last_proxied_tx: Vec<RespCommand>
     priv next_req_id: u64
     priv ttl_sweep_group: u64
 }
@@ -607,36 +619,6 @@ priv fn eng_write_hello_map(
     resp_write_bulk_str(mut out, "master")
     resp_write_bulk_str(mut out, "modules")
     resp_write_array_header(mut out, 0u64)
-}
-
-priv fn eng_write_info(node: AortaNode, now_ms: u64, mut out: std.bytes.Bytes) {
-    let body = std.bytes.Bytes.with_capacity(512u64)
-    body.push_str("# Server\r\naorta_version:0.1.0\r\nredis_version:7.2.0\r\nvalkey_version:9.0.0\r\ntcp_port:")
-    body.push_u64(node.config.client_port.to_u64())
-    body.push_str("\r\n\r\n# Stats\r\ntotal_commands_processed:")
-    body.push_u64(node.total_commands)
-    body.push_str("\r\nevicted_keys:")
-    body.push_u64(node.total_evictions)
-    body.push_str("\r\nexpired_keys:")
-    body.push_u64(node.total_expired)
-    body.push_str("\r\n\r\n# Memory\r\nused_memory:")
-    body.push_u64(node.total_memory_bytes())
-    body.push_str("\r\nmaxmemory:")
-    body.push_u64(node.config.maxmemory_bytes)
-    body.push_str("\r\n\r\n# Cluster\r\ncluster_enabled:")
-    if node.config.role is .Cluster {
-        body.push_str("1")
-    } else {
-        body.push_str("0")
-    }
-    body.push_str("\r\n\r\n# Keyspace\r\n")
-    let keys = node.total_keys(now_ms)
-    if keys > 0u64 {
-        body.push_str("db0:keys=")
-        body.push_u64(keys)
-        body.push_str(",expires=0,avg_ttl=0\r\n")
-    }
-    resp_write_bulk(mut out, body.view_of())
 }
 
 priv fn eng_write_cluster_slots(node: AortaNode, mut out: std.bytes.Bytes) {
@@ -2066,6 +2048,8 @@ priv fn eng_apply_non_tx_op(
         if want_reply {
             resp_write_ok(mut out)
         }
+    } else {
+        eng_ext_apply_op(mut store, opcode, mut r, ts_ms, resp3, want_reply, mut out)
     }
 }
 
@@ -2181,7 +2165,11 @@ priv fn eng_exec_read_on_store(
             resp_write_simple(mut out, "none")
             return true
         }
-        resp_write_simple(mut out, value_type_name(meta.val_type))
+        let tname = match store.table.get_at_val(loc.0, loc.1, loc.2) {
+            .Some(v) => v.type_name(),
+            .None => value_type_name(meta.val_type),
+        }
+        resp_write_simple(mut out, tname)
         return true
     }
 
@@ -2919,7 +2907,7 @@ priv fn eng_exec_read_on_store(
         return true
     }
 
-    false
+    eng_ext_exec_read_on_store(mut store, cmd, now_ms, resp3, mut out)
 }
 
 priv fn eng_write_zrange_pairs(
@@ -3024,10 +3012,33 @@ priv fn eng_apply_replicated_op(
         return
     }
     let opcode = payload[3u64]
+    if opcode == ENG_OP_BATCH {
+        if decode_batched_ops(payload) is .Some((_, sub_ops)) {
+            let dummy = std.bytes.Bytes.new()
+            for i in 0u64..sub_ops.len() {
+                eng_apply_replicated_op(
+                    mut node,
+                    group_id,
+                    sub_ops[i].view_of(),
+                    ts_ms,
+                    false,
+                    false,
+                    mut dummy,
+                )
+            }
+        }
+        return
+    }
+    if !node.watched_keys.is_empty() {
+        eng_ext_touch_op_keys(mut node, payload)
+    }
     if opcode == ENG_OP_TX_BATCH {
         eng_apply_tx_batch(mut node.stores[gidx], payload, ts_ms, resp3, want_reply, mut out)
     } else {
         eng_apply_non_tx_op(mut node.stores[gidx], payload, ts_ms, resp3, want_reply, mut out)
+    }
+    if node.vsr_node.router.num_nodes <= 1u8 && !node.blocking.is_empty() {
+        eng_ext_wake_after_op_standalone(mut node, group_id, payload, ts_ms)
     }
 }
 
@@ -3686,6 +3697,11 @@ priv fn eng_take_waiter(mut node: AortaNode, group_id: u16, op: u64) -> Option<P
 /// Advances the VSR checkpoint anchor for `group_id` every `ENG_CHECKPOINT_INTERVAL_OPS` commits
 /// so `checkpoint_op` always stays well ahead of the 1,024-slot ring wrap.
 priv fn eng_maybe_checkpoint_group(mut node: AortaNode, group_id: u16) {
+    // When disk WAL is enabled, `WalStore.persist_group_snapshot` owns checkpoint advancement
+    // alongside durable `snap-g<g>.bin` writes so RAM and disk checkpoint anchors never diverge.
+    if node.config.durability != DurabilityMode.QuorumRam {
+        return
+    }
     let gidx = group_id.to_u64()
     if gidx >= node.vsr_node.groups.len() {
         return
@@ -3775,6 +3791,7 @@ priv fn eng_fail_group_waiters(
         }
         node.pending_reads = move kept
     }
+    eng_ext_fail_group_batches(mut node, group_id, mut completed)
 }
 
 /// Parks a linearizable read on `group_id` until `fence_op` commits instead of failing with `-TRYAGAIN`.
@@ -3815,24 +3832,55 @@ priv fn eng_process_effects(
                 let e_op = entry.op
                 let e_ts = entry.leader_ts_ms
                 let e_req = entry.client_req_id
-                match eng_take_waiter(mut node, gid, e_op) {
-                    .Some(w) => {
-                        if e_req == w.req_id {
-                            let rbuf = std.bytes.Bytes.new()
-                            eng_apply_replicated_op(
-                                mut node,
-                                gid,
-                                entry.payload.view_of(),
-                                e_ts,
-                                w.resp3,
-                                true,
-                                mut rbuf,
-                            )
-                            completed.push(CompletedReply {
-                                conn_id: w.conn_id,
-                                bytes: std.bytes.Bytes.into_vec(move rbuf),
-                            })
-                        } else {
+                if eng_ext_take_batch_waiter(mut node, gid, e_op) is .Some(bw) {
+                    eng_ext_finish_batch_commit(
+                        mut node,
+                        gid,
+                        move bw,
+                        e_req,
+                        entry.payload.view_of(),
+                        e_ts,
+                        mut vsr_effects,
+                        mut completed,
+                    )
+                } else {
+                    match eng_take_waiter(mut node, gid, e_op) {
+                        .Some(w) => {
+                            if e_req == w.req_id {
+                                let rbuf = std.bytes.Bytes.new()
+                                eng_apply_replicated_op(
+                                    mut node,
+                                    gid,
+                                    entry.payload.view_of(),
+                                    e_ts,
+                                    w.resp3,
+                                    true,
+                                    mut rbuf,
+                                )
+                                completed.push(CompletedReply {
+                                    conn_id: w.conn_id,
+                                    bytes: std.bytes.Bytes.into_vec(move rbuf),
+                                })
+                            } else {
+                                let dummy = std.bytes.Bytes.new()
+                                eng_apply_replicated_op(
+                                    mut node,
+                                    gid,
+                                    entry.payload.view_of(),
+                                    e_ts,
+                                    false,
+                                    false,
+                                    mut dummy,
+                                )
+                                let err_buf = std.bytes.Bytes.new()
+                                resp_write_error(mut err_buf, "TRYAGAIN Leadership changed before commit")
+                                completed.push(CompletedReply {
+                                    conn_id: w.conn_id,
+                                    bytes: std.bytes.Bytes.into_vec(move err_buf),
+                                })
+                            }
+                        },
+                        .None => {
                             let dummy = std.bytes.Bytes.new()
                             eng_apply_replicated_op(
                                 mut node,
@@ -3843,26 +3891,15 @@ priv fn eng_process_effects(
                                 false,
                                 mut dummy,
                             )
-                            let err_buf = std.bytes.Bytes.new()
-                            resp_write_error(mut err_buf, "TRYAGAIN Leadership changed before commit")
-                            completed.push(CompletedReply {
-                                conn_id: w.conn_id,
-                                bytes: std.bytes.Bytes.into_vec(move err_buf),
-                            })
-                        }
-                    },
-                    .None => {
-                        let dummy = std.bytes.Bytes.new()
-                        eng_apply_replicated_op(
-                            mut node,
-                            gid,
-                            entry.payload.view_of(),
-                            e_ts,
-                            false,
-                            false,
-                            mut dummy,
-                        )
-                    },
+                        },
+                    }
+                    if node.vsr_node.router.num_nodes > 1u8
+                        && !node.blocking.is_empty()
+                        && gid.to_u64() < node.vsr_node.groups.len()
+                        && node.vsr_node.groups[gid.to_u64()].is_primary()
+                    {
+                        eng_ext_wake_after_op_cluster(mut node, gid, entry.payload.view_of(), e_ts, mut vsr_effects)
+                    }
                 }
                 eng_drain_pending_reads(mut node, gid, e_ts, mut completed)
                 eng_maybe_checkpoint_group(mut node, gid)
@@ -4272,6 +4309,8 @@ priv fn eng_exec_scan(
                 want_type = ValueType.List
             } else if cmd_eq_ascii(tn, "ZSET") {
                 want_type = ValueType.ZSet
+            } else if cmd_eq_ascii(tn, "STREAM") {
+                want_type = ValueType.Stream
             } else {
                 eng_write_kv_err(mut reply_buf, KvError.SyntaxError)
                 return
@@ -4475,6 +4514,9 @@ priv fn eng_rf1_set_plain(
             }
             let new_bytes = next_val.approx_bytes()
             node.stores[gidx].table.put_at_val(loc.0, loc.1, loc.2, move next_val, old_bytes, new_bytes)
+            if !node.watched_keys.is_empty() {
+                eng_touch_key_version(mut node, key)
+            }
             resp_write_ok(mut reply_buf)
             return ExecOutcome.Replied
         }
@@ -4489,6 +4531,9 @@ priv fn eng_rf1_set_plain(
         CompactVal.Str { bytes: std.slice.to_vec(val) }
     }
     eng_store_put_val(mut node.stores[gidx], std.slice.to_vec(key), kh, meta, move cv, now_ms)
+    if !node.watched_keys.is_empty() {
+        eng_touch_key_version(mut node, key)
+    }
     resp_write_ok(mut reply_buf)
     ExecOutcome.Replied
 }
@@ -4523,7 +4568,12 @@ priv fn eng_rf1_incrby_slice(
         let new_bytes = val.approx_bytes()
         node.stores[gidx].table.put_at_val(loc.0, loc.1, loc.2, move val, old_bytes, new_bytes)
         match res {
-            .Ok(next_val) => resp_write_int(mut reply_buf, next_val),
+            .Ok(next_val) => {
+                if !node.watched_keys.is_empty() {
+                    eng_touch_key_version(mut node, key)
+                }
+                resp_write_int(mut reply_buf, next_val)
+            },
             .Err(e) => eng_write_kv_err(mut reply_buf, e),
         }
         return ExecOutcome.Replied
@@ -4537,6 +4587,9 @@ priv fn eng_rf1_incrby_slice(
     let cv = CompactVal.Int { value: delta }
     let meta = EntryMeta { expire_at_ms: NO_EXPIRE, slot, val_type: ValueType.String }
     eng_store_put_val(mut node.stores[gidx], std.slice.to_vec(key), kh, meta, move cv, now_ms)
+    if !node.watched_keys.is_empty() {
+        eng_touch_key_version(mut node, key)
+    }
     resp_write_int(mut reply_buf, delta)
     ExecOutcome.Replied
 }
@@ -4581,6 +4634,9 @@ priv fn eng_rf1_hset_pair_slice(
                 let updated = CompactVal.Hash { val: move mh }
                 let new_bytes = updated.approx_bytes()
                 node.stores[gidx].table.put_at_val(loc.0, loc.1, loc.2, move updated, old_bytes, new_bytes)
+                if !node.watched_keys.is_empty() {
+                    eng_touch_key_version(mut node, key)
+                }
                 resp_write_int(mut reply_buf, added)
             },
             other => {
@@ -4595,6 +4651,9 @@ priv fn eng_rf1_hset_pair_slice(
     let cv = CompactVal.Hash { val: move h }
     let meta = EntryMeta { expire_at_ms: NO_EXPIRE, slot, val_type: ValueType.Hash }
     eng_store_put_val(mut node.stores[gidx], std.slice.to_vec(key), kh, meta, move cv, now_ms)
+    if !node.watched_keys.is_empty() {
+        eng_touch_key_version(mut node, key)
+    }
     resp_write_int(mut reply_buf, added)
     ExecOutcome.Replied
 }
@@ -4643,7 +4702,13 @@ priv fn eng_rf1_lpush_rpush_one_slice(
                 let updated = CompactVal.List { val: move ml }
                 let new_bytes = updated.approx_bytes()
                 node.stores[gidx].table.put_at_val(loc.0, loc.1, loc.2, move updated, old_bytes, new_bytes)
+                if !node.watched_keys.is_empty() {
+                    eng_touch_key_version(mut node, key)
+                }
                 resp_write_int(mut reply_buf, final_len.to_i64())
+                if !node.blocking.is_empty() {
+                    eng_ext_wake_list_standalone(mut node, gid, key, 1u64, now_ms)
+                }
             },
             other => {
                 node.stores[gidx].table.put_at_val(loc.0, loc.1, loc.2, move other, old_bytes, old_bytes)
@@ -4661,7 +4726,13 @@ priv fn eng_rf1_lpush_rpush_one_slice(
     let cv = CompactVal.List { val: move l }
     let meta = EntryMeta { expire_at_ms: NO_EXPIRE, slot, val_type: ValueType.List }
     eng_store_put_val(mut node.stores[gidx], std.slice.to_vec(key), kh, meta, move cv, now_ms)
+    if !node.watched_keys.is_empty() {
+        eng_touch_key_version(mut node, key)
+    }
     resp_write_int(mut reply_buf, final_len.to_i64())
+    if !node.blocking.is_empty() {
+        eng_ext_wake_list_standalone(mut node, gid, key, 1u64, now_ms)
+    }
     ExecOutcome.Replied
 }
 
@@ -4704,6 +4775,9 @@ priv fn eng_rf1_sadd_one_slice(
                 let updated = CompactVal.Set { val: move ms }
                 let new_bytes = updated.approx_bytes()
                 node.stores[gidx].table.put_at_val(loc.0, loc.1, loc.2, move updated, old_bytes, new_bytes)
+                if !node.watched_keys.is_empty() {
+                    eng_touch_key_version(mut node, key)
+                }
                 resp_write_int(mut reply_buf, added)
             },
             other => {
@@ -4718,6 +4792,9 @@ priv fn eng_rf1_sadd_one_slice(
     let cv = CompactVal.Set { val: move s }
     let meta = EntryMeta { expire_at_ms: NO_EXPIRE, slot, val_type: ValueType.Set }
     eng_store_put_val(mut node.stores[gidx], std.slice.to_vec(key), kh, meta, move cv, now_ms)
+    if !node.watched_keys.is_empty() {
+        eng_touch_key_version(mut node, key)
+    }
     resp_write_int(mut reply_buf, added)
     ExecOutcome.Replied
 }
@@ -4767,7 +4844,13 @@ priv fn eng_rf1_zadd_one_slice(
                 let updated = CompactVal.ZSet { val: move mz }
                 let new_bytes = updated.approx_bytes()
                 node.stores[gidx].table.put_at_val(loc.0, loc.1, loc.2, move updated, old_bytes, new_bytes)
+                if !node.watched_keys.is_empty() {
+                    eng_touch_key_version(mut node, key)
+                }
                 resp_write_int(mut reply_buf, added)
+                if !node.blocking.is_empty() {
+                    eng_ext_wake_zset_standalone(mut node, gid, key, 1u64, now_ms)
+                }
             },
             other => {
                 node.stores[gidx].table.put_at_val(loc.0, loc.1, loc.2, move other, old_bytes, old_bytes)
@@ -4781,7 +4864,13 @@ priv fn eng_rf1_zadd_one_slice(
     let cv = CompactVal.ZSet { val: move z }
     let meta = EntryMeta { expire_at_ms: NO_EXPIRE, slot, val_type: ValueType.ZSet }
     eng_store_put_val(mut node.stores[gidx], std.slice.to_vec(key), kh, meta, move cv, now_ms)
+    if !node.watched_keys.is_empty() {
+        eng_touch_key_version(mut node, key)
+    }
     resp_write_int(mut reply_buf, added)
+    if !node.blocking.is_empty() {
+        eng_ext_wake_zset_standalone(mut node, gid, key, 1u64, now_ms)
+    }
     ExecOutcome.Replied
 }
 
@@ -4905,31 +4994,53 @@ priv fn eng_exec_single(
             resp_write_error(mut reply_buf, "NOPROTO unsupported protocol version")
             return ExecOutcome.Replied
         }
-        if ver == 2u64 {
-            eng_write_hello_map(node, conn_id, false, mut reply_buf)
-            return ExecOutcome.SwitchProtocol { resp3: false }
+        if ver != 2u64 && ver != 3u64 {
+            resp_write_error(mut reply_buf, "NOPROTO unsupported protocol version")
+            return ExecOutcome.Replied
         }
-        if ver == 3u64 {
-            eng_write_hello_map(node, conn_id, true, mut reply_buf)
-            return ExecOutcome.SwitchProtocol { resp3: true }
+        // Optional `AUTH <user> <pass>` and `SETNAME <name>` clauses.
+        let i: u64 = 2u64
+        while i < cmd.args.len() {
+            let opt = cmd.args[i].view_of()
+            if cmd_eq_ascii(opt, "AUTH") {
+                if i + 2u64 >= cmd.args.len() {
+                    eng_write_kv_err(mut reply_buf, KvError.SyntaxError)
+                    return ExecOutcome.Replied
+                }
+                if auth_verify_credentials(node.auth, cmd.args[i + 1u64].view_of(), cmd.args[i + 2u64].view_of()) is .Err(msg) {
+                    resp_write_error(mut reply_buf, msg)
+                    return ExecOutcome.Replied
+                }
+                i += 3u64
+            } else if cmd_eq_ascii(opt, "SETNAME") {
+                if i + 1u64 >= cmd.args.len() {
+                    eng_write_kv_err(mut reply_buf, KvError.SyntaxError)
+                    return ExecOutcome.Replied
+                }
+                i += 2u64
+            } else {
+                eng_write_kv_err(mut reply_buf, KvError.SyntaxError)
+                return ExecOutcome.Replied
+            }
         }
-        resp_write_error(mut reply_buf, "NOPROTO unsupported protocol version")
-        return ExecOutcome.Replied
+        let target_r3 = ver == 3u64
+        node.pubsub.set_conn_resp3(conn_id, target_r3)
+        eng_write_hello_map(node, conn_id, target_r3, mut reply_buf)
+        return ExecOutcome.SwitchProtocol { resp3: target_r3 }
     }
 
     if cmd_eq_ascii(name, "COMMAND") {
-        if cmd.args.len() >= 2u64 && cmd_eq_ascii(cmd.args[1u64].view_of(), "COUNT") {
-            resp_write_int(mut reply_buf, 68i64)
-        } else if cmd.args.len() >= 2u64 && cmd_eq_ascii(cmd.args[1u64].view_of(), "DOCS") {
-            resp_write_map_header(mut reply_buf, 0u64, resp3)
-        } else {
-            resp_write_array_header(mut reply_buf, 0u64)
-        }
+        eng_ext_exec_command_cmd(cmd, resp3, mut reply_buf)
         return ExecOutcome.Replied
     }
 
     if cmd_eq_ascii(name, "INFO") {
-        eng_write_info(node, now_ms, mut reply_buf)
+        let sec_opt: Option<[u8]> = if cmd.args.len() >= 2u64 {
+            .Some(cmd.args[1u64].view_of())
+        } else {
+            .None
+        }
+        eng_ext_write_info(node, sec_opt, now_ms, mut reply_buf)
         return ExecOutcome.Replied
     }
 
@@ -4973,6 +5084,22 @@ priv fn eng_exec_single(
                 resp_write_map_header(mut reply_buf, 1u64, resp3)
                 resp_write_bulk_str(mut reply_buf, "save")
                 resp_write_bulk_str(mut reply_buf, "")
+            } else if cmd_eq_ascii(pat, "REQUIREPASS") {
+                resp_write_map_header(mut reply_buf, 1u64, resp3)
+                resp_write_bulk_str(mut reply_buf, "requirepass")
+                resp_write_bulk_str(mut reply_buf, node.auth.requirepass)
+            } else if cmd_eq_ascii(pat, "SLOWLOG-LOG-SLOWER-THAN") {
+                let th: str = ""
+                std.text.push_u64(mut th, node.metrics.slowlog_threshold_us)
+                resp_write_map_header(mut reply_buf, 1u64, resp3)
+                resp_write_bulk_str(mut reply_buf, "slowlog-log-slower-than")
+                resp_write_bulk_str(mut reply_buf, th)
+            } else if cmd_eq_ascii(pat, "SLOWLOG-MAX-LEN") {
+                let ml: str = ""
+                std.text.push_u64(mut ml, node.metrics.slowlog_max_len)
+                resp_write_map_header(mut reply_buf, 1u64, resp3)
+                resp_write_bulk_str(mut reply_buf, "slowlog-max-len")
+                resp_write_bulk_str(mut reply_buf, ml)
             } else {
                 resp_write_map_header(mut reply_buf, 0u64, resp3)
             }
@@ -4998,6 +5125,24 @@ priv fn eng_exec_single(
                 } else {
                     node.config.eviction = EvictionPolicy.Sieve
                 }
+            } else if cmd_eq_ascii(param, "REQUIREPASS") {
+                let pass = ext_bytes_to_str_lossy(cmd.args[3u64].view_of())
+                node.auth.acl_enabled = !pass.is_empty()
+                node.auth.requirepass = move pass
+            } else if cmd_eq_ascii(param, "SLOWLOG-LOG-SLOWER-THAN") {
+                if (try parse_i64_bytes(cmd.args[3u64].view_of())) is .Ok(v) {
+                    node.metrics.slowlog_threshold_us = if v < 0i64 { std.u64.MAX } else { v.to_u64() }
+                } else {
+                    eng_write_kv_err(mut reply_buf, KvError.NotInteger)
+                    return ExecOutcome.Replied
+                }
+            } else if cmd_eq_ascii(param, "SLOWLOG-MAX-LEN") {
+                if (try parse_u64_bytes(cmd.args[3u64].view_of())) is .Ok(v) {
+                    node.metrics.slowlog_max_len = if v > MAX_SLOWLOG_ENTRIES { MAX_SLOWLOG_ENTRIES } else { v }
+                } else {
+                    eng_write_kv_err(mut reply_buf, KvError.NotInteger)
+                    return ExecOutcome.Replied
+                }
             }
             resp_write_ok(mut reply_buf)
         } else {
@@ -5016,6 +5161,9 @@ priv fn eng_exec_single(
             for i in 0u64..node.stores.len() {
                 node.stores[i].table.clear()
                 node.stores[i].ttl.clear()
+            }
+            if !node.watched_keys.is_empty() {
+                eng_touch_all_watched_keys(mut node)
             }
             resp_write_ok(mut reply_buf)
             return ExecOutcome.Replied
@@ -5414,6 +5562,9 @@ priv fn eng_exec_single(
                 if eng_store_delete_live(mut node.stores[gidx], k, hash_key(k), now_ms) {
                     total_deleted += 1i64
                 }
+                if !node.watched_keys.is_empty() {
+                    eng_touch_key_version(mut node, k)
+                }
             }
         }
         resp_write_int(mut reply_buf, total_deleted)
@@ -5493,6 +5644,9 @@ priv fn eng_exec_single(
                 let cv = CompactVal.from_string_bytes(move v)
                 let meta = EntryMeta { expire_at_ms: NO_EXPIRE, slot: sl, val_type: ValueType.String }
                 eng_store_put_val(mut node.stores[gidx], move k, kh, meta, move cv, now_ms)
+                if !node.watched_keys.is_empty() {
+                    eng_touch_key_version(mut node, cmd.args[j].view_of())
+                }
             }
             j += 2u64
         }
@@ -5561,6 +5715,10 @@ priv fn eng_exec_single(
         let dh = hash_key(dst_k)
         let dmeta = EntryMeta { expire_at_ms: smeta.expire_at_ms, slot: dst_slot, val_type: smeta.val_type }
         eng_store_put_val(mut node.stores[didx], cmd.args[2u64].clone(), dh, dmeta, move sval, now_ms)
+        if !node.watched_keys.is_empty() {
+            eng_touch_key_version(mut node, src_k)
+            eng_touch_key_version(mut node, dst_k)
+        }
         resp_write_ok(mut reply_buf)
         return ExecOutcome.Replied
     }
@@ -5635,6 +5793,11 @@ priv fn eng_exec_single(
         )
     }
 
+    // ---- Wave 2 Extended Commands (Streams, Bitmaps, HLL, Pub/Sub, Blocking, Lua, Slowlog, Auth/ACL) ----
+    if eng_ext_exec_command(mut node, conn_id, resp3, cmd, now_ms, mut reply_buf, mut vsr_effects) is .Some(out) {
+        return out
+    }
+
     // ---- Unknown command ----
     let upper = arg_to_upper_ascii(name)
     let err_msg: str = "ERR unknown command '"
@@ -5666,11 +5829,12 @@ priv fn eng_exec_cluster_tx(
         }
         let nm = queue[i].args[0u64].view_of()
         let is_w = eng_is_single_key_write_cmd(nm)
+            || eng_ext_is_single_key_write_cmd(nm)
             || cmd_eq_ascii(nm, "DEL")
             || cmd_eq_ascii(nm, "UNLINK")
             || cmd_eq_ascii(nm, "MSET")
             || cmd_eq_ascii(nm, "RENAME")
-        let is_r = eng_is_single_key_read_cmd(nm)
+        let is_r = eng_is_single_key_read_cmd(nm) || eng_ext_is_single_key_read_cmd(nm)
         if !is_w && !is_r {
             continue
         }
@@ -5722,11 +5886,12 @@ priv fn eng_exec_cluster_tx(
 
     let gidx = tx_gid.to_u64()
     if gidx >= node.vsr_node.groups.len() || !node.vsr_node.groups[gidx].is_primary() {
-        let hint = if gidx < node.vsr_node.groups.len() && (node.vsr_node.groups[gidx].status is .Normal) {
-            node.vsr_node.groups[gidx].primary().to_u16()
+        let hint = if gidx < node.vsr_node.groups.len() && !node.vsr_node.groups[gidx].retired && (node.vsr_node.groups[gidx].status is .Normal) {
+            node.vsr_node.groups[gidx].primary_node_id()
         } else {
             node.placement.route_slot(tx_slot).1
         }
+        node.last_proxied_tx = move queue
         return eng_redirect_or_proxy(node, tx_slot, hint, mut reply_buf)
     }
 
@@ -5738,14 +5903,26 @@ priv fn eng_exec_cluster_tx(
 
     for i in 0u64..queue.len() {
         let nm = queue[i].args[0u64].view_of()
-        if eng_is_single_key_write_cmd(nm) && queue[i].args.len() >= 2u64 {
+        if (eng_is_single_key_write_cmd(nm) || eng_ext_is_single_key_write_cmd(nm)) && queue[i].args.len() >= 2u64 {
             let err_txt: str = ""
-            let encoded_opt: Option<(Vec<u8>, u64)> = try {
-                .Some(eng_encode_single_key_write(tx_gid, queue[i], now_ms)?)
-            } catch {
-                EngEncodeErr.Msg { text } => {
-                    err_txt = text
-                    .None
+            let encoded_opt: Option<(Vec<u8>, u64)> = if eng_is_single_key_write_cmd(nm) {
+                try {
+                    .Some(eng_encode_single_key_write(tx_gid, queue[i], now_ms)?)
+                } catch {
+                    EngEncodeErr.Msg { text } => {
+                        err_txt = text
+                        .None
+                    }
+                }
+            } else {
+                let seed = ext_next_seed(node, now_ms) ^ i
+                try {
+                    .Some(eng_ext_encode_single_key_write(tx_gid, queue[i], seed)?)
+                } catch {
+                    EngEncodeErr.Msg { text } => {
+                        err_txt = text
+                        .None
+                    }
                 }
             }
             let .Some(pair) = encoded_opt else {
@@ -5795,7 +5972,7 @@ priv fn eng_exec_cluster_tx(
             khs.push(hash_key(queue[i].args[2u64].view_of()))
             batch.push_byte(ENG_TX_SUB_OP)
             eng_push_len_bytes(mut batch, sub.view_of())
-        } else if eng_is_single_key_read_cmd(nm) && queue[i].args.len() >= 2u64 {
+        } else if (eng_is_single_key_read_cmd(nm) || eng_ext_is_single_key_read_cmd(nm)) && queue[i].args.len() >= 2u64 {
             batch.push_byte(ENG_TX_SUB_READ_CMD)
             batch.push_u32_le(queue[i].args.len().to_u32())
             for ai in 0u64..queue[i].args.len() {
@@ -5912,11 +6089,24 @@ pub fn AortaNode.new(cfg: ServerConfig) -> AortaNode fails { PlacementError } {
     }
 
     let req_seed: u64 = ((cfg.node_id.to_u64() & 0xffffu64) << 48u64) | 1u64
+    let auth = if cfg.requirepass.is_empty() {
+        AuthConfig.none()
+    } else {
+        AuthConfig {
+            requirepass: cfg.requirepass.clone(),
+            acl_enabled: true,
+        }
+    }
     AortaNode {
         config: cfg.clone(),
         placement,
         vsr_node,
         stores,
+        auth,
+        scripts: ScriptCache.new(),
+        metrics: MetricsRegistry.new(),
+        pubsub: PubSubHub.new(),
+        blocking: BlockQueue.new(),
         total_commands: 0u64,
         total_evictions: 0u64,
         total_expired: 0u64,
@@ -5925,9 +6115,21 @@ pub fn AortaNode.new(cfg: ServerConfig) -> AortaNode fails { PlacementError } {
         pending: [],
         pending_reads: [],
         multi_queues: Map.new(),
+        pending_pubsub: [],
+        pending_async_replies: [],
+        watched_keys: Map.new(),
+        key_versions: Map.new(),
+        pending_batches: [],
+        last_proxied_tx: [],
         next_req_id: req_seed,
         ttl_sweep_group: 0u64,
     }
+}
+
+/// Takes the queued commands from the most recent `EXEC` that returned `ExecOutcome.ProxyTo`
+/// so transparent-proxy pods can forward the full `MULTI ... EXEC` batch to the group primary.
+pub fn AortaNode.take_last_proxied_tx(mut node: AortaNode) -> Vec<RespCommand> {
+    std.mem.take(mut node.last_proxied_tx)
 }
 
 /// Returns `true` when this worker core owns consensus group `gidx` (always true in single-core mode).
@@ -5951,8 +6153,11 @@ pub fn AortaNode.exec_command(
     }
     node.total_commands += 1u64
     let name = cmd.args[0u64].view_of()
+    if node.metrics.slowlog_threshold_us == 0u64 || !node.metrics.record_hot_name(name) {
+        node.metrics.record_command(arg_to_upper_ascii(name), 0u64, now_ms, cmd.args.view_of())
+    }
 
-    // ---- Transaction control: MULTI / DISCARD / EXEC ----
+    // ---- Transaction control: WATCH / UNWATCH / MULTI / DISCARD / EXEC ----
     if cmd_eq_ascii(name, "MULTI") {
         if node.multi_queues.contains(conn_id) {
             resp_write_error(mut reply_buf, "ERR MULTI calls can not be nested")
@@ -5968,6 +6173,7 @@ pub fn AortaNode.exec_command(
     }
 
     if cmd_eq_ascii(name, "DISCARD") {
+        eng_ext_unwatch_conn(mut node, conn_id)
         if node.multi_queues.remove(conn_id) is .Some(_) {
             resp_write_ok(mut reply_buf)
         } else {
@@ -5979,6 +6185,10 @@ pub fn AortaNode.exec_command(
     if cmd_eq_ascii(name, "EXEC") {
         let .Some(queue) = node.multi_queues.remove(conn_id) else {
             resp_write_error(mut reply_buf, "ERR EXEC without MULTI")
+            return ExecOutcome.Replied
+        }
+        if eng_ext_check_and_clear_watch(mut node, conn_id) {
+            resp_write_null_array(mut reply_buf, resp3)
             return ExecOutcome.Replied
         }
         if queue.is_empty() {
@@ -5993,6 +6203,12 @@ pub fn AortaNode.exec_command(
             return ExecOutcome.Replied
         }
         return eng_exec_cluster_tx(mut node, conn_id, resp3, move queue, now_ms, mut reply_buf, mut vsr_effects)
+    }
+
+    if cmd_eq_ascii(name, "WATCH") || (cmd_eq_ascii(name, "UNWATCH") && !node.multi_queues.contains(conn_id)) {
+        if eng_ext_handle_watch_unwatch(mut node, conn_id, cmd, mut reply_buf) is .Some(out) {
+            return out
+        }
     }
 
     // Queue command if connection is inside an open `MULTI` block.
@@ -6029,7 +6245,7 @@ pub fn AortaNode.exec_slice(
         return ExecOutcome.Replied
     }
     let base = cmd.arg_offset
-    if node.multi_queues.is_empty() {
+    if node.multi_queues.is_empty() && node.metrics.slowlog_threshold_us > 0u64 {
         let s0 = spans[base]
         let name = buf[s0.start..s0.end]
         let nlen = name.len()
@@ -6037,11 +6253,13 @@ pub fn AortaNode.exec_slice(
             let c0 = name[0u64] | 32u8
             if c0 == 'g' && argc == 2u64 && cmd_eq_ascii(name, "GET") {
                 node.total_commands += 1u64
+                node.metrics.hot_get += 1u64
                 let s1 = spans[base + 1u64]
                 return eng_exec_get_slice(mut node, conn_id, buf[s1.start..s1.end], now_ms, resp3, mut reply_buf)
             }
             if c0 == 's' && argc == 3u64 && cmd_eq_ascii(name, "SET") && eng_is_rf1_ephemeral(node) {
                 node.total_commands += 1u64
+                node.metrics.hot_set += 1u64
                 let s1 = spans[base + 1u64]
                 let s2 = spans[base + 2u64]
                 return eng_rf1_set_plain(mut node, buf[s1.start..s1.end], buf[s2.start..s2.end], now_ms, mut reply_buf)
@@ -6050,22 +6268,26 @@ pub fn AortaNode.exec_slice(
             let c0 = name[0u64] | 32u8
             if c0 == 'p' && argc == 1u64 && cmd_eq_ascii(name, "PING") {
                 node.total_commands += 1u64
+                node.metrics.hot_ping += 1u64
                 resp_write_pong(mut reply_buf)
                 return ExecOutcome.Replied
             }
             if c0 == 'i' && argc == 2u64 && cmd_eq_ascii(name, "INCR") && eng_is_rf1_ephemeral(node) {
                 node.total_commands += 1u64
+                node.metrics.hot_incr += 1u64
                 let s1 = spans[base + 1u64]
                 return eng_rf1_incrby_slice(mut node, buf[s1.start..s1.end], 1i64, now_ms, mut reply_buf)
             }
             if c0 == 'd' && argc == 2u64 && cmd_eq_ascii(name, "DECR") && eng_is_rf1_ephemeral(node) {
                 node.total_commands += 1u64
+                node.metrics.hot_decr += 1u64
                 let s1 = spans[base + 1u64]
                 return eng_rf1_incrby_slice(mut node, buf[s1.start..s1.end], -1i64, now_ms, mut reply_buf)
             }
             if c0 == 'h' {
                 if argc == 4u64 && cmd_eq_ascii(name, "HSET") && eng_is_rf1_ephemeral(node) {
                     node.total_commands += 1u64
+                    node.metrics.hot_hset += 1u64
                     let s1 = spans[base + 1u64]
                     let s2 = spans[base + 2u64]
                     let s3 = spans[base + 3u64]
@@ -6080,6 +6302,7 @@ pub fn AortaNode.exec_slice(
                 }
                 if argc == 3u64 && cmd_eq_ascii(name, "HGET") {
                     node.total_commands += 1u64
+                    node.metrics.hot_hget += 1u64
                     let s1 = spans[base + 1u64]
                     let s2 = spans[base + 2u64]
                     return eng_exec_hget_slice(
@@ -6095,6 +6318,7 @@ pub fn AortaNode.exec_slice(
             }
             if c0 == 'z' && argc == 4u64 && cmd_eq_ascii(name, "ZADD") && eng_is_rf1_ephemeral(node) {
                 node.total_commands += 1u64
+                node.metrics.hot_zadd += 1u64
                 let s1 = spans[base + 1u64]
                 let s2 = spans[base + 2u64]
                 let s3 = spans[base + 3u64]
@@ -6109,6 +6333,7 @@ pub fn AortaNode.exec_slice(
             }
             if c0 == 's' && argc == 3u64 && cmd_eq_ascii(name, "SADD") && eng_is_rf1_ephemeral(node) {
                 node.total_commands += 1u64
+                node.metrics.hot_sadd += 1u64
                 let s1 = spans[base + 1u64]
                 let s2 = spans[base + 2u64]
                 return eng_rf1_sadd_one_slice(
@@ -6123,12 +6348,14 @@ pub fn AortaNode.exec_slice(
             let c0 = name[0u64] | 32u8
             if c0 == 'l' && cmd_eq_ascii(name, "LPUSH") {
                 node.total_commands += 1u64
+                node.metrics.hot_lpush += 1u64
                 let s1 = spans[base + 1u64]
                 let s2 = spans[base + 2u64]
                 return eng_rf1_lpush_rpush_one_slice(mut node, buf[s1.start..s1.end], buf[s2.start..s2.end], true, now_ms, mut reply_buf)
             }
             if c0 == 'r' && cmd_eq_ascii(name, "RPUSH") {
                 node.total_commands += 1u64
+                node.metrics.hot_rpush += 1u64
                 let s1 = spans[base + 1u64]
                 let s2 = spans[base + 2u64]
                 return eng_rf1_lpush_rpush_one_slice(mut node, buf[s1.start..s1.end], buf[s2.start..s2.end], false, now_ms, mut reply_buf)
@@ -6202,6 +6429,20 @@ pub fn AortaNode.on_tick(
     }
     eng_process_effects(mut node, move raw_effects, mut vsr_effects, mut completed)
 
+    // Expire timed-out blocking command waiters (`BLPOP`, `BRPOP`, `BLMOVE`, `BZPOPMIN`, `BZPOPMAX`).
+    if !node.blocking.is_empty() {
+        let expired_blk: Vec<(u64, u64, bool)> = []
+        node.blocking.collect_expired(now_ms, mut expired_blk)
+        for item in move expired_blk {
+            let b = std.bytes.Bytes.new()
+            resp_write_null_array(mut b, item.2)
+            completed.push(CompletedReply {
+                conn_id: item.0,
+                bytes: std.bytes.Bytes.into_vec(move b),
+            })
+        }
+    }
+
     // Bounded proactive TTL sweep (standalone RF=1 only; cluster mode enforces deterministic
     // expiry via replicated `leader_ts_ms` on reads/writes so backups never diverge ahead of PERSIST).
     if node.vsr_node.router.num_nodes > 1u8 {
@@ -6241,9 +6482,15 @@ pub fn AortaNode.on_tick(
     node.ttl_sweep_group = (node.ttl_sweep_group + 1u64) % n_stores
 }
 
-/// Cleans up per-connection `MULTI` transaction queues and in-flight replication/read waiters on disconnect.
+/// Cleans up per-connection `MULTI`, `WATCH`, `PubSub`, `Blocking`, and in-flight waiters on disconnect.
 pub fn AortaNode.on_client_disconnect(mut node: AortaNode, conn_id: u64) {
     let _ = node.multi_queues.remove(conn_id)
+    eng_ext_unwatch_conn(mut node, conn_id)
+    if node.pubsub.is_subscribed(conn_id) {
+        node.pubsub.on_disconnect(conn_id)
+    }
+    node.blocking.on_disconnect(conn_id)
+    eng_ext_disconnect_batches(mut node, conn_id)
     let i: u64 = 0u64
     while i < node.pending.len() {
         if node.pending[i].conn_id == conn_id {
@@ -6651,6 +6898,11 @@ pub fn AortaNode.reboot_volatile(
     node.pending.clear()
     node.pending_reads.clear()
     node.multi_queues.clear()
+    node.pending_batches.clear()
+    node.watched_keys.clear()
+    node.key_versions.clear()
+    node.pending_pubsub.clear()
+    node.pending_async_replies.clear()
 
     for g in 0u64..node.vsr_node.groups.len() {
         let cfg = node.vsr_node.groups[g].config
@@ -6706,4 +6958,230 @@ pub fn AortaNode.total_memory_bytes(node: AortaNode) -> u64 {
         total += node.stores[g].table.memory_bytes()
     }
     total
+}
+
+/// Drains all queued outbound Pub/Sub push deliveries from `node` into `out`.
+pub fn AortaNode.drain_pubsub(mut node: AortaNode, mut out: Vec<PubSubDelivery>) {
+    if node.pending_pubsub.is_empty() {
+        return
+    }
+    let items = std.mem.take(mut node.pending_pubsub)
+    for item in move items {
+        out.push(move item)
+    }
+}
+
+/// Drains all queued asynchronous replies (blocking wakeups / immediate batch commits) into `out`.
+pub fn AortaNode.drain_async_replies(mut node: AortaNode, mut out: Vec<CompletedReply>) {
+    if node.pending_async_replies.is_empty() {
+        return
+    }
+    let items = std.mem.take(mut node.pending_async_replies)
+    for item in move items {
+        out.push(move item)
+    }
+}
+
+/// Publishes a cross-core Pub/Sub message into `node.pubsub`, enqueueing deliveries into
+/// `node.pending_pubsub` and returning the recipient delivery count on this core.
+pub fn AortaNode.publish_cross_core(
+    mut node: AortaNode,
+    is_sharded: bool,
+    channel: [u8],
+    message: [u8],
+) -> u64 {
+    if is_sharded {
+        node.pubsub.spublish(channel, message, mut node.pending_pubsub)
+    } else {
+        node.pubsub.publish(channel, message, mut node.pending_pubsub)
+    }
+}
+
+/// Builds a point-in-time `MetricsSnapshot` for Prometheus `/metrics` exposition.
+pub fn AortaNode.metrics_snapshot(
+    node: AortaNode,
+    uptime_s: u64,
+    connected_clients: u64,
+    now_ms: u64,
+) -> MetricsSnapshot {
+    let role = match node.config.role {
+        .Standalone => "standalone",
+        .Cluster => "cluster",
+    }
+    let wal_enabled = !(node.config.durability is .QuorumRam) && !node.config.data_dir.is_empty()
+    let groups_total: u64 = 0u64
+    let groups_ready: u64 = 0u64
+    let wal_synced_ops: u64 = 0u64
+
+    if node.vsr_node.router.num_nodes <= 1u8 {
+        for g in 0u64..node.stores.len() {
+            if node.owns_group(g) {
+                groups_total += 1u64
+                groups_ready += 1u64
+                if wal_enabled && g < node.vsr_node.groups.len() {
+                    wal_synced_ops += node.vsr_node.groups[g].commit_op
+                }
+            }
+        }
+    } else {
+        for g in 0u64..node.vsr_node.groups.len() {
+            if !node.owns_group(g) || node.vsr_node.groups[g].retired {
+                continue
+            }
+            groups_total += 1u64
+            if node.vsr_node.groups[g].status is .Normal {
+                groups_ready += 1u64
+            }
+            if wal_enabled {
+                wal_synced_ops += node.vsr_node.groups[g].commit_op
+            }
+        }
+    }
+
+    MetricsSnapshot {
+        role,
+        node_id: node.config.node_id,
+        uptime_s,
+        connected_clients,
+        total_commands: node.total_commands,
+        keys: node.total_keys(now_ms),
+        memory_bytes: node.total_memory_bytes(),
+        maxmemory_bytes: node.config.maxmemory_bytes,
+        evictions: node.total_evictions,
+        expired: node.total_expired,
+        groups_total,
+        groups_ready,
+        cluster_epoch: node.placement.epoch,
+        wal_enabled,
+        wal_synced_ops,
+    }
+}
+
+/// Attempts to encode a fast single-key (or co-located `DEL`/`UNLINK`) cluster write command for
+/// Multi-VSR+ `ENG_OP_BATCH` coalescing. Returns `.None` in standalone mode, when `WATCH` or
+/// `MULTI` is active, when blocking waiters apply, when not primary, or on syntax/OOM errors.
+pub fn AortaNode.try_encode_batchable_write(
+    node: AortaNode,
+    cmd: RespCommand,
+    now_ms: u64,
+) -> Option<(u16, Vec<u8>, Vec<u64>)> {
+    if node.vsr_node.router.num_nodes <= 1u8
+        || cmd.args.len() < 2u64
+        || !node.watched_keys.is_empty()
+        || !node.multi_queues.is_empty()
+    {
+        return .None
+    }
+    let name = cmd.args[0u64].view_of()
+
+    if cmd_eq_ascii(name, "DEL") || cmd_eq_ascii(name, "UNLINK") {
+        let first_key = cmd.args[1u64].view_of()
+        let gid = node.placement.group_for_slot(vsr.redis_hash_slot(first_key))
+        let gidx = gid.to_u64()
+        if gidx >= node.stores.len()
+            || gidx >= node.vsr_node.groups.len()
+            || !node.owns_group(gidx)
+            || !node.vsr_node.groups[gidx].is_primary()
+            || !(node.vsr_node.groups[gidx].status is .Normal)
+        {
+            return .None
+        }
+        let cnt = cmd.args.len() - 1u64
+        let b = std.bytes.Bytes.with_capacity(32u64)
+        eng_push_op_header(mut b, gid, ENG_OP_DEL)
+        b.push_u32_le(cnt.to_u32())
+        let khs: Vec<u64> = Vec.with_capacity<u64>(cnt)
+        for i in 1u64..cmd.args.len() {
+            let k = cmd.args[i].view_of()
+            if node.placement.group_for_slot(vsr.redis_hash_slot(k)) != gid {
+                return .None
+            }
+            eng_push_len_bytes(mut b, k)
+            khs.push(hash_key(k))
+        }
+        return .Some((gid, std.bytes.Bytes.into_vec(move b), move khs))
+    }
+
+    let is_list_or_zset = cmd_eq_ascii(name, "LPUSH")
+        || cmd_eq_ascii(name, "RPUSH")
+        || cmd_eq_ascii(name, "ZADD")
+        || cmd_eq_ascii(name, "ZREM")
+    if is_list_or_zset && !node.blocking.is_empty() {
+        return .None
+    }
+
+    let eligible = is_list_or_zset
+        || cmd_eq_ascii(name, "SET")
+        || cmd_eq_ascii(name, "INCR")
+        || cmd_eq_ascii(name, "DECR")
+        || cmd_eq_ascii(name, "INCRBY")
+        || cmd_eq_ascii(name, "DECRBY")
+        || cmd_eq_ascii(name, "APPEND")
+        || cmd_eq_ascii(name, "HSET")
+        || cmd_eq_ascii(name, "HDEL")
+        || cmd_eq_ascii(name, "SADD")
+        || cmd_eq_ascii(name, "SREM")
+        || cmd_eq_ascii(name, "EXPIRE")
+        || cmd_eq_ascii(name, "PEXPIRE")
+    if !eligible {
+        return .None
+    }
+
+    let key = cmd.args[1u64].view_of()
+    let gid = node.placement.group_for_slot(vsr.redis_hash_slot(key))
+    let gidx = gid.to_u64()
+    if gidx >= node.stores.len()
+        || gidx >= node.vsr_node.groups.len()
+        || !node.owns_group(gidx)
+        || !node.vsr_node.groups[gidx].is_primary()
+        || !(node.vsr_node.groups[gidx].status is .Normal)
+    {
+        return .None
+    }
+
+    let encoded = try eng_encode_single_key_write(gid, cmd, now_ms)
+    let .Ok(pair) = encoded else {
+        return .None
+    }
+    let (payload, est_bytes) = pair
+    if node.config.maxmemory_bytes > 0u64 && est_bytes > 0u64 {
+        if node.total_memory_bytes() + est_bytes > node.config.maxmemory_bytes {
+            return .None
+        }
+    }
+    .Some((gid, move payload, [hash_key(key)]))
+}
+
+/// Proposes a coalesced group write batch (`ENG_OP_BATCH`) through Multi-VSR+ via `propose_client`,
+/// recording per-op client waiters so each sub-op emits its individual `CompletedReply` on commit.
+pub fn AortaNode.propose_batched_group(
+    mut node: AortaNode,
+    group_id: u16,
+    ops: Vec<BatchedWriteOp>,
+    resp3: bool,
+    now_ms: u64,
+    mut vsr_effects: Vec<vsr.Effect>,
+) -> Option<u64> {
+    let cnt = ops.len()
+    if cnt == 0u64 || cnt > CLUSTER_MAX_BATCH_OPS {
+        return .None
+    }
+    let waiters: Vec<(u64, bool)> = Vec.with_capacity<(u64, bool)>(cnt)
+    for i in 0u64..cnt {
+        waiters.push((ops[i].conn_id, resp3))
+    }
+    let res = eng_ext_propose_batch_internal(
+        mut node,
+        group_id,
+        ops.view_of(),
+        move waiters,
+        false,
+        [],
+        now_ms,
+        mut vsr_effects,
+    )
+    if res.is_some() {
+        node.total_commands += cnt
+    }
+    res
 }
