@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 FROM debian:trixie-slim AS builder
 
-ARG BLOOD_VERSION=0.0.25
+ARG BLOOD_VERSION=0.0.26
 ARG TARGETARCH
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -30,7 +30,7 @@ WORKDIR /src
 COPY package.blood package.lock ./
 RUN blood pkg fetch
 COPY src ./src
-RUN mkdir -p /out && blood build solen_operator.main -o /out/solen-operator --opt 3 --lto thin
+RUN mkdir -p /out && blood build solen_operator.main -o /out/solen-operator --opt 3 --lto full
 
 FROM debian:trixie-slim AS runtime
 

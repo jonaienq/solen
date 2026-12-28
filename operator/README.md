@@ -1,6 +1,6 @@
 # solen-operator
 
-Kubernetes Operator for [Solen](../README.md), written in Blood (`0.0.25+`).
+Kubernetes Operator for [Solen](../README.md), written in Blood (`0.0.26+`).
 
 ## What it manages
 
@@ -105,7 +105,7 @@ blood pkg fetch
 blood check --all-errors
 blood lint
 blood test --guard
-blood build solen_operator.main -o target/solen-operator --opt 3 --lto thin
+blood build solen_operator.main -o target/solen-operator --opt 3 --lto full
 ```
 
 Build the multi-stage container image:

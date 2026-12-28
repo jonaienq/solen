@@ -2,7 +2,7 @@
 
 `CLAUDE.md` points to this file.
 
-`solen` is a drop-in Redis/Valkey/DragonflyDB KV store written in Blood (`0.0.25+`), built on `vsr` (`jonaienq/vsr-blood`) for active-active multi-core HA clustering, segmented CRC32C disk WAL durability, and live elastic `3 <-> 6+` pod scaling.
+`solen` is a drop-in Redis/Valkey/DragonflyDB KV store written in Blood (`0.0.26+`), built on `vsr` (`jonaienq/vsr-blood`) for active-active multi-core HA clustering, segmented CRC32C disk WAL durability, and live elastic `3 <-> 6+` pod scaling.
 
 ## Architecture
 
@@ -39,8 +39,8 @@ Packaging & verification:
 4. **Fail-closed boot, reconfig & checkpoints.** Malformed cluster config, `peers.len() < rf`, multi-server VSR membership jumps, and blank/stale/corrupted checkpoints or torn WAL tails fail closed without corrupting live state.
 5. **One shared routing authority.** `vsr.ClusterRouter` + `placement.blood` resolve `key -> slot -> group -> core -> replicas`.
 
-## Workflow (Blood 0.0.25+)
+## Workflow (Blood 0.0.26+)
 
 - Run heavy builds, tests, chaos suites, and benchmarks on `jon@m1.local` (`~/solen` inside `solen-blood-dev:latest` with `-v "$HOME/.blood:/root/.blood"`).
-- Finish gate: `blood check --all-errors && blood lint && blood test --guard && blood build solen.main -o target/solen --opt 3 --lto thin`.
+- Finish gate: `blood check --all-errors && blood lint && blood test --guard && blood build solen.main -o target/solen --opt 3 --lto full`.
 - Commits: Conventional Commits, no emoji, no AI co-author trailers.

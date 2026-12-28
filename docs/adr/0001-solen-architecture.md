@@ -4,7 +4,7 @@ Status: Accepted
 
 ## Context
 
-`solen` is a clean-room, drop-in Redis/Valkey/DragonflyDB replacement written in Blood (`0.0.25+`), built directly on `vsr` (`jonaienq/vsr-blood`). It satisfies two simultaneous goals:
+`solen` is a clean-room, drop-in Redis/Valkey/DragonflyDB replacement written in Blood (`0.0.26+`), built directly on `vsr` (`jonaienq/vsr-blood`). It satisfies two simultaneous goals:
 
 1. **Single-node and multi-core throughput exceeding Valkey 8.1 and DragonflyDB** via a fused thread-per-core shared-nothing reactor (`io_uring` / `Poll`), zero-alloc RESP span parsing, SIMD DashTable storage, compact value cells, B+Tree sorted sets, and 1-bit SIEVE eviction.
 2. **Cloud-native zero-data-loss HA across 3 to 6+ pods** where losing any 1 pod never brings down the cluster, pods scale elastically (`3 <-> 6+`) online without quorum drops, optional group-committed disk WAL survives simultaneous all-pod crashes, and reads remain linearizable under contention.

@@ -7,7 +7,7 @@ counts, persistence disabled, and parallel `valkey-benchmark` workers.
 
 Usage:
   # Build release solen binary first (Linux / Docker):
-  #   blood build solen.main -o target/solen --opt 3 --lto thin
+  #   blood build solen.main -o target/solen --opt 3 --lto full
   #
   # Run all 4 engines (4 cores each, optional CPU pinning for zero noise):
   #   python3 scripts/bench_all_cmds.py --server-cpus 2-5 --client-cpus 6-9
@@ -558,7 +558,7 @@ def build_server_specs(args: argparse.Namespace) -> List[Dict[str, Any]]:
     if "solen" in selected and not os.path.isfile(solen_bin):
         raise SystemExit(
             f"solen binary not found at {solen_bin}.\n"
-            f"Build it first: blood build solen.main -o target/solen --opt 3 --lto thin"
+            f"Build it first: blood build solen.main -o target/solen --opt 3 --lto full"
         )
     return [all_specs[s] for s in selected]
 
