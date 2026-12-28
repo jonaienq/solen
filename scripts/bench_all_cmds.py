@@ -748,7 +748,7 @@ def parse_args() -> argparse.Namespace:
     repo_root = Path(__file__).resolve().parent.parent
     p = argparse.ArgumentParser(description="56-command apples-to-apples benchmark (solen vs Redis/Valkey/DragonflyDB)")
     p.add_argument("--solen-bin", default=str(repo_root / "target" / "solen"), help="Path to compiled Linux solen binary")
-    p.add_argument("--solen-base-image", default="debian:bookworm-slim", help="Base container image for running solen binary")
+    p.add_argument("--solen-base-image", default="debian:trixie-slim", help="Base container image for running solen binary")
     p.add_argument("--redis-image", default="redis:alpine", help="Docker image for Redis")
     p.add_argument("--valkey-image", default="valkey/valkey:8.1-alpine", help="Docker image for Valkey + valkey-benchmark client")
     p.add_argument("--dragonfly-image", default="docker.dragonflydb.io/dragonflydb/dragonfly:latest", help="Docker image for DragonflyDB")
