@@ -30,13 +30,29 @@ WORKDIR /src
 COPY package.blood package.lock ./
 RUN blood pkg fetch
 COPY src ./src
-RUN blood build aorta.main -o /out/aorta --opt 3 --lto thin
+RUN mkdir -p /out && blood build aorta.main -o /out/aorta --opt 3 --lto thin
 
-FROM debian:trixie-slim
+FROM debian:trixie-slim AS runtime
+
+LABEL org.opencontainers.image.title="aorta" \
+      org.opencontainers.image.description="High-performance drop-in Redis/Valkey KV store with active-active Multi-VSR+ HA and live elastic scaling" \
+      org.opencontainers.image.source="https://github.com/jonaienq/aorta" \
+      org.opencontainers.image.licenses="MIT"
+
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates \
     && rm -rf /var/lib/apt/lists/* \
-    && useradd -r -u 10001 aorta
+    && groupadd -r -g 10001 aorta \
+    && useradd -r -u 10001 -g 10001 -s /usr/sbin/nologin -d /var/lib/aorta aorta \
+    && mkdir -p /var/lib/aorta \
+    && chown 10001:10001 /var/lib/aorta
+
 COPY --from=builder /out/aorta /usr/local/bin/aorta
-USER 10001
-EXPOSE 6379 16379
+
+USER 10001:10001
+
+EXPOSE 6379 9121 16379 16380 16381 16382
+
+HEALTHCHECK --interval=10s --timeout=5s --start-period=5s --retries=3 \
+    CMD ["/usr/local/bin/aorta", "--check-ready", "127.0.0.1:6379"]
+
 ENTRYPOINT ["/usr/local/bin/aorta"]

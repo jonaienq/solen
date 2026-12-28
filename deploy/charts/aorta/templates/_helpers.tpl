@@ -1,0 +1,167 @@
+{{/*
+Expand the name of the chart.
+*/}}
+{{- define "aorta.name" -}}
+{{- default .Chart.Name .Values.nameOverride | trunc 63 | trimSuffix "-" }}
+{{- end }}
+
+{{/*
+Create a default fully qualified app name.
+*/}}
+{{- define "aorta.fullname" -}}
+{{- if .Values.fullnameOverride }}
+{{- .Values.fullnameOverride | trunc 63 | trimSuffix "-" }}
+{{- else }}
+{{- $name := default .Chart.Name .Values.nameOverride }}
+{{- if contains $name .Release.Name }}
+{{- .Release.Name | trunc 63 | trimSuffix "-" }}
+{{- else }}
+{{- printf "%s-%s" .Release.Name $name | trunc 63 | trimSuffix "-" }}
+{{- end }}
+{{- end }}
+{{- end }}
+
+{{/*
+Create chart name and version as used by the chart label.
+*/}}
+{{- define "aorta.chart" -}}
+{{- printf "%s-%s" .Chart.Name .Chart.Version | replace "+" "_" | trunc 63 | trimSuffix "-" }}
+{{- end }}
+
+{{/*
+Common labels
+*/}}
+{{- define "aorta.labels" -}}
+helm.sh/chart: {{ include "aorta.chart" . }}
+{{ include "aorta.selectorLabels" . }}
+{{- if .Chart.AppVersion }}
+app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
+{{- end }}
+app.kubernetes.io/managed-by: {{ .Release.Service }}
+{{- end }}
+
+{{/*
+Selector labels for aorta StatefulSet pods
+*/}}
+{{- define "aorta.selectorLabels" -}}
+app.kubernetes.io/name: {{ include "aorta.name" . }}
+app.kubernetes.io/instance: {{ .Release.Name }}
+{{- end }}
+
+{{/*
+Headless service name for stable per-pod StatefulSet DNS
+*/}}
+{{- define "aorta.headlessServiceName" -}}
+{{- printf "%s-headless" (include "aorta.fullname" .) | trunc 63 | trimSuffix "-" }}
+{{- end }}
+
+{{/*
+ServiceAccount name for aorta pods
+*/}}
+{{- define "aorta.serviceAccountName" -}}
+{{- if .Values.serviceAccount.create }}
+{{- default (include "aorta.fullname" .) .Values.serviceAccount.name }}
+{{- else }}
+{{- default "default" .Values.serviceAccount.name }}
+{{- end }}
+{{- end }}
+
+{{/*
+Autoscaler resource and ServiceAccount name
+*/}}
+{{- define "aorta.autoscalerName" -}}
+{{- printf "%s-autoscaler" (include "aorta.fullname" .) | trunc 63 | trimSuffix "-" }}
+{{- end }}
+
+{{/*
+Autoscaler selector labels
+*/}}
+{{- define "aorta.autoscalerSelectorLabels" -}}
+app.kubernetes.io/name: {{ include "aorta.name" . }}-autoscaler
+app.kubernetes.io/instance: {{ .Release.Name }}
+{{- end }}
+
+{{/*
+Resolved aorta container image
+*/}}
+{{- define "aorta.image" -}}
+{{- $tag := .Values.image.tag | default (printf "v%s" .Chart.AppVersion) -}}
+{{- printf "%s:%s" .Values.image.repository $tag }}
+{{- end }}
+
+{{/*
+Resolved autoscaler container image
+*/}}
+{{- define "aorta.autoscalerImage" -}}
+{{- $tag := .Values.autoscaler.image.tag | default (printf "v%s" .Chart.AppVersion) -}}
+{{- printf "%s:%s" .Values.autoscaler.image.repository $tag }}
+{{- end }}
+
+{{/*
+Initial seed peers CSV for ordinals 0..(rf-1):
+  0=<fullname>-0.<headless>:<clientPort>:<clusterBase>,...
+Pods with ordinal >= rf dynamically extend this list with rf..ordinal and pass --join.
+*/}}
+{{- define "aorta.seedPeers" -}}
+{{- $fullname := include "aorta.fullname" . -}}
+{{- $headless := include "aorta.headlessServiceName" . -}}
+{{- $clientPort := int .Values.ports.client -}}
+{{- $clusterBase := int .Values.ports.clusterBase -}}
+{{- $rf := int .Values.rf -}}
+{{- $peers := list -}}
+{{- range $i := until $rf -}}
+{{- $peers = append $peers (printf "%d=%s-%d.%s:%d:%d" $i $fullname $i $headless $clientPort $clusterBase) -}}
+{{- end -}}
+{{- join "," $peers }}
+{{- end }}
+
+{{/*
+Auth helpers: returns non-empty string when requirepass or existingSecret is set
+*/}}
+{{- define "aorta.authEnabled" -}}
+{{- if or .Values.auth.existingSecret .Values.auth.requirepass -}}
+true
+{{- end -}}
+{{- end }}
+
+{{- define "aorta.authSecretName" -}}
+{{- if .Values.auth.existingSecret -}}
+{{- .Values.auth.existingSecret -}}
+{{- else -}}
+{{- printf "%s-auth" (include "aorta.fullname" .) | trunc 63 | trimSuffix "-" -}}
+{{- end -}}
+{{- end }}
+
+{{- define "aorta.authSecretKey" -}}
+{{- if .Values.auth.existingSecret -}}
+{{- default "password" .Values.auth.existingSecretPasswordKey -}}
+{{- else -}}
+password
+{{- end -}}
+{{- end }}
+
+{{/*
+Fail-closed validation of critical cluster invariants at render time
+*/}}
+{{- define "aorta.validateValues" -}}
+{{- $replicas := int .Values.replicas -}}
+{{- $rf := int .Values.rf -}}
+{{- $cores := int .Values.cores -}}
+{{- $groups := int .Values.groups -}}
+{{- if lt $rf 1 }}
+{{- fail (printf "rf (%d) must be >= 1" $rf) }}
+{{- end }}
+{{- if lt $replicas $rf }}
+{{- fail (printf "replicas (%d) must be >= rf (%d) to satisfy Multi-VSR+ quorum" $replicas $rf) }}
+{{- end }}
+{{- if lt $cores 1 }}
+{{- fail (printf "cores (%d) must be >= 1" $cores) }}
+{{- end }}
+{{- if or (lt $groups 1) (gt $groups 16384) }}
+{{- fail (printf "groups (%d) must be in 1..16384" $groups) }}
+{{- end }}
+{{- $validDur := list "quorum-ram" "quorum-ram-wal" "quorum-durable" -}}
+{{- if not (has .Values.durability $validDur) }}
+{{- fail (printf "durability %q must be one of: quorum-ram, quorum-ram-wal, quorum-durable" .Values.durability) }}
+{{- end }}
+{{- end }}
