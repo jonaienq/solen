@@ -1,12 +1,12 @@
-# aorta — agent & contributor guide
+# solen — agent & contributor guide
 
 `CLAUDE.md` points to this file.
 
-`aorta` is a drop-in Redis/Valkey/DragonflyDB KV store written in Blood (`0.0.25+`), built on `vsr` (`jonaienq/vsr-blood`) for active-active multi-core HA clustering, segmented CRC32C disk WAL durability, and live elastic `3 <-> 6+` pod scaling.
+`solen` is a drop-in Redis/Valkey/DragonflyDB KV store written in Blood (`0.0.25+`), built on `vsr` (`jonaienq/vsr-blood`) for active-active multi-core HA clustering, segmented CRC32C disk WAL durability, and live elastic `3 <-> 6+` pod scaling.
 
 ## Architecture
 
-See [docs/adr/0001-aorta-architecture.md](docs/adr/0001-aorta-architecture.md).
+See [docs/adr/0001-solen-architecture.md](docs/adr/0001-solen-architecture.md).
 
 Core modules under `src/`:
 - `types.blood` — config types, value tags (including `ValueType.Stream`), eviction/durability policies (`quorum-ram`, `quorum-ram-wal`, `quorum-durable`), errors, key hashing, and Never-OOM limits.
@@ -22,12 +22,12 @@ Core modules under `src/`:
 - `cluster_batch.blood` & `cluster_batch_tests.blood` — pipelined multi-op `ENG_OP_BATCH` write coalescing encoder/decoder (up to 64 single-key writes per VSR `Prepare`).
 - `resp.blood` & `resp_tests.blood` — zero-copy SIMD RESP2 + RESP3 streaming span parser (`parse_command_spans`), `resp_encode_span_cmd_raw`, and `std.bytes.Bytes` encoder with hard frame/arg caps.
 - `placement.blood` — placement table, Valkey Cluster `SLOTS`/`SHARDS`/`NODES`/`INFO` formatters, and RF-preserving learner/drain planner.
-- `engine.blood`, `engine_ext.blood`, & `engine_tests.blood` — `AortaNode` command executor wired to `vsr.MultiVsr`: RF=1 zero-alloc fast paths, RF=3 replicated writes + `ENG_OP_BATCH` coalescing with deterministic `leader_ts_ms`, parked linearizable reads (`PendingReadWaiter`), `WATCH`/`UNWATCH` optimistic transactions, Lua scripting, full 163-command `COMMAND`/`INFO`/`GETKEYS`/`COUNT` table, shadow-table verified checkpoint install, replicated `FLUSHDB`/`FLUSHALL`, and `CLUSTER READY`/`DRAIN`.
+- `engine.blood`, `engine_ext.blood`, & `engine_tests.blood` — `SolenNode` command executor wired to `vsr.MultiVsr`: RF=1 zero-alloc fast paths, RF=3 replicated writes + `ENG_OP_BATCH` coalescing with deterministic `leader_ts_ms`, parked linearizable reads (`PendingReadWaiter`), `WATCH`/`UNWATCH` optimistic transactions, Lua scripting, full 163-command `COMMAND`/`INFO`/`GETKEYS`/`COUNT` table, shadow-table verified checkpoint install, replicated `FLUSHDB`/`FLUSHALL`, and `CLUSTER READY`/`DRAIN`.
 - `reactor.blood` & `cluster_bus.blood` — standalone shared-nothing thread-per-core reactor (`std.sys.Uring` / `std.sys.Poll`, `SO_REUSEPORT`, batched cross-core routing, cross-core `WATCH`/`EXEC` + `PUBLISH`/`SCRIPT LOAD` fan-out, global `SCAN`, lossless cross-core `RENAME`, Prometheus `/metrics` listener), fused single-core and multi-core cluster reactors (zero-alloc `parse_command_spans`, pipelined `ENG_OP_BATCH` coalescing, proxied `MULTI`/`EXEC` batch forwarding, piggybacked `Prepare`+`Commit` on `ProxyResp`, durable received-checkpoint persistence, WAL group-commit + 1024-op snapshot compaction, and live `CLUSTER SCALEUP`/`DRAINNODE`/`SAFETOEXIT`/`SWAP`/`REMOVEVOTER`).
 - `main.blood` — server entry point plus built-in `--check-ready`, `--send-drain`, and `--version` commands.
 
 Packaging & verification:
-- `deploy/Dockerfile`, `deploy/k8s-cluster-rf3.yaml`, `deploy/k8s-autoscaler.yaml`, `deploy/autoscaler/aorta_autoscaler.py`, `deploy/charts/aorta/` — multi-arch container image, Helm v3 chart, and zero-data-loss StatefulSet autoscaler.
+- `deploy/Dockerfile`, `deploy/k8s-cluster-rf3.yaml`, `deploy/k8s-autoscaler.yaml`, `deploy/autoscaler/solen_autoscaler.py`, `deploy/charts/solen/` — multi-arch container image, Helm v3 chart, and zero-data-loss StatefulSet autoscaler.
 - `tests/compat/` — 80-test Python compatibility harness (`test_redis_compat.py`), Docker multi-SDK suite (`test_clients_docker.sh`: `redis-py`, `ioredis`, `go-redis/v9`), and Jepsen-style linearizability + nemesis soak harness (`jepsen_nemesis.py`).
 - `.github/workflows/ci.yml` & `.github/workflows/release.yml` — check/lint/guarded tests/E2E compat CI and multi-arch GHCR release pipeline.
 
@@ -41,6 +41,6 @@ Packaging & verification:
 
 ## Workflow (Blood 0.0.25+)
 
-- Run heavy builds, tests, chaos suites, and benchmarks on `jon@m1.local` (`~/aorta` inside `aorta-blood-dev:latest` with `-v "$HOME/.blood:/root/.blood"`).
-- Finish gate: `blood check --all-errors && blood lint && blood test --guard && blood build aorta.main -o target/aorta --opt 3 --lto thin`.
+- Run heavy builds, tests, chaos suites, and benchmarks on `jon@m1.local` (`~/solen` inside `solen-blood-dev:latest` with `-v "$HOME/.blood:/root/.blood"`).
+- Finish gate: `blood check --all-errors && blood lint && blood test --guard && blood build solen.main -o target/solen --opt 3 --lto thin`.
 - Commits: Conventional Commits, no emoji, no AI co-author trailers.

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Multi-SDK Docker compatibility verification for aorta.
+# Multi-SDK Docker compatibility verification for solen.
 # Runs official redis-py (python:3.12-slim), ioredis (node:22-slim), and
 # go-redis (golang:1.23-alpine) against a live HOST:PORT in standalone or cluster mode.
 #
@@ -117,7 +117,7 @@ else
   fi
 fi
 
-echo "=== aorta Multi-SDK Docker Compatibility Check ==="
+echo "=== solen Multi-SDK Docker Compatibility Check ==="
 echo "Target: ${RAW_HOST}:${PORT} (container host=${DOCKER_HOST}, mode=${MODE}, suite=${SUITE}, network=${NETWORK})"
 
 TMP_WORK="$(mktemp -d)"
@@ -139,11 +139,11 @@ import time
 import redis
 from redis.cluster import RedisCluster
 
-HOST = os.environ["AORTA_HOST"]
-PORT = int(os.environ["AORTA_PORT"])
-MODE = os.environ["AORTA_MODE"]
-SUITE = os.environ["AORTA_SUITE"]
-REMAP = os.environ.get("AORTA_REMAP_LOOPBACK", "0") == "1"
+HOST = os.environ["SOLEN_HOST"]
+PORT = int(os.environ["SOLEN_PORT"])
+MODE = os.environ["SOLEN_MODE"]
+SUITE = os.environ["SOLEN_SUITE"]
+REMAP = os.environ.get("SOLEN_REMAP_LOOPBACK", "0") == "1"
 PREFIX = f"dockerpy-{os.getpid()}"
 
 
@@ -179,7 +179,7 @@ def main():
         # Core checks
         if SUITE in ("core", "all"):
             assert r.ping() is True
-            assert r.execute_command("ECHO", b"hi-aorta", **target_default(r)) == b"hi-aorta"
+            assert r.execute_command("ECHO", b"hi-solen", **target_default(r)) == b"hi-solen"
 
             # Strings
             ks1, ks2, knum = k("s1", "s"), k("s2", "s"), k("num", "s")
@@ -393,11 +393,11 @@ cat > "$TMP_WORK/test_ioredis.mjs" <<'JSEOF'
 import assert from "node:assert/strict";
 import Redis from "ioredis";
 
-const HOST = process.env.AORTA_HOST;
-const PORT = Number(process.env.AORTA_PORT);
-const MODE = process.env.AORTA_MODE;
-const SUITE = process.env.AORTA_SUITE;
-const REMAP = process.env.AORTA_REMAP_LOOPBACK === "1";
+const HOST = process.env.SOLEN_HOST;
+const PORT = Number(process.env.SOLEN_PORT);
+const MODE = process.env.SOLEN_MODE;
+const SUITE = process.env.SOLEN_SUITE;
+const REMAP = process.env.SOLEN_REMAP_LOOPBACK === "1";
 const PREFIX = `dockernode-${process.pid}`;
 
 const k = (name, tag = "t") => `{${PREFIX}:${tag}}:${name}`;
@@ -650,11 +650,11 @@ func check(cond bool, msg string) {
 }
 
 func main() {
-	host := os.Getenv("AORTA_HOST")
-	port := os.Getenv("AORTA_PORT")
-	mode := os.Getenv("AORTA_MODE")
-	suite := os.Getenv("AORTA_SUITE")
-	remap := os.Getenv("AORTA_REMAP_LOOPBACK") == "1"
+	host := os.Getenv("SOLEN_HOST")
+	port := os.Getenv("SOLEN_PORT")
+	mode := os.Getenv("SOLEN_MODE")
+	suite := os.Getenv("SOLEN_SUITE")
+	remap := os.Getenv("SOLEN_REMAP_LOOPBACK") == "1"
 	prefix := fmt.Sprintf("dockergo-%d", os.Getpid())
 	k := func(name, tag string) string {
 		return fmt.Sprintf("{%s:%s}:%s", prefix, tag, name)
@@ -1000,11 +1000,11 @@ run_python() {
   if docker run --rm \
     "${DOCKER_NET_ARGS[@]}" \
     -v "$TMP_WORK:/work:ro" \
-    -e "AORTA_HOST=$DOCKER_HOST" \
-    -e "AORTA_PORT=$PORT" \
-    -e "AORTA_MODE=$MODE" \
-    -e "AORTA_SUITE=$SUITE" \
-    -e "AORTA_REMAP_LOOPBACK=$REMAP_LOOPBACK" \
+    -e "SOLEN_HOST=$DOCKER_HOST" \
+    -e "SOLEN_PORT=$PORT" \
+    -e "SOLEN_MODE=$MODE" \
+    -e "SOLEN_SUITE=$SUITE" \
+    -e "SOLEN_REMAP_LOOPBACK=$REMAP_LOOPBACK" \
     python:3.12-slim \
     bash -c 'pip install --no-cache-dir -q redis && python3 /work/test_redis_py.py'; then
     RESULTS+=("python (redis-py): PASS")
@@ -1020,11 +1020,11 @@ run_node() {
   if docker run --rm \
     "${DOCKER_NET_ARGS[@]}" \
     -v "$TMP_WORK:/work:ro" \
-    -e "AORTA_HOST=$DOCKER_HOST" \
-    -e "AORTA_PORT=$PORT" \
-    -e "AORTA_MODE=$MODE" \
-    -e "AORTA_SUITE=$SUITE" \
-    -e "AORTA_REMAP_LOOPBACK=$REMAP_LOOPBACK" \
+    -e "SOLEN_HOST=$DOCKER_HOST" \
+    -e "SOLEN_PORT=$PORT" \
+    -e "SOLEN_MODE=$MODE" \
+    -e "SOLEN_SUITE=$SUITE" \
+    -e "SOLEN_REMAP_LOOPBACK=$REMAP_LOOPBACK" \
     node:22-slim \
     bash -c 'mkdir -p /tmp/app && cd /tmp/app && npm init -y >/dev/null && npm install --no-audit --no-fund --silent ioredis && cp /work/test_ioredis.mjs . && node test_ioredis.mjs'; then
     RESULTS+=("node   (ioredis):  PASS")
@@ -1040,13 +1040,13 @@ run_go() {
   if docker run --rm \
     "${DOCKER_NET_ARGS[@]}" \
     -v "$TMP_WORK:/work:ro" \
-    -e "AORTA_HOST=$DOCKER_HOST" \
-    -e "AORTA_PORT=$PORT" \
-    -e "AORTA_MODE=$MODE" \
-    -e "AORTA_SUITE=$SUITE" \
-    -e "AORTA_REMAP_LOOPBACK=$REMAP_LOOPBACK" \
+    -e "SOLEN_HOST=$DOCKER_HOST" \
+    -e "SOLEN_PORT=$PORT" \
+    -e "SOLEN_MODE=$MODE" \
+    -e "SOLEN_SUITE=$SUITE" \
+    -e "SOLEN_REMAP_LOOPBACK=$REMAP_LOOPBACK" \
     golang:1.23-alpine \
-    sh -c 'mkdir -p /tmp/app && cd /tmp/app && cp /work/main.go . && go mod init aorta-compat >/dev/null 2>&1 && go get github.com/redis/go-redis/v9@v9.7.3 >/dev/null && go run main.go'; then
+    sh -c 'mkdir -p /tmp/app && cd /tmp/app && cp /work/main.go . && go mod init solen-compat >/dev/null 2>&1 && go get github.com/redis/go-redis/v9@v9.7.3 >/dev/null && go run main.go'; then
     RESULTS+=("go     (go-redis): PASS")
   else
     RESULTS+=("go     (go-redis): FAIL")

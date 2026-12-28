@@ -1,10 +1,10 @@
-# ADR 0001 — aorta: High-Performance Cloud-Native KV Engine in Blood
+# ADR 0001 — solen: High-Performance Cloud-Native KV Engine in Blood
 
 Status: Accepted
 
 ## Context
 
-`aorta` is a clean-room, drop-in Redis/Valkey/DragonflyDB replacement written in Blood (`0.0.25+`), built directly on `vsr` (`jonaienq/vsr-blood`). It satisfies two simultaneous goals:
+`solen` is a clean-room, drop-in Redis/Valkey/DragonflyDB replacement written in Blood (`0.0.25+`), built directly on `vsr` (`jonaienq/vsr-blood`). It satisfies two simultaneous goals:
 
 1. **Single-node and multi-core throughput exceeding Valkey 8.1 and DragonflyDB** via a fused thread-per-core shared-nothing reactor (`io_uring` / `Poll`), zero-alloc RESP span parsing, SIMD DashTable storage, compact value cells, B+Tree sorted sets, and 1-bit SIEVE eviction.
 2. **Cloud-native zero-data-loss HA across 3 to 6+ pods** where losing any 1 pod never brings down the cluster, pods scale elastically (`3 <-> 6+`) online without quorum drops, optional group-committed disk WAL survives simultaneous all-pod crashes, and reads remain linearizable under contention.
@@ -32,7 +32,7 @@ Each consensus group stores keys in an extendible `DashTable` (64 regular + 4 st
 - Liveness timers anchor to the reactor's startup clock via `MultiVsr.reset_liveness(init_ms)` to prevent boot election storms.
 - Each group advances its VSR checkpoint anchor every 256 commits (ahead of the 1,024-slot prepare ring). When a pod restarts with blank RAM, peers detect lag or blank heartbeats immediately, transfer CRC32C-verified group checkpoints labeled with exact `(commit_op, view, checksum)`, install into a shadow `GroupStore` before atomic swap, and replay post-checkpoint deltas.
 - Hot-key linearizable reads encountering an uncommitted dirty key (`ReadGate.FenceOnOp`) park in `PendingReadWaiter` and execute immediately on commit rather than returning `-TRYAGAIN`.
-- Built-in probes (`aorta --check-ready` -> `CLUSTER READY`, `aorta --send-drain` -> `CLUSTER DRAIN`) gate Kubernetes rolling restarts until every owned group is `Normal`, view-aligned, has no pending checkpoints, and is caught up to peer-observed `commit_op`.
+- Built-in probes (`solen --check-ready` -> `CLUSTER READY`, `solen --send-drain` -> `CLUSTER DRAIN`) gate Kubernetes rolling restarts until every owned group is `Normal`, view-aligned, has no pending checkpoints, and is caught up to peer-observed `commit_op`.
 - Client compatibility includes Valkey Cluster commands (`CLUSTER SLOTS/SHARDS/NODES/INFO/KEYSLOT/READY/DRAIN/SCALEUP/DRAINNODE/SAFETOEXIT`, `-MOVED`, `-ASK`) and opt-in `--proxy-redirects`.
 
 ### 6. Segmented CRC32C Disk WAL (`quorum-durable` & `quorum-ram-wal`)
@@ -44,4 +44,4 @@ Each consensus group stores keys in an extendible `DashTable` (64 regular + 4 st
 - Every inter-pod VSR message travels inside a `VSRE` epoch-fenced envelope (`config_epoch: u64`). Stale-epoch messages are dropped; higher-epoch messages trigger `GroupConfig` sync.
 - Joining pods boot non-voting (`--join`) and register dynamically across the mesh via `PeerAdd` + `CLUSTER SCALEUP`.
 - Each group voter swap runs Ongaro §4.1 single-server transitions (`|new Δ old| == 1`): stream and durably persist verified checkpoint to the learner (`CheckpointData` -> `LearnerReady`), expand `3 → 4` voters (quorum `2 → 3`), push post-reconfig snapshot before broadcasting `GroupConfig` (which never advances `commit_op` ahead of local applied state), wait for new-voter liveness, execute 1-RTT voluntary leadership transfer (`transfer_leadership_to_node`) when removing the primary, and shrink `4 → 3` voters (quorum `3 → 2`).
-- `CLUSTER DRAINNODE <csv>` evacuates every departing pod's groups while maintaining RF=3 throughout, and `CLUSTER SAFETOEXIT <id>` returns `:1` only once the pod holds zero voter seats and zero in-flight swaps across all cores. The zero-dependency Kubernetes StatefulSet autoscaler (`deploy/autoscaler/aorta_autoscaler.py`) automates this lifecycle fail-closed (`replicas >= RF`).
+- `CLUSTER DRAINNODE <csv>` evacuates every departing pod's groups while maintaining RF=3 throughout, and `CLUSTER SAFETOEXIT <id>` returns `:1` only once the pod holds zero voter seats and zero in-flight swaps across all cores. The zero-dependency Kubernetes StatefulSet autoscaler (`deploy/autoscaler/solen_autoscaler.py`) automates this lifecycle fail-closed (`replicas >= RF`).

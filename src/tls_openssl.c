@@ -1,16 +1,16 @@
 /*
- * OpenSSL 3 C11 FFI shim for aorta TLS 1.3 + mTLS + zero-downtime hot-reload.
+ * OpenSSL 3 C11 FFI shim for solen TLS 1.3 + mTLS + zero-downtime hot-reload.
  *
  * Ownership contract:
- *  - `SSL_CTX *` handles created by `aorta_tls_ctx_new_*` are owned by Blood
- *    and released with `aorta_tls_ctx_free`. OpenSSL internally reference-counts
+ *  - `SSL_CTX *` handles created by `solen_tls_ctx_new_*` are owned by Blood
+ *    and released with `solen_tls_ctx_free`. OpenSSL internally reference-counts
  *    `SSL_CTX` per active `SSL *`, so freeing an old `SSL_CTX` after hot-reload
  *    keeps in-flight connections alive until their `SSL *` handles are freed.
- *  - `SSL *` handles created by `aorta_tls_conn_new_*` attach to caller-owned
- *    non-blocking socket fds with `BIO_NOCLOSE`; `aorta_tls_conn_free` NEVER
+ *  - `SSL *` handles created by `solen_tls_conn_new_*` attach to caller-owned
+ *    non-blocking socket fds with `BIO_NOCLOSE`; `solen_tls_conn_free` NEVER
  *    closes the underlying socket fd.
  *  - Every fallible entry point clears and populates a thread-local error buffer
- *    readable via `aorta_tls_last_error`.
+ *    readable via `solen_tls_last_error`.
  */
 
 #include <errno.h>
@@ -23,75 +23,75 @@
 #include <openssl/ssl.h>
 #include <openssl/x509v3.h>
 
-#define AORTA_TLS_ERR_BUF_CAP 256u
+#define SOLEN_TLS_ERR_BUF_CAP 256u
 
-#define AORTA_TLS_DONE       1
-#define AORTA_TLS_EOF        0
-#define AORTA_TLS_WANT_READ  (-1)
-#define AORTA_TLS_WANT_WRITE (-2)
-#define AORTA_TLS_ERROR      (-3)
+#define SOLEN_TLS_DONE       1
+#define SOLEN_TLS_EOF        0
+#define SOLEN_TLS_WANT_READ  (-1)
+#define SOLEN_TLS_WANT_WRITE (-2)
+#define SOLEN_TLS_ERROR      (-3)
 
-#define AORTA_TLS_AUTH_NONE     0
-#define AORTA_TLS_AUTH_REQUIRED 1
-#define AORTA_TLS_AUTH_OPTIONAL 2
+#define SOLEN_TLS_AUTH_NONE     0
+#define SOLEN_TLS_AUTH_REQUIRED 1
+#define SOLEN_TLS_AUTH_OPTIONAL 2
 
 /* Cap single SSL_read / SSL_write chunk safely below INT_MAX. */
-#define AORTA_TLS_MAX_IO_CHUNK ((uint64_t)1073741824ULL)
+#define SOLEN_TLS_MAX_IO_CHUNK ((uint64_t)1073741824ULL)
 
-static _Thread_local char aorta_tls_errbuf[AORTA_TLS_ERR_BUF_CAP];
+static _Thread_local char solen_tls_errbuf[SOLEN_TLS_ERR_BUF_CAP];
 
-static void aorta_tls_clear_err(void) {
+static void solen_tls_clear_err(void) {
     ERR_clear_error();
-    aorta_tls_errbuf[0] = '\0';
+    solen_tls_errbuf[0] = '\0';
 }
 
-static void aorta_tls_set_err(const char *msg) {
+static void solen_tls_set_err(const char *msg) {
     if (msg == NULL || msg[0] == '\0') {
         msg = "unknown TLS error";
     }
     size_t n = strlen(msg);
-    if (n >= sizeof(aorta_tls_errbuf)) {
-        n = sizeof(aorta_tls_errbuf) - 1u;
+    if (n >= sizeof(solen_tls_errbuf)) {
+        n = sizeof(solen_tls_errbuf) - 1u;
     }
-    memcpy(aorta_tls_errbuf, msg, n);
-    aorta_tls_errbuf[n] = '\0';
+    memcpy(solen_tls_errbuf, msg, n);
+    solen_tls_errbuf[n] = '\0';
 }
 
-static void aorta_tls_capture_err(const char *fallback) {
+static void solen_tls_capture_err(const char *fallback) {
     unsigned long code = ERR_get_error();
     if (code != 0UL) {
-        ERR_error_string_n(code, aorta_tls_errbuf, sizeof(aorta_tls_errbuf));
+        ERR_error_string_n(code, solen_tls_errbuf, sizeof(solen_tls_errbuf));
         while (ERR_get_error() != 0UL) {
             /* Drain remaining errors so later calls on this thread start clean. */
         }
         return;
     }
-    if (aorta_tls_errbuf[0] == '\0') {
-        aorta_tls_set_err(fallback);
+    if (solen_tls_errbuf[0] == '\0') {
+        solen_tls_set_err(fallback);
     }
 }
 
-static void aorta_tls_capture_syscall_err(int saved_errno, const char *fallback) {
+static void solen_tls_capture_syscall_err(int saved_errno, const char *fallback) {
     if (ERR_peek_error() != 0UL) {
-        aorta_tls_capture_err(fallback);
+        solen_tls_capture_err(fallback);
         return;
     }
     if (saved_errno != 0) {
         (void)snprintf(
-            aorta_tls_errbuf,
-            sizeof(aorta_tls_errbuf),
+            solen_tls_errbuf,
+            sizeof(solen_tls_errbuf),
             "%s (errno=%d)",
             fallback != NULL ? fallback : "TLS syscall failed",
             saved_errno
         );
         return;
     }
-    aorta_tls_set_err("unexpected EOF from TLS peer");
+    solen_tls_set_err("unexpected EOF from TLS peer");
 }
 
-static int aorta_tls_apply_common_ctx_opts(SSL_CTX *ctx, uint64_t extra_opts) {
+static int solen_tls_apply_common_ctx_opts(SSL_CTX *ctx, uint64_t extra_opts) {
     if (SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION) != 1) {
-        aorta_tls_capture_err("SSL_CTX_set_min_proto_version failed");
+        solen_tls_capture_err("SSL_CTX_set_min_proto_version failed");
         return 0;
     }
     uint64_t opts = (uint64_t)SSL_OP_NO_COMPRESSION
@@ -107,73 +107,73 @@ static int aorta_tls_apply_common_ctx_opts(SSL_CTX *ctx, uint64_t extra_opts) {
     return 1;
 }
 
-SSL_CTX *aorta_tls_ctx_new_server(
+SSL_CTX *solen_tls_ctx_new_server(
     const char *cert_path,
     const char *key_path,
     const char *ca_path_or_null,
     int32_t require_client_cert
 ) {
-    aorta_tls_clear_err();
+    solen_tls_clear_err();
 
     if (cert_path == NULL || cert_path[0] == '\0') {
-        aorta_tls_set_err("server TLS cert_path cannot be empty");
+        solen_tls_set_err("server TLS cert_path cannot be empty");
         return NULL;
     }
     if (key_path == NULL || key_path[0] == '\0') {
-        aorta_tls_set_err("server TLS key_path cannot be empty");
+        solen_tls_set_err("server TLS key_path cannot be empty");
         return NULL;
     }
-    if (require_client_cert != AORTA_TLS_AUTH_NONE
-        && require_client_cert != AORTA_TLS_AUTH_REQUIRED
-        && require_client_cert != AORTA_TLS_AUTH_OPTIONAL)
+    if (require_client_cert != SOLEN_TLS_AUTH_NONE
+        && require_client_cert != SOLEN_TLS_AUTH_REQUIRED
+        && require_client_cert != SOLEN_TLS_AUTH_OPTIONAL)
     {
-        aorta_tls_set_err("invalid client auth mode");
+        solen_tls_set_err("invalid client auth mode");
         return NULL;
     }
 
     int has_ca = (ca_path_or_null != NULL && ca_path_or_null[0] != '\0');
-    if (require_client_cert != AORTA_TLS_AUTH_NONE && !has_ca) {
-        aorta_tls_set_err("client certificate authentication requires ca_path");
+    if (require_client_cert != SOLEN_TLS_AUTH_NONE && !has_ca) {
+        solen_tls_set_err("client certificate authentication requires ca_path");
         return NULL;
     }
 
     SSL_CTX *ctx = SSL_CTX_new(TLS_server_method());
     if (ctx == NULL) {
-        aorta_tls_capture_err("SSL_CTX_new(TLS_server_method) failed");
+        solen_tls_capture_err("SSL_CTX_new(TLS_server_method) failed");
         return NULL;
     }
 
-    if (!aorta_tls_apply_common_ctx_opts(ctx, (uint64_t)SSL_OP_CIPHER_SERVER_PREFERENCE)) {
+    if (!solen_tls_apply_common_ctx_opts(ctx, (uint64_t)SSL_OP_CIPHER_SERVER_PREFERENCE)) {
         SSL_CTX_free(ctx);
         return NULL;
     }
 
     if (SSL_CTX_use_certificate_chain_file(ctx, cert_path) != 1) {
-        aorta_tls_capture_err("failed to load server certificate chain");
+        solen_tls_capture_err("failed to load server certificate chain");
         SSL_CTX_free(ctx);
         return NULL;
     }
     if (SSL_CTX_use_PrivateKey_file(ctx, key_path, SSL_FILETYPE_PEM) != 1) {
-        aorta_tls_capture_err("failed to load server private key");
+        solen_tls_capture_err("failed to load server private key");
         SSL_CTX_free(ctx);
         return NULL;
     }
     if (SSL_CTX_check_private_key(ctx) != 1) {
-        aorta_tls_capture_err("server private key does not match certificate");
+        solen_tls_capture_err("server private key does not match certificate");
         SSL_CTX_free(ctx);
         return NULL;
     }
 
     if (has_ca) {
         if (SSL_CTX_load_verify_locations(ctx, ca_path_or_null, NULL) != 1) {
-            aorta_tls_capture_err("failed to load server CA bundle");
+            solen_tls_capture_err("failed to load server CA bundle");
             SSL_CTX_free(ctx);
             return NULL;
         }
-        if (require_client_cert != AORTA_TLS_AUTH_NONE) {
+        if (require_client_cert != SOLEN_TLS_AUTH_NONE) {
             STACK_OF(X509_NAME) *ca_names = SSL_load_client_CA_file(ca_path_or_null);
             if (ca_names == NULL) {
-                aorta_tls_capture_err("failed to load client CA names");
+                solen_tls_capture_err("failed to load client CA names");
                 SSL_CTX_free(ctx);
                 return NULL;
             }
@@ -181,17 +181,17 @@ SSL_CTX *aorta_tls_ctx_new_server(
         }
     }
 
-    if (require_client_cert == AORTA_TLS_AUTH_REQUIRED) {
+    if (require_client_cert == SOLEN_TLS_AUTH_REQUIRED) {
         SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT, NULL);
-    } else if (require_client_cert == AORTA_TLS_AUTH_OPTIONAL) {
+    } else if (require_client_cert == SOLEN_TLS_AUTH_OPTIONAL) {
         SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, NULL);
     } else {
         SSL_CTX_set_verify(ctx, SSL_VERIFY_NONE, NULL);
     }
 
-    static const unsigned char sid_ctx[] = "aorta-tls-v1";
+    static const unsigned char sid_ctx[] = "solen-tls-v1";
     if (SSL_CTX_set_session_id_context(ctx, sid_ctx, (unsigned int)(sizeof(sid_ctx) - 1u)) != 1) {
-        aorta_tls_capture_err("SSL_CTX_set_session_id_context failed");
+        solen_tls_capture_err("SSL_CTX_set_session_id_context failed");
         SSL_CTX_free(ctx);
         return NULL;
     }
@@ -199,27 +199,27 @@ SSL_CTX *aorta_tls_ctx_new_server(
     return ctx;
 }
 
-SSL_CTX *aorta_tls_ctx_new_client(
+SSL_CTX *solen_tls_ctx_new_client(
     const char *ca_path_or_null,
     const char *cert_path_or_null,
     const char *key_path_or_null
 ) {
-    aorta_tls_clear_err();
+    solen_tls_clear_err();
 
     int has_cert = (cert_path_or_null != NULL && cert_path_or_null[0] != '\0');
     int has_key = (key_path_or_null != NULL && key_path_or_null[0] != '\0');
     if (has_cert != has_key) {
-        aorta_tls_set_err("client cert_path and key_path must both be set or both omitted");
+        solen_tls_set_err("client cert_path and key_path must both be set or both omitted");
         return NULL;
     }
 
     SSL_CTX *ctx = SSL_CTX_new(TLS_client_method());
     if (ctx == NULL) {
-        aorta_tls_capture_err("SSL_CTX_new(TLS_client_method) failed");
+        solen_tls_capture_err("SSL_CTX_new(TLS_client_method) failed");
         return NULL;
     }
 
-    if (!aorta_tls_apply_common_ctx_opts(ctx, 0ULL)) {
+    if (!solen_tls_apply_common_ctx_opts(ctx, 0ULL)) {
         SSL_CTX_free(ctx);
         return NULL;
     }
@@ -227,13 +227,13 @@ SSL_CTX *aorta_tls_ctx_new_client(
     SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, NULL);
     if (ca_path_or_null != NULL && ca_path_or_null[0] != '\0') {
         if (SSL_CTX_load_verify_locations(ctx, ca_path_or_null, NULL) != 1) {
-            aorta_tls_capture_err("failed to load client CA bundle");
+            solen_tls_capture_err("failed to load client CA bundle");
             SSL_CTX_free(ctx);
             return NULL;
         }
     } else {
         if (SSL_CTX_set_default_verify_paths(ctx) != 1) {
-            aorta_tls_capture_err("failed to load system default CA bundle");
+            solen_tls_capture_err("failed to load system default CA bundle");
             SSL_CTX_free(ctx);
             return NULL;
         }
@@ -241,17 +241,17 @@ SSL_CTX *aorta_tls_ctx_new_client(
 
     if (has_cert && has_key) {
         if (SSL_CTX_use_certificate_chain_file(ctx, cert_path_or_null) != 1) {
-            aorta_tls_capture_err("failed to load client certificate chain");
+            solen_tls_capture_err("failed to load client certificate chain");
             SSL_CTX_free(ctx);
             return NULL;
         }
         if (SSL_CTX_use_PrivateKey_file(ctx, key_path_or_null, SSL_FILETYPE_PEM) != 1) {
-            aorta_tls_capture_err("failed to load client private key");
+            solen_tls_capture_err("failed to load client private key");
             SSL_CTX_free(ctx);
             return NULL;
         }
         if (SSL_CTX_check_private_key(ctx) != 1) {
-            aorta_tls_capture_err("client private key does not match certificate");
+            solen_tls_capture_err("client private key does not match certificate");
             SSL_CTX_free(ctx);
             return NULL;
         }
@@ -260,29 +260,29 @@ SSL_CTX *aorta_tls_ctx_new_client(
     return ctx;
 }
 
-void aorta_tls_ctx_free(SSL_CTX *ctx) {
+void solen_tls_ctx_free(SSL_CTX *ctx) {
     if (ctx != NULL) {
         SSL_CTX_free(ctx);
     }
 }
 
-static SSL *aorta_tls_wrap_fd(SSL_CTX *ctx, int32_t fd) {
+static SSL *solen_tls_wrap_fd(SSL_CTX *ctx, int32_t fd) {
     if (ctx == NULL) {
-        aorta_tls_set_err("TLS context handle is null");
+        solen_tls_set_err("TLS context handle is null");
         return NULL;
     }
     if (fd < 0) {
-        aorta_tls_set_err("invalid negative socket fd");
+        solen_tls_set_err("invalid negative socket fd");
         return NULL;
     }
 
     SSL *ssl = SSL_new(ctx);
     if (ssl == NULL) {
-        aorta_tls_capture_err("SSL_new failed");
+        solen_tls_capture_err("SSL_new failed");
         return NULL;
     }
     if (SSL_set_fd(ssl, (int)fd) != 1) {
-        aorta_tls_capture_err("SSL_set_fd failed");
+        solen_tls_capture_err("SSL_set_fd failed");
         SSL_free(ssl);
         return NULL;
     }
@@ -294,9 +294,9 @@ static SSL *aorta_tls_wrap_fd(SSL_CTX *ctx, int32_t fd) {
     return ssl;
 }
 
-SSL *aorta_tls_conn_new_server(SSL_CTX *ctx, int32_t fd) {
-    aorta_tls_clear_err();
-    SSL *ssl = aorta_tls_wrap_fd(ctx, fd);
+SSL *solen_tls_conn_new_server(SSL_CTX *ctx, int32_t fd) {
+    solen_tls_clear_err();
+    SSL *ssl = solen_tls_wrap_fd(ctx, fd);
     if (ssl == NULL) {
         return NULL;
     }
@@ -304,9 +304,9 @@ SSL *aorta_tls_conn_new_server(SSL_CTX *ctx, int32_t fd) {
     return ssl;
 }
 
-SSL *aorta_tls_conn_new_client(SSL_CTX *ctx, int32_t fd, const char *sni_or_ip_or_null) {
-    aorta_tls_clear_err();
-    SSL *ssl = aorta_tls_wrap_fd(ctx, fd);
+SSL *solen_tls_conn_new_client(SSL_CTX *ctx, int32_t fd, const char *sni_or_ip_or_null) {
+    solen_tls_clear_err();
+    SSL *ssl = solen_tls_wrap_fd(ctx, fd);
     if (ssl == NULL) {
         return NULL;
     }
@@ -314,7 +314,7 @@ SSL *aorta_tls_conn_new_client(SSL_CTX *ctx, int32_t fd, const char *sni_or_ip_o
     if (sni_or_ip_or_null != NULL && sni_or_ip_or_null[0] != '\0') {
         X509_VERIFY_PARAM *param = SSL_get0_param(ssl);
         if (param == NULL) {
-            aorta_tls_capture_err("SSL_get0_param failed");
+            solen_tls_capture_err("SSL_get0_param failed");
             SSL_free(ssl);
             return NULL;
         }
@@ -335,12 +335,12 @@ SSL *aorta_tls_conn_new_client(SSL_CTX *ctx, int32_t fd, const char *sni_or_ip_o
             ERR_clear_error();
             X509_VERIFY_PARAM_set_hostflags(param, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
             if (X509_VERIFY_PARAM_set1_host(param, host, 0u) != 1) {
-                aorta_tls_capture_err("X509_VERIFY_PARAM_set1_host failed");
+                solen_tls_capture_err("X509_VERIFY_PARAM_set1_host failed");
                 SSL_free(ssl);
                 return NULL;
             }
             if (SSL_set_tlsext_host_name(ssl, host) != 1) {
-                aorta_tls_capture_err("SSL_set_tlsext_host_name failed");
+                solen_tls_capture_err("SSL_set_tlsext_host_name failed");
                 SSL_free(ssl);
                 return NULL;
             }
@@ -351,57 +351,57 @@ SSL *aorta_tls_conn_new_client(SSL_CTX *ctx, int32_t fd, const char *sni_or_ip_o
     return ssl;
 }
 
-int32_t aorta_tls_handshake(SSL *ssl) {
+int32_t solen_tls_handshake(SSL *ssl) {
     if (ssl == NULL) {
-        aorta_tls_set_err("TLS connection handle is null");
-        return AORTA_TLS_ERROR;
+        solen_tls_set_err("TLS connection handle is null");
+        return SOLEN_TLS_ERROR;
     }
-    aorta_tls_clear_err();
+    solen_tls_clear_err();
     errno = 0;
 
     int rc = SSL_do_handshake(ssl);
     if (rc == 1) {
-        return AORTA_TLS_DONE;
+        return SOLEN_TLS_DONE;
     }
 
     int saved_errno = errno;
     int ssl_err = SSL_get_error(ssl, rc);
     if (ssl_err == SSL_ERROR_WANT_READ) {
-        return AORTA_TLS_WANT_READ;
+        return SOLEN_TLS_WANT_READ;
     }
     if (ssl_err == SSL_ERROR_WANT_WRITE) {
-        return AORTA_TLS_WANT_WRITE;
+        return SOLEN_TLS_WANT_WRITE;
     }
     if (ssl_err == SSL_ERROR_ZERO_RETURN) {
-        aorta_tls_set_err("peer closed connection during TLS handshake");
-        return AORTA_TLS_ERROR;
+        solen_tls_set_err("peer closed connection during TLS handshake");
+        return SOLEN_TLS_ERROR;
     }
     if (ssl_err == SSL_ERROR_SYSCALL) {
-        aorta_tls_capture_syscall_err(saved_errno, "TLS handshake syscall failed");
-        return AORTA_TLS_ERROR;
+        solen_tls_capture_syscall_err(saved_errno, "TLS handshake syscall failed");
+        return SOLEN_TLS_ERROR;
     }
-    aorta_tls_capture_err("TLS handshake failed");
-    return AORTA_TLS_ERROR;
+    solen_tls_capture_err("TLS handshake failed");
+    return SOLEN_TLS_ERROR;
 }
 
-int32_t aorta_tls_read(SSL *ssl, uint8_t *buf, uint64_t len) {
+int32_t solen_tls_read(SSL *ssl, uint8_t *buf, uint64_t len) {
     if (ssl == NULL) {
-        aorta_tls_set_err("TLS connection handle is null");
-        return AORTA_TLS_ERROR;
+        solen_tls_set_err("TLS connection handle is null");
+        return SOLEN_TLS_ERROR;
     }
     if (len == 0u) {
         return 0;
     }
     if (buf == NULL) {
-        aorta_tls_set_err("TLS read buffer is null");
-        return AORTA_TLS_ERROR;
+        solen_tls_set_err("TLS read buffer is null");
+        return SOLEN_TLS_ERROR;
     }
 
-    int chunk = (len > AORTA_TLS_MAX_IO_CHUNK)
-        ? (int)AORTA_TLS_MAX_IO_CHUNK
+    int chunk = (len > SOLEN_TLS_MAX_IO_CHUNK)
+        ? (int)SOLEN_TLS_MAX_IO_CHUNK
         : (int)len;
 
-    aorta_tls_clear_err();
+    solen_tls_clear_err();
     errno = 0;
 
     int rc = SSL_read(ssl, buf, chunk);
@@ -412,40 +412,40 @@ int32_t aorta_tls_read(SSL *ssl, uint8_t *buf, uint64_t len) {
     int saved_errno = errno;
     int ssl_err = SSL_get_error(ssl, rc);
     if (ssl_err == SSL_ERROR_ZERO_RETURN) {
-        return AORTA_TLS_EOF;
+        return SOLEN_TLS_EOF;
     }
     if (ssl_err == SSL_ERROR_WANT_READ) {
-        return AORTA_TLS_WANT_READ;
+        return SOLEN_TLS_WANT_READ;
     }
     if (ssl_err == SSL_ERROR_WANT_WRITE) {
-        return AORTA_TLS_WANT_WRITE;
+        return SOLEN_TLS_WANT_WRITE;
     }
     if (ssl_err == SSL_ERROR_SYSCALL) {
-        aorta_tls_capture_syscall_err(saved_errno, "TLS read syscall failed");
-        return AORTA_TLS_ERROR;
+        solen_tls_capture_syscall_err(saved_errno, "TLS read syscall failed");
+        return SOLEN_TLS_ERROR;
     }
-    aorta_tls_capture_err("TLS read failed");
-    return AORTA_TLS_ERROR;
+    solen_tls_capture_err("TLS read failed");
+    return SOLEN_TLS_ERROR;
 }
 
-int32_t aorta_tls_write(SSL *ssl, const uint8_t *buf, uint64_t len) {
+int32_t solen_tls_write(SSL *ssl, const uint8_t *buf, uint64_t len) {
     if (ssl == NULL) {
-        aorta_tls_set_err("TLS connection handle is null");
-        return AORTA_TLS_ERROR;
+        solen_tls_set_err("TLS connection handle is null");
+        return SOLEN_TLS_ERROR;
     }
     if (len == 0u) {
         return 0;
     }
     if (buf == NULL) {
-        aorta_tls_set_err("TLS write buffer is null");
-        return AORTA_TLS_ERROR;
+        solen_tls_set_err("TLS write buffer is null");
+        return SOLEN_TLS_ERROR;
     }
 
-    int chunk = (len > AORTA_TLS_MAX_IO_CHUNK)
-        ? (int)AORTA_TLS_MAX_IO_CHUNK
+    int chunk = (len > SOLEN_TLS_MAX_IO_CHUNK)
+        ? (int)SOLEN_TLS_MAX_IO_CHUNK
         : (int)len;
 
-    aorta_tls_clear_err();
+    solen_tls_clear_err();
     errno = 0;
 
     int rc = SSL_write(ssl, buf, chunk);
@@ -456,64 +456,64 @@ int32_t aorta_tls_write(SSL *ssl, const uint8_t *buf, uint64_t len) {
     int saved_errno = errno;
     int ssl_err = SSL_get_error(ssl, rc);
     if (ssl_err == SSL_ERROR_ZERO_RETURN) {
-        return AORTA_TLS_EOF;
+        return SOLEN_TLS_EOF;
     }
     if (ssl_err == SSL_ERROR_WANT_READ) {
-        return AORTA_TLS_WANT_READ;
+        return SOLEN_TLS_WANT_READ;
     }
     if (ssl_err == SSL_ERROR_WANT_WRITE) {
-        return AORTA_TLS_WANT_WRITE;
+        return SOLEN_TLS_WANT_WRITE;
     }
     if (ssl_err == SSL_ERROR_SYSCALL) {
-        aorta_tls_capture_syscall_err(saved_errno, "TLS write syscall failed");
-        return AORTA_TLS_ERROR;
+        solen_tls_capture_syscall_err(saved_errno, "TLS write syscall failed");
+        return SOLEN_TLS_ERROR;
     }
-    aorta_tls_capture_err("TLS write failed");
-    return AORTA_TLS_ERROR;
+    solen_tls_capture_err("TLS write failed");
+    return SOLEN_TLS_ERROR;
 }
 
-int32_t aorta_tls_shutdown(SSL *ssl) {
+int32_t solen_tls_shutdown(SSL *ssl) {
     if (ssl == NULL) {
-        aorta_tls_set_err("TLS connection handle is null");
-        return AORTA_TLS_ERROR;
+        solen_tls_set_err("TLS connection handle is null");
+        return SOLEN_TLS_ERROR;
     }
-    aorta_tls_clear_err();
+    solen_tls_clear_err();
     errno = 0;
 
     int rc = SSL_shutdown(ssl);
     if (rc == 1) {
-        return AORTA_TLS_DONE;
+        return SOLEN_TLS_DONE;
     }
     if (rc == 0) {
-        return AORTA_TLS_EOF;
+        return SOLEN_TLS_EOF;
     }
 
     int saved_errno = errno;
     int ssl_err = SSL_get_error(ssl, rc);
     if (ssl_err == SSL_ERROR_WANT_READ) {
-        return AORTA_TLS_WANT_READ;
+        return SOLEN_TLS_WANT_READ;
     }
     if (ssl_err == SSL_ERROR_WANT_WRITE) {
-        return AORTA_TLS_WANT_WRITE;
+        return SOLEN_TLS_WANT_WRITE;
     }
     if (ssl_err == SSL_ERROR_ZERO_RETURN) {
-        return AORTA_TLS_DONE;
+        return SOLEN_TLS_DONE;
     }
     if (ssl_err == SSL_ERROR_SYSCALL) {
-        aorta_tls_capture_syscall_err(saved_errno, "TLS shutdown syscall failed");
-        return AORTA_TLS_ERROR;
+        solen_tls_capture_syscall_err(saved_errno, "TLS shutdown syscall failed");
+        return SOLEN_TLS_ERROR;
     }
-    aorta_tls_capture_err("TLS shutdown failed");
-    return AORTA_TLS_ERROR;
+    solen_tls_capture_err("TLS shutdown failed");
+    return SOLEN_TLS_ERROR;
 }
 
-void aorta_tls_conn_free(SSL *ssl) {
+void solen_tls_conn_free(SSL *ssl) {
     if (ssl != NULL) {
         SSL_free(ssl);
     }
 }
 
-int32_t aorta_tls_pending(const SSL *ssl) {
+int32_t solen_tls_pending(const SSL *ssl) {
     if (ssl == NULL) {
         return 0;
     }
@@ -521,24 +521,24 @@ int32_t aorta_tls_pending(const SSL *ssl) {
     return n > 0 ? (int32_t)n : 0;
 }
 
-int32_t aorta_tls_protocol_version(const SSL *ssl) {
+int32_t solen_tls_protocol_version(const SSL *ssl) {
     if (ssl == NULL) {
         return 0;
     }
     return (int32_t)SSL_version(ssl);
 }
 
-int32_t aorta_tls_last_error(uint8_t *buf, uint64_t len) {
+int32_t solen_tls_last_error(uint8_t *buf, uint64_t len) {
     if (buf == NULL || len == 0u) {
         return 0;
     }
-    if (aorta_tls_errbuf[0] == '\0') {
-        aorta_tls_capture_err("unknown TLS error");
+    if (solen_tls_errbuf[0] == '\0') {
+        solen_tls_capture_err("unknown TLS error");
     }
-    size_t msg_len = strlen(aorta_tls_errbuf);
+    size_t msg_len = strlen(solen_tls_errbuf);
     size_t max_copy = (len - 1u < (uint64_t)msg_len) ? (size_t)(len - 1u) : msg_len;
     if (max_copy > 0u) {
-        memcpy(buf, aorta_tls_errbuf, max_copy);
+        memcpy(buf, solen_tls_errbuf, max_copy);
     }
     buf[max_copy] = '\0';
     return (int32_t)max_copy;

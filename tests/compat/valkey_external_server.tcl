@@ -1,5 +1,5 @@
 # Valkey tests/support/server.tcl adapted for running against an external
-# Redis/Valkey-compatible server (e.g., aorta).
+# Redis/Valkey-compatible server (e.g., solen).
 #
 # Differences from upstream Valkey tests/support/server.tcl:
 #   - Wraps SELECT 9, FLUSHALL, FUNCTION FLUSH, and CONFIG GET/SET overrides in

@@ -1,28 +1,28 @@
 #!/usr/bin/env python3
-"""Zero-dependency Kubernetes StatefulSet autoscaler/reconciler for aorta clusters.
+"""Zero-dependency Kubernetes StatefulSet autoscaler/reconciler for solen clusters.
 
-Reconciles an aorta StatefulSet safely across elastic scale-up and scale-down without
+Reconciles an solen StatefulSet safely across elastic scale-up and scale-down without
 losing quorum or acked data:
 
   * Tracks live cluster membership via `CLUSTER NODES` and replica balance via
     `CLUSTER SLOTS` against pod 0 (`<sts>-0.<headless>:<client_port>`).
   * Scale-up (`desired > active`):
       1. Ensures StatefulSet `spec.replicas >= desired` (when driven by annotation
-         `aorta.io/target-replicas`).
+         `solen.io/target-replicas`).
       2. Waits for every joining pod (`active..desired-1`) to pass `PING`.
       3. Computes the joining peers CSV (`<id>=<sts>-<id>.<headless>:6379:16379`)
          and issues `CLUSTER SCALEUP <csv>` on pod 0.
       4. Waits until all `0..desired-1` pods are active, balanced across all
          Multi-VSR+ groups, and `CLUSTER READY` succeeds.
   * Safe scale-down (`desired < active` and `desired >= RF`):
-      1. Fail-closed guard: NEVER drains or shrinks below `AORTA_RF`.
+      1. Fail-closed guard: NEVER drains or shrinks below `SOLEN_RF`.
       2. Issues `CLUSTER DRAINNODE <departing_ids>` on pod 0 BEFORE shrinking the
          StatefulSet (skipping re-issue if departing pods are already draining).
       3. Polls `CLUSTER SAFETOEXIT <id>` for every departing pod until ALL return `:1`.
       4. ONLY AFTER every departing pod reports `:1`, patches StatefulSet
          `spec.replicas` down to `desired`.
 
-Run `python3 aorta_autoscaler.py --self-test` to execute the built-in test suite.
+Run `python3 solen_autoscaler.py --self-test` to execute the built-in test suite.
 """
 
 from __future__ import annotations
@@ -45,7 +45,7 @@ import unittest
 import urllib.error
 import urllib.request
 
-LOG = logging.getLogger("aorta-autoscaler")
+LOG = logging.getLogger("solen-autoscaler")
 
 # Safety caps preventing unbounded allocations when decoding RESP responses.
 MAX_RESP_LINE_BYTES = 1 * 1024 * 1024
@@ -56,11 +56,11 @@ SA_TOKEN_PATH = "/var/run/secrets/kubernetes.io/serviceaccount/token"
 SA_CA_PATH = "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"
 SA_NAMESPACE_PATH = "/var/run/secrets/kubernetes.io/serviceaccount/namespace"
 
-DEFAULT_TARGET_ANNOTATION = "aorta.io/target-replicas"
+DEFAULT_TARGET_ANNOTATION = "solen.io/target-replicas"
 
 
 class RespError(RuntimeError):
-    """Error reply (`-...`) returned by an aorta server."""
+    """Error reply (`-...`) returned by an solen server."""
 
 
 class RespProtocolError(RuntimeError):
@@ -138,9 +138,9 @@ class ReconcileResult:
 
 @dataclass(frozen=True)
 class AutoscalerConfig:
-    statefulset: str = "aorta"
+    statefulset: str = "solen"
     namespace: str = "default"
-    headless_service: str = "aorta-headless"
+    headless_service: str = "solen-headless"
     client_port: int = 6379
     cluster_port: int = 16379
     rf: int = 3
@@ -263,7 +263,7 @@ def parse_resp_bytes(data: bytes) -> tuple[Any, bytes]:
     return value, stream.read()
 
 
-class AortaClientProtocol(Protocol):
+class SolenClientProtocol(Protocol):
     def ping(self, host: str, port: int) -> bool: ...
     def cluster_nodes(self, host: str, port: int) -> list[ClusterNodeInfo]: ...
     def cluster_slots(self, host: str, port: int) -> list[SlotGroupInfo]: ...
@@ -342,7 +342,7 @@ class RespClient:
 
 
 def parse_node_hex_id(hex_id: str) -> int:
-    """Decodes an aorta 40-char hex node ID (low 16 bits hold the numeric node_id)."""
+    """Decodes an solen 40-char hex node ID (low 16 bits hold the numeric node_id)."""
     raw = hex_id.strip()
     if not raw:
         raise ValueError("empty hex node ID")
@@ -350,7 +350,7 @@ def parse_node_hex_id(hex_id: str) -> int:
 
 
 def parse_cluster_nodes(raw: str) -> list[ClusterNodeInfo]:
-    """Parses Valkey/Redis `CLUSTER NODES` lines emitted by aorta."""
+    """Parses Valkey/Redis `CLUSTER NODES` lines emitted by solen."""
     nodes: list[ClusterNodeInfo] = []
     for line in raw.splitlines():
         stripped = line.strip()
@@ -614,20 +614,20 @@ class LocalK8sClient:
 # ---------------------------------------------------------------------------
 
 
-class AortaAutoscaler:
+class SolenAutoscaler:
     """StatefulSet reconciler guaranteeing RF-preserving scale-up and safe drain scale-down."""
 
     def __init__(
         self,
         cfg: AutoscalerConfig,
         k8s: K8sClientProtocol,
-        aorta: AortaClientProtocol,
+        solen: SolenClientProtocol,
         sleep_fn: Callable[[float], None] = time.sleep,
         monotonic_fn: Callable[[], float] = time.monotonic,
     ) -> None:
         self.cfg = cfg
         self.k8s = k8s
-        self.aorta = aorta
+        self.solen = solen
         self._sleep = sleep_fn
         self._monotonic = monotonic_fn
 
@@ -672,7 +672,7 @@ class AortaAutoscaler:
 
         pod0_host, pod0_port = self._pod0()
         try:
-            nodes = self.aorta.cluster_nodes(pod0_host, pod0_port)
+            nodes = self.solen.cluster_nodes(pod0_host, pod0_port)
         except Exception as exc:
             LOG.warning("Unable to query CLUSTER NODES on %s:%d: %s", pod0_host, pod0_port, exc)
             return ReconcileResult(ReconcileAction.ERROR, f"CLUSTER NODES failed: {exc}", desired=desired)
@@ -764,7 +764,7 @@ class AortaAutoscaler:
         ping_ok = self._wait_until(
             f"PING on joining pods {joining_ids}",
             lambda: all(
-                self.aorta.ping(self.cfg.pod_host(nid), self.cfg.client_port)
+                self.solen.ping(self.cfg.pod_host(nid), self.cfg.client_port)
                 for nid in joining_ids
             ),
         )
@@ -778,7 +778,7 @@ class AortaAutoscaler:
 
         LOG.info("Issuing CLUSTER SCALEUP %s on %s:%d", peers_csv, pod0_host, pod0_port)
         try:
-            swaps = self.aorta.cluster_scaleup(pod0_host, pod0_port, peers_csv)
+            swaps = self.solen.cluster_scaleup(pod0_host, pod0_port, peers_csv)
         except Exception as exc:
             LOG.error("CLUSTER SCALEUP failed: %s", exc)
             return ReconcileResult(
@@ -793,14 +793,14 @@ class AortaAutoscaler:
 
         def _is_balanced_and_ready() -> bool:
             try:
-                cur_nodes = self.aorta.cluster_nodes(pod0_host, pod0_port)
+                cur_nodes = self.solen.cluster_nodes(pod0_host, pod0_port)
                 cur_active = {n.node_id for n in cur_nodes if n.is_active}
                 if not set(target_ids).issubset(cur_active):
                     return False
-                slots = self.aorta.cluster_slots(pod0_host, pod0_port)
+                slots = self.solen.cluster_slots(pod0_host, pod0_port)
                 if not groups_are_balanced(slots, target_ids, self.cfg.rf):
                     return False
-                return self.aorta.cluster_ready(pod0_host, pod0_port)
+                return self.solen.cluster_ready(pod0_host, pod0_port)
             except Exception as exc:
                 LOG.debug("Balance poll error (retrying): %s", exc)
                 return False
@@ -872,7 +872,7 @@ class AortaAutoscaler:
                 pod0_port,
             )
             try:
-                swaps = self.aorta.cluster_drainnode(pod0_host, pod0_port, departing_csv)
+                swaps = self.solen.cluster_drainnode(pod0_host, pod0_port, departing_csv)
             except Exception as exc:
                 LOG.error("CLUSTER DRAINNODE failed (StatefulSet untouched): %s", exc)
                 return ReconcileResult(
@@ -895,7 +895,7 @@ class AortaAutoscaler:
         def _all_safe_to_exit() -> bool:
             for nid in departing_all:
                 try:
-                    if not self.aorta.cluster_safetoexit(pod0_host, pod0_port, nid):
+                    if not self.solen.cluster_safetoexit(pod0_host, pod0_port, nid):
                         return False
                 except Exception as exc:
                     LOG.debug("SAFETOEXIT poll error for node %d (retrying): %s", nid, exc)
@@ -943,11 +943,11 @@ def _make_hex_id(node_id: int) -> str:
 
 def _build_cluster_nodes_text(
     node_states: list[tuple[int, str, str, list[str]]],
-    headless: str = "aorta-headless",
-    sts: str = "aorta",
+    headless: str = "solen-headless",
+    sts: str = "solen",
     epoch: int = 1,
 ) -> str:
-    """Helper producing authentic aorta `CLUSTER NODES` text for tests."""
+    """Helper producing authentic solen `CLUSTER NODES` text for tests."""
     lines = []
     for nid, flags, link_state, slots in node_states:
         slot_str = (" " + " ".join(slots)) if slots else ""
@@ -990,8 +990,8 @@ class _FakeK8s:
         self.spec_replicas = replicas
 
 
-class _FakeAorta:
-    """Programmable in-memory aorta cluster mock verifying exact command order."""
+class _FakeSolen:
+    """Programmable in-memory solen cluster mock verifying exact command order."""
 
     def __init__(self, active_ids: list[int], rf: int = 3, num_groups: int = 12) -> None:
         self.active_ids: set[int] = set(active_ids)
@@ -1089,10 +1089,10 @@ class AutoscalerSelfTests(unittest.TestCase):
         return _sleep, _monotonic
 
     def test_resp_wire_encode_and_parse(self) -> None:
-        cmd = encode_resp_command("CLUSTER", "SCALEUP", "3=aorta-3.aorta-headless:6379:16379")
+        cmd = encode_resp_command("CLUSTER", "SCALEUP", "3=solen-3.solen-headless:6379:16379")
         self.assertEqual(
             cmd,
-            b"*3\r\n$7\r\nCLUSTER\r\n$7\r\nSCALEUP\r\n$35\r\n3=aorta-3.aorta-headless:6379:16379\r\n",
+            b"*3\r\n$7\r\nCLUSTER\r\n$7\r\nSCALEUP\r\n$35\r\n3=solen-3.solen-headless:6379:16379\r\n",
         )
         self.assertEqual(parse_resp_bytes(b"+PONG\r\n")[0], "PONG")
         self.assertEqual(parse_resp_bytes(b":1\r\n")[0], 1)
@@ -1102,16 +1102,16 @@ class AutoscalerSelfTests(unittest.TestCase):
 
         nested = (
             b"*1\r\n*5\r\n:0\r\n:1364\r\n"
-            b"*3\r\n$14\r\naorta-0.hl\r\n:6379\r\n$40\r\n"
+            b"*3\r\n$14\r\nsolen-0.hl\r\n:6379\r\n$40\r\n"
             + _make_hex_id(0).encode("ascii")
-            + b"\r\n*3\r\n$14\r\naorta-1.hl\r\n:6379\r\n$40\r\n"
+            + b"\r\n*3\r\n$14\r\nsolen-1.hl\r\n:6379\r\n$40\r\n"
             + _make_hex_id(1).encode("ascii")
-            + b"\r\n*3\r\n$14\r\naorta-2.hl\r\n:6379\r\n$40\r\n"
+            + b"\r\n*3\r\n$14\r\nsolen-2.hl\r\n:6379\r\n$40\r\n"
             + _make_hex_id(2).encode("ascii")
             + b"\r\n"
         )
-        # Fix bulk string lengths for "aorta-0.hl" (10 bytes)
-        nested = nested.replace(b"$14\r\naorta-", b"$10\r\naorta-")
+        # Fix bulk string lengths for "solen-0.hl" (10 bytes)
+        nested = nested.replace(b"$14\r\nsolen-", b"$10\r\nsolen-")
         val, rem = parse_resp_bytes(nested)
         self.assertEqual(rem, b"")
         parsed_slots = parse_cluster_slots(val)
@@ -1148,14 +1148,14 @@ class AutoscalerSelfTests(unittest.TestCase):
     def test_scale_up_3_to_6_state_machine(self) -> None:
         sleep_fn, mono_fn = self._make_clock()
         k8s = _FakeK8s(spec_replicas=3, annotations={DEFAULT_TARGET_ANNOTATION: "6"})
-        aorta = _FakeAorta(active_ids=[0, 1, 2], rf=3)
-        aorta.ping_ready_after = {3: 1, 4: 2, 5: 2}
-        aorta.balance_polls_needed = 2
+        solen = _FakeSolen(active_ids=[0, 1, 2], rf=3)
+        solen.ping_ready_after = {3: 1, 4: 2, 5: 2}
+        solen.balance_polls_needed = 2
 
-        ctl = AortaAutoscaler(
+        ctl = SolenAutoscaler(
             AutoscalerConfig(rf=3, op_timeout=60.0, step_poll_interval=1.0),
             k8s=k8s,
-            aorta=aorta,
+            solen=solen,
             sleep_fn=sleep_fn,
             monotonic_fn=mono_fn,
         )
@@ -1164,10 +1164,10 @@ class AutoscalerSelfTests(unittest.TestCase):
         self.assertEqual(k8s.patch_history, [6])
         self.assertEqual(k8s.spec_replicas, 6)
         self.assertIn(
-            "SCALEUP:3=aorta-3.aorta-headless:6379:16379,"
-            "4=aorta-4.aorta-headless:6379:16379,"
-            "5=aorta-5.aorta-headless:6379:16379",
-            aorta.events,
+            "SCALEUP:3=solen-3.solen-headless:6379:16379,"
+            "4=solen-4.solen-headless:6379:16379,"
+            "5=solen-5.solen-headless:6379:16379",
+            solen.events,
         )
         # Steady-state second pass must be a no-op.
         res2 = ctl.reconcile_once()
@@ -1176,22 +1176,22 @@ class AutoscalerSelfTests(unittest.TestCase):
     def test_safe_scale_down_6_to_3_waits_for_safetoexit_before_patch(self) -> None:
         sleep_fn, mono_fn = self._make_clock()
         k8s = _FakeK8s(spec_replicas=6, annotations={DEFAULT_TARGET_ANNOTATION: "3"})
-        aorta = _FakeAorta(active_ids=[0, 1, 2, 3, 4, 5], rf=3)
-        aorta.safetoexit_polls_needed = {5: 2, 4: 3, 3: 2}
+        solen = _FakeSolen(active_ids=[0, 1, 2, 3, 4, 5], rf=3)
+        solen.safetoexit_polls_needed = {5: 2, 4: 3, 3: 2}
 
         # Assert StatefulSet has NOT been shrunk during any SAFETOEXIT poll.
-        orig_safe = aorta.cluster_safetoexit
+        orig_safe = solen.cluster_safetoexit
 
         def _guarded_safe(host: str, port: int, nid: int) -> bool:
             self.assertEqual(k8s.spec_replicas, 6, "StatefulSet shrunk before SAFETOEXIT=1!")
             return orig_safe(host, port, nid)
 
-        aorta.cluster_safetoexit = _guarded_safe  # type: ignore[method-assign]
+        solen.cluster_safetoexit = _guarded_safe  # type: ignore[method-assign]
 
-        ctl = AortaAutoscaler(
+        ctl = SolenAutoscaler(
             AutoscalerConfig(rf=3, op_timeout=60.0, step_poll_interval=1.0),
             k8s=k8s,
-            aorta=aorta,
+            solen=solen,
             sleep_fn=sleep_fn,
             monotonic_fn=mono_fn,
         )
@@ -1199,9 +1199,9 @@ class AutoscalerSelfTests(unittest.TestCase):
         self.assertEqual(res.action, ReconcileAction.SCALED_DOWN)
         self.assertEqual(k8s.patch_history, [3])
         self.assertEqual(k8s.spec_replicas, 3)
-        self.assertEqual(aorta.events[0], "DRAINNODE:5,4,3")
-        self.assertIn("SAFETOEXIT:4->0", aorta.events)
-        self.assertIn("SAFETOEXIT:4->1", aorta.events)
+        self.assertEqual(solen.events[0], "DRAINNODE:5,4,3")
+        self.assertIn("SAFETOEXIT:4->0", solen.events)
+        self.assertIn("SAFETOEXIT:4->1", solen.events)
 
         # Next pass is steady state even while draining pods remain in CLUSTER NODES with nofailover.
         res2 = ctl.reconcile_once()
@@ -1210,46 +1210,46 @@ class AutoscalerSelfTests(unittest.TestCase):
     def test_scale_down_crash_recovery_skips_duplicate_drainnode(self) -> None:
         sleep_fn, mono_fn = self._make_clock()
         k8s = _FakeK8s(spec_replicas=6, annotations={DEFAULT_TARGET_ANNOTATION: "3"})
-        aorta = _FakeAorta(active_ids=[0, 1, 2], rf=3)
-        aorta.draining_ids = {3, 4, 5}
-        aorta.safetoexit_polls_needed = {5: 1, 4: 1, 3: 1}
+        solen = _FakeSolen(active_ids=[0, 1, 2], rf=3)
+        solen.draining_ids = {3, 4, 5}
+        solen.safetoexit_polls_needed = {5: 1, 4: 1, 3: 1}
 
-        ctl = AortaAutoscaler(
+        ctl = SolenAutoscaler(
             AutoscalerConfig(rf=3, op_timeout=60.0, step_poll_interval=1.0),
             k8s=k8s,
-            aorta=aorta,
+            solen=solen,
             sleep_fn=sleep_fn,
             monotonic_fn=mono_fn,
         )
         res = ctl.reconcile_once()
         self.assertEqual(res.action, ReconcileAction.SCALED_DOWN)
-        self.assertFalse(any(ev.startswith("DRAINNODE:") for ev in aorta.events))
+        self.assertFalse(any(ev.startswith("DRAINNODE:") for ev in solen.events))
         self.assertEqual(k8s.patch_history, [3])
 
     def test_fail_closed_below_rf_and_on_safetoexit_timeout(self) -> None:
         sleep_fn, mono_fn = self._make_clock()
         k8s_low = _FakeK8s(spec_replicas=3, annotations={DEFAULT_TARGET_ANNOTATION: "2"})
-        aorta = _FakeAorta(active_ids=[0, 1, 2], rf=3)
-        ctl = AortaAutoscaler(
+        solen = _FakeSolen(active_ids=[0, 1, 2], rf=3)
+        ctl = SolenAutoscaler(
             AutoscalerConfig(rf=3, op_timeout=5.0, step_poll_interval=1.0),
             k8s=k8s_low,
-            aorta=aorta,
+            solen=solen,
             sleep_fn=sleep_fn,
             monotonic_fn=mono_fn,
         )
         res_low = ctl.reconcile_once()
         self.assertEqual(res_low.action, ReconcileAction.REFUSED_BELOW_RF)
         self.assertEqual(k8s_low.patch_history, [])
-        self.assertEqual(aorta.events, [])
+        self.assertEqual(solen.events, [])
 
         # Timeout while draining must NOT shrink StatefulSet.
         k8s_to = _FakeK8s(spec_replicas=6, annotations={DEFAULT_TARGET_ANNOTATION: "3"})
-        aorta_stuck = _FakeAorta(active_ids=[0, 1, 2, 3, 4, 5], rf=3)
-        aorta_stuck.safetoexit_polls_needed = {5: 999, 4: 999, 3: 999}
-        ctl_to = AortaAutoscaler(
+        solen_stuck = _FakeSolen(active_ids=[0, 1, 2, 3, 4, 5], rf=3)
+        solen_stuck.safetoexit_polls_needed = {5: 999, 4: 999, 3: 999}
+        ctl_to = SolenAutoscaler(
             AutoscalerConfig(rf=3, op_timeout=3.0, step_poll_interval=1.0),
             k8s=k8s_to,
-            aorta=aorta_stuck,
+            solen=solen_stuck,
             sleep_fn=sleep_fn,
             monotonic_fn=mono_fn,
         )
@@ -1261,18 +1261,18 @@ class AutoscalerSelfTests(unittest.TestCase):
     def test_dry_run_performs_zero_mutations(self) -> None:
         sleep_fn, mono_fn = self._make_clock()
         k8s = _FakeK8s(spec_replicas=6, annotations={DEFAULT_TARGET_ANNOTATION: "3"})
-        aorta = _FakeAorta(active_ids=[0, 1, 2, 3, 4, 5], rf=3)
-        ctl = AortaAutoscaler(
+        solen = _FakeSolen(active_ids=[0, 1, 2, 3, 4, 5], rf=3)
+        ctl = SolenAutoscaler(
             AutoscalerConfig(rf=3, dry_run=True),
             k8s=k8s,
-            aorta=aorta,
+            solen=solen,
             sleep_fn=sleep_fn,
             monotonic_fn=mono_fn,
         )
         res = ctl.reconcile_once()
         self.assertEqual(res.action, ReconcileAction.DRY_RUN)
         self.assertEqual(k8s.patch_history, [])
-        self.assertEqual(aorta.events, [])
+        self.assertEqual(solen.events, [])
 
     def test_live_tcp_resp_client_with_auth(self) -> None:
         """Exercises RespClient over a real loopback TCP socket with AUTH + PING + SAFETOEXIT."""
@@ -1343,7 +1343,7 @@ def _run_self_test() -> int:
 
 
 def _default_namespace() -> str:
-    env_ns = os.environ.get("AORTA_NAMESPACE", "").strip()
+    env_ns = os.environ.get("SOLEN_NAMESPACE", "").strip()
     if env_ns:
         return env_ns
     if os.path.exists(SA_NAMESPACE_PATH):
@@ -1357,19 +1357,19 @@ def _default_namespace() -> str:
 def _load_requirepass(cli_val: Optional[str]) -> str:
     if cli_val:
         return cli_val
-    pw_file = os.environ.get("AORTA_REQUIREPASS_FILE", "").strip()
+    pw_file = os.environ.get("SOLEN_REQUIREPASS_FILE", "").strip()
     if pw_file and os.path.exists(pw_file):
         with open(pw_file, "r", encoding="utf-8") as fh:
             return fh.read().strip()
-    return os.environ.get("AORTA_REQUIREPASS", "").strip()
+    return os.environ.get("SOLEN_REQUIREPASS", "").strip()
 
 
 def _parse_args(argv: list[str]) -> argparse.Namespace:
-    sts_default = os.environ.get("AORTA_STATEFULSET", "aorta").strip() or "aorta"
-    headless_default = os.environ.get("AORTA_HEADLESS_SERVICE", f"{sts_default}-headless").strip()
+    sts_default = os.environ.get("SOLEN_STATEFULSET", "solen").strip() or "solen"
+    headless_default = os.environ.get("SOLEN_HEADLESS_SERVICE", f"{sts_default}-headless").strip()
 
     parser = argparse.ArgumentParser(
-        description="Safe StatefulSet elastic autoscaler for aorta Multi-VSR+ clusters."
+        description="Safe StatefulSet elastic autoscaler for solen Multi-VSR+ clusters."
     )
     parser.add_argument("--statefulset", default=sts_default)
     parser.add_argument("--namespace", default=_default_namespace())
@@ -1377,41 +1377,41 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument(
         "--client-port",
         type=int,
-        default=int(os.environ.get("AORTA_CLIENT_PORT", "6379")),
+        default=int(os.environ.get("SOLEN_CLIENT_PORT", "6379")),
     )
     parser.add_argument(
         "--cluster-port",
         type=int,
-        default=int(os.environ.get("AORTA_CLUSTER_PORT", "16379")),
+        default=int(os.environ.get("SOLEN_CLUSTER_PORT", "16379")),
     )
     parser.add_argument(
         "--rf",
         type=int,
-        default=int(os.environ.get("AORTA_RF", "3")),
+        default=int(os.environ.get("SOLEN_RF", "3")),
     )
     parser.add_argument(
         "--poll-interval",
         type=float,
-        default=float(os.environ.get("AORTA_POLL_INTERVAL", "5.0")),
+        default=float(os.environ.get("SOLEN_POLL_INTERVAL", "5.0")),
     )
     parser.add_argument(
         "--op-timeout",
         type=float,
-        default=float(os.environ.get("AORTA_OP_TIMEOUT", "300.0")),
+        default=float(os.environ.get("SOLEN_OP_TIMEOUT", "300.0")),
     )
     parser.add_argument(
         "--target-annotation",
-        default=os.environ.get("AORTA_TARGET_ANNOTATION", DEFAULT_TARGET_ANNOTATION),
+        default=os.environ.get("SOLEN_TARGET_ANNOTATION", DEFAULT_TARGET_ANNOTATION),
     )
     parser.add_argument(
         "--pod-host-template",
-        default=os.environ.get("AORTA_POD_HOST_TEMPLATE", "{sts}-{id}.{headless}"),
+        default=os.environ.get("SOLEN_POD_HOST_TEMPLATE", "{sts}-{id}.{headless}"),
     )
     parser.add_argument("--requirepass", default=None)
     parser.add_argument(
         "--dry-run",
         action="store_true",
-        default=os.environ.get("AORTA_DRY_RUN", "").lower() in ("1", "true", "yes"),
+        default=os.environ.get("SOLEN_DRY_RUN", "").lower() in ("1", "true", "yes"),
     )
     parser.add_argument("--once", action="store_true", help="Run one reconciliation cycle and exit")
     parser.add_argument(
@@ -1429,7 +1429,7 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--self-test", action="store_true", help="Run built-in unit tests and exit")
     parser.add_argument(
         "--log-level",
-        default=os.environ.get("AORTA_LOG_LEVEL", "INFO"),
+        default=os.environ.get("SOLEN_LOG_LEVEL", "INFO"),
     )
     return parser.parse_args(argv)
 
@@ -1446,7 +1446,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     )
 
     if args.rf < 1:
-        LOG.error("AORTA_RF must be >= 1, got %d", args.rf)
+        LOG.error("SOLEN_RF must be >= 1, got %d", args.rf)
         return 2
 
     cfg = AutoscalerConfig(
@@ -1476,8 +1476,8 @@ def main(argv: Optional[list[str]] = None) -> int:
     else:
         k8s = InClusterK8sClient()
 
-    aorta = RespClient(timeout=cfg.socket_timeout, requirepass=cfg.requirepass)
-    ctl = AortaAutoscaler(cfg=cfg, k8s=k8s, aorta=aorta)
+    solen = RespClient(timeout=cfg.socket_timeout, requirepass=cfg.requirepass)
+    ctl = SolenAutoscaler(cfg=cfg, k8s=k8s, solen=solen)
 
     stop_event = threading.Event()
 
@@ -1489,7 +1489,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     signal.signal(signal.SIGINT, _handle_signal)
 
     LOG.info(
-        "Starting aorta-autoscaler for StatefulSet %s/%s (headless=%s, rf=%d, dry_run=%s, poll=%.1fs)",
+        "Starting solen-autoscaler for StatefulSet %s/%s (headless=%s, rf=%d, dry_run=%s, poll=%.1fs)",
         cfg.namespace,
         cfg.statefulset,
         cfg.headless_service,

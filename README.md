@@ -1,4 +1,4 @@
-# aorta
+# solen
 
 High-performance, drop-in Redis/Valkey/DragonflyDB KV store written in [Blood](https://blood-lang.org/) (`0.0.25+`), powered by [`vsr-blood`](https://vsr.bloodpkgs.org/) for active-active multi-core HA clustering, disk WAL durability, and live elastic `3 <-> 6+` pod scaling.
 
@@ -12,7 +12,7 @@ Apple M1 Max (Arch Linux ARM64), identical Docker `--network host` containers wi
 - **Beats DragonflyDB df-v2.2.1 on 35 / 56 commands**
 - **Beats Redis 8.12.2 on 24 / 56 commands** (**#1 overall on 15 / 56 commands**)
 
-| Command | `aorta` (4c, Blood + `io_uring`) | Redis 8.12.2 (4 io-threads) | Valkey 8.1.13 (4 io-threads) | DragonflyDB 2.2.1 (4 proactors) | vs Redis | vs Valkey | vs DragonflyDB |
+| Command | `solen` (4c, Blood + `io_uring`) | Redis 8.12.2 (4 io-threads) | Valkey 8.1.13 (4 io-threads) | DragonflyDB 2.2.1 (4 proactors) | vs Redis | vs Valkey | vs DragonflyDB |
 |---|---:|---:|---:|---:|---:|---:|---:|
 | **PING** | **5,948,200** | 5,634,362 | 4,306,654 | 1,939,436 | **+6%** | **+38%** | **3.07×** |
 | **SET** | **2,802,266** | 3,695,844 | 1,951,220 | 613,032 | -24% | **+44%** | **4.57×** |
@@ -39,7 +39,7 @@ Apple M1 Max (Arch Linux ARM64), identical Docker `--network host` containers wi
 Reproduce the full 56-command suite on any Linux host with Docker:
 
 ```sh
-python3 scripts/bench_all_cmds.py --aorta-bin ./target/aorta --server-cpus 2-5 --client-cpus 6-9 --out bench_results.json
+python3 scripts/bench_all_cmds.py --solen-bin ./target/solen --server-cpus 2-5 --client-cpus 6-9 --out bench_results.json
 ```
 
 ### 3-Pod RF=3 Active-Active Multi-VSR+ Cluster (12 Consensus Groups)
@@ -67,7 +67,7 @@ Measured on `m1.local` (all 3 pods + 3 parallel `valkey-benchmark` clients on on
 
 ## Architecture
 
-See [docs/adr/0001-aorta-architecture.md](docs/adr/0001-aorta-architecture.md).
+See [docs/adr/0001-solen-architecture.md](docs/adr/0001-solen-architecture.md).
 
 ## Quick start
 
@@ -78,15 +78,15 @@ blood pkg fetch
 blood check --all-errors
 blood lint
 blood test --guard
-blood build aorta.main -o target/aorta --opt 3 --lto thin
+blood build solen.main -o target/solen --opt 3 --lto thin
 ```
 
 ### Standalone (multi-core)
 
 ```sh
-./target/aorta --host 0.0.0.0 --port 6379 --cores 4 --metrics-port 9121
+./target/solen --host 0.0.0.0 --port 6379 --cores 4 --metrics-port 9121
 # With authentication and group-committed disk WAL durability:
-./target/aorta --host 0.0.0.0 --port 6379 --requirepass secret --durability quorum-durable --data-dir ./aorta-data
+./target/solen --host 0.0.0.0 --port 6379 --requirepass secret --durability quorum-durable --data-dir ./solen-data
 ```
 
 ### 3-Pod Multi-Core HA Cluster (RF=3)
@@ -95,13 +95,13 @@ Space base cluster ports by at least `--cores` when running multiple pods on loc
 
 ```sh
 PEERS="0=127.0.0.1:17000:17100,1=127.0.0.1:17001:17110,2=127.0.0.1:17002:17120"
-./target/aorta --cluster-mode cluster --node-id 0 --cores 4 --rf 3 --peers "$PEERS"
-./target/aorta --cluster-mode cluster --node-id 1 --cores 4 --rf 3 --peers "$PEERS"
-./target/aorta --cluster-mode cluster --node-id 2 --cores 4 --rf 3 --peers "$PEERS"
+./target/solen --cluster-mode cluster --node-id 0 --cores 4 --rf 3 --peers "$PEERS"
+./target/solen --cluster-mode cluster --node-id 1 --cores 4 --rf 3 --peers "$PEERS"
+./target/solen --cluster-mode cluster --node-id 2 --cores 4 --rf 3 --peers "$PEERS"
 
 # Built-in Kubernetes readiness and preStop drain probes (zero external dependencies)
-./target/aorta --check-ready 127.0.0.1:17000
-./target/aorta --send-drain 127.0.0.1:17000
+./target/solen --check-ready 127.0.0.1:17000
+./target/solen --send-drain 127.0.0.1:17000
 ```
 
 ### Live Elastic Scaling (`3 <-> 6` Pods, Zero Data Loss)
@@ -109,9 +109,9 @@ PEERS="0=127.0.0.1:17000:17100,1=127.0.0.1:17001:17110,2=127.0.0.1:17002:17120"
 ```sh
 # 1. Start joining blank pods (3, 4, 5) with --join and full peer list
 PEERS6="$PEERS,3=127.0.0.1:17003:17130,4=127.0.0.1:17004:17140,5=127.0.0.1:17005:17150"
-./target/aorta --cluster-mode cluster --node-id 3 --cores 4 --rf 3 --join --peers "$PEERS6"
-./target/aorta --cluster-mode cluster --node-id 4 --cores 4 --rf 3 --join --peers "$PEERS6"
-./target/aorta --cluster-mode cluster --node-id 5 --cores 4 --rf 3 --join --peers "$PEERS6"
+./target/solen --cluster-mode cluster --node-id 3 --cores 4 --rf 3 --join --peers "$PEERS6"
+./target/solen --cluster-mode cluster --node-id 4 --cores 4 --rf 3 --join --peers "$PEERS6"
+./target/solen --cluster-mode cluster --node-id 5 --cores 4 --rf 3 --join --peers "$PEERS6"
 
 # 2. Rebalance RF=3 groups online via Ongaro §4.1 two-step (3 -> 4 -> 3) swaps
 valkey-cli -p 17000 CLUSTER SCALEUP "3=127.0.0.1:17003:17130,4=127.0.0.1:17004:17140,5=127.0.0.1:17005:17150"
@@ -124,7 +124,7 @@ valkey-cli -p 17000 CLUSTER SAFETOEXIT 5   # wait for :1 before terminating each
 ### Kubernetes, Helm & Zero-Data-Loss Autoscaler
 
 ```sh
-helm install aorta ./deploy/charts/aorta \
+helm install solen ./deploy/charts/solen \
   --set replicaCount=3 \
   --set cores=4 \
   --set durability=quorum-durable \
@@ -133,9 +133,9 @@ helm install aorta ./deploy/charts/aorta \
 ```
 
 - Raw StatefulSet manifest: [deploy/k8s-cluster-rf3.yaml](deploy/k8s-cluster-rf3.yaml)
-- Zero-dependency StatefulSet autoscaler (`CLUSTER SCALEUP` / `CLUSTER DRAINNODE` / `CLUSTER SAFETOEXIT`): [deploy/k8s-autoscaler.yaml](deploy/k8s-autoscaler.yaml) & [deploy/autoscaler/aorta_autoscaler.py](deploy/autoscaler/aorta_autoscaler.py)
-- Production Helm v3 chart (StatefulSet, PDB, headless/client Services, NetworkPolicy, ServiceMonitor, optional autoscaler): [deploy/charts/aorta/](deploy/charts/aorta/)
-- Docs site: [aorta.bloodpkgs.org](https://aorta.bloodpkgs.org/)
+- Zero-dependency StatefulSet autoscaler (`CLUSTER SCALEUP` / `CLUSTER DRAINNODE` / `CLUSTER SAFETOEXIT`): [deploy/k8s-autoscaler.yaml](deploy/k8s-autoscaler.yaml) & [deploy/autoscaler/solen_autoscaler.py](deploy/autoscaler/solen_autoscaler.py)
+- Production Helm v3 chart (StatefulSet, PDB, headless/client Services, NetworkPolicy, ServiceMonitor, optional autoscaler): [deploy/charts/solen/](deploy/charts/solen/)
+- Docs site: [solen.bloodpkgs.org](https://solen.bloodpkgs.org/)
 
 ## License
 

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Jepsen-style linearizability & nemesis soak harness for aorta.
+"""Jepsen-style linearizability & nemesis soak harness for solen.
 
-Spawns a live multi-pod RF=3 aorta cluster (1-core or 4-core; quorum-ram or
+Spawns a live multi-pod RF=3 solen cluster (1-core or 4-core; quorum-ram or
 quorum-durable) and runs concurrent client threads performing versioned monotonic
 register SET / INCR / GET operations while recording exact
 `(invoke_t, ok_t, op, key, val)` histories.
@@ -596,7 +596,7 @@ class PodSpec:
 
 
 class ClusterHarness:
-    """Manages 3..6 aorta pods with real kill -9, blank-RAM/WAL restarts, and elastic scaling."""
+    """Manages 3..6 solen pods with real kill -9, blank-RAM/WAL restarts, and elastic scaling."""
 
     def __init__(
         self,
@@ -609,7 +609,7 @@ class ClusterHarness:
         self.cores = cores
         self.durability = durability
         self.proxy_mode = proxy_mode
-        self.tmpdir = tempfile.mkdtemp(prefix="aorta-jepsen-")
+        self.tmpdir = tempfile.mkdtemp(prefix="solen-jepsen-")
         self.base_port = allocate_jepsen_port_base(cores)
         self.stride = max(10, cores + 4)
 
@@ -818,11 +818,11 @@ class ClusterHarness:
 
 def run_jepsen(args: argparse.Namespace) -> int:
     if not os.path.isfile(args.bin):
-        print(f"ERROR: aorta binary not found: {args.bin}", file=sys.stderr)
+        print(f"ERROR: solen binary not found: {args.bin}", file=sys.stderr)
         return 2
 
     print(
-        f"=== aorta Jepsen Linearizability & Nemesis Harness ===\n"
+        f"=== solen Jepsen Linearizability & Nemesis Harness ===\n"
         f"  bin={args.bin} durability={args.durability} cores={args.cores} "
         f"routing={args.routing} duration={args.duration}s clients={args.clients}"
     )
@@ -1142,8 +1142,8 @@ def run_jepsen(args: argparse.Namespace) -> int:
 
 
 def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
-    p = argparse.ArgumentParser(description="Jepsen-style linearizability & nemesis harness for aorta")
-    p.add_argument("--bin", default="target/aorta", help="Path to aorta binary")
+    p = argparse.ArgumentParser(description="Jepsen-style linearizability & nemesis harness for solen")
+    p.add_argument("--bin", default="target/solen", help="Path to solen binary")
     p.add_argument("--duration", type=float, default=30.0, help="Minimum soak duration in seconds")
     p.add_argument(
         "--durability",

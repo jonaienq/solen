@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Head-to-head RESP benchmark comparing aorta vs Valkey 8.1 vs DragonflyDB.
+# Head-to-head RESP benchmark comparing solen vs Valkey 8.1 vs DragonflyDB.
 # Uses Docker valkey-benchmark (or local valkey-benchmark/memtier_benchmark if present).
 
-AORTA_BIN="${AORTA_BIN:-./target/aorta}"
+SOLEN_BIN="${SOLEN_BIN:-./target/solen}"
 REQUESTS="${REQUESTS:-200000}"
 CLIENTS="${CLIENTS:-50}"
 PIPELINE="${PIPELINE:-16}"
@@ -24,14 +24,14 @@ run_bench() {
     fi
 }
 
-echo "Starting aorta standalone on :16391 ..."
-"${AORTA_BIN}" --port 16391 --cores 4 &
-AORTA_PID=$!
-trap 'kill ${AORTA_PID} 2>/dev/null || true; docker rm -f bench-valkey bench-dragonfly 2>/dev/null || true' EXIT
+echo "Starting solen standalone on :16391 ..."
+"${SOLEN_BIN}" --port 16391 --cores 4 &
+SOLEN_PID=$!
+trap 'kill ${SOLEN_PID} 2>/dev/null || true; docker rm -f bench-valkey bench-dragonfly 2>/dev/null || true' EXIT
 sleep 1
-run_bench "aorta (RF=1, 4 cores)" 16391
-kill "${AORTA_PID}" 2>/dev/null || true
-wait "${AORTA_PID}" 2>/dev/null || true
+run_bench "solen (RF=1, 4 cores)" 16391
+kill "${SOLEN_PID}" 2>/dev/null || true
+wait "${SOLEN_PID}" 2>/dev/null || true
 
 if command -v docker >/dev/null 2>&1; then
     echo "Starting Valkey 8.1 (4 io-threads) on :16392 ..."

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Reproducible Valkey TCL compatibility harness for aorta.
+# Reproducible Valkey TCL compatibility harness for solen.
 #
-# Runs upstream Valkey TCL unit suites against fresh aorta instances across one
+# Runs upstream Valkey TCL unit suites against fresh solen instances across one
 # or more core counts (default: 1 and 4), flags any 1C vs 4C divergence, and
 # prints a markdown summary table with pass rates.
 #
@@ -9,7 +9,7 @@
 #   tests/compat/run_valkey_tcl.sh [options]
 #
 # Options:
-#   --bin <path>               Path to aorta binary (default: ./target/aorta)
+#   --bin <path>               Path to solen binary (default: ./target/solen)
 #   --cores <list>             Comma- or space-separated core counts (default: 1,4)
 #   --suites <list>            Space- or comma-separated Valkey unit suites
 #   --include-scripting        Also run EVAL-only unit/scripting (redis.* API)
@@ -29,7 +29,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 EXTERNAL_SERVER_TCL="$SCRIPT_DIR/valkey_external_server.tcl"
 
-AORTA_BIN="./target/aorta"
+SOLEN_BIN="./target/solen"
 CORES_ARG="1,4"
 DEFAULT_SUITES="unit/type/string unit/type/incr unit/type/hash unit/hashexpire unit/type/list unit/type/set unit/type/zset unit/type/stream unit/type/stream-cgroups unit/expire unit/keyspace unit/scan unit/multi unit/pubsub unit/protocol unit/bitops unit/hyperloglog"
 SUITES_ARG="$DEFAULT_SUITES"
@@ -50,11 +50,11 @@ usage() {
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --bin)
-            AORTA_BIN="${2:?--bin requires a value}"
+            SOLEN_BIN="${2:?--bin requires a value}"
             shift 2
             ;;
         --bin=*)
-            AORTA_BIN="${1#*=}"
+            SOLEN_BIN="${1#*=}"
             shift
             ;;
         --cores)
@@ -134,15 +134,15 @@ while [[ $# -gt 0 ]]; do
 done
 
 # Resolve binary path relative to current working directory or repo root.
-if [[ ! -x "$AORTA_BIN" ]]; then
-    if [[ -x "$REPO_ROOT/$AORTA_BIN" ]]; then
-        AORTA_BIN="$REPO_ROOT/$AORTA_BIN"
+if [[ ! -x "$SOLEN_BIN" ]]; then
+    if [[ -x "$REPO_ROOT/$SOLEN_BIN" ]]; then
+        SOLEN_BIN="$REPO_ROOT/$SOLEN_BIN"
     else
-        echo "ERROR: aorta binary not found or not executable: $AORTA_BIN" >&2
+        echo "ERROR: solen binary not found or not executable: $SOLEN_BIN" >&2
         exit 2
     fi
 fi
-AORTA_BIN="$(cd "$(dirname "$AORTA_BIN")" && pwd)/$(basename "$AORTA_BIN")"
+SOLEN_BIN="$(cd "$(dirname "$SOLEN_BIN")" && pwd)/$(basename "$SOLEN_BIN")"
 
 if [[ ! -f "$EXTERNAL_SERVER_TCL" ]]; then
     echo "ERROR: missing external server harness: $EXTERNAL_SERVER_TCL" >&2
@@ -192,7 +192,7 @@ fi
 # Workspace & Cleanup Trap
 # ---------------------------------------------------------------------------
 
-WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/aorta-valkey-tcl.XXXXXX")"
+WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/solen-valkey-tcl.XXXXXX")"
 if [[ -n "$OUT_DIR" ]]; then
     mkdir -p "$OUT_DIR"
     RESULTS_DIR="$OUT_DIR"
@@ -201,24 +201,24 @@ else
     mkdir -p "$RESULTS_DIR"
 fi
 
-ACTIVE_AORTA_PID=""
+ACTIVE_SOLEN_PID=""
 ACTIVE_DOCKER_NAME=""
 
-stop_active_aorta() {
-    if [[ -n "$ACTIVE_AORTA_PID" ]]; then
-        if kill -0 "$ACTIVE_AORTA_PID" 2>/dev/null; then
-            kill "$ACTIVE_AORTA_PID" 2>/dev/null || true
+stop_active_solen() {
+    if [[ -n "$ACTIVE_SOLEN_PID" ]]; then
+        if kill -0 "$ACTIVE_SOLEN_PID" 2>/dev/null; then
+            kill "$ACTIVE_SOLEN_PID" 2>/dev/null || true
             local i=0
-            while [[ $i -lt 30 ]] && kill -0 "$ACTIVE_AORTA_PID" 2>/dev/null; do
+            while [[ $i -lt 30 ]] && kill -0 "$ACTIVE_SOLEN_PID" 2>/dev/null; do
                 sleep 0.05
                 i=$((i + 1))
             done
-            if kill -0 "$ACTIVE_AORTA_PID" 2>/dev/null; then
-                kill -9 "$ACTIVE_AORTA_PID" 2>/dev/null || true
+            if kill -0 "$ACTIVE_SOLEN_PID" 2>/dev/null; then
+                kill -9 "$ACTIVE_SOLEN_PID" 2>/dev/null || true
             fi
         fi
-        wait "$ACTIVE_AORTA_PID" 2>/dev/null || true
-        ACTIVE_AORTA_PID=""
+        wait "$ACTIVE_SOLEN_PID" 2>/dev/null || true
+        ACTIVE_SOLEN_PID=""
     fi
 }
 
@@ -231,7 +231,7 @@ stop_active_docker() {
 
 cleanup() {
     stop_active_docker
-    stop_active_aorta
+    stop_active_solen
     rm -rf "$WORK_DIR"
 }
 trap cleanup EXIT INT TERM
@@ -319,11 +319,11 @@ ensure_docker_tcl_image() {
     if ! command -v docker >/dev/null 2>&1; then
         return 1
     fi
-    if docker image inspect aorta-valkey-tcl:local >/dev/null 2>&1; then
-        DOCKER_IMAGE="aorta-valkey-tcl:local"
+    if docker image inspect solen-valkey-tcl:local >/dev/null 2>&1; then
+        DOCKER_IMAGE="solen-valkey-tcl:local"
         return 0
     fi
-    echo "Building cached Tcl runner image 'aorta-valkey-tcl:local' (alpine:3.21 + tcl)..." >&2
+    echo "Building cached Tcl runner image 'solen-valkey-tcl:local' (alpine:3.21 + tcl)..." >&2
     local df_dir="$WORK_DIR/docker-tcl"
     mkdir -p "$df_dir"
     cat > "$df_dir/Dockerfile.alpine" <<'EOF'
@@ -331,8 +331,8 @@ FROM alpine:3.21
 RUN apk add --no-cache tcl
 ENTRYPOINT ["tclsh"]
 EOF
-    if docker build -q -t aorta-valkey-tcl:local -f "$df_dir/Dockerfile.alpine" "$df_dir" >/dev/null 2>&1; then
-        DOCKER_IMAGE="aorta-valkey-tcl:local"
+    if docker build -q -t solen-valkey-tcl:local -f "$df_dir/Dockerfile.alpine" "$df_dir" >/dev/null 2>&1; then
+        DOCKER_IMAGE="solen-valkey-tcl:local"
         return 0
     fi
     echo "Alpine build unavailable; falling back to debian:trixie-slim + tcl..." >&2
@@ -341,8 +341,8 @@ FROM debian:trixie-slim
 RUN apt-get update && apt-get install -y --no-install-recommends tcl && rm -rf /var/lib/apt/lists/*
 ENTRYPOINT ["tclsh"]
 EOF
-    if docker build -q -t aorta-valkey-tcl:local -f "$df_dir/Dockerfile.debian" "$df_dir" >/dev/null 2>&1; then
-        DOCKER_IMAGE="aorta-valkey-tcl:local"
+    if docker build -q -t solen-valkey-tcl:local -f "$df_dir/Dockerfile.debian" "$df_dir" >/dev/null 2>&1; then
+        DOCKER_IMAGE="solen-valkey-tcl:local"
         return 0
     fi
     return 1
@@ -530,8 +530,8 @@ printf '#!/bin/sh\nexit 0\n' > "$FAKE_BIN_DIR/valkey-server"
 chmod +x "$FAKE_BIN_DIR/valkey-server"
 cp "$FAKE_BIN_DIR/valkey-server" "$FAKE_BIN_DIR/valkey-cli"
 
-echo "=== aorta Valkey TCL Parity Harness ==="
-echo "  binary:  $AORTA_BIN"
+echo "=== solen Valkey TCL Parity Harness ==="
+echo "  binary:  $SOLEN_BIN"
 echo "  runner:  $EFFECTIVE_RUNNER (${TCLSH_BIN:-$DOCKER_IMAGE})"
 echo "  tests:   $VALKEY_TESTS_ABS"
 echo "  cores:   ${CORES[*]}"
@@ -549,14 +549,14 @@ for core in "${CORES[@]}"; do
         meta_file="$RESULTS_DIR/${core}c/${slug}.meta"
 
         port="$(pick_free_port)"
-        "$AORTA_BIN" --host "$BIND_HOST" --port "$port" --cores "$core" >"$srv_log" 2>&1 &
-        ACTIVE_AORTA_PID=$!
+        "$SOLEN_BIN" --host "$BIND_HOST" --port "$port" --cores "$core" >"$srv_log" 2>&1 &
+        ACTIVE_SOLEN_PID=$!
 
-        if ! wait_for_ping "127.0.0.1" "$port" "$ACTIVE_AORTA_PID"; then
+        if ! wait_for_ping "127.0.0.1" "$port" "$ACTIVE_SOLEN_PID"; then
             echo "  [${core}C] ${suite}: SERVER_START_FAILED (see $srv_log)" >&2
             printf 'status=CRASH\nexit_code=1\nelapsed_ms=0\n' > "$meta_file"
             : > "$out_file"
-            stop_active_aorta
+            stop_active_solen
             continue
         fi
 
@@ -580,7 +580,7 @@ for core in "${CORES[@]}"; do
             rc=$?
             set -e
         else
-            ACTIVE_DOCKER_NAME="aorta-vtcl-${$}-${core}c-${slug}"
+            ACTIVE_DOCKER_NAME="solen-vtcl-${$}-${core}c-${slug}"
             docker_args=(
                 run --rm
                 --name "$ACTIVE_DOCKER_NAME"
@@ -620,10 +620,10 @@ for core in "${CORES[@]}"; do
         elapsed_ms=$((t1_ms - t0_ms))
 
         server_alive=1
-        if ! kill -0 "$ACTIVE_AORTA_PID" 2>/dev/null; then
+        if ! kill -0 "$ACTIVE_SOLEN_PID" 2>/dev/null; then
             server_alive=0
         fi
-        stop_active_aorta
+        stop_active_solen
 
         status="OK"
         if [[ "$rc" -eq 124 ]]; then

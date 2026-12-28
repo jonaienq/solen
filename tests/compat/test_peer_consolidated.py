@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Consolidated E2E peer conformance, security, concurrency & durability suite for aorta.
+"""Consolidated E2E peer conformance, security, concurrency & durability suite for solen.
 
 Zero-external-dependency Python 3 (stdlib only) test harness porting the highest-signal
 regressions and invariants from Valkey, DragonflyDB, Garnet, and Kvrocks across 9 groups:
@@ -20,7 +20,7 @@ regressions and invariants from Valkey, DragonflyDB, Garnet, and Kvrocks across 
   9. durability      - WAL SIGKILL no-resurrection, Garnet torn-tail & bad-CRC recovery, SIGTERM exit 0
 
 Usage:
-  tests/compat/test_peer_consolidated.py --bin ./target/aorta [--cores both|1|4] [--group all|...]
+  tests/compat/test_peer_consolidated.py --bin ./target/solen [--cores both|1|4] [--group all|...]
   tests/compat/test_peer_consolidated.py --host 127.0.0.1 --port 6379 [--group all|...]
 """
 
@@ -392,8 +392,8 @@ def pick_free_port() -> int:
         return int(s.getsockname()[1])
 
 
-class AortaServer:
-    """Manages an isolated aorta server subprocess with clean shutdown / SIGKILL support."""
+class SolenServer:
+    """Manages an isolated solen server subprocess with clean shutdown / SIGKILL support."""
 
     def __init__(
         self,
@@ -411,11 +411,11 @@ class AortaServer:
         self.host = "127.0.0.1"
         self.port = pick_free_port()
         self.proc: Optional[subprocess.Popen[bytes]] = None
-        self._tmp_dir = tempfile.mkdtemp(prefix="aorta-peer-srv-")
-        self.log_path = os.path.join(self._tmp_dir, "aorta.log")
+        self._tmp_dir = tempfile.mkdtemp(prefix="solen-peer-srv-")
+        self.log_path = os.path.join(self._tmp_dir, "solen.log")
         self._log_file: Optional[Any] = None
 
-    def start(self, ready_timeout: float = 8.0) -> "AortaServer":
+    def start(self, ready_timeout: float = 8.0) -> "SolenServer":
         cmd = [
             self.bin_path,
             "--host",
@@ -444,7 +444,7 @@ class AortaServer:
         while time.monotonic() < deadline:
             if self.proc.poll() is not None:
                 raise RuntimeError(
-                    f"aorta exited prematurely with rc={self.proc.returncode}\n"
+                    f"solen exited prematurely with rc={self.proc.returncode}\n"
                     f"cmd={cmd}\nlog:\n{self.tail_log()}"
                 )
             try:
@@ -462,7 +462,7 @@ class AortaServer:
 
         self.kill_sigkill()
         raise RuntimeError(
-            f"aorta did not become ready on {self.host}:{self.port} within {ready_timeout}s "
+            f"solen did not become ready on {self.host}:{self.port} within {ready_timeout}s "
             f"(last_err={last_err})\nlog:\n{self.tail_log()}"
         )
 
@@ -522,7 +522,7 @@ class AortaServer:
         self.stop_sigterm(timeout=2.0)
         shutil.rmtree(self._tmp_dir, ignore_errors=True)
 
-    def __enter__(self) -> "AortaServer":
+    def __enter__(self) -> "SolenServer":
         return self.start()
 
     def __exit__(self, *_: Any) -> None:
@@ -586,7 +586,7 @@ def parse_info_int(info_text: str, field: str) -> int:
 # ---------------------------------------------------------------------------
 
 def test_command_no_phantom_commands(ctx: TestCtx) -> None:
-    """[Aorta Self-Check / Valkey unit/command] Every command advertised by COMMAND must be dispatched (zero ERR unknown command)."""
+    """[Solen Self-Check / Valkey unit/command] Every command advertised by COMMAND must be dispatched (zero ERR unknown command)."""
     skip_direct_probe = {
         "QUIT", "SHUTDOWN", "SUBSCRIBE", "PSUBSCRIBE", "SSUBSCRIBE",
         "MONITOR", "SYNC", "PSYNC", "DEBUG", "RESET", "MIGRATE",
@@ -633,7 +633,7 @@ def test_command_no_phantom_commands(ctx: TestCtx) -> None:
 
 
 def test_previously_phantom_generic_and_string_commands(ctx: TestCtx) -> None:
-    """[Aorta / Valkey parity] Previously-phantom generic & string commands: GETSET, MSETNX, KEYS, SELECT, SAVE, BGSAVE, READONLY, READWRITE."""
+    """[Solen / Valkey parity] Previously-phantom generic & string commands: GETSET, MSETNX, KEYS, SELECT, SAVE, BGSAVE, READONLY, READWRITE."""
     with ctx.conn() as c:
         k_gs = ctx.k("p:getset")
         c.cmd("DEL", k_gs)
@@ -669,7 +669,7 @@ def test_previously_phantom_generic_and_string_commands(ctx: TestCtx) -> None:
 
 
 def test_previously_phantom_hash_and_list_commands(ctx: TestCtx) -> None:
-    """[Aorta / Valkey parity] Previously-phantom hash & list commands: HMSET, HSETNX, HTTL, HPERSIST, LPOS."""
+    """[Solen / Valkey parity] Previously-phantom hash & list commands: HMSET, HSETNX, HTTL, HPERSIST, LPOS."""
     with ctx.conn() as c:
         hk = ctx.k("p:hash")
         c.cmd("DEL", hk)
@@ -695,7 +695,7 @@ def test_previously_phantom_hash_and_list_commands(ctx: TestCtx) -> None:
 
 
 def test_previously_phantom_set_and_zset_commands(ctx: TestCtx) -> None:
-    """[Aorta / Valkey parity] Previously-phantom set & zset commands: SMISMEMBER, SINTERCARD, S*STORE, ZMSCORE, ZREVRANK, ZREVRANGEBYSCORE."""
+    """[Solen / Valkey parity] Previously-phantom set & zset commands: SMISMEMBER, SINTERCARD, S*STORE, ZMSCORE, ZREVRANK, ZREVRANGEBYSCORE."""
     with ctx.conn() as c:
         s1, s2 = ctx.k("p:s1"), ctx.k("p:s2")
         si, su, sd = ctx.k("p:sinter"), ctx.k("p:sunion"), ctx.k("p:sdiff")
@@ -726,7 +726,7 @@ def test_previously_phantom_set_and_zset_commands(ctx: TestCtx) -> None:
 
 
 def test_previously_phantom_scripting_ro_commands(ctx: TestCtx) -> None:
-    """[Aorta / Valkey parity] Previously-phantom EVAL_RO & EVALSHA_RO execute read scripts cleanly."""
+    """[Solen / Valkey parity] Previously-phantom EVAL_RO & EVALSHA_RO execute read scripts cleanly."""
     with ctx.conn() as c:
         k = ctx.k("p:evalro")
         c.cmd("SET", k, "hello-ro")
@@ -749,7 +749,7 @@ def test_time_client_and_config_parity(ctx: TestCtx) -> None:
 
         assert _is_ok(c.cmd("CLIENT", "SETNAME", "peer-harness-conn"))
         assert c.cmd("CLIENT", "GETNAME") == b"peer-harness-conn"
-        assert _is_ok(c.cmd("CLIENT", "SETINFO", "LIB-NAME", "aorta-peer-suite"))
+        assert _is_ok(c.cmd("CLIENT", "SETINFO", "LIB-NAME", "solen-peer-suite"))
         assert _is_ok(c.cmd("CLIENT", "SETINFO", "LIB-VER", "1.0.0"))
         clist = _s(c.cmd("CLIENT", "LIST"))
         assert "name=peer-harness-conn" in clist, f"CLIENT LIST missing client name:\n{clist}"
@@ -787,7 +787,7 @@ def test_no_resp_injection(ctx: TestCtx) -> None:
 def test_no_resp_injection_before_auth(ctx: TestCtx) -> None:
     """[Dragonfly eval_test.py] CRLF in unknown command before AUTH must not inject a frame before next command's -NOAUTH."""
     bin_path = ctx.require_bin("needs --requirepass server")
-    with AortaServer(bin_path, cores=ctx.cores, requirepass="testpass") as srv:
+    with SolenServer(bin_path, cores=ctx.cores, requirepass="testpass") as srv:
         with RawRespClient(srv.host, srv.port, timeout=3.0) as c:
             bad_name = b"NOSUCH\r\n+INJECTED\r\n"
             wire = (
@@ -806,7 +806,7 @@ def test_no_resp_injection_before_auth(ctx: TestCtx) -> None:
 def test_auth_requirepass_hello_and_reset(ctx: TestCtx) -> None:
     """[Valkey Auth / Dragonfly connection_test.py] Under --requirepass: PING/HELLO require auth, HELLO 3 AUTH works, RESET deauthenticates."""
     bin_path = ctx.require_bin("needs --requirepass server")
-    with AortaServer(bin_path, cores=ctx.cores, requirepass="secret-42") as srv:
+    with SolenServer(bin_path, cores=ctx.cores, requirepass="secret-42") as srv:
         with RawRespClient(srv.host, srv.port, timeout=3.0) as c:
             assert_resp_error(lambda: c.cmd("PING"), r"NOAUTH", "unauth PING")
             assert_resp_error(lambda: c.cmd("GET", "k"), r"NOAUTH", "unauth GET")
@@ -957,7 +957,7 @@ def test_cve_2026_111279_extreme_negative_rand_count(ctx: TestCtx) -> None:
 
 
 def test_lua_dag_table_return_bomb(ctx: TestCtx) -> None:
-    """[Aorta / Dragonfly Lua Bombs] 30-level DAG table return bomb (2^30 logical nodes) must fail safely without OOM or hang."""
+    """[Solen / Dragonfly Lua Bombs] 30-level DAG table return bomb (2^30 logical nodes) must fail safely without OOM or hang."""
     script = "local t = {1}; for i = 1, 30 do t = {t, t} end; return t"
     with ctx.conn(timeout=4.0) as c:
         t0 = time.monotonic()
@@ -967,7 +967,7 @@ def test_lua_dag_table_return_bomb(ctx: TestCtx) -> None:
 
 
 def test_lua_memory_oom_bomb_and_unpack_bounds(ctx: TestCtx) -> None:
-    """[Aorta / Dragonfly Lua Bombs] 1 MiB x 10k table OOM bomb, extreme i64 unpack bounds, and math.huge return are handled safely."""
+    """[Solen / Dragonfly Lua Bombs] 1 MiB x 10k table OOM bomb, extreme i64 unpack bounds, and math.huge return are handled safely."""
     with ctx.conn(timeout=5.0) as c:
         # 1. 1 MiB x 10,000 (~10 GiB) Lua allocation bomb
         oom_script = (
@@ -1019,11 +1019,11 @@ def test_lua_eval_ro_denies_write_and_admin_commands(ctx: TestCtx) -> None:
 
 
 def test_maxmemory_noeviction_strict_oom(ctx: TestCtx) -> None:
-    """[Aorta / Dragonfly maxmemory] Strict --maxmemory under noeviction rejects oversized single SET and steady growth with -OOM."""
+    """[Solen / Dragonfly maxmemory] Strict --maxmemory under noeviction rejects oversized single SET and steady growth with -OOM."""
     bin_path = ctx.require_bin("needs --maxmemory server")
     # Use 64 KiB budget per core so both 1C and 4C have a deterministic tight cap.
     budget = 65536 * ctx.cores
-    with AortaServer(
+    with SolenServer(
         bin_path,
         cores=ctx.cores,
         extra_args=["--maxmemory", str(budget), "--eviction", "noeviction"],
@@ -1061,7 +1061,7 @@ def test_maxmemory_noeviction_strict_oom(ctx: TestCtx) -> None:
 
 
 def test_max_conn_read_buf_oversized_frame_no_spin(ctx: TestCtx) -> None:
-    """[Aorta MAX_CONN_READ_BUF] Incomplete 17 MiB bulk frame (>16 MiB cap) closes/errors cleanly without CPU busy-spin."""
+    """[Solen MAX_CONN_READ_BUF] Incomplete 17 MiB bulk frame (>16 MiB cap) closes/errors cleanly without CPU busy-spin."""
     with ctx.conn(timeout=4.0) as bad:
         assert bad.sock is not None
         # Send header declaring a 17 MiB bulk arg (exceeding MAX_CONN_READ_BUF = 16 MiB).
@@ -1783,7 +1783,7 @@ def test_watch_noop_set_nx_does_not_abort_and_unwatch(ctx: TestCtx) -> None:
 
 
 def test_multi_large_queue_over_128_commands(ctx: TestCtx) -> None:
-    """[Garnet LargeTxn / Aorta queue limit] >128 commands (256 SETs) queued inside one MULTI/EXEC succeed without transaction queue full."""
+    """[Garnet LargeTxn / Solen queue limit] >128 commands (256 SETs) queued inside one MULTI/EXEC succeed without transaction queue full."""
     count = 256
     with ctx.conn(timeout=10.0) as c:
         assert _is_ok(c.cmd("MULTI"))
@@ -2139,7 +2139,7 @@ def test_lua_bullmq_style_atomic_state_transition(ctx: TestCtx) -> None:
 # ---------------------------------------------------------------------------
 
 def test_4c_memory_usage_all_cores(ctx: TestCtx) -> None:
-    """[Aorta 4C Bugs] MEMORY USAGE returns >0 for every key regardless of owning worker core, and nil for missing keys."""
+    """[Solen 4C Bugs] MEMORY USAGE returns >0 for every key regardless of owning worker core, and nil for missing keys."""
     with ctx.conn() as c:
         keys = [ctx.k(f"mc:mem:{i}") for i in range(40)]
         val = "M" * 256
@@ -2154,7 +2154,7 @@ def test_4c_memory_usage_all_cores(ctx: TestCtx) -> None:
 
 
 def test_4c_pubsub_numpat_channels_numsub_cross_core(ctx: TestCtx) -> None:
-    """[Aorta 4C Bugs] PUBSUB CHANNELS, NUMSUB, and NUMPAT aggregate across all 4 worker cores."""
+    """[Solen 4C Bugs] PUBSUB CHANNELS, NUMSUB, and NUMPAT aggregate across all 4 worker cores."""
     ch_pfx = ctx.k("mc:ps:")
     channels = [f"{ch_pfx}c{i}" for i in range(4)]
     patterns = [f"{ch_pfx}pat0:*", f"{ch_pfx}pat1:*"]
@@ -2202,7 +2202,7 @@ def test_4c_pubsub_numpat_channels_numsub_cross_core(ctx: TestCtx) -> None:
 
 
 def test_4c_resp2_subscribed_ping(ctx: TestCtx) -> None:
-    """[Aorta 4C Bugs / Valkey unit/pubsub] RESP2 subscribed connection returns ['pong', ''] and ['pong', msg] for PING."""
+    """[Solen 4C Bugs / Valkey unit/pubsub] RESP2 subscribed connection returns ['pong', ''] and ['pong', msg] for PING."""
     with ctx.conn() as c:
         ch = ctx.k("mc:subping")
         ack = c.cmd("SUBSCRIBE", ch)
@@ -2266,7 +2266,7 @@ def _run_cross_core_workload(host: str, port: int, pfx: str) -> Dict[str, Any]:
 
 
 def test_4c_cross_core_multi_key_ops_parity(ctx: TestCtx) -> None:
-    """[Aorta 4C Parity] Cross-core SINTER/SUNION/SDIFF/SINTERSTORE/COPY/MSETNX match 1-core outputs identically."""
+    """[Solen 4C Parity] Cross-core SINTER/SUNION/SDIFF/SINTERSTORE/COPY/MSETNX match 1-core outputs identically."""
     res_target = _run_cross_core_workload(ctx.host, ctx.port, ctx.k("mc:parity"))
     assert res_target["sinter"] == [b"c", b"d", b"e"]
     assert res_target["sunion"] == [b"a", b"b", b"c", b"d", b"e", b"f", b"g", b"h"]
@@ -2281,7 +2281,7 @@ def test_4c_cross_core_multi_key_ops_parity(ctx: TestCtx) -> None:
 
     # When --bin is available, compare directly against a fresh --cores 1 instance.
     if ctx.bin_path:
-        with AortaServer(ctx.bin_path, cores=1) as srv1:
+        with SolenServer(ctx.bin_path, cores=1) as srv1:
             res_1c = _run_cross_core_workload(srv1.host, srv1.port, ctx.k("mc:parity"))
         assert res_target == res_1c, f"4C diverged from 1C!\n4C={res_target!r}\n1C={res_1c!r}"
 
@@ -2441,11 +2441,11 @@ def _find_latest_wal_segment(data_dir: str) -> str:
 
 
 def test_durability_sigkill_no_resurrection_flushdb_del_rename_hexpire(ctx: TestCtx) -> None:
-    """[Aorta WAL audit / Garnet AofFlushReplayTests] SIGKILL recovery must NOT resurrect FLUSHDB, DEL, RENAME-src, or expired hash fields."""
+    """[Solen WAL audit / Garnet AofFlushReplayTests] SIGKILL recovery must NOT resurrect FLUSHDB, DEL, RENAME-src, or expired hash fields."""
     bin_path = ctx.require_bin("needs --durability quorum-durable server")
-    data_dir = tempfile.mkdtemp(prefix="aorta-wal-nores-")
+    data_dir = tempfile.mkdtemp(prefix="solen-wal-nores-")
     try:
-        srv1 = AortaServer(
+        srv1 = SolenServer(
             bin_path,
             cores=1,
             data_dir=data_dir,
@@ -2475,7 +2475,7 @@ def test_durability_sigkill_no_resurrection_flushdb_del_rename_hexpire(ctx: Test
             srv1.cleanup()
 
         # Restart on identical WAL data-dir and verify zero resurrection
-        with AortaServer(
+        with SolenServer(
             bin_path,
             cores=1,
             data_dir=data_dir,
@@ -2503,10 +2503,10 @@ def test_durability_sigkill_no_resurrection_flushdb_del_rename_hexpire(ctx: Test
 def test_durability_wal_torn_tail_recovery_and_continued_writes(ctx: TestCtx) -> None:
     """[Garnet RespAofTornTailTests] Truncated torn WAL record at segment tail recovers cleanly, preserves all committed keys, and stays writable."""
     bin_path = ctx.require_bin("needs --durability quorum-durable server")
-    data_dir = tempfile.mkdtemp(prefix="aorta-wal-torn-")
+    data_dir = tempfile.mkdtemp(prefix="solen-wal-torn-")
     num_keys = 50
     try:
-        srv1 = AortaServer(
+        srv1 = SolenServer(
             bin_path,
             cores=1,
             data_dir=data_dir,
@@ -2528,7 +2528,7 @@ def test_durability_wal_torn_tail_recovery_and_continued_writes(ctx: TestCtx) ->
             wf.write(torn_header + torn_partial_body)
 
         # First recovery: all 50 committed keys intact, and post-recovery writes succeed.
-        srv2 = AortaServer(
+        srv2 = SolenServer(
             bin_path,
             cores=1,
             data_dir=data_dir,
@@ -2547,7 +2547,7 @@ def test_durability_wal_torn_tail_recovery_and_continued_writes(ctx: TestCtx) ->
             srv2.cleanup()
 
         # Second recovery (Garnet RespAofTornTailTests step 6): post-recovery writes must also survive!
-        with AortaServer(
+        with SolenServer(
             bin_path,
             cores=1,
             data_dir=data_dir,
@@ -2563,11 +2563,11 @@ def test_durability_wal_torn_tail_recovery_and_continued_writes(ctx: TestCtx) ->
 
 
 def test_durability_wal_corrupt_crc_tail_ignored(ctx: TestCtx) -> None:
-    """[Garnet RespAofTornTailTests / Aorta WAL] Complete WAL frame with corrupted CRC32C at segment tail is rejected without losing prior commits."""
+    """[Garnet RespAofTornTailTests / Solen WAL] Complete WAL frame with corrupted CRC32C at segment tail is rejected without losing prior commits."""
     bin_path = ctx.require_bin("needs --durability quorum-durable server")
-    data_dir = tempfile.mkdtemp(prefix="aorta-wal-crc-")
+    data_dir = tempfile.mkdtemp(prefix="solen-wal-crc-")
     try:
-        srv1 = AortaServer(
+        srv1 = SolenServer(
             bin_path,
             cores=1,
             data_dir=data_dir,
@@ -2587,7 +2587,7 @@ def test_durability_wal_corrupt_crc_tail_ignored(ctx: TestCtx) -> None:
         with open(wal_path, "ab") as wf:
             wf.write(bad_frame)
 
-        with AortaServer(
+        with SolenServer(
             bin_path,
             cores=1,
             data_dir=data_dir,
@@ -2603,11 +2603,11 @@ def test_durability_wal_corrupt_crc_tail_ignored(ctx: TestCtx) -> None:
 
 
 def test_durability_graceful_sigterm_flush_and_exit_zero(ctx: TestCtx) -> None:
-    """[Aorta WAL / Dragonfly shutdown_test.py] Graceful SIGTERM flushes WAL cleanly, exits with code 0, and preserves all keys on restart."""
+    """[Solen WAL / Dragonfly shutdown_test.py] Graceful SIGTERM flushes WAL cleanly, exits with code 0, and preserves all keys on restart."""
     bin_path = ctx.require_bin("needs --durability quorum-durable server")
-    data_dir = tempfile.mkdtemp(prefix="aorta-wal-term-")
+    data_dir = tempfile.mkdtemp(prefix="solen-wal-term-")
     try:
-        srv1 = AortaServer(
+        srv1 = SolenServer(
             bin_path,
             cores=1,
             data_dir=data_dir,
@@ -2622,7 +2622,7 @@ def test_durability_graceful_sigterm_flush_and_exit_zero(ctx: TestCtx) -> None:
         finally:
             srv1.cleanup()
 
-        with AortaServer(
+        with SolenServer(
             bin_path,
             cores=1,
             data_dir=data_dir,
@@ -2788,9 +2788,9 @@ def run_test_group(
 def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     valid_groups = ["all"] + list(GROUPS.keys())
     p = argparse.ArgumentParser(
-        description="Consolidated peer (Valkey/Dragonfly/Garnet/Kvrocks) E2E conformance harness for aorta"
+        description="Consolidated peer (Valkey/Dragonfly/Garnet/Kvrocks) E2E conformance harness for solen"
     )
-    p.add_argument("--bin", default=None, help="Path to aorta binary (spawns fresh servers automatically)")
+    p.add_argument("--bin", default=None, help="Path to solen binary (spawns fresh servers automatically)")
     p.add_argument("--host", default="127.0.0.1", help="Target host when testing an already-running server")
     p.add_argument("--port", type=int, default=6379, help="Target port when testing an already-running server")
     p.add_argument(
@@ -2832,14 +2832,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 return 2
 
     if args.bin is not None and not os.path.isfile(args.bin):
-        print(f"ERROR: aorta binary not found at {args.bin}", file=sys.stderr)
+        print(f"ERROR: solen binary not found at {args.bin}", file=sys.stderr)
         return 2
 
     all_results: List[CaseResult] = []
     run_id = f"peer-{os.getpid()}"
 
     if args.bin is None:
-        print(f"=== aorta Consolidated Peer Suite (external {args.host}:{args.port}, groups={','.join(selected_groups)}) ===")
+        print(f"=== solen Consolidated Peer Suite (external {args.host}:{args.port}, groups={','.join(selected_groups)}) ===")
         ctx = TestCtx(host=args.host, port=args.port, cores=0, bin_path=None, prefix=run_id)
         for grp in selected_groups:
             print(f"\n--- Group: {grp} ---")
@@ -2847,7 +2847,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     else:
         core_list = [1, 4] if args.cores == "both" else [int(args.cores)]
         print(
-            f"=== aorta Consolidated Peer Suite (bin={args.bin}, cores={core_list}, "
+            f"=== solen Consolidated Peer Suite (bin={args.bin}, cores={core_list}, "
             f"groups={','.join(selected_groups)}) ==="
         )
 
@@ -2857,7 +2857,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             if not matrix_groups:
                 break
             print(f"\n=== Server Mode: --cores {core_cnt} ===")
-            with AortaServer(args.bin, cores=core_cnt) as srv:
+            with SolenServer(args.bin, cores=core_cnt) as srv:
                 ctx = TestCtx(
                     host=srv.host,
                     port=srv.port,
@@ -2876,7 +2876,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         # 2. Run multicore group on a dedicated --cores 4 server.
         if "multicore" in selected_groups:
             print("\n=== Server Mode: --cores 4 (multicore) ===")
-            with AortaServer(args.bin, cores=4) as srv4:
+            with SolenServer(args.bin, cores=4) as srv4:
                 ctx4 = TestCtx(
                     host=srv4.host,
                     port=srv4.port,

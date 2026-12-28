@@ -1,19 +1,19 @@
 #!/usr/bin/env python3
 """Reproducible 56-command apples-to-apples benchmark harness:
-   aorta vs Redis vs Valkey vs DragonflyDB.
+   solen vs Redis vs Valkey vs DragonflyDB.
 
 All engines run in identical `--network host` Docker containers with equal core/thread
 counts, persistence disabled, and parallel `valkey-benchmark` workers.
 
 Usage:
-  # Build release aorta binary first (Linux / Docker):
-  #   blood build aorta.main -o target/aorta --opt 3 --lto thin
+  # Build release solen binary first (Linux / Docker):
+  #   blood build solen.main -o target/solen --opt 3 --lto thin
   #
   # Run all 4 engines (4 cores each, optional CPU pinning for zero noise):
   #   python3 scripts/bench_all_cmds.py --server-cpus 2-5 --client-cpus 6-9
   #
   # Quick single-engine re-run against a saved baseline:
-  #   python3 scripts/bench_all_cmds.py --servers aorta --compare bench_results.json
+  #   python3 scripts/bench_all_cmds.py --servers solen --compare bench_results.json
 """
 from __future__ import annotations
 
@@ -492,7 +492,7 @@ def build_suite(lua_sha: str) -> List[Tuple[str, Optional[Callable[[int], None]]
 
 
 def build_server_specs(args: argparse.Namespace) -> List[Dict[str, Any]]:
-    aorta_bin = os.path.abspath(args.aorta_bin)
+    solen_bin = os.path.abspath(args.solen_bin)
     cpuset = [f"--cpuset-cpus={args.server_cpus}"] if args.server_cpus else []
     common = cpuset + [
         "--network", "host",
@@ -500,13 +500,13 @@ def build_server_specs(args: argparse.Namespace) -> List[Dict[str, Any]]:
         "--ulimit", "memlock=-1",
     ]
     all_specs: Dict[str, Dict[str, Any]] = {
-        "aorta": {
-            "id": "aorta",
-            "label": f"aorta ({args.cores}c, io_uring)",
+        "solen": {
+            "id": "solen",
+            "label": f"solen ({args.cores}c, io_uring)",
             "docker_args": common + [
-                "-v", f"{aorta_bin}:/usr/local/bin/aorta:ro",
-                args.aorta_base_image,
-                "/usr/local/bin/aorta",
+                "-v", f"{solen_bin}:/usr/local/bin/solen:ro",
+                args.solen_base_image,
+                "/usr/local/bin/solen",
                 "--host", "0.0.0.0",
                 "--port", str(args.port),
                 "--cores", str(args.cores),
@@ -555,10 +555,10 @@ def build_server_specs(args: argparse.Namespace) -> List[Dict[str, Any]]:
     for s in selected:
         if s not in all_specs:
             raise SystemExit(f"Unknown server '{s}'. Choose from: {', '.join(all_specs)}")
-    if "aorta" in selected and not os.path.isfile(aorta_bin):
+    if "solen" in selected and not os.path.isfile(solen_bin):
         raise SystemExit(
-            f"aorta binary not found at {aorta_bin}.\n"
-            f"Build it first: blood build aorta.main -o target/aorta --opt 3 --lto thin"
+            f"solen binary not found at {solen_bin}.\n"
+            f"Build it first: blood build solen.main -o target/solen --opt 3 --lto thin"
         )
     return [all_specs[s] for s in selected]
 
@@ -669,7 +669,7 @@ def run_server(srv: Dict[str, Any], args: argparse.Namespace) -> Dict[str, Any]:
 
 def print_summary(all_res: Dict[str, Any], compare_res: Optional[Dict[str, Any]] = None) -> None:
     dummy_suite = build_suite("0" * 40)
-    server_ids = [sid for sid in ("aorta", "redis", "valkey", "dragonfly") if sid in all_res]
+    server_ids = [sid for sid in ("solen", "redis", "valkey", "dragonfly") if sid in all_res]
     peers = [sid for sid in ("redis", "valkey", "dragonfly") if sid in all_res]
 
     headers = ["Category", "Command"]
@@ -677,10 +677,10 @@ def print_summary(all_res: Dict[str, Any], compare_res: Optional[Dict[str, Any]]
         ver = all_res[sid].get("version", "")
         tag = f"{sid} {ver}".strip() if ver and ver != sid else sid
         headers.append(tag)
-    if "aorta" in all_res:
+    if "solen" in all_res:
         for p in peers:
             headers.append(f"vs {p}")
-        if compare_res and "aorta" in compare_res:
+        if compare_res and "solen" in compare_res:
             headers.append("vs baseline")
 
     print("\n| " + " | ".join(headers) + " |")
@@ -702,8 +702,8 @@ def print_summary(all_res: Dict[str, Any], compare_res: Optional[Dict[str, Any]]
                 v = vals[sid]
                 row.append("N/A" if v is None else f"{v:,.0f}")
 
-            if "aorta" in all_res:
-                a = vals["aorta"]
+            if "solen" in all_res:
+                a = vals["solen"]
                 for p in peers:
                     b = vals[p]
                     if a is None or b is None or b == 0:
@@ -718,8 +718,8 @@ def print_summary(all_res: Dict[str, Any], compare_res: Optional[Dict[str, Any]]
                             pct = (a / b - 1.0) * 100.0
                             row.append(f"**{pct:+.0f}%**" if pct >= 0 else f"{pct:+.0f}%")
 
-                if compare_res and "aorta" in compare_res:
-                    base_r = compare_res["aorta"]["cmds"].get(name, {})
+                if compare_res and "solen" in compare_res:
+                    base_r = compare_res["solen"]["cmds"].get(name, {})
                     bv = base_r["rps"] if base_r.get("supported") else None
                     if a is None or bv is None or bv == 0:
                         row.append("—")
@@ -737,22 +737,22 @@ def print_summary(all_res: Dict[str, Any], compare_res: Optional[Dict[str, Any]]
 
             print("| " + " | ".join(row) + " |")
 
-    if "aorta" in all_res and peers:
+    if "solen" in all_res and peers:
         print("\n=== Win Tally ===")
         for p in peers:
-            print(f"  aorta >= {p:11s}: {wins[p][0]} / {wins[p][1]}")
-        print(f"  aorta #1 overall    : {wins['fastest'][0]} / {wins['fastest'][1]}")
+            print(f"  solen >= {p:11s}: {wins[p][0]} / {wins[p][1]}")
+        print(f"  solen #1 overall    : {wins['fastest'][0]} / {wins['fastest'][1]}")
 
 
 def parse_args() -> argparse.Namespace:
     repo_root = Path(__file__).resolve().parent.parent
-    p = argparse.ArgumentParser(description="56-command apples-to-apples benchmark (aorta vs Redis/Valkey/DragonflyDB)")
-    p.add_argument("--aorta-bin", default=str(repo_root / "target" / "aorta"), help="Path to compiled Linux aorta binary")
-    p.add_argument("--aorta-base-image", default="debian:bookworm-slim", help="Base container image for running aorta binary")
+    p = argparse.ArgumentParser(description="56-command apples-to-apples benchmark (solen vs Redis/Valkey/DragonflyDB)")
+    p.add_argument("--solen-bin", default=str(repo_root / "target" / "solen"), help="Path to compiled Linux solen binary")
+    p.add_argument("--solen-base-image", default="debian:bookworm-slim", help="Base container image for running solen binary")
     p.add_argument("--redis-image", default="redis:alpine", help="Docker image for Redis")
     p.add_argument("--valkey-image", default="valkey/valkey:8.1-alpine", help="Docker image for Valkey + valkey-benchmark client")
     p.add_argument("--dragonfly-image", default="docker.dragonflydb.io/dragonflydb/dragonfly:latest", help="Docker image for DragonflyDB")
-    p.add_argument("--servers", default="aorta,redis,valkey,dragonfly", help="Comma-separated list of servers to benchmark")
+    p.add_argument("--servers", default="solen,redis,valkey,dragonfly", help="Comma-separated list of servers to benchmark")
     p.add_argument("--cores", type=int, default=4, help="Threads/cores allocated to each server")
     p.add_argument("--server-cpus", default="", help="Optional Docker --cpuset-cpus for server containers (e.g. '2-5')")
     p.add_argument("--client-cpus", default="", help="Optional Docker --cpuset-cpus for benchmark client container (e.g. '6-9')")

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Multi-topology Redis/Valkey compatibility test suite for aorta.
+"""Multi-topology Redis/Valkey compatibility test suite for solen.
 
 Supports:
   - `--mode stdlib`   : Pure Python 3 stdlib RESP2/RESP3 client with cluster MOVED/ASK routing.
@@ -7,7 +7,7 @@ Supports:
   - `--mode auto`     : Uses `redis-py` if installed, otherwise falls back cleanly to `stdlib`.
 
 Supports targeting either:
-  - A compiled `aorta` binary (`--bin target/aorta`), automatically exercising:
+  - A compiled `solen` binary (`--bin target/solen`), automatically exercising:
       1. standalone-1c  (Standalone 1-core)
       2. standalone-4c  (Standalone 4-core, including cross-core MSET/MGET/RENAME/SCAN/MULTI)
       3. cluster-moved  (3-Pod RF=3 Cluster, client-side MOVED / RedisCluster)
@@ -680,7 +680,7 @@ class CompatClient:
 
 
 # ---------------------------------------------------------------------------
-# Port Allocation & aorta Process Lifecycle
+# Port Allocation & solen Process Lifecycle
 # ---------------------------------------------------------------------------
 
 def _port_is_free(port: int) -> bool:
@@ -715,11 +715,11 @@ class ManagedProc:
 
 
 class ServerClusterManager:
-    """Manages ephemeral standalone or 3-pod RF=3 aorta processes for tests."""
+    """Manages ephemeral standalone or 3-pod RF=3 solen processes for tests."""
 
     def __init__(self, bin_path: str) -> None:
         self.bin_path = os.path.abspath(bin_path)
-        self._tmpdir = tempfile.mkdtemp(prefix="aorta-compat-")
+        self._tmpdir = tempfile.mkdtemp(prefix="solen-compat-")
         self._procs: List[ManagedProc] = []
         self._next_port_hint = 24000
 
@@ -905,7 +905,7 @@ def test_connection_and_protocol(ctx: TestCtx) -> None:
     # HELLO 2 and HELLO 3 negotiation + PING <msg> on dedicated raw connection
     conn = c.open_dedicated_conn()
     try:
-        assert _b(conn.execute("PING", "hello-aorta")) == b"hello-aorta"
+        assert _b(conn.execute("PING", "hello-solen")) == b"hello-solen"
         h2 = conn.execute("HELLO", "2")
         assert h2 is not None
         h3 = conn.execute("HELLO", "3")
@@ -1660,12 +1660,12 @@ def test_slowlog_extended(ctx: TestCtx) -> None:
 
 
 def test_auth_and_metrics_extended(ctx: TestCtx) -> None:
-    """Tests AUTH enforcement and Prometheus /metrics exposition against an ephemeral aorta instance."""
+    """Tests AUTH enforcement and Prometheus /metrics exposition against an ephemeral solen instance."""
     if not ctx.bin_path or ctx.topology != "standalone-1c":
         return
 
     # 1. AUTH verification
-    secret = "aorta-super-secret-42"
+    secret = "solen-super-secret-42"
     mgr = ServerClusterManager(ctx.bin_path)
     try:
         auth_started = False
@@ -1750,7 +1750,7 @@ def test_auth_and_metrics_extended(ctx: TestCtx) -> None:
         with urllib.request.urlopen(url, timeout=5.0) as resp:
             assert resp.status == 200, f"expected HTTP 200 from {url}, got {resp.status}"
             body = resp.read().decode("utf-8", errors="replace")
-        assert "aorta_up" in body and "aorta_commands_total" in body and "# TYPE" in body, (
+        assert "solen_up" in body and "solen_commands_total" in body and "# TYPE" in body, (
             f"unexpected Prometheus /metrics body (dedicated={started_dedicated}): {body[:300]!r}"
         )
     finally:
@@ -1811,8 +1811,8 @@ def run_suite_on_target(
 
 
 def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
-    p = argparse.ArgumentParser(description="aorta Redis/Valkey compatibility test suite")
-    p.add_argument("--bin", default=None, help="Path to aorta binary (spawns standalone + 3-pod RF=3 cluster)")
+    p = argparse.ArgumentParser(description="solen Redis/Valkey compatibility test suite")
+    p.add_argument("--bin", default=None, help="Path to solen binary (spawns standalone + 3-pod RF=3 cluster)")
     p.add_argument("--host", default="127.0.0.1", help="Target host when testing an existing server")
     p.add_argument("--port", type=int, default=6379, help="Target port when testing an existing server")
     p.add_argument(
@@ -1853,7 +1853,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print("ERROR: --mode redis-py requested, but `redis` package is not installed.", file=sys.stderr)
         return 2
 
-    print(f"=== aorta Redis Compatibility Suite (driver={resolved_mode}, suite={args.suite}) ===")
+    print(f"=== solen Redis Compatibility Suite (driver={resolved_mode}, suite={args.suite}) ===")
 
     total_passed = 0
     total_failed = 0
@@ -1876,7 +1876,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 is_multi_core=False,
                 allow_flushall=args.allow_flushall,
                 bin_path=None,
-                prefix=f"aortacompat-{os.getpid()}",
+                prefix=f"solencompat-{os.getpid()}",
             )
             p, f = run_suite_on_target(ctx, args.suite, args.filter)
             total_passed += p
@@ -1885,7 +1885,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             client.close()
     else:
         if not os.path.isfile(args.bin):
-            print(f"ERROR: aorta binary not found at {args.bin}", file=sys.stderr)
+            print(f"ERROR: solen binary not found at {args.bin}", file=sys.stderr)
             return 2
         topos = [t.strip() for t in args.topologies.split(",") if t.strip()]
         valid_topos = {"standalone-1c", "standalone-4c", "cluster-moved", "cluster-proxy"}

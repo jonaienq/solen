@@ -1,14 +1,14 @@
 {{/*
 Expand the name of the chart.
 */}}
-{{- define "aorta.name" -}}
+{{- define "solen.name" -}}
 {{- default .Chart.Name .Values.nameOverride | trunc 63 | trimSuffix "-" }}
 {{- end }}
 
 {{/*
 Create a default fully qualified app name.
 */}}
-{{- define "aorta.fullname" -}}
+{{- define "solen.fullname" -}}
 {{- if .Values.fullnameOverride }}
 {{- .Values.fullnameOverride | trunc 63 | trimSuffix "-" }}
 {{- else }}
@@ -24,16 +24,16 @@ Create a default fully qualified app name.
 {{/*
 Create chart name and version as used by the chart label.
 */}}
-{{- define "aorta.chart" -}}
+{{- define "solen.chart" -}}
 {{- printf "%s-%s" .Chart.Name .Chart.Version | replace "+" "_" | trunc 63 | trimSuffix "-" }}
 {{- end }}
 
 {{/*
 Common labels
 */}}
-{{- define "aorta.labels" -}}
-helm.sh/chart: {{ include "aorta.chart" . }}
-{{ include "aorta.selectorLabels" . }}
+{{- define "solen.labels" -}}
+helm.sh/chart: {{ include "solen.chart" . }}
+{{ include "solen.selectorLabels" . }}
 {{- if .Chart.AppVersion }}
 app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
 {{- end }}
@@ -41,26 +41,26 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
 {{- end }}
 
 {{/*
-Selector labels for aorta StatefulSet pods
+Selector labels for solen StatefulSet pods
 */}}
-{{- define "aorta.selectorLabels" -}}
-app.kubernetes.io/name: {{ include "aorta.name" . }}
+{{- define "solen.selectorLabels" -}}
+app.kubernetes.io/name: {{ include "solen.name" . }}
 app.kubernetes.io/instance: {{ .Release.Name }}
 {{- end }}
 
 {{/*
 Headless service name for stable per-pod StatefulSet DNS
 */}}
-{{- define "aorta.headlessServiceName" -}}
-{{- printf "%s-headless" (include "aorta.fullname" .) | trunc 63 | trimSuffix "-" }}
+{{- define "solen.headlessServiceName" -}}
+{{- printf "%s-headless" (include "solen.fullname" .) | trunc 63 | trimSuffix "-" }}
 {{- end }}
 
 {{/*
-ServiceAccount name for aorta pods
+ServiceAccount name for solen pods
 */}}
-{{- define "aorta.serviceAccountName" -}}
+{{- define "solen.serviceAccountName" -}}
 {{- if .Values.serviceAccount.create }}
-{{- default (include "aorta.fullname" .) .Values.serviceAccount.name }}
+{{- default (include "solen.fullname" .) .Values.serviceAccount.name }}
 {{- else }}
 {{- default "default" .Values.serviceAccount.name }}
 {{- end }}
@@ -69,22 +69,22 @@ ServiceAccount name for aorta pods
 {{/*
 Autoscaler resource and ServiceAccount name
 */}}
-{{- define "aorta.autoscalerName" -}}
-{{- printf "%s-autoscaler" (include "aorta.fullname" .) | trunc 63 | trimSuffix "-" }}
+{{- define "solen.autoscalerName" -}}
+{{- printf "%s-autoscaler" (include "solen.fullname" .) | trunc 63 | trimSuffix "-" }}
 {{- end }}
 
 {{/*
 Autoscaler selector labels
 */}}
-{{- define "aorta.autoscalerSelectorLabels" -}}
-app.kubernetes.io/name: {{ include "aorta.name" . }}-autoscaler
+{{- define "solen.autoscalerSelectorLabels" -}}
+app.kubernetes.io/name: {{ include "solen.name" . }}-autoscaler
 app.kubernetes.io/instance: {{ .Release.Name }}
 {{- end }}
 
 {{/*
-Resolved aorta container image
+Resolved solen container image
 */}}
-{{- define "aorta.image" -}}
+{{- define "solen.image" -}}
 {{- $tag := .Values.image.tag | default (printf "v%s" .Chart.AppVersion) -}}
 {{- printf "%s:%s" .Values.image.repository $tag }}
 {{- end }}
@@ -92,7 +92,7 @@ Resolved aorta container image
 {{/*
 Resolved autoscaler container image
 */}}
-{{- define "aorta.autoscalerImage" -}}
+{{- define "solen.autoscalerImage" -}}
 {{- $tag := .Values.autoscaler.image.tag | default (printf "v%s" .Chart.AppVersion) -}}
 {{- printf "%s:%s" .Values.autoscaler.image.repository $tag }}
 {{- end }}
@@ -102,9 +102,9 @@ Initial seed peers CSV for ordinals 0..(rf-1):
   0=<fullname>-0.<headless>:<clientPort>:<clusterBase>,...
 Pods with ordinal >= rf dynamically extend this list with rf..ordinal and pass --join.
 */}}
-{{- define "aorta.seedPeers" -}}
-{{- $fullname := include "aorta.fullname" . -}}
-{{- $headless := include "aorta.headlessServiceName" . -}}
+{{- define "solen.seedPeers" -}}
+{{- $fullname := include "solen.fullname" . -}}
+{{- $headless := include "solen.headlessServiceName" . -}}
 {{- $clientPort := int .Values.ports.client -}}
 {{- $clusterBase := int .Values.ports.clusterBase -}}
 {{- $rf := int .Values.rf -}}
@@ -118,21 +118,21 @@ Pods with ordinal >= rf dynamically extend this list with rf..ordinal and pass -
 {{/*
 Auth helpers: returns non-empty string when requirepass or existingSecret is set
 */}}
-{{- define "aorta.authEnabled" -}}
+{{- define "solen.authEnabled" -}}
 {{- if or .Values.auth.existingSecret .Values.auth.requirepass -}}
 true
 {{- end -}}
 {{- end }}
 
-{{- define "aorta.authSecretName" -}}
+{{- define "solen.authSecretName" -}}
 {{- if .Values.auth.existingSecret -}}
 {{- .Values.auth.existingSecret -}}
 {{- else -}}
-{{- printf "%s-auth" (include "aorta.fullname" .) | trunc 63 | trimSuffix "-" -}}
+{{- printf "%s-auth" (include "solen.fullname" .) | trunc 63 | trimSuffix "-" -}}
 {{- end -}}
 {{- end }}
 
-{{- define "aorta.authSecretKey" -}}
+{{- define "solen.authSecretKey" -}}
 {{- if .Values.auth.existingSecret -}}
 {{- default "password" .Values.auth.existingSecretPasswordKey -}}
 {{- else -}}
@@ -143,7 +143,7 @@ password
 {{/*
 Fail-closed validation of critical cluster invariants at render time
 */}}
-{{- define "aorta.validateValues" -}}
+{{- define "solen.validateValues" -}}
 {{- $replicas := int .Values.replicas -}}
 {{- $rf := int .Values.rf -}}
 {{- $cores := int .Values.cores -}}
