@@ -13,6 +13,14 @@
  *    readable via `solen_tls_last_error`.
  */
 
+#ifdef __linux__
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+#include <pthread.h>
+#include <sched.h>
+#endif
+
 #include <errno.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -542,4 +550,35 @@ int32_t solen_tls_last_error(uint8_t *buf, uint64_t len) {
     }
     buf[max_copy] = '\0';
     return (int32_t)max_copy;
+}
+
+int32_t solen_tls_pin_cpu(uint64_t core_id, uint64_t num_cores) {
+#ifdef __linux__
+    if (num_cores <= 1u) {
+        return 0;
+    }
+    cpu_set_t avail;
+    CPU_ZERO(&avail);
+    if (sched_getaffinity(0, sizeof(avail), &avail) != 0) {
+        return -1;
+    }
+    uint64_t cpus[1024];
+    uint64_t count = 0u;
+    for (int c = 0; c < CPU_SETSIZE && count < 1024u; c++) {
+        if (CPU_ISSET(c, &avail)) {
+            cpus[count++] = (uint64_t)c;
+        }
+    }
+    if (count < num_cores) {
+        return 0;
+    }
+    cpu_set_t target;
+    CPU_ZERO(&target);
+    CPU_SET((int)cpus[core_id % count], &target);
+    return pthread_setaffinity_np(pthread_self(), sizeof(target), &target) == 0 ? 1 : -1;
+#else
+    (void)core_id;
+    (void)num_cores;
+    return 0;
+#endif
 }

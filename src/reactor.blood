@@ -3713,7 +3713,7 @@ priv fn rx_run_standalone_uring(
 priv enum RxWake {
     None,
     Poll { waker: std.sys.Waker },
-    Uring { wake: Shared<std.sys.UringWake> },
+    Uring { wake: Shared<std.sys.UringWake>, sleeping: Shared<Atomic<u32>> },
 }
 
 priv struct RxWakeEntry {
@@ -3725,7 +3725,24 @@ priv fn rx_wake_signal(w: RxWake) {
     match w {
         .None => {},
         .Poll { waker } => waker.wake(),
-        .Uring { wake } => wake.with { uw => uw.signal() },
+        .Uring { wake, sleeping } => {
+            // Suppress redundant eventfd write() syscalls when target core is actively spinning.
+            let need = sleeping.with { s => s.swap(0u32, std.sync.Ordering.SeqCst) != 0u32 }
+            if need {
+                wake.with { uw => uw.signal() }
+            }
+        },
+    }
+}
+
+priv fn rx_wake_signal_force(w: RxWake) {
+    match w {
+        .None => {},
+        .Poll { waker } => waker.wake(),
+        .Uring { wake, sleeping } => {
+            sleeping.with { s => s.store(0u32, std.sync.Ordering.SeqCst) }
+            wake.with { uw => uw.signal() }
+        },
     }
 }
 
@@ -3733,7 +3750,7 @@ priv fn rx_wake_share(w: RxWake) -> RxWake {
     match w {
         .None => RxWake.None,
         .Poll { waker } => RxWake.Poll { waker: waker.share() },
-        .Uring { wake } => RxWake.Uring { wake: wake.share() },
+        .Uring { wake, sleeping } => RxWake.Uring { wake: wake.share(), sleeping: sleeping.share() },
     }
 }
 
@@ -3741,7 +3758,10 @@ priv fn rx_wake_release(move w: RxWake) {
     match move w {
         .None => {},
         .Poll { waker } => std.sys.Waker.release(move waker),
-        .Uring { wake } => Shared.release_with(move wake) { move uw => std.sys.UringWake.close(move uw) },
+        .Uring { wake, sleeping } => {
+            Shared.release_with(move wake) { move uw => std.sys.UringWake.close(move uw) }
+            Shared.release_atomic(move sleeping)
+        },
     }
 }
 
@@ -3769,7 +3789,7 @@ priv fn rx_wake_target(peer_wakers: Vec<RxWake>, target: u64) {
 priv fn rx_wake_all(peer_wakers: Vec<RxWake>) {
     let ws = peer_wakers.view_linear()
     for i in 0u64..ws.len() {
-        rx_wake_signal(ws[i])
+        rx_wake_signal_force(ws[i])
     }
 }
 
@@ -4627,6 +4647,9 @@ priv struct RxFastReqMeta {
     part_idx: u64
     arg_offset: u64
     arg_count: u64
+    slot: u16
+    gid: u16
+    fast_op: u8
     resp3: bool
 }
 
@@ -4665,18 +4688,81 @@ priv fn rx_fast_resp_batch_new() -> RxFastRespBatch {
     }
 }
 
+priv fn rx_fast_req_take_or_new(
+    req_recycle: Vec<std.sync.Channel<RxFastReqBatch>>,
+    core_id: u64,
+) -> RxFastReqBatch {
+    let chs = req_recycle.view_linear()
+    if core_id < chs.len() {
+        if std.sync.Channel.try_recv(chs[core_id]) is .Ok(b) {
+            return move b
+        }
+    }
+    rx_fast_req_batch_new()
+}
+
+priv fn rx_fast_req_recycle(
+    req_recycle: Vec<std.sync.Channel<RxFastReqBatch>>,
+    origin: u64,
+    move batch: RxFastReqBatch,
+) {
+    let b = move batch
+    if b.raw.len() <= 65536u64 {
+        b.raw.clear()
+        b.spans.clear()
+        b.items.clear()
+        let chs = req_recycle.view_linear()
+        if origin < chs.len() {
+            let _ = std.sync.Channel.try_send(chs[origin], move b)
+        }
+    }
+}
+
+priv fn rx_fast_resp_take_or_new(
+    resp_recycle: Vec<std.sync.Channel<RxFastRespBatch>>,
+    core_id: u64,
+) -> RxFastRespBatch {
+    let chs = resp_recycle.view_linear()
+    if core_id < chs.len() {
+        if std.sync.Channel.try_recv(chs[core_id]) is .Ok(b) {
+            return move b
+        }
+    }
+    rx_fast_resp_batch_new()
+}
+
+priv fn rx_fast_resp_recycle(
+    resp_recycle: Vec<std.sync.Channel<RxFastRespBatch>>,
+    origin: u64,
+    move batch: RxFastRespBatch,
+) {
+    let b = move batch
+    if b.raw.len() <= 65536u64 {
+        b.raw.clear()
+        b.items.clear()
+        let chs = resp_recycle.view_linear()
+        if origin < chs.len() {
+            let _ = std.sync.Channel.try_send(chs[origin], move b)
+        }
+    }
+}
+
 priv fn rx_fast_req_ensure_cap(mut batch: RxFastReqBatch) {
     if batch.items.is_empty() && batch.raw.is_empty() {
-        batch.raw = std.bytes.Bytes.with_capacity(512u64)
-        batch.spans = Vec.with_capacity<RespSpan>(64u64)
-        batch.items = Vec.with_capacity<RxFastReqMeta>(24u64)
+        if batch.raw.cap() == 0u64 {
+            batch.raw = std.bytes.Bytes.with_capacity(512u64)
+            batch.spans = Vec.with_capacity<RespSpan>(64u64)
+            batch.items = Vec.with_capacity<RxFastReqMeta>(24u64)
+        }
     }
 }
 
 priv fn rx_fast_resp_ensure_cap(mut batch: RxFastRespBatch) {
     if batch.items.is_empty() && batch.raw.is_empty() {
-        batch.raw = std.bytes.Bytes.with_capacity(512u64)
-        batch.items = Vec.with_capacity<RxFastRespMeta>(24u64)
+        if batch.raw.cap() == 0u64 {
+            batch.raw = std.bytes.Bytes.with_capacity(512u64)
+            batch.items = Vec.with_capacity<RxFastRespMeta>(24u64)
+        }
     }
 }
 
@@ -4686,6 +4772,9 @@ priv fn rx_fast_req_push_spans(
     seq: u64,
     part_idx: u64,
     resp3: bool,
+    fast_op: u8,
+    slot: u16,
+    gid: u16,
     buf: [u8],
     spans: [RespSpan],
     sc: RespSliceCmd,
@@ -4705,6 +4794,9 @@ priv fn rx_fast_req_push_spans(
         part_idx,
         arg_offset,
         arg_count: sc.arg_count,
+        slot,
+        gid,
+        fast_op,
         resp3,
     })
 }
@@ -4715,6 +4807,9 @@ priv fn rx_fast_req_push_2(
     seq: u64,
     part_idx: u64,
     resp3: bool,
+    fast_op: u8,
+    slot: u16,
+    gid: u16,
     a0: [u8],
     a1: [u8],
 ) {
@@ -4734,6 +4829,9 @@ priv fn rx_fast_req_push_2(
         part_idx,
         arg_offset,
         arg_count: 2u64,
+        slot,
+        gid,
+        fast_op,
         resp3,
     })
 }
@@ -4744,6 +4842,9 @@ priv fn rx_fast_req_push_3(
     seq: u64,
     part_idx: u64,
     resp3: bool,
+    fast_op: u8,
+    slot: u16,
+    gid: u16,
     a0: [u8],
     a1: [u8],
     a2: [u8],
@@ -4768,13 +4869,17 @@ priv fn rx_fast_req_push_3(
         part_idx,
         arg_offset,
         arg_count: 3u64,
+        slot,
+        gid,
+        fast_op,
         resp3,
     })
 }
 
 priv enum RxCoreMsg {
+    Empty,
     FastReqBatch { from_core: u64, batch: RxFastReqBatch },
-    FastRespBatch { batch: RxFastRespBatch },
+    FastRespBatch { from_core: u64, batch: RxFastRespBatch },
     ReqBatch { from_core: u64, items: Vec<RxCrossReq> },
     RespBatch { items: Vec<RxCrossResp> },
     RenameTake {
@@ -4912,11 +5017,18 @@ priv enum RxMcRoute {
     Broadcast { kind: RxFanOutKind },
 }
 
-priv fn rx_key_owner(key: [u8], num_groups: u16, num_cores: u16) -> u64 {
+priv fn rx_key_route(key: [u8], num_groups: u16, num_cores: u16) -> (u16, u16, u64) {
     let nc = if num_cores == 0u16 { 1u64 } else { num_cores.to_u64() }
-    let router = vsr.ClusterRouter.new(num_groups, num_cores, 1u8)
-    let gid = router.group_for_key(key)
-    gid.to_u64() % nc
+    let g_count = if num_groups == 0u16 { 1u16 } else { num_groups }
+    let slot = vsr.redis_hash_slot(key)
+    let router = vsr.ClusterRouter.new(g_count, 1u16, 1u8)
+    let gid = router.group_for_slot(slot)
+    (slot, gid, gid.to_u64() % nc)
+}
+
+priv fn rx_key_owner(key: [u8], num_groups: u16, num_cores: u16) -> u64 {
+    let (_, _, owner) = rx_key_route(key, num_groups, num_cores)
+    owner
 }
 
 priv fn rx_is_local_only_cmd(op: [u8]) -> bool {
@@ -6993,12 +7105,14 @@ priv fn rx_flush_fast_req_batches(
     num_cores: u64,
     mut fast_req_batches: Vec<RxFastReqBatch>,
     channels: Vec<std.sync.Channel<RxCoreMsg>>,
+    req_recycle: Vec<std.sync.Channel<RxFastReqBatch>>,
     peer_wakers: Vec<RxWake>,
     mut retry_queues: Vec<std.VecDeque<RxCoreMsg>>,
 ) {
     for target in 0u64..num_cores {
         if !fast_req_batches[target].items.is_empty() {
-            let batch = std.mem.replace(mut fast_req_batches[target], rx_fast_req_batch_new())
+            let fresh = rx_fast_req_take_or_new(req_recycle, core_id)
+            let batch = std.mem.replace(mut fast_req_batches[target], move fresh)
             rx_send_core_msg(
                 channels,
                 peer_wakers,
@@ -7078,105 +7192,7 @@ priv fn rx_mc_sync_pubsub(
     }
 }
 
-/// Fast-path single-key command predicate for zero-alloc multi-core span routing.
-/// Every matched command strictly stores its sole key at `arg[1]`.
-priv fn rx_is_fast_single_key_op(op: [u8], argc: u64) -> bool {
-    let nlen = op.len()
-    if nlen == 3u64 {
-        let c0 = op[0u64] | 32u8
-        return (c0 == 'g' && argc == 2u64 && cmd_eq_ascii(op, "GET"))
-            || (c0 == 's' && argc >= 3u64 && cmd_eq_ascii(op, "SET"))
-            || (c0 == 'd' && argc == 2u64 && cmd_eq_ascii(op, "DEL"))
-            || (c0 == 't' && argc == 2u64 && cmd_eq_ascii(op, "TTL"))
-    }
-    if nlen == 4u64 {
-        let c0 = op[0u64] | 32u8
-        if c0 == 'h' {
-            return (argc >= 4u64 && cmd_eq_ascii(op, "HSET"))
-                || (argc == 3u64 && cmd_eq_ascii(op, "HGET"))
-                || (argc == 2u64 && cmd_eq_ascii(op, "HLEN"))
-                || (argc >= 3u64 && cmd_eq_ascii(op, "HDEL"))
-        }
-        if c0 == 'l' {
-            return (argc == 2u64 && cmd_eq_ascii(op, "LLEN"))
-                || ((argc == 2u64 || argc == 3u64) && cmd_eq_ascii(op, "LPOP"))
-        }
-        if c0 == 's' {
-            return (argc >= 3u64 && cmd_eq_ascii(op, "SADD"))
-                || (argc >= 3u64 && cmd_eq_ascii(op, "SREM"))
-                || ((argc == 2u64 || argc == 3u64) && cmd_eq_ascii(op, "SPOP"))
-        }
-        if c0 == 'x' {
-            return (argc == 2u64 && cmd_eq_ascii(op, "XLEN"))
-                || (argc >= 5u64 && cmd_eq_ascii(op, "XADD"))
-        }
-        return (c0 == 'i' && argc == 2u64 && cmd_eq_ascii(op, "INCR"))
-            || (c0 == 'd' && argc == 2u64 && cmd_eq_ascii(op, "DECR"))
-            || (c0 == 'r' && (argc == 2u64 || argc == 3u64) && cmd_eq_ascii(op, "RPOP"))
-            || (c0 == 'z' && ((argc >= 4u64 && cmd_eq_ascii(op, "ZADD")) || (argc >= 3u64 && cmd_eq_ascii(op, "ZREM"))))
-            || (c0 == 't' && argc == 2u64 && cmd_eq_ascii(op, "TYPE"))
-            || (c0 == 'p' && argc == 2u64 && cmd_eq_ascii(op, "PTTL"))
-    }
-    if nlen == 5u64 {
-        let c0 = op[0u64] | 32u8
-        return (c0 == 'l' && argc >= 3u64 && cmd_eq_ascii(op, "LPUSH"))
-            || (c0 == 'r' && argc >= 3u64 && cmd_eq_ascii(op, "RPUSH"))
-            || (c0 == 'h' && argc >= 3u64 && cmd_eq_ascii(op, "HMGET"))
-            || (c0 == 's' && argc == 2u64 && cmd_eq_ascii(op, "SCARD"))
-            || (c0 == 'z' && ((argc == 2u64 && cmd_eq_ascii(op, "ZCARD")) || (argc == 3u64 && cmd_eq_ascii(op, "ZRANK"))))
-            || (c0 == 'p' && argc >= 2u64 && cmd_eq_ascii(op, "PFADD"))
-    }
-    if nlen == 6u64 {
-        let c0 = op[0u64] | 32u8
-        if c0 == 's' {
-            return (argc == 2u64 && cmd_eq_ascii(op, "STRLEN"))
-                || (argc == 4u64 && cmd_eq_ascii(op, "SETBIT"))
-        }
-        if c0 == 'e' {
-            return (argc == 2u64 && cmd_eq_ascii(op, "EXISTS"))
-                || (argc >= 3u64 && cmd_eq_ascii(op, "EXPIRE"))
-        }
-        if c0 == 'z' {
-            return (argc == 3u64 && cmd_eq_ascii(op, "ZSCORE"))
-                || (argc >= 4u64 && cmd_eq_ascii(op, "ZRANGE"))
-        }
-        return (c0 == 'i' && argc == 3u64 && cmd_eq_ascii(op, "INCRBY"))
-            || (c0 == 'd' && argc == 3u64 && cmd_eq_ascii(op, "DECRBY"))
-            || (c0 == 'a' && argc == 3u64 && cmd_eq_ascii(op, "APPEND"))
-            || (c0 == 'l' && argc == 4u64 && cmd_eq_ascii(op, "LRANGE"))
-            || (c0 == 'g' && argc == 3u64 && cmd_eq_ascii(op, "GETBIT"))
-            || (c0 == 'x' && (argc == 4u64 || argc == 6u64) && cmd_eq_ascii(op, "XRANGE"))
-    }
-    if nlen == 7u64 {
-        let c0 = op[0u64] | 32u8
-        if c0 == 'h' {
-            return (argc == 2u64 && cmd_eq_ascii(op, "HGETALL"))
-                || (argc == 4u64 && cmd_eq_ascii(op, "HINCRBY"))
-                || (argc >= 6u64 && cmd_eq_ascii(op, "HEXPIRE"))
-        }
-        if c0 == 'z' {
-            return (argc == 4u64 && cmd_eq_ascii(op, "ZINCRBY"))
-                || ((argc == 2u64 || argc == 3u64) && (cmd_eq_ascii(op, "ZPOPMIN") || cmd_eq_ascii(op, "ZPOPMAX")))
-        }
-        if c0 == 'p' {
-            return (argc == 2u64 && cmd_eq_ascii(op, "PFCOUNT"))
-                || (argc >= 3u64 && cmd_eq_ascii(op, "PEXPIRE"))
-        }
-        return false
-    }
-    if nlen == 8u64 {
-        let c0 = op[0u64] | 32u8
-        return (c0 == 'g' && argc == 4u64 && cmd_eq_ascii(op, "GETRANGE"))
-            || (c0 == 's' && ((argc == 4u64 && cmd_eq_ascii(op, "SETRANGE")) || (argc == 2u64 && cmd_eq_ascii(op, "SMEMBERS"))))
-            || (c0 == 'b' && argc >= 2u64 && argc <= 5u64 && cmd_eq_ascii(op, "BITCOUNT"))
-    }
-    if nlen == 9u64 && argc == 3u64 && (op[0u64] | 32u8) == 's' && cmd_eq_ascii(op, "SISMEMBER") {
-        return true
-    }
-    false
-}
-
-/// Returns `true` if `op` matched by `rx_is_fast_single_key_op` is read-only (does not bump `WATCH` versions).
+/// Returns `true` if `op` matched by `eng_classify_fast_single_key_op` is read-only (does not bump `WATCH` versions).
 priv fn rx_is_fast_readonly_op(op: [u8]) -> bool {
     let nlen = op.len()
     if nlen == 3u64 {
@@ -9417,10 +9433,11 @@ priv fn rx_mc_dispatch_spans(
                 rx_mc_emit_reply(mut cst, b":0\r\n")
                 continue
             }
-            if rx_is_fast_single_key_op(op, sc.arg_count) {
+            let fast_op = eng_classify_fast_single_key_op(op, sc.arg_count)
+            if fast_op != ENG_FAST_NONE {
                 let s1 = spans[sc.arg_offset + 1u64]
                 let key_sl = buf[s1.start..s1.end]
-                let target = rx_key_owner(key_sl, num_groups, num_cores.to_u16())
+                let (slot, gid, target) = rx_key_route(key_sl, num_groups, num_cores.to_u16())
                 let r3 = cst.resp3
                 if target == core_id {
                     let watch_on = rx_flag_load(watch_active)
@@ -9428,7 +9445,7 @@ priv fn rx_mc_dispatch_spans(
                     if cst.pending_slots.is_empty() {
                         let w_before = cst.write_buf.len()
                         vsr_effects.clear()
-                        let _ = node.exec_slice(cid, r3, buf, spans, sc, now_ms, mut cst.write_buf, mut vsr_effects)
+                        let _ = node.exec_slice_routed(cid, r3, fast_op, slot, gid, buf, spans, sc, now_ms, mut cst.write_buf, mut vsr_effects)
                         let rep_v = cst.write_buf.view_range(w_before, cst.write_buf.len())
                         if watch_on {
                             if (!rx_is_fast_readonly_op(op) && rx_mc_watch_reply_mutated(op, rep_v))
@@ -9452,7 +9469,7 @@ priv fn rx_mc_dispatch_spans(
                         cst.next_seq += 1u64
                         tmp_reply.clear()
                         vsr_effects.clear()
-                        let _ = node.exec_slice(cid, r3, buf, spans, sc, now_ms, mut tmp_reply, mut vsr_effects)
+                        let _ = node.exec_slice_routed(cid, r3, fast_op, slot, gid, buf, spans, sc, now_ms, mut tmp_reply, mut vsr_effects)
                         let rep_v = tmp_reply.view_of()
                         if watch_on {
                             if (!rx_is_fast_readonly_op(op) && rx_mc_watch_reply_mutated(op, rep_v))
@@ -9487,6 +9504,9 @@ priv fn rx_mc_dispatch_spans(
                             seq,
                             0u64,
                             r3,
+                            fast_op,
+                            slot,
+                            gid,
                             buf,
                             spans,
                             sc,
@@ -9549,7 +9569,7 @@ priv fn rx_mc_dispatch_spans(
                 for ki in 0u64..key_count {
                     let sk = spans[sc.arg_offset + 1u64 + ki]
                     let k_sl = buf[sk.start..sk.end]
-                    let target = rx_key_owner(k_sl, num_groups, num_cores.to_u16())
+                    let (slot, gid, target) = rx_key_route(k_sl, num_groups, num_cores.to_u16())
                     if target == core_id {
                         let exp_before = if watch_on { node.total_expired } else { 0u64 }
                         tmp_reply.clear()
@@ -9559,7 +9579,7 @@ priv fn rx_mc_dispatch_spans(
                         }
                         rx_apply_mc_reply_slice(mut cst, seq, ki, tmp_reply.view_of())
                     } else if remote_batches[target].is_empty() && extra_core_msgs.is_empty() {
-                        rx_fast_req_push_2(mut fast_req_batches[target], cid, seq, ki, r3, b"GET", k_sl)
+                        rx_fast_req_push_2(mut fast_req_batches[target], cid, seq, ki, r3, ENG_FAST_GET, slot, gid, b"GET", k_sl)
                     } else {
                         let sub_cmd = RespCommand { args: [rx_vec_copy(b"GET"), rx_vec_copy(k_sl)] }
                         remote_batches[target].push(RxCrossReq {
@@ -9639,7 +9659,7 @@ priv fn rx_mc_dispatch_spans(
                     let sv = spans[sc.arg_offset + 2u64 + pi * 2u64]
                     let k_sl = buf[sk.start..sk.end]
                     let v_sl = buf[sv.start..sv.end]
-                    let target = rx_key_owner(k_sl, num_groups, num_cores.to_u16())
+                    let (slot, gid, target) = rx_key_route(k_sl, num_groups, num_cores.to_u16())
                     if target == core_id {
                         tmp_reply.clear()
                         let _ = eng_rf1_set_plain(mut node, k_sl, v_sl, now_ms, mut tmp_reply)
@@ -9649,7 +9669,7 @@ priv fn rx_mc_dispatch_spans(
                         }
                         rx_apply_mc_reply_slice(mut cst, seq, pi, rv)
                     } else if remote_batches[target].is_empty() && extra_core_msgs.is_empty() {
-                        rx_fast_req_push_3(mut fast_req_batches[target], cid, seq, pi, r3, b"SET", k_sl, v_sl)
+                        rx_fast_req_push_3(mut fast_req_batches[target], cid, seq, pi, r3, ENG_FAST_SET, slot, gid, b"SET", k_sl, v_sl)
                     } else {
                         let sub_cmd = RespCommand { args: [rx_vec_copy(b"SET"), rx_vec_copy(k_sl), rx_vec_copy(v_sl)] }
                         remote_batches[target].push(RxCrossReq {
@@ -10916,6 +10936,8 @@ priv fn rx_mc_drain_inbox_poll(
     mut poll: std.sys.Poller,
     mut clients: Map<u64, RxMcPollConn>,
     channels: Vec<std.sync.Channel<RxCoreMsg>>,
+    req_recycle: Vec<std.sync.Channel<RxFastReqBatch>>,
+    resp_recycle: Vec<std.sync.Channel<RxFastRespBatch>>,
     peer_wakers: Vec<RxWake>,
     sync_lua_resp_ch: std.sync.Channel<Vec<u8>>,
     mut retry_queues: Vec<std.VecDeque<RxCoreMsg>>,
@@ -10941,129 +10963,138 @@ priv fn rx_mc_drain_inbox_poll(
     reads_paused: bool,
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, OpenSslTls } {
     let chs = channels.view_linear()
-    inbox_buf.clear()
-    let got = std.sync.Channel.drain(chs[core_id], mut inbox_buf)
-    if got == 0u64 {
+    let _ = std.sync.Channel.drain(chs[core_id], mut inbox_buf)
+    if inbox_buf.is_empty() {
         return
     }
     dirty_cids.clear()
-    let msgs = std.mem.take(mut inbox_buf)
-    for msg in move msgs {
+    for mi in 0u64..inbox_buf.len() {
+        let msg = std.mem.replace(mut inbox_buf[mi], RxCoreMsg.Empty)
         match move msg {
+            .Empty => {},
             .FastReqBatch { from_core, batch } => {
-                let raw_v = batch.raw.view_of()
-                let spans_v = batch.spans.view_of()
-                let watch_on = rx_flag_load(watch_active)
-                let xblock_on = rx_flag_load(xblock_active)
-                rx_fast_resp_ensure_cap(mut fast_resp_batches[from_core])
-                for ri in 0u64..batch.items.len() {
-                    let meta = batch.items[ri]
-                    let exp_before = if watch_on { node.total_expired } else { 0u64 }
-                    let r_start = fast_resp_batches[from_core].raw.len()
-                    vsr_effects.clear()
-                    let sc = RespSliceCmd { arg_offset: meta.arg_offset, arg_count: meta.arg_count }
-                    let _ = node.exec_slice(
-                        meta.conn_id,
-                        meta.resp3,
-                        raw_v,
-                        spans_v,
-                        sc,
-                        now_ms,
-                        mut fast_resp_batches[from_core].raw,
-                        mut vsr_effects,
-                    )
-                    let r_end = fast_resp_batches[from_core].raw.len()
-                    if watch_on && meta.arg_count >= 2u64 {
-                        let s0 = spans_v[meta.arg_offset]
-                        let s1 = spans_v[meta.arg_offset + 1u64]
-                        let op_sl = raw_v[s0.start..s0.end]
-                        let key_sl = raw_v[s1.start..s1.end]
-                        let rep_sl = fast_resp_batches[from_core].raw.view_range(r_start, r_end)
-                        if (!rx_is_fast_readonly_op(op_sl) && rx_mc_watch_reply_mutated(op_sl, rep_sl))
-                            || node.total_expired > exp_before
-                        {
-                            rx_mc_watch_touch_key(watch_active, watch_vers, key_sl)
-                        }
-                    }
-                    if xblock_on && meta.arg_count >= 3u64 {
-                        let rep_sl = fast_resp_batches[from_core].raw.view_range(r_start, r_end)
-                        if !rep_sl.is_empty() && rep_sl[0u64] != '-' {
+                {
+                    let raw_v = batch.raw.view_of()
+                    let spans_v = batch.spans.view_of()
+                    let watch_on = rx_flag_load(watch_active)
+                    let xblock_on = rx_flag_load(xblock_active)
+                    rx_fast_resp_ensure_cap(mut fast_resp_batches[from_core])
+                    for ri in 0u64..batch.items.len() {
+                        let meta = batch.items[ri]
+                        let exp_before = if watch_on { node.total_expired } else { 0u64 }
+                        let r_start = fast_resp_batches[from_core].raw.len()
+                        vsr_effects.clear()
+                        let sc = RespSliceCmd { arg_offset: meta.arg_offset, arg_count: meta.arg_count }
+                        let _ = node.exec_slice_routed(
+                            meta.conn_id,
+                            meta.resp3,
+                            meta.fast_op,
+                            meta.slot,
+                            meta.gid,
+                            raw_v,
+                            spans_v,
+                            sc,
+                            now_ms,
+                            mut fast_resp_batches[from_core].raw,
+                            mut vsr_effects,
+                        )
+                        let r_end = fast_resp_batches[from_core].raw.len()
+                        if watch_on && meta.arg_count >= 2u64 {
                             let s0 = spans_v[meta.arg_offset]
                             let s1 = spans_v[meta.arg_offset + 1u64]
                             let op_sl = raw_v[s0.start..s0.end]
                             let key_sl = raw_v[s1.start..s1.end]
-                            let pcnt: u64 = if cmd_eq_ascii(op_sl, "LPUSH") || cmd_eq_ascii(op_sl, "RPUSH") {
-                                meta.arg_count - 2u64
-                            } else {
-                                1u64
-                            }
-                            let _ = rx_mc_maybe_emit_key_pushed(
-                                core_id,
-                                num_cores,
-                                op_sl,
-                                key_sl,
-                                pcnt,
-                                xblock_active,
-                                mut extra_core_msgs,
-                            )
-                        }
-                    }
-                    fast_resp_batches[from_core].items.push(RxFastRespMeta {
-                        conn_id: meta.conn_id,
-                        seq: meta.seq,
-                        part_idx: meta.part_idx,
-                        start: r_start,
-                        end: r_end,
-                    })
-                }
-            },
-            .FastRespBatch { batch } => {
-                let raw_v = batch.raw.view_of()
-                for ri in 0u64..batch.items.len() {
-                    let meta = batch.items[ri]
-                    let cid = meta.conn_id
-                    if clients.index_of_opt(cid) is .Some(cidx) {
-                        let needs_resume: bool = false
-                        clients.with_value_mut(cidx) { mut c =>
-                            rx_apply_mc_reply_slice(mut c.st, meta.seq, meta.part_idx, raw_v[meta.start..meta.end])
-                            if !c.st.queued_cmds.is_empty() && !c.st.is_blocked {
-                                needs_resume = true
+                            let rep_sl = fast_resp_batches[from_core].raw.view_range(r_start, r_end)
+                            if (!rx_is_fast_readonly_op(op_sl) && rx_mc_watch_reply_mutated(op_sl, rep_sl))
+                                || node.total_expired > exp_before
+                            {
+                                rx_mc_watch_touch_key(watch_active, watch_vers, key_sl)
                             }
                         }
-                        if needs_resume {
-                            if clients.remove(cid) is .Some(c_raw) {
-                                let c = move c_raw
-                                rx_mc_resume_queued_cmds(
+                        if xblock_on && meta.arg_count >= 3u64 {
+                            let rep_sl = fast_resp_batches[from_core].raw.view_range(r_start, r_end)
+                            if !rep_sl.is_empty() && rep_sl[0u64] != '-' {
+                                let s0 = spans_v[meta.arg_offset]
+                                let s1 = spans_v[meta.arg_offset + 1u64]
+                                let op_sl = raw_v[s0.start..s0.end]
+                                let key_sl = raw_v[s1.start..s1.end]
+                                let pcnt: u64 = if cmd_eq_ascii(op_sl, "LPUSH") || cmd_eq_ascii(op_sl, "RPUSH") {
+                                    meta.arg_count - 2u64
+                                } else {
+                                    1u64
+                                }
+                                let _ = rx_mc_maybe_emit_key_pushed(
                                     core_id,
                                     num_cores,
-                                    num_groups,
-                                    mut node,
-                                    mut c.st,
-                                    now_ms,
-                                    mut vsr_effects,
-                                    mut tmp_reply,
-                                    mut remote_batches,
-                                    mut extra_core_msgs,
-                                    mut blocked_waiters,
-                                    mut xblock_waiters,
-                                    channels,
-                                    peer_wakers,
-                                    sync_lua_resp_ch,
-                                    stop_flag,
-                                    watch_active,
-                                    watch_vers,
-                                    pubsub_active,
+                                    op_sl,
+                                    key_sl,
+                                    pcnt,
                                     xblock_active,
-                                    mut core_has_subs,
+                                    mut extra_core_msgs,
                                 )
-                                clients.insert(cid, move c)
                             }
                         }
-                        if dirty_cids.is_empty() || dirty_cids[dirty_cids.len() - 1u64] != cid {
-                            dirty_cids.push(cid)
+                        fast_resp_batches[from_core].items.push(RxFastRespMeta {
+                            conn_id: meta.conn_id,
+                            seq: meta.seq,
+                            part_idx: meta.part_idx,
+                            start: r_start,
+                            end: r_end,
+                        })
+                    }
+                }
+                rx_fast_req_recycle(req_recycle, from_core, move batch)
+            },
+            .FastRespBatch { from_core, batch } => {
+                {
+                    let raw_v = batch.raw.view_of()
+                    for ri in 0u64..batch.items.len() {
+                        let meta = batch.items[ri]
+                        let cid = meta.conn_id
+                        if clients.index_of_opt(cid) is .Some(cidx) {
+                            let needs_resume: bool = false
+                            clients.with_value_mut(cidx) { mut c =>
+                                rx_apply_mc_reply_slice(mut c.st, meta.seq, meta.part_idx, raw_v[meta.start..meta.end])
+                                if !c.st.queued_cmds.is_empty() && !c.st.is_blocked {
+                                    needs_resume = true
+                                }
+                            }
+                            if needs_resume {
+                                if clients.remove(cid) is .Some(c_raw) {
+                                    let c = move c_raw
+                                    rx_mc_resume_queued_cmds(
+                                        core_id,
+                                        num_cores,
+                                        num_groups,
+                                        mut node,
+                                        mut c.st,
+                                        now_ms,
+                                        mut vsr_effects,
+                                        mut tmp_reply,
+                                        mut remote_batches,
+                                        mut extra_core_msgs,
+                                        mut blocked_waiters,
+                                        mut xblock_waiters,
+                                        channels,
+                                        peer_wakers,
+                                        sync_lua_resp_ch,
+                                        stop_flag,
+                                        watch_active,
+                                        watch_vers,
+                                        pubsub_active,
+                                        xblock_active,
+                                        mut core_has_subs,
+                                    )
+                                    clients.insert(cid, move c)
+                                }
+                            }
+                            if dirty_cids.is_empty() || dirty_cids[dirty_cids.len() - 1u64] != cid {
+                                dirty_cids.push(cid)
+                            }
                         }
                     }
                 }
+                rx_fast_resp_recycle(resp_recycle, from_core, move batch)
             },
             .ReqBatch { from_core, items } => {
                 let watch_on = rx_flag_load(watch_active)
@@ -11604,17 +11635,19 @@ priv fn rx_mc_drain_inbox_poll(
             .GroupPlacement { .. } => {},
         }
     }
+    inbox_buf.clear()
 
     // Coalesce outbound `FastRespBatch` and `RespBatch` per origin core (at most 1 channel push + 1 wake each!).
     for origin in 0u64..num_cores {
         if !fast_resp_batches[origin].items.is_empty() {
-            let batch = std.mem.replace(mut fast_resp_batches[origin], rx_fast_resp_batch_new())
+            let fresh = rx_fast_resp_take_or_new(resp_recycle, core_id)
+            let batch = std.mem.replace(mut fast_resp_batches[origin], move fresh)
             rx_send_core_msg(
                 channels,
                 peer_wakers,
                 mut retry_queues,
                 origin,
-                RxCoreMsg.FastRespBatch { batch: move batch },
+                RxCoreMsg.FastRespBatch { from_core: core_id, batch: move batch },
             )
         }
         if !resp_batches[origin].is_empty() {
@@ -11950,6 +11983,8 @@ priv fn rx_mc_drain_inbox_uring(
     mut ring: std.sys.Uring,
     mut clients: Map<u64, RxMcUringConn>,
     channels: Vec<std.sync.Channel<RxCoreMsg>>,
+    req_recycle: Vec<std.sync.Channel<RxFastReqBatch>>,
+    resp_recycle: Vec<std.sync.Channel<RxFastRespBatch>>,
     peer_wakers: Vec<RxWake>,
     sync_lua_resp_ch: std.sync.Channel<Vec<u8>>,
     mut retry_queues: Vec<std.VecDeque<RxCoreMsg>>,
@@ -11973,129 +12008,138 @@ priv fn rx_mc_drain_inbox_uring(
     mut core_has_subs: bool,
 ) needs { std.sys.Net, std.sys.Clock, std.sys.Stdio } {
     let chs = channels.view_linear()
-    inbox_buf.clear()
-    let got = std.sync.Channel.drain(chs[core_id], mut inbox_buf)
-    if got == 0u64 {
+    let _ = std.sync.Channel.drain(chs[core_id], mut inbox_buf)
+    if inbox_buf.is_empty() {
         return
     }
     dirty_cids.clear()
-    let msgs = std.mem.take(mut inbox_buf)
-    for msg in move msgs {
+    for mi in 0u64..inbox_buf.len() {
+        let msg = std.mem.replace(mut inbox_buf[mi], RxCoreMsg.Empty)
         match move msg {
+            .Empty => {},
             .FastReqBatch { from_core, batch } => {
-                let raw_v = batch.raw.view_of()
-                let spans_v = batch.spans.view_of()
-                let watch_on = rx_flag_load(watch_active)
-                let xblock_on = rx_flag_load(xblock_active)
-                rx_fast_resp_ensure_cap(mut fast_resp_batches[from_core])
-                for ri in 0u64..batch.items.len() {
-                    let meta = batch.items[ri]
-                    let exp_before = if watch_on { node.total_expired } else { 0u64 }
-                    let r_start = fast_resp_batches[from_core].raw.len()
-                    vsr_effects.clear()
-                    let sc = RespSliceCmd { arg_offset: meta.arg_offset, arg_count: meta.arg_count }
-                    let _ = node.exec_slice(
-                        meta.conn_id,
-                        meta.resp3,
-                        raw_v,
-                        spans_v,
-                        sc,
-                        now_ms,
-                        mut fast_resp_batches[from_core].raw,
-                        mut vsr_effects,
-                    )
-                    let r_end = fast_resp_batches[from_core].raw.len()
-                    if watch_on && meta.arg_count >= 2u64 {
-                        let s0 = spans_v[meta.arg_offset]
-                        let s1 = spans_v[meta.arg_offset + 1u64]
-                        let op_sl = raw_v[s0.start..s0.end]
-                        let key_sl = raw_v[s1.start..s1.end]
-                        let rep_sl = fast_resp_batches[from_core].raw.view_range(r_start, r_end)
-                        if (!rx_is_fast_readonly_op(op_sl) && rx_mc_watch_reply_mutated(op_sl, rep_sl))
-                            || node.total_expired > exp_before
-                        {
-                            rx_mc_watch_touch_key(watch_active, watch_vers, key_sl)
-                        }
-                    }
-                    if xblock_on && meta.arg_count >= 3u64 {
-                        let rep_sl = fast_resp_batches[from_core].raw.view_range(r_start, r_end)
-                        if !rep_sl.is_empty() && rep_sl[0u64] != '-' {
+                {
+                    let raw_v = batch.raw.view_of()
+                    let spans_v = batch.spans.view_of()
+                    let watch_on = rx_flag_load(watch_active)
+                    let xblock_on = rx_flag_load(xblock_active)
+                    rx_fast_resp_ensure_cap(mut fast_resp_batches[from_core])
+                    for ri in 0u64..batch.items.len() {
+                        let meta = batch.items[ri]
+                        let exp_before = if watch_on { node.total_expired } else { 0u64 }
+                        let r_start = fast_resp_batches[from_core].raw.len()
+                        vsr_effects.clear()
+                        let sc = RespSliceCmd { arg_offset: meta.arg_offset, arg_count: meta.arg_count }
+                        let _ = node.exec_slice_routed(
+                            meta.conn_id,
+                            meta.resp3,
+                            meta.fast_op,
+                            meta.slot,
+                            meta.gid,
+                            raw_v,
+                            spans_v,
+                            sc,
+                            now_ms,
+                            mut fast_resp_batches[from_core].raw,
+                            mut vsr_effects,
+                        )
+                        let r_end = fast_resp_batches[from_core].raw.len()
+                        if watch_on && meta.arg_count >= 2u64 {
                             let s0 = spans_v[meta.arg_offset]
                             let s1 = spans_v[meta.arg_offset + 1u64]
                             let op_sl = raw_v[s0.start..s0.end]
                             let key_sl = raw_v[s1.start..s1.end]
-                            let pcnt: u64 = if cmd_eq_ascii(op_sl, "LPUSH") || cmd_eq_ascii(op_sl, "RPUSH") {
-                                meta.arg_count - 2u64
-                            } else {
-                                1u64
-                            }
-                            let _ = rx_mc_maybe_emit_key_pushed(
-                                core_id,
-                                num_cores,
-                                op_sl,
-                                key_sl,
-                                pcnt,
-                                xblock_active,
-                                mut extra_core_msgs,
-                            )
-                        }
-                    }
-                    fast_resp_batches[from_core].items.push(RxFastRespMeta {
-                        conn_id: meta.conn_id,
-                        seq: meta.seq,
-                        part_idx: meta.part_idx,
-                        start: r_start,
-                        end: r_end,
-                    })
-                }
-            },
-            .FastRespBatch { batch } => {
-                let raw_v = batch.raw.view_of()
-                for ri in 0u64..batch.items.len() {
-                    let meta = batch.items[ri]
-                    let cid = meta.conn_id
-                    if clients.index_of_opt(cid) is .Some(cidx) {
-                        let needs_resume: bool = false
-                        clients.with_value_mut(cidx) { mut c =>
-                            rx_apply_mc_reply_slice(mut c.st, meta.seq, meta.part_idx, raw_v[meta.start..meta.end])
-                            if !c.st.queued_cmds.is_empty() && !c.st.is_blocked {
-                                needs_resume = true
+                            let rep_sl = fast_resp_batches[from_core].raw.view_range(r_start, r_end)
+                            if (!rx_is_fast_readonly_op(op_sl) && rx_mc_watch_reply_mutated(op_sl, rep_sl))
+                                || node.total_expired > exp_before
+                            {
+                                rx_mc_watch_touch_key(watch_active, watch_vers, key_sl)
                             }
                         }
-                        if needs_resume {
-                            if clients.remove(cid) is .Some(c_raw) {
-                                let c = move c_raw
-                                rx_mc_resume_queued_cmds(
+                        if xblock_on && meta.arg_count >= 3u64 {
+                            let rep_sl = fast_resp_batches[from_core].raw.view_range(r_start, r_end)
+                            if !rep_sl.is_empty() && rep_sl[0u64] != '-' {
+                                let s0 = spans_v[meta.arg_offset]
+                                let s1 = spans_v[meta.arg_offset + 1u64]
+                                let op_sl = raw_v[s0.start..s0.end]
+                                let key_sl = raw_v[s1.start..s1.end]
+                                let pcnt: u64 = if cmd_eq_ascii(op_sl, "LPUSH") || cmd_eq_ascii(op_sl, "RPUSH") {
+                                    meta.arg_count - 2u64
+                                } else {
+                                    1u64
+                                }
+                                let _ = rx_mc_maybe_emit_key_pushed(
                                     core_id,
                                     num_cores,
-                                    num_groups,
-                                    mut node,
-                                    mut c.st,
-                                    now_ms,
-                                    mut vsr_effects,
-                                    mut tmp_reply,
-                                    mut remote_batches,
-                                    mut extra_core_msgs,
-                                    mut blocked_waiters,
-                                    mut xblock_waiters,
-                                    channels,
-                                    peer_wakers,
-                                    sync_lua_resp_ch,
-                                    stop_flag,
-                                    watch_active,
-                                    watch_vers,
-                                    pubsub_active,
+                                    op_sl,
+                                    key_sl,
+                                    pcnt,
                                     xblock_active,
-                                    mut core_has_subs,
+                                    mut extra_core_msgs,
                                 )
-                                clients.insert(cid, move c)
                             }
                         }
-                        if dirty_cids.is_empty() || dirty_cids[dirty_cids.len() - 1u64] != cid {
-                            dirty_cids.push(cid)
+                        fast_resp_batches[from_core].items.push(RxFastRespMeta {
+                            conn_id: meta.conn_id,
+                            seq: meta.seq,
+                            part_idx: meta.part_idx,
+                            start: r_start,
+                            end: r_end,
+                        })
+                    }
+                }
+                rx_fast_req_recycle(req_recycle, from_core, move batch)
+            },
+            .FastRespBatch { from_core, batch } => {
+                {
+                    let raw_v = batch.raw.view_of()
+                    for ri in 0u64..batch.items.len() {
+                        let meta = batch.items[ri]
+                        let cid = meta.conn_id
+                        if clients.index_of_opt(cid) is .Some(cidx) {
+                            let needs_resume: bool = false
+                            clients.with_value_mut(cidx) { mut c =>
+                                rx_apply_mc_reply_slice(mut c.st, meta.seq, meta.part_idx, raw_v[meta.start..meta.end])
+                                if !c.st.queued_cmds.is_empty() && !c.st.is_blocked {
+                                    needs_resume = true
+                                }
+                            }
+                            if needs_resume {
+                                if clients.remove(cid) is .Some(c_raw) {
+                                    let c = move c_raw
+                                    rx_mc_resume_queued_cmds(
+                                        core_id,
+                                        num_cores,
+                                        num_groups,
+                                        mut node,
+                                        mut c.st,
+                                        now_ms,
+                                        mut vsr_effects,
+                                        mut tmp_reply,
+                                        mut remote_batches,
+                                        mut extra_core_msgs,
+                                        mut blocked_waiters,
+                                        mut xblock_waiters,
+                                        channels,
+                                        peer_wakers,
+                                        sync_lua_resp_ch,
+                                        stop_flag,
+                                        watch_active,
+                                        watch_vers,
+                                        pubsub_active,
+                                        xblock_active,
+                                        mut core_has_subs,
+                                    )
+                                    clients.insert(cid, move c)
+                                }
+                            }
+                            if dirty_cids.is_empty() || dirty_cids[dirty_cids.len() - 1u64] != cid {
+                                dirty_cids.push(cid)
+                            }
                         }
                     }
                 }
+                rx_fast_resp_recycle(resp_recycle, from_core, move batch)
             },
             .ReqBatch { from_core, items } => {
                 let watch_on = rx_flag_load(watch_active)
@@ -12636,17 +12680,19 @@ priv fn rx_mc_drain_inbox_uring(
             .GroupPlacement { .. } => {},
         }
     }
+    inbox_buf.clear()
 
     // Coalesce outbound `FastRespBatch` and `RespBatch` per origin core (at most 1 channel push + 1 wake each!).
     for origin in 0u64..num_cores {
         if !fast_resp_batches[origin].items.is_empty() {
-            let batch = std.mem.replace(mut fast_resp_batches[origin], rx_fast_resp_batch_new())
+            let fresh = rx_fast_resp_take_or_new(resp_recycle, core_id)
+            let batch = std.mem.replace(mut fast_resp_batches[origin], move fresh)
             rx_send_core_msg(
                 channels,
                 peer_wakers,
                 mut retry_queues,
                 origin,
-                RxCoreMsg.FastRespBatch { batch: move batch },
+                RxCoreMsg.FastRespBatch { from_core: core_id, batch: move batch },
             )
         }
         if !resp_batches[origin].is_empty() {
@@ -12772,6 +12818,8 @@ priv fn rx_run_mc_worker(
     limits: ReactorLimits,
     bind_addr: std.sys.SocketAddr,
     channels: Vec<std.sync.Channel<RxCoreMsg>>,
+    req_recycle: Vec<std.sync.Channel<RxFastReqBatch>>,
+    resp_recycle: Vec<std.sync.Channel<RxFastRespBatch>>,
     sync_lua_resp_ch: std.sync.Channel<Vec<u8>>,
     wakers_slot: Shared<Mutex<Vec<RxWakeEntry>>>,
     stop_flag: Shared<Atomic<u32>>,
@@ -12783,6 +12831,7 @@ priv fn rx_run_mc_worker(
     xblock_active: Shared<Atomic<u32>>,
     active_clients: Shared<Atomic<u64>>,
 ) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.sys.Random, OpenSslTls } {
+    tls_pin_core_thread(core_id, num_cores)
     let core_cfg = cfg.clone()
     if core_cfg.maxmemory_bytes > 0u64 && num_cores > 0u64 {
         let slice_mem = core_cfg.maxmemory_bytes / num_cores
@@ -12836,11 +12885,13 @@ priv fn rx_run_mc_worker(
             match move maybe_uw {
                 .Some(uw) => {
                     let shared_uw = Shared.new(move uw)
+                    let my_sleeping = Shared.new_atomic(0u32)
                     let armed_accept = rx_uring_push_accept(mut ring, listen_raw, RX_UD_ACCEPT)
                     let armed_wake = shared_uw.with { w => ring.push_poll_wake(w, RX_UD_WAKE) }
                     if !armed_accept || !armed_wake {
                         rx_flag_set(startup_err)
                         rx_mc_publish_and_wait(core_id, RxWake.None, wakers_slot, ready_barrier)
+                        Shared.release_atomic(move my_sleeping)
                         Shared.release_with(move shared_uw) { move w => std.sys.UringWake.close(move w) }
                         rx_uring_drain_and_close(move ring)
                         rx_close_fd(metrics_listen_raw)
@@ -12855,11 +12906,12 @@ priv fn rx_run_mc_worker(
                     }
                     rx_mc_publish_and_wait(
                         core_id,
-                        RxWake.Uring { wake: shared_uw.share() },
+                        RxWake.Uring { wake: shared_uw.share(), sleeping: my_sleeping.share() },
                         wakers_slot,
                         ready_barrier,
                     )
                     if rx_flag_load(startup_err) {
+                        Shared.release_atomic(move my_sleeping)
                         Shared.release_with(move shared_uw) { move w => std.sys.UringWake.close(move w) }
                         rx_uring_drain_and_close(move ring)
                         rx_close_fd(metrics_listen_raw)
@@ -12906,7 +12958,21 @@ priv fn rx_run_mc_worker(
                     }
 
                     loop {
-                        let _ = ring.submit_and_wait(1u32)
+                        let has_inbox_work: bool = !inbox_buf.is_empty()
+                        if !has_inbox_work {
+                            my_sleeping.with { s => s.store(1u32, std.sync.Ordering.SeqCst) }
+                            let chs_chk = channels.view_linear()
+                            if std.sync.Channel.drain(chs_chk[core_id], mut inbox_buf) > 0u64 {
+                                my_sleeping.with { s => s.store(0u32, std.sync.Ordering.Relaxed) }
+                                has_inbox_work = true
+                            }
+                        }
+                        if has_inbox_work {
+                            let _ = ring.submit_and_wait(0u32)
+                        } else {
+                            let _ = ring.submit_and_wait(1u32)
+                            my_sleeping.with { s => s.store(0u32, std.sync.Ordering.Relaxed) }
+                        }
                         let now_ms = rx_clock_now_ms(clk)
                         let tick_fired: bool = false
                         let wake_fired: bool = false
@@ -13229,6 +13295,7 @@ priv fn rx_run_mc_worker(
                             num_cores,
                             mut fast_req_batches,
                             channels,
+                            req_recycle,
                             peer_wakers,
                             mut retry_queues,
                         )
@@ -13255,6 +13322,8 @@ priv fn rx_run_mc_worker(
                             mut ring,
                             mut clients,
                             channels,
+                            req_recycle,
+                            resp_recycle,
                             peer_wakers,
                             sync_lua_resp_ch,
                             mut retry_queues,
@@ -13516,6 +13585,7 @@ priv fn rx_run_mc_worker(
                         rx_close_fd(c.fd)
                     }
                     std.Vec.drain_with(move peer_wakers) { move w => rx_wake_release(move w) }
+                    Shared.release_atomic(move my_sleeping)
                     Shared.release_with(move shared_uw) { move w => std.sys.UringWake.close(move w) }
                     rx_uring_drain_and_close(move ring)
                     rx_close_fd(metrics_listen_raw)
@@ -13983,6 +14053,7 @@ priv fn rx_run_mc_worker(
             num_cores,
             mut fast_req_batches,
             channels,
+            req_recycle,
             peer_wakers,
             mut retry_queues,
         )
@@ -14010,6 +14081,8 @@ priv fn rx_run_mc_worker(
             mut poll,
             mut clients,
             channels,
+            req_recycle,
+            resp_recycle,
             peer_wakers,
             sync_lua_resp_ch,
             mut retry_queues,
@@ -14322,8 +14395,12 @@ priv fn rx_run_standalone_multicore(
 
     let num_cores = cfg.num_cores.to_u64()
     let channels = Vec.new_linear<std.sync.Channel<RxCoreMsg>>()
+    let req_recycle = Vec.new_linear<std.sync.Channel<RxFastReqBatch>>()
+    let resp_recycle = Vec.new_linear<std.sync.Channel<RxFastRespBatch>>()
     for _ in 0u64..num_cores {
         channels.push_linear(std.sync.Channel.new<RxCoreMsg>(RX_CORE_CHAN_CAP))
+        req_recycle.push_linear(std.sync.Channel.new<RxFastReqBatch>(16u64))
+        resp_recycle.push_linear(std.sync.Channel.new<RxFastRespBatch>(16u64))
     }
     let sync_lua_resp_ch = std.sync.Channel.new<Vec<u8>>(num_cores + 8u64)
     let wakers_slot = Shared.new_mutex(Vec.new_linear<RxWakeEntry>())
@@ -14348,6 +14425,8 @@ priv fn rx_run_standalone_multicore(
                     limits,
                     bind_addr,
                     channels,
+                    req_recycle,
+                    resp_recycle,
                     sync_lua_resp_ch,
                     wakers_slot,
                     stop_flag,
@@ -14395,6 +14474,8 @@ priv fn rx_run_standalone_multicore(
     Shared.release_atomic(move active_clients)
     Shared.release_atomic(move workers_done)
     std.sync.Channel.release(move sync_lua_resp_ch)
+    std.Vec.drain_with(move req_recycle) { move ch => std.sync.Channel.release(move ch) }
+    std.Vec.drain_with(move resp_recycle) { move ch => std.sync.Channel.release(move ch) }
     std.Vec.drain_with(move channels) { move ch => std.sync.Channel.release(move ch) }
 
     for i in 0u64..codes.len() {
@@ -19684,10 +19765,10 @@ priv fn rx_cluster_drain_inbox(
         return
     }
     let dirty_clients: Vec<u64> = []
-    let msgs = std.mem.take(mut inbox_buf)
-    for msg in move msgs {
+    for mi in 0u64..inbox_buf.len() {
+        let msg = std.mem.replace(mut inbox_buf[mi], RxCoreMsg.Empty)
         match move msg {
-            .FastReqBatch { .. } | .FastRespBatch { .. } => {},
+            .Empty | .FastReqBatch { .. } | .FastRespBatch { .. } => {},
             .ReqBatch { from_core, items } => {
                 for req in move items {
                     rx_cluster_exec_for_slot(
@@ -19787,6 +19868,7 @@ priv fn rx_run_cluster_mc_worker(
     ready_barrier: std.sync.Barrier,
     active_clients: Shared<Atomic<u64>>,
 ) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.sys.Random, OpenSslTls } {
+    tls_pin_core_thread(core_id, num_cores)
     let core_cluster_port = cfg.cluster_port + core_id.to_u16()
     let .Some(cluster_addr) = rx_resolve_addr(cfg.host, core_cluster_port) else {
         std.sys.Stdio.eprintln("solen[core $core_id]: failed to resolve cluster bus ${cfg.host}:$core_cluster_port")

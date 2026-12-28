@@ -248,6 +248,8 @@ pub struct SolenNode {
     priv save_requested: bool
     priv table_seed: u64
     priv acl_auth_failures: u64
+    priv route_hint_slot: u16
+    priv route_hint_gid: u16
 }
 
 // ---------------------------------------------------------------------------
@@ -602,6 +604,34 @@ priv fn eng_is_rf1_ephemeral(node: SolenNode) -> bool {
         && node.config.data_dir.is_empty()
 }
 
+/// Sentinel `route_hint_gid` indicating no precomputed routing hint is active.
+pub const ENG_NO_GID: u16 = 0xffffu16
+
+/// Resolves `(slot, gid)` for `key`, reusing the reactor's precomputed hint when active.
+priv fn eng_resolve_slot_gid(node: SolenNode, key: [u8]) -> (u16, u16) {
+    if node.route_hint_gid != ENG_NO_GID {
+        return (node.route_hint_slot, node.route_hint_gid)
+    }
+    let slot = vsr.redis_hash_slot(key)
+    (slot, node.placement.group_for_slot(slot))
+}
+
+/// Returns `0u64` when `store.table` computes its own seeded hash, avoiding a redundant unseeded `wyhash`.
+priv fn eng_table_hash(store: GroupStore, key: [u8]) -> u64 {
+    if store.table.is_seeded() {
+        0u64
+    } else {
+        hash_key(key)
+    }
+}
+
+/// Touches SIEVE metadata only when eviction (`maxmemory`) is enabled.
+priv fn eng_maybe_touch(mut node: SolenNode, gidx: u64, loc: (u64, u64, u64)) {
+    if node.config.maxmemory_bytes > 0u64 {
+        node.stores[gidx].table.touch(loc.0, loc.1, loc.2)
+    }
+}
+
 /// Checks Multi-VSR+ linearizable 0-RTT read gate for `key`.
 priv fn eng_check_read_gate(
     node: SolenNode,
@@ -609,17 +639,16 @@ priv fn eng_check_read_gate(
     now_ms: u64,
     mut reply_buf: std.bytes.Bytes,
 ) -> EngReadRoute {
-    let slot = vsr.redis_hash_slot(key)
-    let gid = node.placement.group_for_slot(slot)
+    let (slot, gid) = eng_resolve_slot_gid(node, key)
     let gidx = gid.to_u64()
     if gidx >= node.stores.len() || gidx >= node.vsr_node.groups.len() {
         eng_write_kv_err(mut reply_buf, KvError.InternalError)
         return EngReadRoute.Done { outcome: ExecOutcome.Replied }
     }
-    let kh = hash_key(key)
     if node.vsr_node.router.num_nodes <= 1u8 {
-        return EngReadRoute.Ready { gid, hash: kh }
+        return EngReadRoute.Ready { gid, hash: eng_table_hash(node.stores[gidx], key) }
     }
+    let kh = hash_key(key)
     match node.vsr_node.groups[gidx].check_read(kh, now_ms) {
         .Allowed => EngReadRoute.Ready { gid, hash: kh },
         .NotPrimary { primary_hint } => {
@@ -5407,7 +5436,7 @@ priv fn eng_exec_get_slice(
         return ExecOutcome.Replied
     }
     eng_write_string_bulk_at(node.stores[gidx], loc, resp3, mut reply_buf)
-    node.stores[gidx].table.touch(loc.0, loc.1, loc.2)
+    eng_maybe_touch(mut node, gidx, loc)
     ExecOutcome.Replied
 }
 
@@ -5451,7 +5480,7 @@ priv fn eng_exec_hget_slice(
         },
         .None => resp_write_null(mut reply_buf, resp3),
     }
-    node.stores[gidx].table.touch(loc.0, loc.1, loc.2)
+    eng_maybe_touch(mut node, gidx, loc)
     ExecOutcome.Replied
 }
 
@@ -5462,8 +5491,7 @@ priv fn eng_rf1_set_plain(
     now_ms: u64,
     mut reply_buf: std.bytes.Bytes,
 ) -> ExecOutcome {
-    let slot = vsr.redis_hash_slot(key)
-    let gid = node.placement.group_for_slot(slot)
+    let (slot, gid) = eng_resolve_slot_gid(node, key)
     let gidx = gid.to_u64()
     if gidx >= node.stores.len() {
         eng_write_kv_err(mut reply_buf, KvError.InternalError)
@@ -5476,13 +5504,16 @@ priv fn eng_rf1_set_plain(
             return ExecOutcome.Replied
         }
     }
-    let kh = hash_key(key)
+    let kh = eng_table_hash(node.stores[gidx], key)
     let meta = EntryMeta { expire_at_ms: NO_EXPIRE, slot, val_type: ValueType.String }
     if node.stores[gidx].table.locate(key, kh) is .Some(loc) {
-        if node.stores[gidx].table.get_at_meta(loc.0, loc.1, loc.2).expire_at_ms != NO_EXPIRE {
+        let old_meta = node.stores[gidx].table.get_at_meta(loc.0, loc.1, loc.2)
+        if old_meta.expire_at_ms != NO_EXPIRE {
             let _ = node.stores[gidx].ttl.cancel(key)
+            node.stores[gidx].table.set_at_meta(loc.0, loc.1, loc.2, meta)
+        } else if old_meta.val_type != ValueType.String {
+            node.stores[gidx].table.set_at_meta(loc.0, loc.1, loc.2, meta)
         }
-        node.stores[gidx].table.set_at_meta(loc.0, loc.1, loc.2, meta)
         if node.stores[gidx].table.take_at_val(loc.0, loc.1, loc.2) is .Some(old_val) {
             let old_bytes = old_val.approx_bytes()
             let next_val = if val.len() <= 20u64 {
@@ -5543,14 +5574,13 @@ priv fn eng_rf1_incrby_slice(
     now_ms: u64,
     mut reply_buf: std.bytes.Bytes,
 ) -> ExecOutcome {
-    let slot = vsr.redis_hash_slot(key)
-    let gid = node.placement.group_for_slot(slot)
+    let (slot, gid) = eng_resolve_slot_gid(node, key)
     let gidx = gid.to_u64()
     if gidx >= node.stores.len() {
         eng_write_kv_err(mut reply_buf, KvError.InternalError)
         return ExecOutcome.Replied
     }
-    let kh = hash_key(key)
+    let kh = eng_table_hash(node.stores[gidx], key)
     if eng_store_locate_live_mut(mut node.stores[gidx], key, kh, now_ms) is .Some(loc) {
         let meta = node.stores[gidx].table.get_at_meta(loc.0, loc.1, loc.2)
         if meta.val_type != ValueType.String {
@@ -5600,8 +5630,7 @@ priv fn eng_rf1_hset_pair_slice(
     now_ms: u64,
     mut reply_buf: std.bytes.Bytes,
 ) -> ExecOutcome {
-    let slot = vsr.redis_hash_slot(key)
-    let gid = node.placement.group_for_slot(slot)
+    let (slot, gid) = eng_resolve_slot_gid(node, key)
     let gidx = gid.to_u64()
     if gidx >= node.stores.len() {
         eng_write_kv_err(mut reply_buf, KvError.InternalError)
@@ -5613,7 +5642,7 @@ priv fn eng_rf1_hset_pair_slice(
             return ExecOutcome.Replied
         }
     }
-    let kh = hash_key(key)
+    let kh = eng_table_hash(node.stores[gidx], key)
     if eng_store_locate_live_mut(mut node.stores[gidx], key, kh, now_ms) is .Some(loc) {
         let meta = node.stores[gidx].table.get_at_meta(loc.0, loc.1, loc.2)
         if meta.val_type != ValueType.Hash {
@@ -5664,8 +5693,7 @@ priv fn eng_rf1_lpush_rpush_one_slice(
     now_ms: u64,
     mut reply_buf: std.bytes.Bytes,
 ) -> ExecOutcome {
-    let slot = vsr.redis_hash_slot(key)
-    let gid = node.placement.group_for_slot(slot)
+    let (slot, gid) = eng_resolve_slot_gid(node, key)
     let gidx = gid.to_u64()
     if gidx >= node.stores.len() {
         eng_write_kv_err(mut reply_buf, KvError.InternalError)
@@ -5677,7 +5705,7 @@ priv fn eng_rf1_lpush_rpush_one_slice(
             return ExecOutcome.Replied
         }
     }
-    let kh = hash_key(key)
+    let kh = eng_table_hash(node.stores[gidx], key)
     if eng_store_locate_live_mut(mut node.stores[gidx], key, kh, now_ms) is .Some(loc) {
         let meta = node.stores[gidx].table.get_at_meta(loc.0, loc.1, loc.2)
         if meta.val_type != ValueType.List {
@@ -5741,8 +5769,7 @@ priv fn eng_rf1_sadd_one_slice(
     now_ms: u64,
     mut reply_buf: std.bytes.Bytes,
 ) -> ExecOutcome {
-    let slot = vsr.redis_hash_slot(key)
-    let gid = node.placement.group_for_slot(slot)
+    let (slot, gid) = eng_resolve_slot_gid(node, key)
     let gidx = gid.to_u64()
     if gidx >= node.stores.len() {
         eng_write_kv_err(mut reply_buf, KvError.InternalError)
@@ -5754,7 +5781,7 @@ priv fn eng_rf1_sadd_one_slice(
             return ExecOutcome.Replied
         }
     }
-    let kh = hash_key(key)
+    let kh = eng_table_hash(node.stores[gidx], key)
     if eng_store_locate_live_mut(mut node.stores[gidx], key, kh, now_ms) is .Some(loc) {
         let meta = node.stores[gidx].table.get_at_meta(loc.0, loc.1, loc.2)
         if meta.val_type != ValueType.Set {
@@ -5810,8 +5837,7 @@ priv fn eng_rf1_zadd_one_slice(
         eng_write_kv_err(mut reply_buf, KvError.NotFloat)
         return ExecOutcome.Replied
     }
-    let slot = vsr.redis_hash_slot(key)
-    let gid = node.placement.group_for_slot(slot)
+    let (slot, gid) = eng_resolve_slot_gid(node, key)
     let gidx = gid.to_u64()
     if gidx >= node.stores.len() {
         eng_write_kv_err(mut reply_buf, KvError.InternalError)
@@ -5823,7 +5849,7 @@ priv fn eng_rf1_zadd_one_slice(
             return ExecOutcome.Replied
         }
     }
-    let kh = hash_key(key)
+    let kh = eng_table_hash(node.stores[gidx], key)
     if eng_store_locate_live_mut(mut node.stores[gidx], key, kh, now_ms) is .Some(loc) {
         let meta = node.stores[gidx].table.get_at_meta(loc.0, loc.1, loc.2)
         if meta.val_type != ValueType.ZSet {
@@ -5902,7 +5928,7 @@ priv fn eng_exec_strlen_slice(
         .Some(v) => try v.strlen(),
         .None => .Err(KvError.InternalError),
     }
-    node.stores[gidx].table.touch(loc.0, loc.1, loc.2)
+    eng_maybe_touch(mut node, gidx, loc)
     match res {
         .Ok(n) => resp_write_int(mut reply_buf, n.to_i64()),
         .Err(e) => eng_write_kv_err(mut reply_buf, e),
@@ -5949,7 +5975,7 @@ priv fn eng_exec_getrange_slice(
         return ExecOutcome.Replied
     }
     eng_write_getrange_at(node.stores[gidx], loc, start_i, end_i, mut reply_buf)
-    node.stores[gidx].table.touch(loc.0, loc.1, loc.2)
+    eng_maybe_touch(mut node, gidx, loc)
     ExecOutcome.Replied
 }
 
@@ -6102,7 +6128,7 @@ priv fn eng_exec_hlen_slice(
         },
         .None => 0u64,
     }
-    node.stores[gidx].table.touch(loc.0, loc.1, loc.2)
+    eng_maybe_touch(mut node, gidx, loc)
     resp_write_int(mut reply_buf, cnt.to_i64())
     ExecOutcome.Replied
 }
@@ -6144,7 +6170,7 @@ priv fn eng_exec_hgetall_slice(
         },
         .None => resp_write_map_header(mut reply_buf, 0u64, resp3),
     }
-    node.stores[gidx].table.touch(loc.0, loc.1, loc.2)
+    eng_maybe_touch(mut node, gidx, loc)
     ExecOutcome.Replied
 }
 
@@ -6211,7 +6237,7 @@ priv fn eng_exec_hmget_spans(
             }
         },
     }
-    node.stores[gidx].table.touch(loc.0, loc.1, loc.2)
+    eng_maybe_touch(mut node, gidx, loc)
     ExecOutcome.Replied
 }
 
@@ -6252,7 +6278,7 @@ priv fn eng_exec_llen_slice(
         },
         .None => 0u64,
     }
-    node.stores[gidx].table.touch(loc.0, loc.1, loc.2)
+    eng_maybe_touch(mut node, gidx, loc)
     resp_write_int(mut reply_buf, cnt.to_i64())
     ExecOutcome.Replied
 }
@@ -6306,7 +6332,7 @@ priv fn eng_exec_lrange_slice(
         },
         .None => resp_write_array_header(mut reply_buf, 0u64),
     }
-    node.stores[gidx].table.touch(loc.0, loc.1, loc.2)
+    eng_maybe_touch(mut node, gidx, loc)
     ExecOutcome.Replied
 }
 
@@ -6348,7 +6374,7 @@ priv fn eng_exec_sismember_slice(
         },
         .None => false,
     }
-    node.stores[gidx].table.touch(loc.0, loc.1, loc.2)
+    eng_maybe_touch(mut node, gidx, loc)
     resp_write_int(mut reply_buf, if has { 1i64 } else { 0i64 })
     ExecOutcome.Replied
 }
@@ -6390,7 +6416,7 @@ priv fn eng_exec_scard_slice(
         },
         .None => 0u64,
     }
-    node.stores[gidx].table.touch(loc.0, loc.1, loc.2)
+    eng_maybe_touch(mut node, gidx, loc)
     resp_write_int(mut reply_buf, cnt.to_i64())
     ExecOutcome.Replied
 }
@@ -6432,7 +6458,7 @@ priv fn eng_exec_smembers_slice(
         },
         .None => resp_write_array_header(mut reply_buf, 0u64),
     }
-    node.stores[gidx].table.touch(loc.0, loc.1, loc.2)
+    eng_maybe_touch(mut node, gidx, loc)
     ExecOutcome.Replied
 }
 
@@ -6474,7 +6500,7 @@ priv fn eng_exec_zscore_slice(
         },
         .None => .None,
     }
-    node.stores[gidx].table.touch(loc.0, loc.1, loc.2)
+    eng_maybe_touch(mut node, gidx, loc)
     match sc {
         .Some(s) => resp_write_double(mut reply_buf, s, resp3),
         .None => resp_write_null(mut reply_buf, resp3),
@@ -6519,7 +6545,7 @@ priv fn eng_exec_zcard_slice(
         },
         .None => 0u64,
     }
-    node.stores[gidx].table.touch(loc.0, loc.1, loc.2)
+    eng_maybe_touch(mut node, gidx, loc)
     resp_write_int(mut reply_buf, cnt.to_i64())
     ExecOutcome.Replied
 }
@@ -6562,7 +6588,7 @@ priv fn eng_exec_zrank_slice(
         },
         .None => .None,
     }
-    node.stores[gidx].table.touch(loc.0, loc.1, loc.2)
+    eng_maybe_touch(mut node, gidx, loc)
     match rk {
         .Some(r) => resp_write_int(mut reply_buf, r.to_i64()),
         .None => resp_write_null(mut reply_buf, resp3),
@@ -6619,7 +6645,7 @@ priv fn eng_exec_zrange_plain_slice(
         },
         .None => resp_write_array_header(mut reply_buf, 0u64),
     }
-    node.stores[gidx].table.touch(loc.0, loc.1, loc.2)
+    eng_maybe_touch(mut node, gidx, loc)
     ExecOutcome.Replied
 }
 
@@ -6660,7 +6686,7 @@ priv fn eng_exec_xlen_slice(
         },
         .None => 0u64,
     }
-    node.stores[gidx].table.touch(loc.0, loc.1, loc.2)
+    eng_maybe_touch(mut node, gidx, loc)
     resp_write_int(mut reply_buf, cnt.to_i64())
     ExecOutcome.Replied
 }
@@ -6725,7 +6751,7 @@ priv fn eng_exec_xrange_slice(
         },
         .None => resp_write_array_header(mut reply_buf, 0u64),
     }
-    node.stores[gidx].table.touch(loc.0, loc.1, loc.2)
+    eng_maybe_touch(mut node, gidx, loc)
     ExecOutcome.Replied
 }
 
@@ -6784,7 +6810,7 @@ priv fn eng_exec_getbit_slice(
             return ExecOutcome.Replied
         },
     }
-    node.stores[gidx].table.touch(loc.0, loc.1, loc.2)
+    eng_maybe_touch(mut node, gidx, loc)
     resp_write_int(mut reply_buf, bit_out)
     ExecOutcome.Replied
 }
@@ -6836,7 +6862,7 @@ priv fn eng_exec_bitcount_plain_slice(
             return ExecOutcome.Replied
         },
     }
-    node.stores[gidx].table.touch(loc.0, loc.1, loc.2)
+    eng_maybe_touch(mut node, gidx, loc)
     resp_write_int(mut reply_buf, cnt_out)
     ExecOutcome.Replied
 }
@@ -6873,10 +6899,11 @@ priv fn eng_exec_pfcount_one_slice(
     let cached_state: i64 = match node.stores[gidx].table.get_at_val(loc.0, loc.1, loc.2) {
         .Some(v) => match v {
             .Str { bytes } => {
-                if !hll_validate(bytes.view_of()) {
-                    -2i64
-                } else if hll_cached_count(bytes.view_of()) is .Some(c) {
+                let bv = bytes.view_of()
+                if hll_cached_count(bv) is .Some(c) {
                     c.to_i64()
+                } else if !hll_validate(bv) {
+                    -2i64
                 } else {
                     -1i64
                 }
@@ -6887,7 +6914,7 @@ priv fn eng_exec_pfcount_one_slice(
         .None => -3i64,
     }
     if cached_state >= 0i64 {
-        node.stores[gidx].table.touch(loc.0, loc.1, loc.2)
+        eng_maybe_touch(mut node, gidx, loc)
         resp_write_int(mut reply_buf, cached_state)
         return ExecOutcome.Replied
     }
@@ -6912,7 +6939,7 @@ priv fn eng_exec_pfcount_one_slice(
                 .Ok(est) => {
                     let updated = CompactVal.Str { bytes: move buf }
                     node.stores[gidx].table.put_at_val(loc.0, loc.1, loc.2, move updated, old_bytes, old_bytes)
-                    node.stores[gidx].table.touch(loc.0, loc.1, loc.2)
+                    eng_maybe_touch(mut node, gidx, loc)
                     resp_write_int(mut reply_buf, est.to_i64())
                 },
                 .Err(msg) => {
@@ -6937,8 +6964,7 @@ priv fn eng_rf1_append_slice(
     now_ms: u64,
     mut reply_buf: std.bytes.Bytes,
 ) -> ExecOutcome {
-    let slot = vsr.redis_hash_slot(key)
-    let gid = node.placement.group_for_slot(slot)
+    let (slot, gid) = eng_resolve_slot_gid(node, key)
     let gidx = gid.to_u64()
     if gidx >= node.stores.len() {
         eng_write_kv_err(mut reply_buf, KvError.InternalError)
@@ -6950,7 +6976,7 @@ priv fn eng_rf1_append_slice(
             return ExecOutcome.Replied
         }
     }
-    let kh = hash_key(key)
+    let kh = eng_table_hash(node.stores[gidx], key)
     if eng_store_locate_live_mut(mut node.stores[gidx], key, kh, now_ms) is .Some(loc) {
         if node.stores[gidx].table.get_at_meta(loc.0, loc.1, loc.2).val_type != ValueType.String {
             eng_write_kv_err(mut reply_buf, KvError.WrongType)
@@ -7007,8 +7033,7 @@ priv fn eng_rf1_setrange_slice(
         resp_write_error(mut reply_buf, "ERR string exceeds maximum allowed size")
         return ExecOutcome.Replied
     }
-    let slot = vsr.redis_hash_slot(key)
-    let gid = node.placement.group_for_slot(slot)
+    let (slot, gid) = eng_resolve_slot_gid(node, key)
     let gidx = gid.to_u64()
     if gidx >= node.stores.len() {
         eng_write_kv_err(mut reply_buf, KvError.InternalError)
@@ -7033,13 +7058,13 @@ priv fn eng_rf1_del_one_slice(
     now_ms: u64,
     mut reply_buf: std.bytes.Bytes,
 ) -> ExecOutcome {
-    let gid = node.placement.group_for_slot(vsr.redis_hash_slot(key))
+    let (_, gid) = eng_resolve_slot_gid(node, key)
     let gidx = gid.to_u64()
     if gidx >= node.stores.len() {
         eng_write_kv_err(mut reply_buf, KvError.InternalError)
         return ExecOutcome.Replied
     }
-    let deleted: i64 = if eng_store_delete_live(mut node.stores[gidx], key, hash_key(key), now_ms) { 1i64 } else { 0i64 }
+    let deleted: i64 = if eng_store_delete_live(mut node.stores[gidx], key, eng_table_hash(node.stores[gidx], key), now_ms) { 1i64 } else { 0i64 }
     if deleted > 0i64 && !node.watched_keys.is_empty() {
         eng_touch_key_version(mut node, key)
     }
@@ -7068,13 +7093,13 @@ priv fn eng_rf1_expire_simple_slice(
             return ExecOutcome.Replied
         },
     }
-    let gid = node.placement.group_for_slot(vsr.redis_hash_slot(key))
+    let (_, gid) = eng_resolve_slot_gid(node, key)
     let gidx = gid.to_u64()
     if gidx >= node.stores.len() {
         eng_write_kv_err(mut reply_buf, KvError.InternalError)
         return ExecOutcome.Replied
     }
-    let kh = hash_key(key)
+    let kh = eng_table_hash(node.stores[gidx], key)
     let .Some(loc) = eng_store_locate_live_mut(mut node.stores[gidx], key, kh, now_ms) else {
         resp_write_int(mut reply_buf, 0i64)
         return ExecOutcome.Replied
@@ -7118,8 +7143,7 @@ priv fn eng_rf1_hincrby_slice(
         eng_write_kv_err(mut reply_buf, KvError.NotInteger)
         return ExecOutcome.Replied
     }
-    let slot = vsr.redis_hash_slot(key)
-    let gid = node.placement.group_for_slot(slot)
+    let (slot, gid) = eng_resolve_slot_gid(node, key)
     let gidx = gid.to_u64()
     if gidx >= node.stores.len() {
         eng_write_kv_err(mut reply_buf, KvError.InternalError)
@@ -7131,7 +7155,7 @@ priv fn eng_rf1_hincrby_slice(
             return ExecOutcome.Replied
         }
     }
-    let kh = hash_key(key)
+    let kh = eng_table_hash(node.stores[gidx], key)
     if eng_store_locate_live_mut(mut node.stores[gidx], key, kh, now_ms) is .Some(loc) {
         if node.stores[gidx].table.get_at_meta(loc.0, loc.1, loc.2).val_type != ValueType.Hash {
             eng_write_kv_err(mut reply_buf, KvError.WrongType)
@@ -7189,13 +7213,13 @@ priv fn eng_rf1_hdel_one_slice(
     now_ms: u64,
     mut reply_buf: std.bytes.Bytes,
 ) -> ExecOutcome {
-    let gid = node.placement.group_for_slot(vsr.redis_hash_slot(key))
+    let (_, gid) = eng_resolve_slot_gid(node, key)
     let gidx = gid.to_u64()
     if gidx >= node.stores.len() {
         eng_write_kv_err(mut reply_buf, KvError.InternalError)
         return ExecOutcome.Replied
     }
-    let kh = hash_key(key)
+    let kh = eng_table_hash(node.stores[gidx], key)
     let .Some(loc) = eng_store_locate_live_mut(mut node.stores[gidx], key, kh, now_ms) else {
         resp_write_int(mut reply_buf, 0i64)
         return ExecOutcome.Replied
@@ -7254,13 +7278,13 @@ priv fn eng_rf1_hexpire_one_slice(
             return ExecOutcome.Replied
         },
     }
-    let gid = node.placement.group_for_slot(vsr.redis_hash_slot(key))
+    let (_, gid) = eng_resolve_slot_gid(node, key)
     let gidx = gid.to_u64()
     if gidx >= node.stores.len() {
         eng_write_kv_err(mut reply_buf, KvError.InternalError)
         return ExecOutcome.Replied
     }
-    let kh = hash_key(key)
+    let kh = eng_table_hash(node.stores[gidx], key)
     let .Some(loc) = eng_store_locate_live_mut(mut node.stores[gidx], key, kh, now_ms) else {
         resp_write_array_header(mut reply_buf, 1u64)
         resp_write_int(mut reply_buf, -2i64)
@@ -7309,13 +7333,13 @@ priv fn eng_rf1_lpop_rpop_one_slice(
     resp3: bool,
     mut reply_buf: std.bytes.Bytes,
 ) -> ExecOutcome {
-    let gid = node.placement.group_for_slot(vsr.redis_hash_slot(key))
+    let (_, gid) = eng_resolve_slot_gid(node, key)
     let gidx = gid.to_u64()
     if gidx >= node.stores.len() {
         eng_write_kv_err(mut reply_buf, KvError.InternalError)
         return ExecOutcome.Replied
     }
-    let kh = hash_key(key)
+    let kh = eng_table_hash(node.stores[gidx], key)
     let .Some(loc) = eng_store_locate_live_mut(mut node.stores[gidx], key, kh, now_ms) else {
         resp_write_null(mut reply_buf, resp3)
         return ExecOutcome.Replied
@@ -7364,13 +7388,13 @@ priv fn eng_rf1_srem_one_slice(
     now_ms: u64,
     mut reply_buf: std.bytes.Bytes,
 ) -> ExecOutcome {
-    let gid = node.placement.group_for_slot(vsr.redis_hash_slot(key))
+    let (_, gid) = eng_resolve_slot_gid(node, key)
     let gidx = gid.to_u64()
     if gidx >= node.stores.len() {
         eng_write_kv_err(mut reply_buf, KvError.InternalError)
         return ExecOutcome.Replied
     }
-    let kh = hash_key(key)
+    let kh = eng_table_hash(node.stores[gidx], key)
     let .Some(loc) = eng_store_locate_live_mut(mut node.stores[gidx], key, kh, now_ms) else {
         resp_write_int(mut reply_buf, 0i64)
         return ExecOutcome.Replied
@@ -7426,13 +7450,13 @@ priv fn eng_rf1_spop_slice(
         }
         count = c
     }
-    let gid = node.placement.group_for_slot(vsr.redis_hash_slot(key))
+    let (_, gid) = eng_resolve_slot_gid(node, key)
     let gidx = gid.to_u64()
     if gidx >= node.stores.len() {
         eng_write_kv_err(mut reply_buf, KvError.InternalError)
         return ExecOutcome.Replied
     }
-    let kh = hash_key(key)
+    let kh = eng_table_hash(node.stores[gidx], key)
     let .Some(loc) = eng_store_locate_live_mut(mut node.stores[gidx], key, kh, now_ms) else {
         if has_count {
             resp_write_array_header(mut reply_buf, 0u64)
@@ -7500,8 +7524,7 @@ priv fn eng_rf1_zincrby_slice(
         eng_write_kv_err(mut reply_buf, KvError.NotFloat)
         return ExecOutcome.Replied
     }
-    let slot = vsr.redis_hash_slot(key)
-    let gid = node.placement.group_for_slot(slot)
+    let (slot, gid) = eng_resolve_slot_gid(node, key)
     let gidx = gid.to_u64()
     if gidx >= node.stores.len() {
         eng_write_kv_err(mut reply_buf, KvError.InternalError)
@@ -7513,7 +7536,7 @@ priv fn eng_rf1_zincrby_slice(
             return ExecOutcome.Replied
         }
     }
-    let kh = hash_key(key)
+    let kh = eng_table_hash(node.stores[gidx], key)
     if eng_store_locate_live_mut(mut node.stores[gidx], key, kh, now_ms) is .Some(loc) {
         if node.stores[gidx].table.get_at_meta(loc.0, loc.1, loc.2).val_type != ValueType.ZSet {
             eng_write_kv_err(mut reply_buf, KvError.WrongType)
@@ -7584,13 +7607,13 @@ priv fn eng_rf1_zpop_slice(
         }
         count = c
     }
-    let gid = node.placement.group_for_slot(vsr.redis_hash_slot(key))
+    let (_, gid) = eng_resolve_slot_gid(node, key)
     let gidx = gid.to_u64()
     if gidx >= node.stores.len() {
         eng_write_kv_err(mut reply_buf, KvError.InternalError)
         return ExecOutcome.Replied
     }
-    let kh = hash_key(key)
+    let kh = eng_table_hash(node.stores[gidx], key)
     let .Some(loc) = eng_store_locate_live_mut(mut node.stores[gidx], key, kh, now_ms) else {
         resp_write_array_header(mut reply_buf, 0u64)
         return ExecOutcome.Replied
@@ -7645,8 +7668,7 @@ priv fn eng_rf1_xadd_one_field_slice(
             return ExecOutcome.Replied
         },
     }
-    let slot = vsr.redis_hash_slot(key)
-    let gid = node.placement.group_for_slot(slot)
+    let (slot, gid) = eng_resolve_slot_gid(node, key)
     let gidx = gid.to_u64()
     if gidx >= node.stores.len() {
         eng_write_kv_err(mut reply_buf, KvError.InternalError)
@@ -7659,7 +7681,7 @@ priv fn eng_rf1_xadd_one_field_slice(
         }
     }
     let fields: Vec<(Vec<u8>, Vec<u8>)> = [(std.slice.to_vec(field), std.slice.to_vec(val_b))]
-    let kh = hash_key(key)
+    let kh = eng_table_hash(node.stores[gidx], key)
     if eng_store_locate_live_mut(mut node.stores[gidx], key, kh, now_ms) is .Some(loc) {
         if node.stores[gidx].table.get_at_meta(loc.0, loc.1, loc.2).val_type != ValueType.Stream {
             eng_write_kv_err(mut reply_buf, KvError.WrongType)
@@ -7738,8 +7760,7 @@ priv fn eng_rf1_setbit_slice(
             return ExecOutcome.Replied
         },
     }
-    let slot = vsr.redis_hash_slot(key)
-    let gid = node.placement.group_for_slot(slot)
+    let (slot, gid) = eng_resolve_slot_gid(node, key)
     let gidx = gid.to_u64()
     if gidx >= node.stores.len() {
         eng_write_kv_err(mut reply_buf, KvError.InternalError)
@@ -7752,7 +7773,7 @@ priv fn eng_rf1_setbit_slice(
         }
     }
     let bit = bit_v == 1u8
-    let kh = hash_key(key)
+    let kh = eng_table_hash(node.stores[gidx], key)
     if eng_store_locate_live_mut(mut node.stores[gidx], key, kh, now_ms) is .Some(loc) {
         if node.stores[gidx].table.get_at_meta(loc.0, loc.1, loc.2).val_type != ValueType.String {
             eng_write_kv_err(mut reply_buf, KvError.WrongType)
@@ -7812,8 +7833,7 @@ priv fn eng_rf1_pfadd_one_slice(
     now_ms: u64,
     mut reply_buf: std.bytes.Bytes,
 ) -> ExecOutcome {
-    let slot = vsr.redis_hash_slot(key)
-    let gid = node.placement.group_for_slot(slot)
+    let (slot, gid) = eng_resolve_slot_gid(node, key)
     let gidx = gid.to_u64()
     if gidx >= node.stores.len() {
         eng_write_kv_err(mut reply_buf, KvError.InternalError)
@@ -7825,7 +7845,7 @@ priv fn eng_rf1_pfadd_one_slice(
             return ExecOutcome.Replied
         }
     }
-    let kh = hash_key(key)
+    let kh = eng_table_hash(node.stores[gidx], key)
     if eng_store_locate_live_mut(mut node.stores[gidx], key, kh, now_ms) is .Some(loc) {
         if node.stores[gidx].table.get_at_meta(loc.0, loc.1, loc.2).val_type != ValueType.String {
             eng_write_kv_err(mut reply_buf, KvError.WrongType)
@@ -11209,6 +11229,8 @@ pub fn SolenNode.new(cfg: ServerConfig) -> SolenNode fails { PlacementError } {
         save_requested: false,
         table_seed: 0u64,
         acl_auth_failures: 0u64,
+        route_hint_slot: 0u16,
+        route_hint_gid: ENG_NO_GID,
     }
 }
 
@@ -11482,6 +11504,708 @@ priv fn eng_exec_command_inner(
 
 /// Zero-allocation slice execution path for hot RESP commands directly over `buf` + `spans`.
 /// Falls back cleanly to `exec_command` for transactions, multi-option writes, and cluster admin verbs.
+pub const ENG_FAST_NONE: u8 = 0u8
+pub const ENG_FAST_GET: u8 = 1u8
+pub const ENG_FAST_SET: u8 = 2u8
+pub const ENG_FAST_DEL: u8 = 3u8
+pub const ENG_FAST_TTL: u8 = 4u8
+pub const ENG_FAST_PTTL: u8 = 5u8
+pub const ENG_FAST_INCR: u8 = 6u8
+pub const ENG_FAST_DECR: u8 = 7u8
+pub const ENG_FAST_HSET: u8 = 8u8
+pub const ENG_FAST_HGET: u8 = 9u8
+pub const ENG_FAST_HLEN: u8 = 10u8
+pub const ENG_FAST_HDEL: u8 = 11u8
+pub const ENG_FAST_LLEN: u8 = 12u8
+pub const ENG_FAST_LPOP: u8 = 13u8
+pub const ENG_FAST_RPOP: u8 = 14u8
+pub const ENG_FAST_ZADD: u8 = 15u8
+pub const ENG_FAST_SADD: u8 = 16u8
+pub const ENG_FAST_SREM: u8 = 17u8
+pub const ENG_FAST_SPOP: u8 = 18u8
+pub const ENG_FAST_TYPE: u8 = 19u8
+pub const ENG_FAST_XLEN: u8 = 20u8
+pub const ENG_FAST_XADD: u8 = 21u8
+pub const ENG_FAST_LPUSH: u8 = 22u8
+pub const ENG_FAST_RPUSH: u8 = 23u8
+pub const ENG_FAST_HMGET: u8 = 24u8
+pub const ENG_FAST_SCARD: u8 = 25u8
+pub const ENG_FAST_ZCARD: u8 = 26u8
+pub const ENG_FAST_ZRANK: u8 = 27u8
+pub const ENG_FAST_PFADD: u8 = 28u8
+pub const ENG_FAST_INCRBY: u8 = 29u8
+pub const ENG_FAST_DECRBY: u8 = 30u8
+pub const ENG_FAST_APPEND: u8 = 31u8
+pub const ENG_FAST_STRLEN: u8 = 32u8
+pub const ENG_FAST_SETBIT: u8 = 33u8
+pub const ENG_FAST_EXISTS: u8 = 34u8
+pub const ENG_FAST_EXPIRE: u8 = 35u8
+pub const ENG_FAST_LRANGE: u8 = 36u8
+pub const ENG_FAST_ZSCORE: u8 = 37u8
+pub const ENG_FAST_ZRANGE: u8 = 38u8
+pub const ENG_FAST_GETBIT: u8 = 39u8
+pub const ENG_FAST_XRANGE: u8 = 40u8
+pub const ENG_FAST_HGETALL: u8 = 41u8
+pub const ENG_FAST_HINCRBY: u8 = 42u8
+pub const ENG_FAST_HEXPIRE: u8 = 43u8
+pub const ENG_FAST_ZINCRBY: u8 = 44u8
+pub const ENG_FAST_ZPOPMIN: u8 = 45u8
+pub const ENG_FAST_ZPOPMAX: u8 = 46u8
+pub const ENG_FAST_PFCOUNT: u8 = 47u8
+pub const ENG_FAST_PEXPIRE: u8 = 48u8
+pub const ENG_FAST_GETRANGE: u8 = 49u8
+pub const ENG_FAST_SETRANGE: u8 = 50u8
+pub const ENG_FAST_SMEMBERS: u8 = 51u8
+pub const ENG_FAST_BITCOUNT: u8 = 52u8
+pub const ENG_FAST_SISMEMBER: u8 = 53u8
+pub const ENG_FAST_FALLBACK: u8 = 255u8
+
+/// Classifies a single-key command (key strictly at `arg[1]`) into a compact `u8` fast opcode once,
+/// eliminating duplicate ASCII opcode matching across shared-nothing reactor cores.
+pub fn eng_classify_fast_single_key_op(op: [u8], argc: u64) -> u8 {
+    let nlen = op.len()
+    if nlen == 3u64 {
+        let c0 = op[0u64] | 32u8
+        if c0 == 'g' && argc == 2u64 && cmd_eq_ascii(op, "GET") { return ENG_FAST_GET }
+        if c0 == 's' && argc >= 3u64 && cmd_eq_ascii(op, "SET") {
+            return if argc == 3u64 { ENG_FAST_SET } else { ENG_FAST_FALLBACK }
+        }
+        if c0 == 'd' && argc == 2u64 && cmd_eq_ascii(op, "DEL") { return ENG_FAST_DEL }
+        if c0 == 't' && argc == 2u64 && cmd_eq_ascii(op, "TTL") { return ENG_FAST_TTL }
+        return ENG_FAST_NONE
+    }
+    if nlen == 4u64 {
+        let c0 = op[0u64] | 32u8
+        if c0 == 'h' {
+            if argc >= 4u64 && cmd_eq_ascii(op, "HSET") {
+                return if argc == 4u64 { ENG_FAST_HSET } else { ENG_FAST_FALLBACK }
+            }
+            if argc == 3u64 && cmd_eq_ascii(op, "HGET") { return ENG_FAST_HGET }
+            if argc == 2u64 && cmd_eq_ascii(op, "HLEN") { return ENG_FAST_HLEN }
+            if argc >= 3u64 && cmd_eq_ascii(op, "HDEL") {
+                return if argc == 3u64 { ENG_FAST_HDEL } else { ENG_FAST_FALLBACK }
+            }
+            return ENG_FAST_NONE
+        }
+        if c0 == 'l' {
+            if argc == 2u64 && cmd_eq_ascii(op, "LLEN") { return ENG_FAST_LLEN }
+            if (argc == 2u64 || argc == 3u64) && cmd_eq_ascii(op, "LPOP") {
+                return if argc == 2u64 { ENG_FAST_LPOP } else { ENG_FAST_FALLBACK }
+            }
+            return ENG_FAST_NONE
+        }
+        if c0 == 's' {
+            if argc >= 3u64 && cmd_eq_ascii(op, "SADD") {
+                return if argc == 3u64 { ENG_FAST_SADD } else { ENG_FAST_FALLBACK }
+            }
+            if argc >= 3u64 && cmd_eq_ascii(op, "SREM") {
+                return if argc == 3u64 { ENG_FAST_SREM } else { ENG_FAST_FALLBACK }
+            }
+            if (argc == 2u64 || argc == 3u64) && cmd_eq_ascii(op, "SPOP") { return ENG_FAST_SPOP }
+            return ENG_FAST_NONE
+        }
+        if c0 == 'x' {
+            if argc == 2u64 && cmd_eq_ascii(op, "XLEN") { return ENG_FAST_XLEN }
+            if argc >= 5u64 && cmd_eq_ascii(op, "XADD") {
+                return if argc == 5u64 { ENG_FAST_XADD } else { ENG_FAST_FALLBACK }
+            }
+            return ENG_FAST_NONE
+        }
+        if c0 == 'i' && argc == 2u64 && cmd_eq_ascii(op, "INCR") { return ENG_FAST_INCR }
+        if c0 == 'd' && argc == 2u64 && cmd_eq_ascii(op, "DECR") { return ENG_FAST_DECR }
+        if c0 == 'r' && (argc == 2u64 || argc == 3u64) && cmd_eq_ascii(op, "RPOP") {
+            return if argc == 2u64 { ENG_FAST_RPOP } else { ENG_FAST_FALLBACK }
+        }
+        if c0 == 'z' {
+            if argc >= 4u64 && cmd_eq_ascii(op, "ZADD") {
+                return if argc == 4u64 { ENG_FAST_ZADD } else { ENG_FAST_FALLBACK }
+            }
+            if argc >= 3u64 && cmd_eq_ascii(op, "ZREM") { return ENG_FAST_FALLBACK }
+            return ENG_FAST_NONE
+        }
+        if c0 == 't' && argc == 2u64 && cmd_eq_ascii(op, "TYPE") { return ENG_FAST_TYPE }
+        if c0 == 'p' && argc == 2u64 && cmd_eq_ascii(op, "PTTL") { return ENG_FAST_PTTL }
+        return ENG_FAST_NONE
+    }
+    if nlen == 5u64 {
+        let c0 = op[0u64] | 32u8
+        if c0 == 'l' && argc >= 3u64 && cmd_eq_ascii(op, "LPUSH") {
+            return if argc == 3u64 { ENG_FAST_LPUSH } else { ENG_FAST_FALLBACK }
+        }
+        if c0 == 'r' && argc >= 3u64 && cmd_eq_ascii(op, "RPUSH") {
+            return if argc == 3u64 { ENG_FAST_RPUSH } else { ENG_FAST_FALLBACK }
+        }
+        if c0 == 'h' && argc >= 3u64 && cmd_eq_ascii(op, "HMGET") { return ENG_FAST_HMGET }
+        if c0 == 's' && argc == 2u64 && cmd_eq_ascii(op, "SCARD") { return ENG_FAST_SCARD }
+        if c0 == 'z' {
+            if argc == 2u64 && cmd_eq_ascii(op, "ZCARD") { return ENG_FAST_ZCARD }
+            if argc == 3u64 && cmd_eq_ascii(op, "ZRANK") { return ENG_FAST_ZRANK }
+            return ENG_FAST_NONE
+        }
+        if c0 == 'p' && argc >= 2u64 && cmd_eq_ascii(op, "PFADD") {
+            return if argc == 3u64 { ENG_FAST_PFADD } else { ENG_FAST_FALLBACK }
+        }
+        return ENG_FAST_NONE
+    }
+    if nlen == 6u64 {
+        let c0 = op[0u64] | 32u8
+        if c0 == 's' {
+            if argc == 2u64 && cmd_eq_ascii(op, "STRLEN") { return ENG_FAST_STRLEN }
+            if argc == 4u64 && cmd_eq_ascii(op, "SETBIT") { return ENG_FAST_SETBIT }
+            return ENG_FAST_NONE
+        }
+        if c0 == 'e' {
+            if argc == 2u64 && cmd_eq_ascii(op, "EXISTS") { return ENG_FAST_EXISTS }
+            if argc >= 3u64 && cmd_eq_ascii(op, "EXPIRE") {
+                return if argc == 3u64 { ENG_FAST_EXPIRE } else { ENG_FAST_FALLBACK }
+            }
+            return ENG_FAST_NONE
+        }
+        if c0 == 'z' {
+            if argc == 3u64 && cmd_eq_ascii(op, "ZSCORE") { return ENG_FAST_ZSCORE }
+            if argc >= 4u64 && cmd_eq_ascii(op, "ZRANGE") {
+                return if argc == 4u64 { ENG_FAST_ZRANGE } else { ENG_FAST_FALLBACK }
+            }
+            return ENG_FAST_NONE
+        }
+        if c0 == 'i' && argc == 3u64 && cmd_eq_ascii(op, "INCRBY") { return ENG_FAST_INCRBY }
+        if c0 == 'd' && argc == 3u64 && cmd_eq_ascii(op, "DECRBY") { return ENG_FAST_DECRBY }
+        if c0 == 'a' && argc == 3u64 && cmd_eq_ascii(op, "APPEND") { return ENG_FAST_APPEND }
+        if c0 == 'l' && argc == 4u64 && cmd_eq_ascii(op, "LRANGE") { return ENG_FAST_LRANGE }
+        if c0 == 'g' && argc == 3u64 && cmd_eq_ascii(op, "GETBIT") { return ENG_FAST_GETBIT }
+        if c0 == 'x' && (argc == 4u64 || argc == 6u64) && cmd_eq_ascii(op, "XRANGE") { return ENG_FAST_XRANGE }
+        return ENG_FAST_NONE
+    }
+    if nlen == 7u64 {
+        let c0 = op[0u64] | 32u8
+        if c0 == 'h' {
+            if argc == 2u64 && cmd_eq_ascii(op, "HGETALL") { return ENG_FAST_HGETALL }
+            if argc == 4u64 && cmd_eq_ascii(op, "HINCRBY") { return ENG_FAST_HINCRBY }
+            if argc >= 6u64 && cmd_eq_ascii(op, "HEXPIRE") {
+                return if argc == 6u64 { ENG_FAST_HEXPIRE } else { ENG_FAST_FALLBACK }
+            }
+            return ENG_FAST_NONE
+        }
+        if c0 == 'z' {
+            if argc == 4u64 && cmd_eq_ascii(op, "ZINCRBY") { return ENG_FAST_ZINCRBY }
+            if (argc == 2u64 || argc == 3u64) && cmd_eq_ascii(op, "ZPOPMIN") { return ENG_FAST_ZPOPMIN }
+            if (argc == 2u64 || argc == 3u64) && cmd_eq_ascii(op, "ZPOPMAX") { return ENG_FAST_ZPOPMAX }
+            return ENG_FAST_NONE
+        }
+        if c0 == 'p' {
+            if argc == 2u64 && cmd_eq_ascii(op, "PFCOUNT") { return ENG_FAST_PFCOUNT }
+            if argc >= 3u64 && cmd_eq_ascii(op, "PEXPIRE") {
+                return if argc == 3u64 { ENG_FAST_PEXPIRE } else { ENG_FAST_FALLBACK }
+            }
+            return ENG_FAST_NONE
+        }
+        return ENG_FAST_NONE
+    }
+    if nlen == 8u64 {
+        let c0 = op[0u64] | 32u8
+        if c0 == 'g' && argc == 4u64 && cmd_eq_ascii(op, "GETRANGE") { return ENG_FAST_GETRANGE }
+        if c0 == 's' {
+            if argc == 4u64 && cmd_eq_ascii(op, "SETRANGE") { return ENG_FAST_SETRANGE }
+            if argc == 2u64 && cmd_eq_ascii(op, "SMEMBERS") { return ENG_FAST_SMEMBERS }
+            return ENG_FAST_NONE
+        }
+        if c0 == 'b' && argc >= 2u64 && argc <= 5u64 && cmd_eq_ascii(op, "BITCOUNT") {
+            return if argc == 2u64 { ENG_FAST_BITCOUNT } else { ENG_FAST_FALLBACK }
+        }
+        return ENG_FAST_NONE
+    }
+    if nlen == 9u64 && argc == 3u64 && (op[0u64] | 32u8) == 's' && cmd_eq_ascii(op, "SISMEMBER") {
+        return ENG_FAST_SISMEMBER
+    }
+    ENG_FAST_NONE
+}
+
+/// Dispatches an already-classified single-key fast opcode via jump table (zero ASCII comparisons).
+/// Returns `.Some(outcome)` if handled on the fast path, `.None` to fall back to `exec_command`.
+priv fn eng_dispatch_fast_op(
+    mut node: SolenNode,
+    conn_id: u64,
+    resp3: bool,
+    fast_op: u8,
+    buf: [u8],
+    spans: [RespSpan],
+    cmd: RespSliceCmd,
+    now_ms: u64,
+    mut reply_buf: std.bytes.Bytes,
+) -> Option<ExecOutcome> {
+    let base = cmd.arg_offset
+    let argc = cmd.arg_count
+    let is_rf1 = eng_is_rf1_ephemeral(node)
+    match fast_op {
+        ENG_FAST_GET => {
+            node.total_commands += 1u64
+            node.metrics.record_hot_idx(MET_HOT_GET)
+            let s1 = spans[base + 1u64]
+            .Some(eng_exec_get_slice(mut node, conn_id, buf[s1.start..s1.end], now_ms, resp3, mut reply_buf))
+        },
+        ENG_FAST_SET => {
+            if !is_rf1 { return .None }
+            node.total_commands += 1u64
+            node.metrics.record_hot_idx(MET_HOT_SET)
+            let s1 = spans[base + 1u64]
+            let s2 = spans[base + 2u64]
+            .Some(eng_rf1_set_plain(mut node, buf[s1.start..s1.end], buf[s2.start..s2.end], now_ms, mut reply_buf))
+        },
+        ENG_FAST_DEL => {
+            if !is_rf1 { return .None }
+            node.total_commands += 1u64
+            node.metrics.record_hot_idx(MET_HOT_DEL)
+            let s1 = spans[base + 1u64]
+            .Some(eng_rf1_del_one_slice(mut node, buf[s1.start..s1.end], now_ms, mut reply_buf))
+        },
+        ENG_FAST_TTL => {
+            node.total_commands += 1u64
+            node.metrics.record_hot_idx(MET_HOT_TTL)
+            let s1 = spans[base + 1u64]
+            .Some(eng_exec_ttl_slice(mut node, conn_id, buf[s1.start..s1.end], false, now_ms, resp3, mut reply_buf))
+        },
+        ENG_FAST_PTTL => {
+            node.total_commands += 1u64
+            node.metrics.record_hot_idx(MET_HOT_PTTL)
+            let s1 = spans[base + 1u64]
+            .Some(eng_exec_ttl_slice(mut node, conn_id, buf[s1.start..s1.end], true, now_ms, resp3, mut reply_buf))
+        },
+        ENG_FAST_INCR => {
+            if !is_rf1 { return .None }
+            node.total_commands += 1u64
+            node.metrics.record_hot_idx(MET_HOT_INCR)
+            let s1 = spans[base + 1u64]
+            .Some(eng_rf1_incrby_slice(mut node, buf[s1.start..s1.end], 1i64, now_ms, mut reply_buf))
+        },
+        ENG_FAST_DECR => {
+            if !is_rf1 { return .None }
+            node.total_commands += 1u64
+            node.metrics.record_hot_idx(MET_HOT_DECR)
+            let s1 = spans[base + 1u64]
+            .Some(eng_rf1_incrby_slice(mut node, buf[s1.start..s1.end], -1i64, now_ms, mut reply_buf))
+        },
+        ENG_FAST_HSET => {
+            if !is_rf1 { return .None }
+            node.total_commands += 1u64
+            node.metrics.record_hot_idx(MET_HOT_HSET)
+            let s1 = spans[base + 1u64]
+            let s2 = spans[base + 2u64]
+            let s3 = spans[base + 3u64]
+            .Some(eng_rf1_hset_pair_slice(mut node, buf[s1.start..s1.end], buf[s2.start..s2.end], buf[s3.start..s3.end], now_ms, mut reply_buf))
+        },
+        ENG_FAST_HGET => {
+            node.total_commands += 1u64
+            node.metrics.record_hot_idx(MET_HOT_HGET)
+            let s1 = spans[base + 1u64]
+            let s2 = spans[base + 2u64]
+            .Some(eng_exec_hget_slice(mut node, conn_id, buf[s1.start..s1.end], buf[s2.start..s2.end], now_ms, resp3, mut reply_buf))
+        },
+        ENG_FAST_HLEN => {
+            node.total_commands += 1u64
+            node.metrics.record_hot_idx(MET_HOT_HLEN)
+            let s1 = spans[base + 1u64]
+            .Some(eng_exec_hlen_slice(mut node, conn_id, buf[s1.start..s1.end], now_ms, resp3, mut reply_buf))
+        },
+        ENG_FAST_HDEL => {
+            if !is_rf1 { return .None }
+            node.total_commands += 1u64
+            node.metrics.record_hot_idx(MET_HOT_HDEL)
+            let s1 = spans[base + 1u64]
+            let s2 = spans[base + 2u64]
+            .Some(eng_rf1_hdel_one_slice(mut node, buf[s1.start..s1.end], buf[s2.start..s2.end], now_ms, mut reply_buf))
+        },
+        ENG_FAST_LLEN => {
+            node.total_commands += 1u64
+            node.metrics.record_hot_idx(MET_HOT_LLEN)
+            let s1 = spans[base + 1u64]
+            .Some(eng_exec_llen_slice(mut node, conn_id, buf[s1.start..s1.end], now_ms, resp3, mut reply_buf))
+        },
+        ENG_FAST_LPOP => {
+            if !is_rf1 { return .None }
+            node.total_commands += 1u64
+            node.metrics.record_hot_idx(MET_HOT_LPOP)
+            let s1 = spans[base + 1u64]
+            .Some(eng_rf1_lpop_rpop_one_slice(mut node, buf[s1.start..s1.end], true, now_ms, resp3, mut reply_buf))
+        },
+        ENG_FAST_RPOP => {
+            if !is_rf1 { return .None }
+            node.total_commands += 1u64
+            node.metrics.record_hot_idx(MET_HOT_RPOP)
+            let s1 = spans[base + 1u64]
+            .Some(eng_rf1_lpop_rpop_one_slice(mut node, buf[s1.start..s1.end], false, now_ms, resp3, mut reply_buf))
+        },
+        ENG_FAST_ZADD => {
+            if !is_rf1 { return .None }
+            node.total_commands += 1u64
+            node.metrics.record_hot_idx(MET_HOT_ZADD)
+            let s1 = spans[base + 1u64]
+            let s2 = spans[base + 2u64]
+            let s3 = spans[base + 3u64]
+            .Some(eng_rf1_zadd_one_slice(mut node, buf[s1.start..s1.end], buf[s2.start..s2.end], buf[s3.start..s3.end], now_ms, mut reply_buf))
+        },
+        ENG_FAST_SADD => {
+            if !is_rf1 { return .None }
+            node.total_commands += 1u64
+            node.metrics.record_hot_idx(MET_HOT_SADD)
+            let s1 = spans[base + 1u64]
+            let s2 = spans[base + 2u64]
+            .Some(eng_rf1_sadd_one_slice(mut node, buf[s1.start..s1.end], buf[s2.start..s2.end], now_ms, mut reply_buf))
+        },
+        ENG_FAST_SREM => {
+            if !is_rf1 { return .None }
+            node.total_commands += 1u64
+            node.metrics.record_hot_idx(MET_HOT_SREM)
+            let s1 = spans[base + 1u64]
+            let s2 = spans[base + 2u64]
+            .Some(eng_rf1_srem_one_slice(mut node, buf[s1.start..s1.end], buf[s2.start..s2.end], now_ms, mut reply_buf))
+        },
+        ENG_FAST_SPOP => {
+            if !is_rf1 { return .None }
+            node.total_commands += 1u64
+            node.metrics.record_hot_idx(MET_HOT_SPOP)
+            let s1 = spans[base + 1u64]
+            let cnt_b = if argc == 3u64 {
+                let s2 = spans[base + 2u64]
+                buf[s2.start..s2.end]
+            } else {
+                b""
+            }
+            .Some(eng_rf1_spop_slice(mut node, buf[s1.start..s1.end], argc == 3u64, cnt_b, now_ms, resp3, mut reply_buf))
+        },
+        ENG_FAST_TYPE => {
+            node.total_commands += 1u64
+            node.metrics.record_hot_idx(MET_HOT_TYPE)
+            let s1 = spans[base + 1u64]
+            .Some(eng_exec_type_slice(mut node, conn_id, buf[s1.start..s1.end], now_ms, resp3, mut reply_buf))
+        },
+        ENG_FAST_XLEN => {
+            node.total_commands += 1u64
+            node.metrics.record_hot_idx(MET_HOT_XLEN)
+            let s1 = spans[base + 1u64]
+            .Some(eng_exec_xlen_slice(mut node, conn_id, buf[s1.start..s1.end], now_ms, resp3, mut reply_buf))
+        },
+        ENG_FAST_XADD => {
+            if !is_rf1 { return .None }
+            node.total_commands += 1u64
+            node.metrics.record_hot_idx(MET_HOT_XADD)
+            let s1 = spans[base + 1u64]
+            let s2 = spans[base + 2u64]
+            let s3 = spans[base + 3u64]
+            let s4 = spans[base + 4u64]
+            .Some(eng_rf1_xadd_one_field_slice(mut node, buf[s1.start..s1.end], buf[s2.start..s2.end], buf[s3.start..s3.end], buf[s4.start..s4.end], now_ms, mut reply_buf))
+        },
+        ENG_FAST_LPUSH => {
+            if !is_rf1 { return .None }
+            node.total_commands += 1u64
+            node.metrics.record_hot_idx(MET_HOT_LPUSH)
+            let s1 = spans[base + 1u64]
+            let s2 = spans[base + 2u64]
+            .Some(eng_rf1_lpush_rpush_one_slice(mut node, buf[s1.start..s1.end], buf[s2.start..s2.end], true, now_ms, mut reply_buf))
+        },
+        ENG_FAST_RPUSH => {
+            if !is_rf1 { return .None }
+            node.total_commands += 1u64
+            node.metrics.record_hot_idx(MET_HOT_RPUSH)
+            let s1 = spans[base + 1u64]
+            let s2 = spans[base + 2u64]
+            .Some(eng_rf1_lpush_rpush_one_slice(mut node, buf[s1.start..s1.end], buf[s2.start..s2.end], false, now_ms, mut reply_buf))
+        },
+        ENG_FAST_HMGET => {
+            node.total_commands += 1u64
+            node.metrics.record_hot_idx(MET_HOT_HMGET)
+            .Some(eng_exec_hmget_spans(mut node, conn_id, buf, spans, cmd, now_ms, resp3, mut reply_buf))
+        },
+        ENG_FAST_SCARD => {
+            node.total_commands += 1u64
+            node.metrics.record_hot_idx(MET_HOT_SCARD)
+            let s1 = spans[base + 1u64]
+            .Some(eng_exec_scard_slice(mut node, conn_id, buf[s1.start..s1.end], now_ms, resp3, mut reply_buf))
+        },
+        ENG_FAST_ZCARD => {
+            node.total_commands += 1u64
+            node.metrics.record_hot_idx(MET_HOT_ZCARD)
+            let s1 = spans[base + 1u64]
+            .Some(eng_exec_zcard_slice(mut node, conn_id, buf[s1.start..s1.end], now_ms, resp3, mut reply_buf))
+        },
+        ENG_FAST_ZRANK => {
+            node.total_commands += 1u64
+            node.metrics.record_hot_idx(MET_HOT_ZRANK)
+            let s1 = spans[base + 1u64]
+            let s2 = spans[base + 2u64]
+            .Some(eng_exec_zrank_slice(mut node, conn_id, buf[s1.start..s1.end], buf[s2.start..s2.end], now_ms, resp3, mut reply_buf))
+        },
+        ENG_FAST_PFADD => {
+            if !is_rf1 { return .None }
+            node.total_commands += 1u64
+            node.metrics.record_hot_idx(MET_HOT_PFADD)
+            let s1 = spans[base + 1u64]
+            let s2 = spans[base + 2u64]
+            .Some(eng_rf1_pfadd_one_slice(mut node, buf[s1.start..s1.end], buf[s2.start..s2.end], now_ms, mut reply_buf))
+        },
+        ENG_FAST_INCRBY => {
+            if !is_rf1 { return .None }
+            node.total_commands += 1u64
+            node.metrics.record_hot_idx(MET_HOT_INCRBY)
+            let s1 = spans[base + 1u64]
+            let s2 = spans[base + 2u64]
+            let .Ok(d) = try parse_i64_bytes(buf[s2.start..s2.end]) else {
+                eng_write_kv_err(mut reply_buf, KvError.NotInteger)
+                return .Some(ExecOutcome.Replied)
+            }
+            .Some(eng_rf1_incrby_slice(mut node, buf[s1.start..s1.end], d, now_ms, mut reply_buf))
+        },
+        ENG_FAST_DECRBY => {
+            if !is_rf1 { return .None }
+            node.total_commands += 1u64
+            node.metrics.record_hot_idx(MET_HOT_DECRBY)
+            let s1 = spans[base + 1u64]
+            let s2 = spans[base + 2u64]
+            let .Ok(raw_d) = try parse_i64_bytes(buf[s2.start..s2.end]) else {
+                eng_write_kv_err(mut reply_buf, KvError.NotInteger)
+                return .Some(ExecOutcome.Replied)
+            }
+            let .Ok(d) = try std.i64.checked_neg(raw_d) else {
+                eng_write_kv_err(mut reply_buf, KvError.NotInteger)
+                return .Some(ExecOutcome.Replied)
+            }
+            .Some(eng_rf1_incrby_slice(mut node, buf[s1.start..s1.end], d, now_ms, mut reply_buf))
+        },
+        ENG_FAST_APPEND => {
+            if !is_rf1 { return .None }
+            node.total_commands += 1u64
+            node.metrics.record_hot_idx(MET_HOT_APPEND)
+            let s1 = spans[base + 1u64]
+            let s2 = spans[base + 2u64]
+            .Some(eng_rf1_append_slice(mut node, buf[s1.start..s1.end], buf[s2.start..s2.end], now_ms, mut reply_buf))
+        },
+        ENG_FAST_STRLEN => {
+            node.total_commands += 1u64
+            node.metrics.record_hot_idx(MET_HOT_STRLEN)
+            let s1 = spans[base + 1u64]
+            .Some(eng_exec_strlen_slice(mut node, conn_id, buf[s1.start..s1.end], now_ms, resp3, mut reply_buf))
+        },
+        ENG_FAST_SETBIT => {
+            if !is_rf1 { return .None }
+            node.total_commands += 1u64
+            node.metrics.record_hot_idx(MET_HOT_SETBIT)
+            let s1 = spans[base + 1u64]
+            let s2 = spans[base + 2u64]
+            let s3 = spans[base + 3u64]
+            .Some(eng_rf1_setbit_slice(mut node, buf[s1.start..s1.end], buf[s2.start..s2.end], buf[s3.start..s3.end], now_ms, mut reply_buf))
+        },
+        ENG_FAST_EXISTS => {
+            node.total_commands += 1u64
+            node.metrics.record_hot_idx(MET_HOT_EXISTS)
+            let s1 = spans[base + 1u64]
+            .Some(eng_exec_exists_one_slice(mut node, conn_id, buf[s1.start..s1.end], now_ms, resp3, mut reply_buf))
+        },
+        ENG_FAST_EXPIRE => {
+            if !is_rf1 { return .None }
+            node.total_commands += 1u64
+            node.metrics.record_hot_idx(MET_HOT_EXPIRE)
+            let s1 = spans[base + 1u64]
+            let s2 = spans[base + 2u64]
+            .Some(eng_rf1_expire_simple_slice(mut node, buf[s1.start..s1.end], buf[s2.start..s2.end], false, now_ms, mut reply_buf))
+        },
+        ENG_FAST_LRANGE => {
+            node.total_commands += 1u64
+            node.metrics.record_hot_idx(MET_HOT_LRANGE)
+            let s1 = spans[base + 1u64]
+            let s2 = spans[base + 2u64]
+            let s3 = spans[base + 3u64]
+            .Some(eng_exec_lrange_slice(mut node, conn_id, buf[s1.start..s1.end], buf[s2.start..s2.end], buf[s3.start..s3.end], now_ms, resp3, mut reply_buf))
+        },
+        ENG_FAST_ZSCORE => {
+            node.total_commands += 1u64
+            node.metrics.record_hot_idx(MET_HOT_ZSCORE)
+            let s1 = spans[base + 1u64]
+            let s2 = spans[base + 2u64]
+            .Some(eng_exec_zscore_slice(mut node, conn_id, buf[s1.start..s1.end], buf[s2.start..s2.end], now_ms, resp3, mut reply_buf))
+        },
+        ENG_FAST_ZRANGE => {
+            node.total_commands += 1u64
+            node.metrics.record_hot_idx(MET_HOT_ZRANGE)
+            let s1 = spans[base + 1u64]
+            let s2 = spans[base + 2u64]
+            let s3 = spans[base + 3u64]
+            .Some(eng_exec_zrange_plain_slice(mut node, conn_id, buf[s1.start..s1.end], buf[s2.start..s2.end], buf[s3.start..s3.end], now_ms, resp3, mut reply_buf))
+        },
+        ENG_FAST_GETBIT => {
+            node.total_commands += 1u64
+            node.metrics.record_hot_idx(MET_HOT_GETBIT)
+            let s1 = spans[base + 1u64]
+            let s2 = spans[base + 2u64]
+            .Some(eng_exec_getbit_slice(mut node, conn_id, buf[s1.start..s1.end], buf[s2.start..s2.end], now_ms, resp3, mut reply_buf))
+        },
+        ENG_FAST_XRANGE => {
+            let s1 = spans[base + 1u64]
+            let s2 = spans[base + 2u64]
+            let s3 = spans[base + 3u64]
+            if argc == 4u64 {
+                node.total_commands += 1u64
+                node.metrics.record_hot_idx(MET_HOT_XRANGE)
+                return .Some(eng_exec_xrange_slice(mut node, conn_id, buf[s1.start..s1.end], buf[s2.start..s2.end], buf[s3.start..s3.end], .None, now_ms, resp3, mut reply_buf))
+            }
+            let s4 = spans[base + 4u64]
+            let s5 = spans[base + 5u64]
+            if cmd_eq_ascii(buf[s4.start..s4.end], "COUNT") {
+                if (try parse_u64_bytes(buf[s5.start..s5.end])) is .Ok(c) {
+                    node.total_commands += 1u64
+                    node.metrics.record_hot_idx(MET_HOT_XRANGE)
+                    return .Some(eng_exec_xrange_slice(mut node, conn_id, buf[s1.start..s1.end], buf[s2.start..s2.end], buf[s3.start..s3.end], .Some(c), now_ms, resp3, mut reply_buf))
+                }
+            }
+            .None
+        },
+        ENG_FAST_HGETALL => {
+            node.total_commands += 1u64
+            node.metrics.record_hot_idx(MET_HOT_HGETALL)
+            let s1 = spans[base + 1u64]
+            .Some(eng_exec_hgetall_slice(mut node, conn_id, buf[s1.start..s1.end], now_ms, resp3, mut reply_buf))
+        },
+        ENG_FAST_HINCRBY => {
+            if !is_rf1 { return .None }
+            node.total_commands += 1u64
+            node.metrics.record_hot_idx(MET_HOT_HINCRBY)
+            let s1 = spans[base + 1u64]
+            let s2 = spans[base + 2u64]
+            let s3 = spans[base + 3u64]
+            .Some(eng_rf1_hincrby_slice(mut node, buf[s1.start..s1.end], buf[s2.start..s2.end], buf[s3.start..s3.end], now_ms, mut reply_buf))
+        },
+        ENG_FAST_HEXPIRE => {
+            if !is_rf1 { return .None }
+            let s3 = spans[base + 3u64]
+            let s4 = spans[base + 4u64]
+            if cmd_eq_ascii(buf[s3.start..s3.end], "FIELDS") && (s4.end - s4.start) == 1u64 && buf[s4.start] == '1' {
+                node.total_commands += 1u64
+                node.metrics.record_hot_idx(MET_HOT_HEXPIRE)
+                let s1 = spans[base + 1u64]
+                let s2 = spans[base + 2u64]
+                let s5 = spans[base + 5u64]
+                return .Some(eng_rf1_hexpire_one_slice(mut node, buf[s1.start..s1.end], buf[s2.start..s2.end], buf[s5.start..s5.end], now_ms, mut reply_buf))
+            }
+            .None
+        },
+        ENG_FAST_ZINCRBY => {
+            if !is_rf1 { return .None }
+            node.total_commands += 1u64
+            node.metrics.record_hot_idx(MET_HOT_ZINCRBY)
+            let s1 = spans[base + 1u64]
+            let s2 = spans[base + 2u64]
+            let s3 = spans[base + 3u64]
+            .Some(eng_rf1_zincrby_slice(mut node, buf[s1.start..s1.end], buf[s2.start..s2.end], buf[s3.start..s3.end], now_ms, resp3, mut reply_buf))
+        },
+        ENG_FAST_ZPOPMIN => {
+            if !is_rf1 { return .None }
+            node.total_commands += 1u64
+            node.metrics.record_hot_idx(MET_HOT_ZPOPMIN)
+            let s1 = spans[base + 1u64]
+            let cnt_b = if argc == 3u64 {
+                let s2 = spans[base + 2u64]
+                buf[s2.start..s2.end]
+            } else {
+                b""
+            }
+            .Some(eng_rf1_zpop_slice(mut node, buf[s1.start..s1.end], false, argc == 3u64, cnt_b, now_ms, resp3, mut reply_buf))
+        },
+        ENG_FAST_ZPOPMAX => {
+            if !is_rf1 { return .None }
+            node.total_commands += 1u64
+            node.metrics.record_hot_idx(MET_HOT_ZPOPMAX)
+            let s1 = spans[base + 1u64]
+            let cnt_b = if argc == 3u64 {
+                let s2 = spans[base + 2u64]
+                buf[s2.start..s2.end]
+            } else {
+                b""
+            }
+            .Some(eng_rf1_zpop_slice(mut node, buf[s1.start..s1.end], true, argc == 3u64, cnt_b, now_ms, resp3, mut reply_buf))
+        },
+        ENG_FAST_PFCOUNT => {
+            node.total_commands += 1u64
+            node.metrics.record_hot_idx(MET_HOT_PFCOUNT)
+            let s1 = spans[base + 1u64]
+            .Some(eng_exec_pfcount_one_slice(mut node, buf[s1.start..s1.end], now_ms, mut reply_buf))
+        },
+        ENG_FAST_PEXPIRE => {
+            if !is_rf1 { return .None }
+            node.total_commands += 1u64
+            node.metrics.record_hot_idx(MET_HOT_PEXPIRE)
+            let s1 = spans[base + 1u64]
+            let s2 = spans[base + 2u64]
+            .Some(eng_rf1_expire_simple_slice(mut node, buf[s1.start..s1.end], buf[s2.start..s2.end], true, now_ms, mut reply_buf))
+        },
+        ENG_FAST_GETRANGE => {
+            node.total_commands += 1u64
+            node.metrics.record_hot_idx(MET_HOT_GETRANGE)
+            let s1 = spans[base + 1u64]
+            let s2 = spans[base + 2u64]
+            let s3 = spans[base + 3u64]
+            .Some(eng_exec_getrange_slice(mut node, conn_id, buf[s1.start..s1.end], buf[s2.start..s2.end], buf[s3.start..s3.end], now_ms, resp3, mut reply_buf))
+        },
+        ENG_FAST_SETRANGE => {
+            if !is_rf1 { return .None }
+            node.total_commands += 1u64
+            node.metrics.record_hot_idx(MET_HOT_SETRANGE)
+            let s1 = spans[base + 1u64]
+            let s2 = spans[base + 2u64]
+            let s3 = spans[base + 3u64]
+            .Some(eng_rf1_setrange_slice(mut node, buf[s1.start..s1.end], buf[s2.start..s2.end], buf[s3.start..s3.end], now_ms, mut reply_buf))
+        },
+        ENG_FAST_SMEMBERS => {
+            node.total_commands += 1u64
+            node.metrics.record_hot_idx(MET_HOT_SMEMBERS)
+            let s1 = spans[base + 1u64]
+            .Some(eng_exec_smembers_slice(mut node, conn_id, buf[s1.start..s1.end], now_ms, resp3, mut reply_buf))
+        },
+        ENG_FAST_BITCOUNT => {
+            node.total_commands += 1u64
+            node.metrics.record_hot_idx(MET_HOT_BITCOUNT)
+            let s1 = spans[base + 1u64]
+            .Some(eng_exec_bitcount_plain_slice(mut node, conn_id, buf[s1.start..s1.end], now_ms, resp3, mut reply_buf))
+        },
+        ENG_FAST_SISMEMBER => {
+            node.total_commands += 1u64
+            node.metrics.record_hot_idx(MET_HOT_SISMEMBER)
+            let s1 = spans[base + 1u64]
+            let s2 = spans[base + 2u64]
+            .Some(eng_exec_sismember_slice(mut node, conn_id, buf[s1.start..s1.end], buf[s2.start..s2.end], now_ms, resp3, mut reply_buf))
+        },
+        _ => .None,
+    }
+}
+
+/// Executes a pre-classified, pre-routed single-key command with zero duplicate ASCII matching or CRC16 hashing.
+pub fn SolenNode.exec_slice_routed(
+    mut node: SolenNode,
+    conn_id: u64,
+    resp3: bool,
+    fast_op: u8,
+    pre_slot: u16,
+    pre_gid: u16,
+    buf: [u8],
+    spans: [RespSpan],
+    cmd: RespSliceCmd,
+    now_ms: u64,
+    mut reply_buf: std.bytes.Bytes,
+    mut vsr_effects: Vec<vsr.Effect>,
+) -> ExecOutcome {
+    if cmd.arg_count == 0u64 {
+        return ExecOutcome.Replied
+    }
+    if fast_op != ENG_FAST_NONE && fast_op != ENG_FAST_FALLBACK && node.multi_queues.is_empty() && node.metrics.slowlog_threshold_us > 0u64 {
+        node.route_hint_slot = pre_slot
+        node.route_hint_gid = pre_gid
+        let res = eng_dispatch_fast_op(mut node, conn_id, resp3, fast_op, buf, spans, cmd, now_ms, mut reply_buf)
+        node.route_hint_gid = ENG_NO_GID
+        if res is .Some(out) {
+            return out
+        }
+    }
+    let owned = resp_materialize_slice_cmd(buf, spans, cmd)
+    node.exec_command(conn_id, resp3, owned, now_ms, mut reply_buf, mut vsr_effects)
+}
+
 pub fn SolenNode.exec_slice(
     mut node: SolenNode,
     conn_id: u64,
@@ -11501,455 +12225,17 @@ pub fn SolenNode.exec_slice(
     if node.multi_queues.is_empty() && node.metrics.slowlog_threshold_us > 0u64 {
         let s0 = spans[base]
         let name = buf[s0.start..s0.end]
-        let nlen = name.len()
-        let is_rf1 = eng_is_rf1_ephemeral(node)
-        if nlen == 3u64 {
-            let c0 = name[0u64] | 32u8
-            if c0 == 'g' && argc == 2u64 && cmd_eq_ascii(name, "GET") {
-                node.total_commands += 1u64
-                node.metrics.record_hot_idx(MET_HOT_GET)
-                let s1 = spans[base + 1u64]
-                return eng_exec_get_slice(mut node, conn_id, buf[s1.start..s1.end], now_ms, resp3, mut reply_buf)
-            }
-            if c0 == 's' && argc == 3u64 && cmd_eq_ascii(name, "SET") && is_rf1 {
-                node.total_commands += 1u64
-                node.metrics.record_hot_idx(MET_HOT_SET)
-                let s1 = spans[base + 1u64]
-                let s2 = spans[base + 2u64]
-                return eng_rf1_set_plain(mut node, buf[s1.start..s1.end], buf[s2.start..s2.end], now_ms, mut reply_buf)
-            }
-            if c0 == 'd' && argc == 2u64 && cmd_eq_ascii(name, "DEL") && is_rf1 {
-                node.total_commands += 1u64
-                node.metrics.record_hot_idx(MET_HOT_DEL)
-                let s1 = spans[base + 1u64]
-                return eng_rf1_del_one_slice(mut node, buf[s1.start..s1.end], now_ms, mut reply_buf)
-            }
-            if c0 == 't' && argc == 2u64 && cmd_eq_ascii(name, "TTL") {
-                node.total_commands += 1u64
-                node.metrics.record_hot_idx(MET_HOT_TTL)
-                let s1 = spans[base + 1u64]
-                return eng_exec_ttl_slice(mut node, conn_id, buf[s1.start..s1.end], false, now_ms, resp3, mut reply_buf)
-            }
-        } else if nlen == 4u64 {
-            let c0 = name[0u64] | 32u8
-            if c0 == 'p' {
-                if argc == 1u64 && cmd_eq_ascii(name, "PING") {
-                    node.total_commands += 1u64
-                    node.metrics.record_hot_idx(MET_HOT_PING)
-                    resp_write_pong(mut reply_buf)
-                    return ExecOutcome.Replied
-                }
-                if argc == 2u64 && cmd_eq_ascii(name, "PTTL") {
-                    node.total_commands += 1u64
-                    node.metrics.record_hot_idx(MET_HOT_PTTL)
-                    let s1 = spans[base + 1u64]
-                    return eng_exec_ttl_slice(mut node, conn_id, buf[s1.start..s1.end], true, now_ms, resp3, mut reply_buf)
-                }
-            }
-            if c0 == 'i' && argc == 2u64 && cmd_eq_ascii(name, "INCR") && is_rf1 {
-                node.total_commands += 1u64
-                node.metrics.record_hot_idx(MET_HOT_INCR)
-                let s1 = spans[base + 1u64]
-                return eng_rf1_incrby_slice(mut node, buf[s1.start..s1.end], 1i64, now_ms, mut reply_buf)
-            }
-            if c0 == 'd' && argc == 2u64 && cmd_eq_ascii(name, "DECR") && is_rf1 {
-                node.total_commands += 1u64
-                node.metrics.record_hot_idx(MET_HOT_DECR)
-                let s1 = spans[base + 1u64]
-                return eng_rf1_incrby_slice(mut node, buf[s1.start..s1.end], -1i64, now_ms, mut reply_buf)
-            }
-            if c0 == 'h' {
-                if argc == 4u64 && cmd_eq_ascii(name, "HSET") && is_rf1 {
-                    node.total_commands += 1u64
-                    node.metrics.record_hot_idx(MET_HOT_HSET)
-                    let s1 = spans[base + 1u64]
-                    let s2 = spans[base + 2u64]
-                    let s3 = spans[base + 3u64]
-                    return eng_rf1_hset_pair_slice(mut node, buf[s1.start..s1.end], buf[s2.start..s2.end], buf[s3.start..s3.end], now_ms, mut reply_buf)
-                }
-                if argc == 3u64 && cmd_eq_ascii(name, "HGET") {
-                    node.total_commands += 1u64
-                    node.metrics.record_hot_idx(MET_HOT_HGET)
-                    let s1 = spans[base + 1u64]
-                    let s2 = spans[base + 2u64]
-                    return eng_exec_hget_slice(mut node, conn_id, buf[s1.start..s1.end], buf[s2.start..s2.end], now_ms, resp3, mut reply_buf)
-                }
-                if argc == 2u64 && cmd_eq_ascii(name, "HLEN") {
-                    node.total_commands += 1u64
-                    node.metrics.record_hot_idx(MET_HOT_HLEN)
-                    let s1 = spans[base + 1u64]
-                    return eng_exec_hlen_slice(mut node, conn_id, buf[s1.start..s1.end], now_ms, resp3, mut reply_buf)
-                }
-                if argc == 3u64 && cmd_eq_ascii(name, "HDEL") && is_rf1 {
-                    node.total_commands += 1u64
-                    node.metrics.record_hot_idx(MET_HOT_HDEL)
-                    let s1 = spans[base + 1u64]
-                    let s2 = spans[base + 2u64]
-                    return eng_rf1_hdel_one_slice(mut node, buf[s1.start..s1.end], buf[s2.start..s2.end], now_ms, mut reply_buf)
-                }
-            }
-            if c0 == 'l' {
-                if argc == 2u64 && cmd_eq_ascii(name, "LLEN") {
-                    node.total_commands += 1u64
-                    node.metrics.record_hot_idx(MET_HOT_LLEN)
-                    let s1 = spans[base + 1u64]
-                    return eng_exec_llen_slice(mut node, conn_id, buf[s1.start..s1.end], now_ms, resp3, mut reply_buf)
-                }
-                if argc == 2u64 && cmd_eq_ascii(name, "LPOP") && is_rf1 {
-                    node.total_commands += 1u64
-                    node.metrics.record_hot_idx(MET_HOT_LPOP)
-                    let s1 = spans[base + 1u64]
-                    return eng_rf1_lpop_rpop_one_slice(mut node, buf[s1.start..s1.end], true, now_ms, resp3, mut reply_buf)
-                }
-            }
-            if c0 == 'r' && argc == 2u64 && cmd_eq_ascii(name, "RPOP") && is_rf1 {
-                node.total_commands += 1u64
-                node.metrics.record_hot_idx(MET_HOT_RPOP)
-                let s1 = spans[base + 1u64]
-                return eng_rf1_lpop_rpop_one_slice(mut node, buf[s1.start..s1.end], false, now_ms, resp3, mut reply_buf)
-            }
-            if c0 == 'z' && argc == 4u64 && cmd_eq_ascii(name, "ZADD") && is_rf1 {
-                node.total_commands += 1u64
-                node.metrics.record_hot_idx(MET_HOT_ZADD)
-                let s1 = spans[base + 1u64]
-                let s2 = spans[base + 2u64]
-                let s3 = spans[base + 3u64]
-                return eng_rf1_zadd_one_slice(mut node, buf[s1.start..s1.end], buf[s2.start..s2.end], buf[s3.start..s3.end], now_ms, mut reply_buf)
-            }
-            if c0 == 's' {
-                if argc == 3u64 && cmd_eq_ascii(name, "SADD") && is_rf1 {
-                    node.total_commands += 1u64
-                    node.metrics.record_hot_idx(MET_HOT_SADD)
-                    let s1 = spans[base + 1u64]
-                    let s2 = spans[base + 2u64]
-                    return eng_rf1_sadd_one_slice(mut node, buf[s1.start..s1.end], buf[s2.start..s2.end], now_ms, mut reply_buf)
-                }
-                if argc == 3u64 && cmd_eq_ascii(name, "SREM") && is_rf1 {
-                    node.total_commands += 1u64
-                    node.metrics.record_hot_idx(MET_HOT_SREM)
-                    let s1 = spans[base + 1u64]
-                    let s2 = spans[base + 2u64]
-                    return eng_rf1_srem_one_slice(mut node, buf[s1.start..s1.end], buf[s2.start..s2.end], now_ms, mut reply_buf)
-                }
-                if (argc == 2u64 || argc == 3u64) && cmd_eq_ascii(name, "SPOP") && is_rf1 {
-                    node.total_commands += 1u64
-                    node.metrics.record_hot_idx(MET_HOT_SPOP)
-                    let s1 = spans[base + 1u64]
-                    let cnt_b = if argc == 3u64 {
-                        let s2 = spans[base + 2u64]
-                        buf[s2.start..s2.end]
-                    } else {
-                        b""
-                    }
-                    return eng_rf1_spop_slice(mut node, buf[s1.start..s1.end], argc == 3u64, cnt_b, now_ms, resp3, mut reply_buf)
-                }
-            }
-            if c0 == 't' && argc == 2u64 && cmd_eq_ascii(name, "TYPE") {
-                node.total_commands += 1u64
-                node.metrics.record_hot_idx(MET_HOT_TYPE)
-                let s1 = spans[base + 1u64]
-                return eng_exec_type_slice(mut node, conn_id, buf[s1.start..s1.end], now_ms, resp3, mut reply_buf)
-            }
-            if c0 == 'x' {
-                if argc == 2u64 && cmd_eq_ascii(name, "XLEN") {
-                    node.total_commands += 1u64
-                    node.metrics.record_hot_idx(MET_HOT_XLEN)
-                    let s1 = spans[base + 1u64]
-                    return eng_exec_xlen_slice(mut node, conn_id, buf[s1.start..s1.end], now_ms, resp3, mut reply_buf)
-                }
-                if argc == 5u64 && cmd_eq_ascii(name, "XADD") && is_rf1 {
-                    node.total_commands += 1u64
-                    node.metrics.record_hot_idx(MET_HOT_XADD)
-                    let s1 = spans[base + 1u64]
-                    let s2 = spans[base + 2u64]
-                    let s3 = spans[base + 3u64]
-                    let s4 = spans[base + 4u64]
-                    return eng_rf1_xadd_one_field_slice(mut node, buf[s1.start..s1.end], buf[s2.start..s2.end], buf[s3.start..s3.end], buf[s4.start..s4.end], now_ms, mut reply_buf)
-                }
-            }
-        } else if nlen == 5u64 {
-            let c0 = name[0u64] | 32u8
-            if c0 == 'l' && argc == 3u64 && cmd_eq_ascii(name, "LPUSH") && is_rf1 {
-                node.total_commands += 1u64
-                node.metrics.record_hot_idx(MET_HOT_LPUSH)
-                let s1 = spans[base + 1u64]
-                let s2 = spans[base + 2u64]
-                return eng_rf1_lpush_rpush_one_slice(mut node, buf[s1.start..s1.end], buf[s2.start..s2.end], true, now_ms, mut reply_buf)
-            }
-            if c0 == 'r' && argc == 3u64 && cmd_eq_ascii(name, "RPUSH") && is_rf1 {
-                node.total_commands += 1u64
-                node.metrics.record_hot_idx(MET_HOT_RPUSH)
-                let s1 = spans[base + 1u64]
-                let s2 = spans[base + 2u64]
-                return eng_rf1_lpush_rpush_one_slice(mut node, buf[s1.start..s1.end], buf[s2.start..s2.end], false, now_ms, mut reply_buf)
-            }
-            if c0 == 'h' && argc >= 3u64 && cmd_eq_ascii(name, "HMGET") {
-                node.total_commands += 1u64
-                node.metrics.record_hot_idx(MET_HOT_HMGET)
-                return eng_exec_hmget_spans(mut node, conn_id, buf, spans, cmd, now_ms, resp3, mut reply_buf)
-            }
-            if c0 == 's' && argc == 2u64 && cmd_eq_ascii(name, "SCARD") {
-                node.total_commands += 1u64
-                node.metrics.record_hot_idx(MET_HOT_SCARD)
-                let s1 = spans[base + 1u64]
-                return eng_exec_scard_slice(mut node, conn_id, buf[s1.start..s1.end], now_ms, resp3, mut reply_buf)
-            }
-            if c0 == 'z' {
-                if argc == 2u64 && cmd_eq_ascii(name, "ZCARD") {
-                    node.total_commands += 1u64
-                    node.metrics.record_hot_idx(MET_HOT_ZCARD)
-                    let s1 = spans[base + 1u64]
-                    return eng_exec_zcard_slice(mut node, conn_id, buf[s1.start..s1.end], now_ms, resp3, mut reply_buf)
-                }
-                if argc == 3u64 && cmd_eq_ascii(name, "ZRANK") {
-                    node.total_commands += 1u64
-                    node.metrics.record_hot_idx(MET_HOT_ZRANK)
-                    let s1 = spans[base + 1u64]
-                    let s2 = spans[base + 2u64]
-                    return eng_exec_zrank_slice(mut node, conn_id, buf[s1.start..s1.end], buf[s2.start..s2.end], now_ms, resp3, mut reply_buf)
-                }
-            }
-            if c0 == 'p' && argc == 3u64 && cmd_eq_ascii(name, "PFADD") && is_rf1 {
-                node.total_commands += 1u64
-                node.metrics.record_hot_idx(MET_HOT_PFADD)
-                let s1 = spans[base + 1u64]
-                let s2 = spans[base + 2u64]
-                return eng_rf1_pfadd_one_slice(mut node, buf[s1.start..s1.end], buf[s2.start..s2.end], now_ms, mut reply_buf)
-            }
-        } else if nlen == 6u64 {
-            let c0 = name[0u64] | 32u8
-            if c0 == 'i' && argc == 3u64 && cmd_eq_ascii(name, "INCRBY") && is_rf1 {
-                node.total_commands += 1u64
-                node.metrics.record_hot_idx(MET_HOT_INCRBY)
-                let s1 = spans[base + 1u64]
-                let s2 = spans[base + 2u64]
-                let .Ok(d) = try parse_i64_bytes(buf[s2.start..s2.end]) else {
-                    eng_write_kv_err(mut reply_buf, KvError.NotInteger)
-                    return ExecOutcome.Replied
-                }
-                return eng_rf1_incrby_slice(mut node, buf[s1.start..s1.end], d, now_ms, mut reply_buf)
-            }
-            if c0 == 'd' && argc == 3u64 && cmd_eq_ascii(name, "DECRBY") && is_rf1 {
-                node.total_commands += 1u64
-                node.metrics.record_hot_idx(MET_HOT_DECRBY)
-                let s1 = spans[base + 1u64]
-                let s2 = spans[base + 2u64]
-                let .Ok(raw_d) = try parse_i64_bytes(buf[s2.start..s2.end]) else {
-                    eng_write_kv_err(mut reply_buf, KvError.NotInteger)
-                    return ExecOutcome.Replied
-                }
-                let .Ok(d) = try std.i64.checked_neg(raw_d) else {
-                    eng_write_kv_err(mut reply_buf, KvError.NotInteger)
-                    return ExecOutcome.Replied
-                }
-                return eng_rf1_incrby_slice(mut node, buf[s1.start..s1.end], d, now_ms, mut reply_buf)
-            }
-            if c0 == 'a' && argc == 3u64 && cmd_eq_ascii(name, "APPEND") && is_rf1 {
-                node.total_commands += 1u64
-                node.metrics.record_hot_idx(MET_HOT_APPEND)
-                let s1 = spans[base + 1u64]
-                let s2 = spans[base + 2u64]
-                return eng_rf1_append_slice(mut node, buf[s1.start..s1.end], buf[s2.start..s2.end], now_ms, mut reply_buf)
-            }
-            if c0 == 's' {
-                if argc == 2u64 && cmd_eq_ascii(name, "STRLEN") {
-                    node.total_commands += 1u64
-                    node.metrics.record_hot_idx(MET_HOT_STRLEN)
-                    let s1 = spans[base + 1u64]
-                    return eng_exec_strlen_slice(mut node, conn_id, buf[s1.start..s1.end], now_ms, resp3, mut reply_buf)
-                }
-                if argc == 4u64 && cmd_eq_ascii(name, "SETBIT") && is_rf1 {
-                    node.total_commands += 1u64
-                    node.metrics.record_hot_idx(MET_HOT_SETBIT)
-                    let s1 = spans[base + 1u64]
-                    let s2 = spans[base + 2u64]
-                    let s3 = spans[base + 3u64]
-                    return eng_rf1_setbit_slice(mut node, buf[s1.start..s1.end], buf[s2.start..s2.end], buf[s3.start..s3.end], now_ms, mut reply_buf)
-                }
-            }
-            if c0 == 'e' {
-                if argc == 2u64 && cmd_eq_ascii(name, "EXISTS") {
-                    node.total_commands += 1u64
-                    node.metrics.record_hot_idx(MET_HOT_EXISTS)
-                    let s1 = spans[base + 1u64]
-                    return eng_exec_exists_one_slice(mut node, conn_id, buf[s1.start..s1.end], now_ms, resp3, mut reply_buf)
-                }
-                if argc == 3u64 && cmd_eq_ascii(name, "EXPIRE") && is_rf1 {
-                    node.total_commands += 1u64
-                    node.metrics.record_hot_idx(MET_HOT_EXPIRE)
-                    let s1 = spans[base + 1u64]
-                    let s2 = spans[base + 2u64]
-                    return eng_rf1_expire_simple_slice(mut node, buf[s1.start..s1.end], buf[s2.start..s2.end], false, now_ms, mut reply_buf)
-                }
-            }
-            if c0 == 'l' && argc == 4u64 && cmd_eq_ascii(name, "LRANGE") {
-                node.total_commands += 1u64
-                node.metrics.record_hot_idx(MET_HOT_LRANGE)
-                let s1 = spans[base + 1u64]
-                let s2 = spans[base + 2u64]
-                let s3 = spans[base + 3u64]
-                return eng_exec_lrange_slice(mut node, conn_id, buf[s1.start..s1.end], buf[s2.start..s2.end], buf[s3.start..s3.end], now_ms, resp3, mut reply_buf)
-            }
-            if c0 == 'z' {
-                if argc == 3u64 && cmd_eq_ascii(name, "ZSCORE") {
-                    node.total_commands += 1u64
-                    node.metrics.record_hot_idx(MET_HOT_ZSCORE)
-                    let s1 = spans[base + 1u64]
-                    let s2 = spans[base + 2u64]
-                    return eng_exec_zscore_slice(mut node, conn_id, buf[s1.start..s1.end], buf[s2.start..s2.end], now_ms, resp3, mut reply_buf)
-                }
-                if argc == 4u64 && cmd_eq_ascii(name, "ZRANGE") {
-                    node.total_commands += 1u64
-                    node.metrics.record_hot_idx(MET_HOT_ZRANGE)
-                    let s1 = spans[base + 1u64]
-                    let s2 = spans[base + 2u64]
-                    let s3 = spans[base + 3u64]
-                    return eng_exec_zrange_plain_slice(mut node, conn_id, buf[s1.start..s1.end], buf[s2.start..s2.end], buf[s3.start..s3.end], now_ms, resp3, mut reply_buf)
-                }
-            }
-            if c0 == 'g' && argc == 3u64 && cmd_eq_ascii(name, "GETBIT") {
-                node.total_commands += 1u64
-                node.metrics.record_hot_idx(MET_HOT_GETBIT)
-                let s1 = spans[base + 1u64]
-                let s2 = spans[base + 2u64]
-                return eng_exec_getbit_slice(mut node, conn_id, buf[s1.start..s1.end], buf[s2.start..s2.end], now_ms, resp3, mut reply_buf)
-            }
-            if c0 == 'x' && (argc == 4u64 || argc == 6u64) && cmd_eq_ascii(name, "XRANGE") {
-                let s1 = spans[base + 1u64]
-                let s2 = spans[base + 2u64]
-                let s3 = spans[base + 3u64]
-                if argc == 4u64 {
-                    node.total_commands += 1u64
-                    node.metrics.record_hot_idx(MET_HOT_XRANGE)
-                    return eng_exec_xrange_slice(mut node, conn_id, buf[s1.start..s1.end], buf[s2.start..s2.end], buf[s3.start..s3.end], .None, now_ms, resp3, mut reply_buf)
-                }
-                let s4 = spans[base + 4u64]
-                let s5 = spans[base + 5u64]
-                if cmd_eq_ascii(buf[s4.start..s4.end], "COUNT") {
-                    if (try parse_u64_bytes(buf[s5.start..s5.end])) is .Ok(c) {
-                        node.total_commands += 1u64
-                        node.metrics.record_hot_idx(MET_HOT_XRANGE)
-                        return eng_exec_xrange_slice(mut node, conn_id, buf[s1.start..s1.end], buf[s2.start..s2.end], buf[s3.start..s3.end], .Some(c), now_ms, resp3, mut reply_buf)
-                    }
-                }
-            }
-        } else if nlen == 7u64 {
-            let c0 = name[0u64] | 32u8
-            if c0 == 'h' {
-                if argc == 2u64 && cmd_eq_ascii(name, "HGETALL") {
-                    node.total_commands += 1u64
-                    node.metrics.record_hot_idx(MET_HOT_HGETALL)
-                    let s1 = spans[base + 1u64]
-                    return eng_exec_hgetall_slice(mut node, conn_id, buf[s1.start..s1.end], now_ms, resp3, mut reply_buf)
-                }
-                if argc == 4u64 && cmd_eq_ascii(name, "HINCRBY") && is_rf1 {
-                    node.total_commands += 1u64
-                    node.metrics.record_hot_idx(MET_HOT_HINCRBY)
-                    let s1 = spans[base + 1u64]
-                    let s2 = spans[base + 2u64]
-                    let s3 = spans[base + 3u64]
-                    return eng_rf1_hincrby_slice(mut node, buf[s1.start..s1.end], buf[s2.start..s2.end], buf[s3.start..s3.end], now_ms, mut reply_buf)
-                }
-                if argc == 6u64 && cmd_eq_ascii(name, "HEXPIRE") && is_rf1 {
-                    let s3 = spans[base + 3u64]
-                    let s4 = spans[base + 4u64]
-                    if cmd_eq_ascii(buf[s3.start..s3.end], "FIELDS") && (s4.end - s4.start) == 1u64 && buf[s4.start] == '1' {
-                        node.total_commands += 1u64
-                        node.metrics.record_hot_idx(MET_HOT_HEXPIRE)
-                        let s1 = spans[base + 1u64]
-                        let s2 = spans[base + 2u64]
-                        let s5 = spans[base + 5u64]
-                        return eng_rf1_hexpire_one_slice(mut node, buf[s1.start..s1.end], buf[s2.start..s2.end], buf[s5.start..s5.end], now_ms, mut reply_buf)
-                    }
-                }
-            }
-            if c0 == 'z' {
-                if argc == 4u64 && cmd_eq_ascii(name, "ZINCRBY") && is_rf1 {
-                    node.total_commands += 1u64
-                    node.metrics.record_hot_idx(MET_HOT_ZINCRBY)
-                    let s1 = spans[base + 1u64]
-                    let s2 = spans[base + 2u64]
-                    let s3 = spans[base + 3u64]
-                    return eng_rf1_zincrby_slice(mut node, buf[s1.start..s1.end], buf[s2.start..s2.end], buf[s3.start..s3.end], now_ms, resp3, mut reply_buf)
-                }
-                if (argc == 2u64 || argc == 3u64) && cmd_eq_ascii(name, "ZPOPMIN") && is_rf1 {
-                    node.total_commands += 1u64
-                    node.metrics.record_hot_idx(MET_HOT_ZPOPMIN)
-                    let s1 = spans[base + 1u64]
-                    let cnt_b = if argc == 3u64 {
-                        let s2 = spans[base + 2u64]
-                        buf[s2.start..s2.end]
-                    } else {
-                        b""
-                    }
-                    return eng_rf1_zpop_slice(mut node, buf[s1.start..s1.end], false, argc == 3u64, cnt_b, now_ms, resp3, mut reply_buf)
-                }
-                if (argc == 2u64 || argc == 3u64) && cmd_eq_ascii(name, "ZPOPMAX") && is_rf1 {
-                    node.total_commands += 1u64
-                    node.metrics.record_hot_idx(MET_HOT_ZPOPMAX)
-                    let s1 = spans[base + 1u64]
-                    let cnt_b = if argc == 3u64 {
-                        let s2 = spans[base + 2u64]
-                        buf[s2.start..s2.end]
-                    } else {
-                        b""
-                    }
-                    return eng_rf1_zpop_slice(mut node, buf[s1.start..s1.end], true, argc == 3u64, cnt_b, now_ms, resp3, mut reply_buf)
-                }
-            }
-            if c0 == 'p' {
-                if argc == 2u64 && cmd_eq_ascii(name, "PFCOUNT") {
-                    node.total_commands += 1u64
-                    node.metrics.record_hot_idx(MET_HOT_PFCOUNT)
-                    let s1 = spans[base + 1u64]
-                    return eng_exec_pfcount_one_slice(mut node, buf[s1.start..s1.end], now_ms, mut reply_buf)
-                }
-                if argc == 3u64 && cmd_eq_ascii(name, "PEXPIRE") && is_rf1 {
-                    node.total_commands += 1u64
-                    node.metrics.record_hot_idx(MET_HOT_PEXPIRE)
-                    let s1 = spans[base + 1u64]
-                    let s2 = spans[base + 2u64]
-                    return eng_rf1_expire_simple_slice(mut node, buf[s1.start..s1.end], buf[s2.start..s2.end], true, now_ms, mut reply_buf)
-                }
-            }
-        } else if nlen == 8u64 {
-            let c0 = name[0u64] | 32u8
-            if c0 == 'g' && argc == 4u64 && cmd_eq_ascii(name, "GETRANGE") {
-                node.total_commands += 1u64
-                node.metrics.record_hot_idx(MET_HOT_GETRANGE)
-                let s1 = spans[base + 1u64]
-                let s2 = spans[base + 2u64]
-                let s3 = spans[base + 3u64]
-                return eng_exec_getrange_slice(mut node, conn_id, buf[s1.start..s1.end], buf[s2.start..s2.end], buf[s3.start..s3.end], now_ms, resp3, mut reply_buf)
-            }
-            if c0 == 's' {
-                if argc == 4u64 && cmd_eq_ascii(name, "SETRANGE") && is_rf1 {
-                    node.total_commands += 1u64
-                    node.metrics.record_hot_idx(MET_HOT_SETRANGE)
-                    let s1 = spans[base + 1u64]
-                    let s2 = spans[base + 2u64]
-                    let s3 = spans[base + 3u64]
-                    return eng_rf1_setrange_slice(mut node, buf[s1.start..s1.end], buf[s2.start..s2.end], buf[s3.start..s3.end], now_ms, mut reply_buf)
-                }
-                if argc == 2u64 && cmd_eq_ascii(name, "SMEMBERS") {
-                    node.total_commands += 1u64
-                    node.metrics.record_hot_idx(MET_HOT_SMEMBERS)
-                    let s1 = spans[base + 1u64]
-                    return eng_exec_smembers_slice(mut node, conn_id, buf[s1.start..s1.end], now_ms, resp3, mut reply_buf)
-                }
-            }
-            if c0 == 'b' && argc == 2u64 && cmd_eq_ascii(name, "BITCOUNT") {
-                node.total_commands += 1u64
-                node.metrics.record_hot_idx(MET_HOT_BITCOUNT)
-                let s1 = spans[base + 1u64]
-                return eng_exec_bitcount_plain_slice(mut node, conn_id, buf[s1.start..s1.end], now_ms, resp3, mut reply_buf)
-            }
-        } else if nlen == 9u64 && argc == 3u64 && (name[0u64] | 32u8) == 's' && cmd_eq_ascii(name, "SISMEMBER") {
+        if argc == 1u64 && name.len() == 4u64 && (name[0u64] | 32u8) == 'p' && cmd_eq_ascii(name, "PING") {
             node.total_commands += 1u64
-            node.metrics.record_hot_idx(MET_HOT_SISMEMBER)
-            let s1 = spans[base + 1u64]
-            let s2 = spans[base + 2u64]
-            return eng_exec_sismember_slice(mut node, conn_id, buf[s1.start..s1.end], buf[s2.start..s2.end], now_ms, resp3, mut reply_buf)
+            node.metrics.record_hot_idx(MET_HOT_PING)
+            resp_write_pong(mut reply_buf)
+            return ExecOutcome.Replied
+        }
+        let fast_op = eng_classify_fast_single_key_op(name, argc)
+        if fast_op != ENG_FAST_NONE && fast_op != ENG_FAST_FALLBACK {
+            if eng_dispatch_fast_op(mut node, conn_id, resp3, fast_op, buf, spans, cmd, now_ms, mut reply_buf) is .Some(out) {
+                return out
+            }
         }
     }
     let owned = resp_materialize_slice_cmd(buf, spans, cmd)
