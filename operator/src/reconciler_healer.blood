@@ -1,0 +1,173 @@
+namespace solen_operator
+
+/// Per-cluster pod health and voluntary-eviction tracker preventing premature failover storms.
+pub struct HealerTracker {
+    priv first_not_ready_ms: Map<str, u64>
+    priv drained_pods: Set<str>
+}
+
+/// Outcome reported for a pod (or healthy cluster) during a health reconciliation pass.
+@derive(Eq, Show)
+pub enum HealOutcome {
+    AllHealthy,
+    GracePeriodActive { pod_name: str, elapsed_sec: u64, grace_sec: u64 },
+    VoluntaryDrainIssued { pod_name: str },
+    GraceExceededWarning { pod_name: str, elapsed_sec: u64 },
+}
+
+/// Creates an empty `HealerTracker`.
+pub fn HealerTracker.new() -> HealerTracker {
+    HealerTracker {
+        first_not_ready_ms: Map.new(),
+        drained_pods: Set.new(),
+    }
+}
+
+/// Internal test accessor returning how many NotReady pods are tracked inside the grace window.
+priv fn healer_not_ready_count(tracker: HealerTracker) -> u64 {
+    tracker.first_not_ready_ms.len()
+}
+
+priv fn healer_pod_endpoint(
+    cluster: SolenCluster,
+    pod: Pod,
+    password: str,
+    tls_ca: Option<str>,
+    tls_cert: Option<str>,
+    tls_key: Option<str>,
+) -> Option<SolenEndpoint> {
+    if pod_ordinal(pod.metadata.name, cluster.metadata.name) is .Some(ord) {
+        return .Some(cluster_pod_endpoint(cluster, ord, password, tls_ca, tls_cert, tls_key))
+    }
+    if !pod.status.podIP.is_empty() {
+        return .Some(SolenEndpoint {
+            host: pod.status.podIP.clone(),
+            port: cluster.spec.clientPort,
+            password: password.clone(),
+            tls_ca_path: tls_ca.clone(),
+            tls_cert_path: tls_cert.clone(),
+            tls_key_path: tls_key.clone(),
+            server_name: .None,
+        })
+    }
+    .None
+}
+
+/// Reconciles pod health and voluntary evictions with grace-period protection against transient blips.
+pub fn HealerTracker.reconcile_health(
+    mut tracker: HealerTracker,
+    cluster: SolenCluster,
+    pods: [Pod],
+    now_ms: u64,
+    password: str,
+    tls_ca: Option<str>,
+    tls_cert: Option<str>,
+    tls_key: Option<str>,
+) -> Vec<HealOutcome> needs { K8sApi, SolenAdmin } {
+    let ns = cluster.metadata.r#namespace
+    let cname = cluster.metadata.name
+    let uid = cluster.metadata.uid
+    let grace_sec = cluster.spec.notReadyGraceSeconds
+    let grace_ms = grace_sec * 1_000u64
+
+    // Prune tracker state for pods that no longer exist in the Pod list.
+    let live_names: Set<str> = Set.new()
+    for i in 0u64..pods.len() {
+        let _ = live_names.insert(pods[i].metadata.name.clone())
+    }
+    let stale_nr: Vec<str> = []
+    let nr_keys = tracker.first_not_ready_ms.keys_view()
+    for i in 0u64..nr_keys.len() {
+        if !live_names.contains(nr_keys[i]) {
+            stale_nr.push(nr_keys[i].clone())
+        }
+    }
+    for i in 0u64..stale_nr.len() {
+        let _ = tracker.first_not_ready_ms.remove(stale_nr[i])
+    }
+    let stale_dr: Vec<str> = []
+    let dr_items = tracker.drained_pods.items_view()
+    for i in 0u64..dr_items.len() {
+        if !live_names.contains(dr_items[i]) {
+            stale_dr.push(dr_items[i].clone())
+        }
+    }
+    for i in 0u64..stale_dr.len() {
+        let _ = tracker.drained_pods.remove(stale_dr[i])
+    }
+
+    let outcomes: Vec<HealOutcome> = []
+    for i in 0u64..pods.len() {
+        let pod = pods[i]
+        let pname = pod.metadata.name
+
+        // Case 1: Voluntary eviction / termination (`deletionTimestamp` set) -> issue `CLUSTER DRAIN` once.
+        if pod.metadata.deletionTimestamp.is_some() {
+            let _ = tracker.first_not_ready_ms.remove(pname)
+            if !tracker.drained_pods.contains(pname) {
+                if healer_pod_endpoint(cluster, pod, password, tls_ca, tls_cert, tls_key) is .Some(ep) {
+                    match try SolenAdmin.cluster_drain(ep) {
+                        .Ok(_) => {},
+                        .Err(AdminError { .. }) => {},
+                    }
+                }
+                let _ = tracker.drained_pods.insert(pname.clone())
+                resp_emit_k8s_event(K8sEvent {
+                    r#namespace: ns.clone(),
+                    involvedKind: "SolenCluster",
+                    involvedName: cname.clone(),
+                    involvedUid: uid.clone(),
+                    r#type: "Normal",
+                    reason: "VoluntaryDrain",
+                    message: "Issued CLUSTER DRAIN for terminating pod $pname",
+                })
+                outcomes.push(HealOutcome.VoluntaryDrainIssued { pod_name: pname.clone() })
+            }
+            continue
+        }
+
+        // Case 2: Healthy pod -> clear any prior NotReady or drained markers.
+        if pod_is_ready(pod) {
+            let _ = tracker.first_not_ready_ms.remove(pname)
+            let _ = tracker.drained_pods.remove(pname)
+            continue
+        }
+
+        // Case 3: NotReady pod -> track grace window before escalating.
+        let first_ms: u64 = match tracker.first_not_ready_ms.lookup(pname) {
+            .Some(ts) => ts,
+            .None => {
+                tracker.first_not_ready_ms.insert(pname.clone(), now_ms)
+                now_ms
+            },
+        }
+        let elapsed_ms = if now_ms >= first_ms { now_ms - first_ms } else { 0u64 }
+        let elapsed_sec = elapsed_ms / 1_000u64
+        if elapsed_ms < grace_ms {
+            outcomes.push(HealOutcome.GracePeriodActive {
+                pod_name: pname.clone(),
+                elapsed_sec,
+                grace_sec,
+            })
+        } else {
+            resp_emit_k8s_event(K8sEvent {
+                r#namespace: ns.clone(),
+                involvedKind: "SolenCluster",
+                involvedName: cname.clone(),
+                involvedUid: uid.clone(),
+                r#type: "Warning",
+                reason: "PodNotReadyGraceExceeded",
+                message: "Pod $pname has been NotReady for ${elapsed_sec}s (exceeds ${grace_sec}s grace period)",
+            })
+            outcomes.push(HealOutcome.GraceExceededWarning {
+                pod_name: pname.clone(),
+                elapsed_sec,
+            })
+        }
+    }
+
+    if outcomes.is_empty() {
+        outcomes.push(HealOutcome.AllHealthy)
+    }
+    outcomes
+}

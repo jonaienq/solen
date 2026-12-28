@@ -1,0 +1,185 @@
+namespace solen_operator
+
+/// Outcome of one rolling-upgrade reconciliation tick (paired with `OnDelete` StatefulSet strategy).
+@derive(Eq, Show)
+pub enum UpgradeOutcome {
+    UpToDate,
+    BlockedClusterNotReady,
+    WaitingForPodReady { pod_name: str },
+    DrainedAndDeleted { pod_name: str, ordinal: u32 },
+    Error { detail: str },
+}
+
+priv fn upgrader_find_admin_endpoint(
+    cluster: SolenCluster,
+    pods: [Pod],
+    password: str,
+    tls_ca: Option<str>,
+    tls_cert: Option<str>,
+    tls_key: Option<str>,
+) -> Option<SolenEndpoint> needs { SolenAdmin } {
+    let pod0_ep = cluster_pod_endpoint(cluster, 0u32, password, tls_ca, tls_cert, tls_key)
+    if (try SolenAdmin.cluster_ready(pod0_ep)) is .Ok(_) {
+        return .Some(pod0_ep)
+    }
+    for i in 0u64..pods.len() {
+        if !pod_is_ready(pods[i]) || pods[i].metadata.deletionTimestamp.is_some() {
+            continue
+        }
+        let .Some(ord) = pod_ordinal(pods[i].metadata.name, cluster.metadata.name) else {
+            continue
+        }
+        if ord == 0u32 {
+            continue
+        }
+        let ep = cluster_pod_endpoint(cluster, ord, password, tls_ca, tls_cert, tls_key)
+        if (try SolenAdmin.cluster_ready(ep)) is .Ok(_) {
+            return .Some(ep)
+        }
+    }
+    .None
+}
+
+/// Drives strict 1-pod-at-a-time rolling upgrades for an `OnDelete` StatefulSet.
+/// Always upgrades the highest stale ordinal first after verifying full cluster readiness and zero failed/draining voters.
+pub fn reconcile_upgrade(
+    cluster: SolenCluster,
+    sts: StatefulSet,
+    pods: [Pod],
+    password: str,
+    tls_ca: Option<str>,
+    tls_cert: Option<str>,
+    tls_key: Option<str>,
+) -> UpgradeOutcome needs { K8sApi, SolenAdmin } {
+    let target_rev = sts.status.updateRevision
+    if target_rev.is_empty() {
+        return UpgradeOutcome.UpToDate
+    }
+
+    let ns = cluster.metadata.r#namespace
+    let name = cluster.metadata.name
+    let uid = cluster.metadata.uid
+
+    // Identify stale pods (`controller-revision-hash != sts.status.updateRevision`).
+    let best_stale_idx: Option<u64> = .None
+    let best_stale_ord: u32 = 0u32
+    let stale_count: u64 = 0u64
+    for i in 0u64..pods.len() {
+        if pod_revision(pods[i]) != target_rev {
+            stale_count += 1u64
+            if pod_ordinal(pods[i].metadata.name, name) is .Some(ord) {
+                match best_stale_idx {
+                    .None => {
+                        best_stale_idx = .Some(i)
+                        best_stale_ord = ord
+                    },
+                    .Some(_) => {
+                        if ord > best_stale_ord {
+                            best_stale_idx = .Some(i)
+                            best_stale_ord = ord
+                        }
+                    },
+                }
+            }
+        }
+    }
+
+    if stale_count == 0u64 {
+        return UpgradeOutcome.UpToDate
+    }
+
+    // STRICT 1-POD GATE: if ANY pod is NotReady or terminating, wait before deleting another pod.
+    for i in 0u64..pods.len() {
+        let p = pods[i]
+        if p.metadata.deletionTimestamp.is_some() || !pod_is_ready(p) {
+            return UpgradeOutcome.WaitingForPodReady { pod_name: p.metadata.name.clone() }
+        }
+    }
+
+    // Also wait if a previously deleted pod has not yet been recreated by the StatefulSet controller.
+    if pods.len() < sts.spec.replicas.to_u64() {
+        for ord in 0u32..sts.spec.replicas {
+            let exists = for i in 0u64..pods.len() {
+                if pod_ordinal(pods[i].metadata.name, name) is .Some(po) && po == ord {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !exists {
+                return UpgradeOutcome.WaitingForPodReady { pod_name: "$name-$ord" }
+            }
+        }
+    }
+
+    // Quorum & cluster readiness check before touching any pod.
+    let .Some(admin_ep) = upgrader_find_admin_endpoint(cluster, pods, password, tls_ca, tls_cert, tls_key) else {
+        return UpgradeOutcome.BlockedClusterNotReady
+    }
+    let ready_ok = match try SolenAdmin.cluster_ready(admin_ep) {
+        .Ok(r) => r,
+        .Err(_) => false,
+    }
+    if !ready_ok {
+        return UpgradeOutcome.BlockedClusterNotReady
+    }
+
+    let nodes = match try SolenAdmin.cluster_nodes(admin_ep) {
+        .Ok(ns_list) => ns_list,
+        .Err(_) => return UpgradeOutcome.BlockedClusterNotReady,
+    }
+    let cluster_unhealthy = for i in 0u64..nodes.len() {
+        let n = nodes[i]
+        if n.is_failed || n.is_draining || !n.link_connected {
+            break true
+        }
+    } else {
+        false
+    }
+    if cluster_unhealthy {
+        return UpgradeOutcome.BlockedClusterNotReady
+    }
+
+    let .Some(target_idx) = best_stale_idx else {
+        return UpgradeOutcome.Error { detail: "unable to parse ordinal for stale pod in $name" }
+    }
+    let target_name = pods[target_idx].metadata.name.clone()
+    let target_ord = best_stale_ord
+    let target_ep = cluster_pod_endpoint(cluster, target_ord, password, tls_ca, tls_cert, tls_key)
+
+    // Issue `CLUSTER DRAIN` on the target pod before deletion.
+    // On single-node RF=1 clusters, fail closed if drain errors while reachable; on RF>=2, quorum is already verified healthy.
+    let drain_res = try SolenAdmin.cluster_drain(target_ep)
+    if drain_res is .Err(err) {
+        if cluster.spec.replicationFactor <= 1u32 {
+            let reachable = match try SolenAdmin.ping(target_ep) {
+                .Ok(ok) => ok,
+                .Err(_) => false,
+            }
+            if reachable {
+                return UpgradeOutcome.Error {
+                    detail: "CLUSTER DRAIN failed on RF=1 pod $target_name: ${err.message}",
+                }
+            }
+        }
+    }
+
+    let del_res = try K8sApi.delete_pod(ns, target_name)
+    if del_res is .Err(err) {
+        return UpgradeOutcome.Error { detail: "failed to delete pod $target_name: ${err.message}" }
+    }
+
+    resp_emit_k8s_event(K8sEvent {
+        r#namespace: ns.clone(),
+        involvedKind: "SolenCluster",
+        involvedName: name.clone(),
+        involvedUid: uid.clone(),
+        r#type: "Normal",
+        reason: "RollingUpgradePod",
+        message: "Drained and deleted pod $target_name (ordinal $target_ord) for rolling upgrade to $target_rev",
+    })
+    UpgradeOutcome.DrainedAndDeleted {
+        pod_name: target_name,
+        ordinal: target_ord,
+    }
+}

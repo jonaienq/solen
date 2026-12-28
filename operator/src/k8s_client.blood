@@ -1,0 +1,1254 @@
+namespace solen_operator
+
+/// Standard Kubernetes in-cluster projected ServiceAccount token mount path.
+pub const K8S_SA_TOKEN_PATH: str = "/var/run/secrets/kubernetes.io/serviceaccount/token"
+
+/// Standard Kubernetes in-cluster cluster CA bundle mount path.
+pub const K8S_SA_CA_PATH: str = "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"
+
+/// Standard Kubernetes in-cluster pod namespace mount path.
+pub const K8S_SA_NAMESPACE_PATH: str = "/var/run/secrets/kubernetes.io/serviceaccount/namespace"
+
+/// Maximum non-streaming Kubernetes API response payload size (16 MiB, Never-OOM).
+pub const K8S_MAX_RESPONSE_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+
+/// Server-Side Apply fieldManager identity for `solen-operator`.
+pub const K8S_FIELD_MANAGER: str = "solen-operator"
+
+/// Safety cap on paginated `LIST` continuation requests.
+priv const K8S_MAX_LIST_PAGES: u64 = 10_000u64
+
+/// Content-Type constants for Kubernetes API verbs.
+priv const K8S_CT_JSON: str = "application/json"
+priv const K8S_CT_MERGE_PATCH: str = "application/merge-patch+json"
+priv const K8S_CT_APPLY_PATCH: str = "application/apply-patch+json"
+
+/// Configuration for connecting to the Kubernetes API server (in-cluster HTTPS or local HTTP mock).
+@derive(Eq, Show)
+pub struct K8sClientConfig {
+    pub api_host: str = "127.0.0.1"
+    pub api_port: u16 = 443u16
+    pub use_tls: bool = true
+    pub token_path: str = ""
+    pub static_bearer_token: str = ""
+    pub ca_cert_path: Option<str> = .None
+    pub client_cert_path: Option<str> = .None
+    pub client_key_path: Option<str> = .None
+    pub default_namespace: str = "default"
+    pub request_timeout_ms: u64 = 15_000u64
+}
+
+/// Raw HTTP status code and decoded UTF-8 response body returned by `k8s_http_request`.
+@derive(Eq, Show)
+pub struct K8sHttpResponse {
+    pub status: u16
+    pub body: str
+}
+
+/// Loads in-cluster Kubernetes API settings from `KUBERNETES_SERVICE_HOST`,
+/// `KUBERNETES_SERVICE_PORT`, and `/var/run/secrets/kubernetes.io/serviceaccount/*`.
+pub fn K8sClientConfig.from_in_cluster_env() -> K8sClientConfig needs { std.sys.Env, std.sys.Fs } fails { K8sError } {
+    let host_opt = std.sys.Env.var("KUBERNETES_SERVICE_HOST")
+    let host = match host_opt {
+        .Some(v) => v.trim(),
+        .None => fail K8sError {
+            status_code: 0u16,
+            reason: "ConfigError",
+            message: "KUBERNETES_SERVICE_HOST is not set",
+        },
+    }
+    if host.is_empty() {
+        fail K8sError {
+            status_code: 0u16,
+            reason: "ConfigError",
+            message: "KUBERNETES_SERVICE_HOST is empty",
+        }
+    }
+    let port: u16 = match std.sys.Env.var("KUBERNETES_SERVICE_PORT") {
+        .None => 443u16,
+        .Some(raw) => {
+            let trimmed = raw.trim()
+            if trimmed.is_empty() {
+                443u16
+            } else {
+                let parsed = try {
+                    std.num.parse_u64(trimmed)?
+                } catch {
+                    std.Malformed { .. } => fail K8sError {
+                        status_code: 0u16,
+                        reason: "ConfigError",
+                        message: "invalid KUBERNETES_SERVICE_PORT: $trimmed",
+                    },
+                    std.Overflow { .. } => fail K8sError {
+                        status_code: 0u16,
+                        reason: "ConfigError",
+                        message: "KUBERNETES_SERVICE_PORT overflow: $trimmed",
+                    },
+                }
+                if parsed == 0u64 || parsed > 65_535u64 {
+                    fail K8sError {
+                        status_code: 0u16,
+                        reason: "ConfigError",
+                        message: "KUBERNETES_SERVICE_PORT out of range: $parsed",
+                    }
+                }
+                parsed.to_u16()
+            }
+        },
+    }
+    let ns_text: str = try {
+        let raw_ns = std.sys.Fs.read_text(K8S_SA_NAMESPACE_PATH)?
+        let trimmed_ns = raw_ns.trim()
+        if trimmed_ns.is_empty() { "default" } else { trimmed_ns }
+    } catch {
+        std.sys.IoError { .. } => "default",
+        std.Malformed { .. } => "default",
+    }
+    K8sClientConfig {
+        api_host: host,
+        api_port: port,
+        use_tls: true,
+        token_path: K8S_SA_TOKEN_PATH,
+        static_bearer_token: "",
+        ca_cert_path: .Some(K8S_SA_CA_PATH),
+        client_cert_path: .None,
+        client_key_path: .None,
+        default_namespace: ns_text,
+        request_timeout_ms: 15_000u64,
+    }
+}
+
+/// Strips optional `[...]` brackets around an IPv6 literal host string.
+pub fn k8s_strip_host_brackets(host: str) -> str {
+    let trimmed = host.trim()
+    if trimmed.len() > 2u64 && trimmed.starts_with("[") && trimmed.ends_with("]") {
+        let inner: view str = trimmed[1u64..trimmed.len() - 1u64]
+        inner.to_owned()
+    } else {
+        trimmed
+    }
+}
+
+/// Builds a `TlsClientConfig` from `K8sClientConfig` (re-read from disk on each connection).
+pub fn k8s_client_tls_config(cfg: K8sClientConfig) -> TlsClientConfig {
+    let clean_host = k8s_strip_host_brackets(cfg.api_host)
+    TlsClientConfig {
+        ca_path: cfg.ca_cert_path.clone(),
+        cert_path: cfg.client_cert_path.clone(),
+        key_path: cfg.client_key_path.clone(),
+        server_name: if clean_host.is_empty() { .None } else { .Some(clean_host) },
+    }
+}
+
+/// Reads a fresh ServiceAccount Bearer token from `cfg.token_path` on every request
+/// (supporting automatic Kubernetes projected token rotation), or falls back to `static_bearer_token`.
+pub fn k8s_read_bearer_token(cfg: K8sClientConfig) -> str needs { std.sys.Fs } fails { K8sError } {
+    if !cfg.token_path.is_empty() {
+        let raw = try {
+            std.sys.Fs.read_text(cfg.token_path)?
+        } catch {
+            std.sys.IoError { path, .. } => fail K8sError {
+                status_code: 0u16,
+                reason: "TokenReadError",
+                message: "failed to read service account token from $path",
+            },
+            std.Malformed { .. } => fail K8sError {
+                status_code: 0u16,
+                reason: "TokenReadError",
+                message: "service account token file is not valid UTF-8",
+            },
+        }
+        return raw.trim()
+    }
+    cfg.static_bearer_token.trim()
+}
+
+/// Formats an HTTP or HTTPS URL for `cfg` and `path_and_query`, bracketing bare IPv6 literals.
+pub fn k8s_format_url(cfg: K8sClientConfig, path_and_query: str) -> str {
+    let scheme = if cfg.use_tls { "https" } else { "http" }
+    let clean = k8s_strip_host_brackets(cfg.api_host)
+    let host_part = if clean.contains(":") { "[$clean]" } else { clean }
+    let suffix = if path_and_query.starts_with("/") { path_and_query.clone() } else { "/$path_and_query" }
+    "$scheme://$host_part:${cfg.api_port}$suffix"
+}
+
+priv fn k8s_hex_upper(nibble: u8) -> u8 {
+    if nibble < 10u8 { '0' + nibble } else { 'A' + (nibble - 10u8) }
+}
+
+priv fn k8s_is_unreserved_query_byte(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z')
+        || (b >= 'a' && b <= 'z')
+        || (b >= '0' && b <= '9')
+        || b == '-'
+        || b == '_'
+        || b == '.'
+        || b == '~'
+}
+
+/// Percent-encodes a Kubernetes query parameter value per RFC 3986.
+pub fn k8s_url_encode_query_value(s: str) -> str {
+    let raw = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for i in 0u64..raw.len() {
+        let b = raw[i]
+        if k8s_is_unreserved_query_byte(b) {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_byte(k8s_hex_upper((b >> 4u8) & 0x0fu8))
+            out.push_byte(k8s_hex_upper(b & 0x0fu8))
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn k8s_timeout_timespec(timeout_ms: u64) -> Option<std.os.Timespec> {
+    if timeout_ms == 0u64 {
+        .None
+    } else {
+        .Some(std.os.Timespec {
+            sec: (timeout_ms / 1000u64).to_i64(),
+            nsec: ((timeout_ms % 1000u64) * 1_000_000u64).to_i64(),
+        })
+    }
+}
+
+/// Dual-stack TCP dialer supporting IPv4 literals, IPv6 literals (with or without `[...]`),
+/// and DNS hostnames via `std.sys.Dns` + `std.sys.Net`.
+pub fn k8s_dial_tcp(
+    host: str,
+    port: u16,
+    timeout_ms: u64 = 10_000u64,
+) -> std.os.Fd needs { std.sys.Net, std.sys.Dns } fails { K8sError } {
+    let clean = k8s_strip_host_brackets(host)
+    if clean.is_empty() {
+        fail K8sError {
+            status_code: 0u16,
+            reason: "ConnectError",
+            message: "empty API host",
+        }
+    }
+    let ts = k8s_timeout_timespec(timeout_ms)
+    let literal_ip: Option<std.sys.IpAddr> = try {
+        .Some(std.sys.IpAddr.parse(clean)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+    if literal_ip is .Some(ip) {
+        let addr = std.sys.SocketAddr.from_ip(ip, port)
+        return try {
+            std.sys.Net.connect(addr, ts)?
+        } catch {
+            std.sys.IoError { path, .. } => fail K8sError {
+                status_code: 0u16,
+                reason: "ConnectError",
+                message: "TCP connect to $clean:$port failed ($path)",
+            },
+        }
+    }
+
+    let resolved: Vec<str> = try {
+        std.sys.Dns.resolve(clean)?
+    } catch {
+        _ => fail K8sError {
+            status_code: 0u16,
+            reason: "DnsError",
+            message: "DNS resolution failed for $clean",
+        },
+    }
+    if resolved.is_empty() {
+        fail K8sError {
+            status_code: 0u16,
+            reason: "DnsError",
+            message: "DNS resolution returned no addresses for $clean",
+        }
+    }
+    let last_err: str = "no reachable address for $clean:$port"
+    for i in 0u64..resolved.len() {
+        let ip_res: Option<std.sys.IpAddr> = try {
+            .Some(std.sys.IpAddr.parse(resolved[i])?)
+        } catch {
+            std.Malformed { .. } => .None,
+        }
+        if ip_res is .Some(ip) {
+            let addr = std.sys.SocketAddr.from_ip(ip, port)
+            let conn_res: Result<std.os.Fd, std.sys.IoError> = try {
+                .Ok(std.sys.Net.connect(addr, ts)?)
+            } catch {
+                err => .Err(err),
+            }
+            match move conn_res {
+                .Ok(fd) => return fd,
+                .Err(err) => {
+                    last_err = "connect to ${resolved[i]}:$port failed (${err.path})"
+                },
+            }
+        }
+    }
+    fail K8sError {
+        status_code: 0u16,
+        reason: "ConnectError",
+        message: last_err,
+    }
+}
+
+priv fn k8s_err_from_http(err: http.ClientError) -> K8sError {
+    K8sError {
+        status_code: err.status() ?? 0u16,
+        reason: "HttpClientError",
+        message: err.describe(),
+    }
+}
+
+priv fn k8s_default_reason_for_status(status: u16) -> str {
+    match status {
+        400u16 => "BadRequest",
+        401u16 => "Unauthorized",
+        403u16 => "Forbidden",
+        404u16 => "NotFound",
+        409u16 => "Conflict",
+        410u16 => "Gone",
+        422u16 => "Invalid",
+        429u16 => "TooManyRequests",
+        500u16 => "InternalError",
+        503u16 => "ServiceUnavailable",
+        504u16 => "Timeout",
+        _ => "HttpError",
+    }
+}
+
+/// Parses a Kubernetes `metav1.Status` JSON error response (falling back to HTTP status text).
+pub fn k8s_parse_status_error(status_code: u16, body: str) -> K8sError {
+    let fallback_reason = k8s_default_reason_for_status(status_code)
+    let fallback_msg = if body.len() > 512u64 {
+        let end = body.floor_char_boundary(512u64)
+        let prefix: view str = body[0u64..end]
+        prefix.to_owned()
+    } else if body.is_empty() {
+        "Kubernetes API returned HTTP $status_code"
+    } else {
+        body.clone()
+    }
+    let parsed: Option<(str, str)> = try {
+        let c = std.json.Cursor.new(body)
+        let reason_opt = c.opt_str("reason")?
+        let msg_opt = c.opt_str("message")?
+        let r = match reason_opt {
+            .Some(v) => if v.is_empty() { fallback_reason.clone() } else { v },
+            .None => fallback_reason.clone(),
+        }
+        let m = match msg_opt {
+            .Some(v) => if v.is_empty() { fallback_msg.clone() } else { v },
+            .None => fallback_msg.clone(),
+        }
+        .Some((r, m))
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    match parsed {
+        .Some((reason, message)) => K8sError { status_code, reason, message },
+        .None => K8sError {
+            status_code,
+            reason: fallback_reason,
+            message: fallback_msg,
+        },
+    }
+}
+
+priv fn k8s_build_client_request(
+    cfg: K8sClientConfig,
+    method: http.Method,
+    url: str,
+    token: str,
+    content_type: Option<str>,
+    body: Option<str>,
+    timeout: http.ClientTimeout,
+) -> http.ClientRequest fails { K8sError } {
+    let req: http.ClientRequest = http.ClientRequest.new(method, url)
+    let req = try {
+        req.with_header("Accept", K8S_CT_JSON)?
+    } catch {
+        _ => fail K8sError { status_code: 0u16, reason: "InvalidHeader", message: "invalid Accept header" },
+    }
+    let req = if token.is_empty() {
+        req
+    } else {
+        try {
+            req.with_bearer(token)?
+        } catch {
+            _ => fail K8sError { status_code: 0u16, reason: "InvalidHeader", message: "invalid bearer token header" },
+        }
+    }
+    let req = match content_type {
+        .None => req,
+        .Some(ct) => try {
+            req.with_header("Content-Type", ct)?
+        } catch {
+            _ => fail K8sError { status_code: 0u16, reason: "InvalidHeader", message: "invalid Content-Type header: $ct" },
+        },
+    }
+    let req = match body {
+        .None => req,
+        .Some(b) => req.with_bytes_body(std.bytes.of_str(b)),
+    }
+    req.with_timeout(timeout)
+}
+
+/// Extracts the exact host string expected by `http.HttpStream.open_tls` from a formatted URL.
+pub fn k8s_url_parsed_host(url: str, fallback_host: str) -> str {
+    let parsed: Option<str> = try {
+        let u = http.parse_url(url)?
+        .Some(u.host)
+    } catch {
+        http.BadUrl { .. } => .None,
+    }
+    match parsed {
+        .Some(h) => h,
+        .None => k8s_strip_host_brackets(fallback_host),
+    }
+}
+
+/// Executes a single HTTP/HTTPS Kubernetes API request with fresh token reload and bounded body reads.
+pub fn k8s_http_request(
+    cfg: K8sClientConfig,
+    method: http.Method,
+    path_and_query: str,
+    content_type: Option<str>,
+    body: Option<str>,
+) -> K8sHttpResponse needs { OpenSslTls, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock } fails { K8sError } {
+    let token = k8s_read_bearer_token(cfg)?
+    let url = k8s_format_url(cfg, path_and_query)
+    let timeout = http.ClientTimeout {
+        connect_ms: cfg.request_timeout_ms,
+        headers_ms: cfg.request_timeout_ms,
+        total_ms: cfg.request_timeout_ms,
+        idle_ms: cfg.request_timeout_ms,
+    }
+    let req = k8s_build_client_request(cfg, method, url, token, content_type, body, timeout)?
+    let fd = k8s_dial_tcp(cfg.api_host, cfg.api_port, cfg.request_timeout_ms)?
+    let stream_cfg = http.StreamConfig {
+        allow_http: !cfg.use_tls,
+        allow_private_ips: true,
+        max_body_bytes: .Some(K8S_MAX_RESPONSE_BYTES),
+    }
+    if cfg.use_tls {
+        let tls_cfg = k8s_client_tls_config(cfg)
+        let server_name = k8s_url_parsed_host(url, cfg.api_host)
+        let raw_fd = std.os.into_raw(move fd)
+        provide { OpenSslHttpTls(tls_cfg) } {
+            let opened = try {
+                http.Tls.connect(
+                    raw_fd.to_u64(),
+                    http.TlsConnectConfig {
+                        server_name,
+                        alpn_h2: false,
+                        timeout_ms: cfg.request_timeout_ms,
+                    },
+                )?
+            } catch {
+                err => {
+                    std.sys.Net.close_quiet(std.os.from_raw(raw_fd))
+                    fail k8s_err_from_http(err)
+                },
+            }
+            let http.TlsOpened { stream: tls_stream, alpn: _ } = move opened
+            let s = try {
+                http.HttpStream.open_tls(move tls_stream, req, stream_cfg)?
+            } catch {
+                err => fail k8s_err_from_http(err),
+            }
+            let status = s.status()
+            let body_res: Result<str, http.ClientError> = try {
+                .Ok(s.read_all_text()?)
+            } catch {
+                err => .Err(err),
+            }
+            http.HttpStream.close(move s)
+            match body_res {
+                .Ok(text) => K8sHttpResponse { status, body: text },
+                .Err(err) => fail k8s_err_from_http(err),
+            }
+        }
+    } else {
+        provide { http.TlsNone } {
+            let s = try {
+                http.HttpStream.open_fd(move fd, req, stream_cfg)?
+            } catch {
+                err => fail k8s_err_from_http(err),
+            }
+            let status = s.status()
+            let body_res: Result<str, http.ClientError> = try {
+                .Ok(s.read_all_text()?)
+            } catch {
+                err => .Err(err),
+            }
+            http.HttpStream.close(move s)
+            match body_res {
+                .Ok(text) => K8sHttpResponse { status, body: text },
+                .Err(err) => fail k8s_err_from_http(err),
+            }
+        }
+    }
+}
+
+priv fn k8s_check_segment(seg: str, label: str) fails { K8sError } {
+    if seg.is_empty() || seg.contains("/") || seg.contains("?") || seg.contains("#") || seg == ".." || seg == "." {
+        fail K8sError {
+            status_code: 400u16,
+            reason: "InvalidParameter",
+            message: "invalid Kubernetes $label path segment: $seg",
+        }
+    }
+}
+
+priv fn k8s_decode_json<T: std.Json>(body: str, context: str) -> T fails { K8sError } {
+    try {
+        std.json.decode<T>(body)?
+    } catch {
+        std.json.Bad { at, .. } => fail K8sError {
+            status_code: 500u16,
+            reason: "DecodeError",
+            message: "failed to decode Kubernetes $context JSON at byte $at",
+        },
+    }
+}
+
+priv fn k8s_require_2xx(resp: K8sHttpResponse) -> str fails { K8sError } {
+    if resp.status >= 200u16 && resp.status < 300u16 {
+        resp.body.clone()
+    } else {
+        fail k8s_parse_status_error(resp.status, resp.body)
+    }
+}
+
+@derive(std.Json)
+priv struct ClusterStatusMergePatch {
+    status: SolenClusterStatus
+}
+
+@derive(std.Json)
+priv struct BackupStatusMergePatch {
+    status: SolenBackupStatus
+}
+
+@derive(Copy, std.Json)
+priv struct ReplicasSpecPatch {
+    replicas: u32
+}
+
+@derive(Copy, std.Json)
+priv struct StatefulSetReplicasMergePatch {
+    spec: ReplicasSpecPatch
+}
+
+@derive(std.Json)
+priv struct K8sEventMetaPayload {
+    generateName: str
+    r#namespace: str
+}
+
+@derive(std.Json)
+priv struct K8sEventInvolvedPayload {
+    kind: str
+    name: str
+    r#namespace: str
+    uid: str
+}
+
+@derive(std.Json)
+priv struct K8sEventSourcePayload {
+    component: str
+}
+
+@derive(std.Json)
+priv struct K8sEventWirePayload {
+    apiVersion: str
+    kind: str
+    metadata: K8sEventMetaPayload
+    involvedObject: K8sEventInvolvedPayload
+    r#type: str
+    reason: str
+    message: str
+    reportingComponent: str
+    reportingInstance: str
+    source: K8sEventSourcePayload
+    firstTimestamp: str
+    lastTimestamp: str
+    count: u32
+}
+
+priv fn k8s_ssa_apply(
+    cfg: K8sClientConfig,
+    path: str,
+    body_json: str,
+) needs { OpenSslTls, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock } fails { K8sError } {
+    let url_path = "$path?fieldManager=$K8S_FIELD_MANAGER&force=true"
+    let resp = k8s_http_request(cfg, http.Method.Patch, url_path, .Some(K8S_CT_APPLY_PATCH), .Some(body_json.clone()))?
+    let _ = k8s_require_2xx(resp)?
+}
+
+/// Live Kubernetes API client layer implementing all 18 `K8sApi` operations over OpenSSL 3 TLS / HTTP.
+pub layer K8sApi.Live(cfg: K8sClientConfig): K8sApi needs { OpenSslTls, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock } {
+    fn get_cluster(ns: str, name: str) -> SolenCluster fails { K8sError } {
+        k8s_check_segment(ns, "namespace")?
+        k8s_check_segment(name, "name")?
+        let path = "/apis/solen.io/v1alpha1/namespaces/$ns/solenclusters/$name"
+        let resp = k8s_http_request(cfg, http.Method.Get, path, .None, .None)?
+        let body = k8s_require_2xx(resp)?
+        k8s_decode_json<SolenCluster>(body, "SolenCluster")?
+    }
+
+    fn list_clusters(ns: str) -> SolenClusterList fails { K8sError } {
+        let base_path = if ns.is_empty() {
+            "/apis/solen.io/v1alpha1/solenclusters"
+        } else {
+            k8s_check_segment(ns, "namespace")?
+            "/apis/solen.io/v1alpha1/namespaces/$ns/solenclusters"
+        }
+        let all_items: Vec<SolenCluster> = []
+        let latest_rv: str = ""
+        let cont: str = ""
+        for _ in 0u64..K8S_MAX_LIST_PAGES {
+            let resp = if cont.is_empty() {
+                k8s_http_request(cfg, http.Method.Get, base_path, .None, .None)?
+            } else {
+                let page_path = "$base_path?continue=${k8s_url_encode_query_value(cont)}"
+                k8s_http_request(cfg, http.Method.Get, page_path, .None, .None)?
+            }
+            let body = k8s_require_2xx(resp)?
+            let page = k8s_decode_json<SolenClusterList>(body, "SolenClusterList")?
+            if !page.metadata.resourceVersion.is_empty() {
+                latest_rv = page.metadata.resourceVersion.clone()
+            }
+            let next_cont = page.metadata.r#continue.clone()
+            all_items.append_move(move page.items)
+            if next_cont.is_empty() {
+                return SolenClusterList {
+                    metadata: ListMeta { resourceVersion: latest_rv, r#continue: "" },
+                    items: all_items,
+                }
+            }
+            cont = next_cont
+        }
+        fail K8sError {
+            status_code: 500u16,
+            reason: "PaginationLimitExceeded",
+            message: "list_clusters exceeded maximum pagination pages",
+        }
+    }
+
+    fn patch_cluster_status(ns: str, name: str, status: SolenClusterStatus) fails { K8sError } {
+        k8s_check_segment(ns, "namespace")?
+        k8s_check_segment(name, "name")?
+        let path = "/apis/solen.io/v1alpha1/namespaces/$ns/solenclusters/$name/status"
+        let payload = std.json.encode(ClusterStatusMergePatch { status: status.clone() })
+        let resp = k8s_http_request(cfg, http.Method.Patch, path, .Some(K8S_CT_MERGE_PATCH), .Some(payload))?
+        let _ = k8s_require_2xx(resp)?
+    }
+
+    fn get_statefulset(ns: str, name: str) -> Option<StatefulSet> fails { K8sError } {
+        k8s_check_segment(ns, "namespace")?
+        k8s_check_segment(name, "name")?
+        let path = "/apis/apps/v1/namespaces/$ns/statefulsets/$name"
+        let resp = k8s_http_request(cfg, http.Method.Get, path, .None, .None)?
+        if resp.status == 404u16 {
+            return .None
+        }
+        let body = k8s_require_2xx(resp)?
+        .Some(k8s_decode_json<StatefulSet>(body, "StatefulSet")?)
+    }
+
+    fn apply_statefulset(ns: str, name: str, body_json: str) fails { K8sError } {
+        k8s_check_segment(ns, "namespace")?
+        k8s_check_segment(name, "name")?
+        let path = "/apis/apps/v1/namespaces/$ns/statefulsets/$name"
+        k8s_ssa_apply(cfg, path, body_json)?
+    }
+
+    fn patch_statefulset_replicas(ns: str, name: str, replicas: u32) fails { K8sError } {
+        k8s_check_segment(ns, "namespace")?
+        k8s_check_segment(name, "name")?
+        let path = "/apis/apps/v1/namespaces/$ns/statefulsets/$name"
+        let payload = std.json.encode(StatefulSetReplicasMergePatch {
+            spec: ReplicasSpecPatch { replicas },
+        })
+        let resp = k8s_http_request(cfg, http.Method.Patch, path, .Some(K8S_CT_MERGE_PATCH), .Some(payload))?
+        let _ = k8s_require_2xx(resp)?
+    }
+
+    fn list_pods(ns: str, label_selector: str) -> Vec<Pod> fails { K8sError } {
+        let base_path = if ns.is_empty() {
+            "/api/v1/pods"
+        } else {
+            k8s_check_segment(ns, "namespace")?
+            "/api/v1/namespaces/$ns/pods"
+        }
+        let enc_sel = if label_selector.is_empty() {
+            ""
+        } else {
+            "labelSelector=${k8s_url_encode_query_value(label_selector)}"
+        }
+        let all_pods: Vec<Pod> = []
+        let cont: str = ""
+        for _ in 0u64..K8S_MAX_LIST_PAGES {
+            let resp = if enc_sel.is_empty() && cont.is_empty() {
+                k8s_http_request(cfg, http.Method.Get, base_path, .None, .None)?
+            } else if !enc_sel.is_empty() && cont.is_empty() {
+                let page_path = "$base_path?$enc_sel"
+                k8s_http_request(cfg, http.Method.Get, page_path, .None, .None)?
+            } else if enc_sel.is_empty() {
+                let page_path = "$base_path?continue=${k8s_url_encode_query_value(cont)}"
+                k8s_http_request(cfg, http.Method.Get, page_path, .None, .None)?
+            } else {
+                let page_path = "$base_path?$enc_sel&continue=${k8s_url_encode_query_value(cont)}"
+                k8s_http_request(cfg, http.Method.Get, page_path, .None, .None)?
+            }
+            let body = k8s_require_2xx(resp)?
+            let page = k8s_decode_json<PodList>(body, "PodList")?
+            let next_cont = page.metadata.r#continue.clone()
+            all_pods.append_move(move page.items)
+            if next_cont.is_empty() {
+                return all_pods
+            }
+            cont = next_cont
+        }
+        fail K8sError {
+            status_code: 500u16,
+            reason: "PaginationLimitExceeded",
+            message: "list_pods exceeded maximum pagination pages",
+        }
+    }
+
+    fn delete_pod(ns: str, name: str) fails { K8sError } {
+        k8s_check_segment(ns, "namespace")?
+        k8s_check_segment(name, "name")?
+        let path = "/api/v1/namespaces/$ns/pods/$name"
+        let resp = k8s_http_request(cfg, http.Method.Delete, path, .None, .None)?
+        if resp.status == 404u16 {
+            return
+        }
+        let _ = k8s_require_2xx(resp)?
+    }
+
+    fn apply_service(ns: str, name: str, body_json: str) fails { K8sError } {
+        k8s_check_segment(ns, "namespace")?
+        k8s_check_segment(name, "name")?
+        let path = "/api/v1/namespaces/$ns/services/$name"
+        k8s_ssa_apply(cfg, path, body_json)?
+    }
+
+    fn apply_pdb(ns: str, name: str, body_json: str) fails { K8sError } {
+        k8s_check_segment(ns, "namespace")?
+        k8s_check_segment(name, "name")?
+        let path = "/apis/policy/v1/namespaces/$ns/poddisruptionbudgets/$name"
+        k8s_ssa_apply(cfg, path, body_json)?
+    }
+
+    fn apply_servicemonitor(ns: str, name: str, body_json: str) fails { K8sError } {
+        k8s_check_segment(ns, "namespace")?
+        k8s_check_segment(name, "name")?
+        let path = "/apis/monitoring.coreos.com/v1/namespaces/$ns/servicemonitors/$name"
+        k8s_ssa_apply(cfg, path, body_json)?
+    }
+
+    fn get_secret(ns: str, name: str) -> Option<Secret> fails { K8sError } {
+        k8s_check_segment(ns, "namespace")?
+        k8s_check_segment(name, "name")?
+        let path = "/api/v1/namespaces/$ns/secrets/$name"
+        let resp = k8s_http_request(cfg, http.Method.Get, path, .None, .None)?
+        if resp.status == 404u16 {
+            return .None
+        }
+        let body = k8s_require_2xx(resp)?
+        .Some(k8s_decode_json<Secret>(body, "Secret")?)
+    }
+
+    fn get_lease(ns: str, name: str) -> Option<Lease> fails { K8sError } {
+        k8s_check_segment(ns, "namespace")?
+        k8s_check_segment(name, "name")?
+        let path = "/apis/coordination.k8s.io/v1/namespaces/$ns/leases/$name"
+        let resp = k8s_http_request(cfg, http.Method.Get, path, .None, .None)?
+        if resp.status == 404u16 {
+            return .None
+        }
+        let body = k8s_require_2xx(resp)?
+        .Some(k8s_decode_json<Lease>(body, "Lease")?)
+    }
+
+    fn create_lease(ns: str, lease: Lease) -> Lease fails { K8sError } {
+        k8s_check_segment(ns, "namespace")?
+        let path = "/apis/coordination.k8s.io/v1/namespaces/$ns/leases"
+        let payload = std.json.encode(lease)
+        let resp = k8s_http_request(cfg, http.Method.Post, path, .Some(K8S_CT_JSON), .Some(payload))?
+        let body = k8s_require_2xx(resp)?
+        k8s_decode_json<Lease>(body, "Lease")?
+    }
+
+    fn update_lease(ns: str, lease: Lease) -> Lease fails { K8sError } {
+        k8s_check_segment(ns, "namespace")?
+        k8s_check_segment(lease.metadata.name, "lease name")?
+        let path = "/apis/coordination.k8s.io/v1/namespaces/$ns/leases/${lease.metadata.name}"
+        let payload = std.json.encode(lease)
+        let resp = k8s_http_request(cfg, http.Method.Put, path, .Some(K8S_CT_JSON), .Some(payload))?
+        let body = k8s_require_2xx(resp)?
+        k8s_decode_json<Lease>(body, "Lease")?
+    }
+
+    fn list_backups(ns: str) -> SolenBackupList fails { K8sError } {
+        let base_path = if ns.is_empty() {
+            "/apis/solen.io/v1alpha1/solenbackups"
+        } else {
+            k8s_check_segment(ns, "namespace")?
+            "/apis/solen.io/v1alpha1/namespaces/$ns/solenbackups"
+        }
+        let all_items: Vec<SolenBackup> = []
+        let latest_rv: str = ""
+        let cont: str = ""
+        for _ in 0u64..K8S_MAX_LIST_PAGES {
+            let resp = if cont.is_empty() {
+                k8s_http_request(cfg, http.Method.Get, base_path, .None, .None)?
+            } else {
+                let page_path = "$base_path?continue=${k8s_url_encode_query_value(cont)}"
+                k8s_http_request(cfg, http.Method.Get, page_path, .None, .None)?
+            }
+            let body = k8s_require_2xx(resp)?
+            let page = k8s_decode_json<SolenBackupList>(body, "SolenBackupList")?
+            if !page.metadata.resourceVersion.is_empty() {
+                latest_rv = page.metadata.resourceVersion.clone()
+            }
+            let next_cont = page.metadata.r#continue.clone()
+            all_items.append_move(move page.items)
+            if next_cont.is_empty() {
+                return SolenBackupList {
+                    metadata: ListMeta { resourceVersion: latest_rv, r#continue: "" },
+                    items: all_items,
+                }
+            }
+            cont = next_cont
+        }
+        fail K8sError {
+            status_code: 500u16,
+            reason: "PaginationLimitExceeded",
+            message: "list_backups exceeded maximum pagination pages",
+        }
+    }
+
+    fn patch_backup_status(ns: str, name: str, status: SolenBackupStatus) fails { K8sError } {
+        k8s_check_segment(ns, "namespace")?
+        k8s_check_segment(name, "name")?
+        let path = "/apis/solen.io/v1alpha1/namespaces/$ns/solenbackups/$name/status"
+        let payload = std.json.encode(BackupStatusMergePatch { status: status.clone() })
+        let resp = k8s_http_request(cfg, http.Method.Patch, path, .Some(K8S_CT_MERGE_PATCH), .Some(payload))?
+        let _ = k8s_require_2xx(resp)?
+    }
+
+    fn emit_event(ev: K8sEvent) fails { K8sError } {
+        let ns = if ev.r#namespace.is_empty() { "default" } else { ev.r#namespace.clone() }
+        k8s_check_segment(ns, "namespace")?
+        let ts = std.time.format_rfc3339(std.sys.Clock.wall())
+        let prefix = if ev.involvedName.is_empty() { "solen-operator-" } else { "${ev.involvedName}-" }
+        let wire = K8sEventWirePayload {
+            apiVersion: "v1",
+            kind: "Event",
+            metadata: K8sEventMetaPayload {
+                generateName: prefix,
+                r#namespace: ns.clone(),
+            },
+            involvedObject: K8sEventInvolvedPayload {
+                kind: ev.involvedKind.clone(),
+                name: ev.involvedName.clone(),
+                r#namespace: ns.clone(),
+                uid: ev.involvedUid.clone(),
+            },
+            r#type: if ev.r#type.is_empty() { "Normal" } else { ev.r#type.clone() },
+            reason: ev.reason.clone(),
+            message: ev.message.clone(),
+            reportingComponent: K8S_FIELD_MANAGER,
+            reportingInstance: K8S_FIELD_MANAGER,
+            source: K8sEventSourcePayload { component: K8S_FIELD_MANAGER },
+            firstTimestamp: ts.clone(),
+            lastTimestamp: ts,
+            count: 1u32,
+        }
+        let path = "/api/v1/namespaces/$ns/events"
+        let payload = std.json.encode(wire)
+        let resp = k8s_http_request(cfg, http.Method.Post, path, .Some(K8S_CT_JSON), .Some(payload))?
+        let _ = k8s_require_2xx(resp)?
+    }
+}
+
+// ============================================================================
+// Reusable Deterministic In-Memory K8sApi Store & Layer (Unit & Controller Tests)
+// ============================================================================
+
+/// Mutable in-memory Kubernetes control-plane store supporting CAS `Lease` versioning,
+/// resource CRUD, SSA capture, and fault injection for deterministic testing.
+pub struct InMemoryK8sState {
+    pub clusters: Map<str, SolenCluster> = Map.new()
+    pub backups: Map<str, SolenBackup> = Map.new()
+    pub statefulsets: Map<str, StatefulSet> = Map.new()
+    pub applied_statefulsets: Map<str, str> = Map.new()
+    pub pods: Map<str, Pod> = Map.new()
+    pub secrets: Map<str, Secret> = Map.new()
+    pub leases: Map<str, Lease> = Map.new()
+    pub services: Map<str, str> = Map.new()
+    pub pdbs: Map<str, str> = Map.new()
+    pub servicemonitors: Map<str, str> = Map.new()
+    pub events: Vec<K8sEvent> = []
+    pub next_rv: u64 = 1u64
+    pub inject_lease_error: Option<K8sError> = .None
+    pub inject_lease_update_error: Option<K8sError> = .None
+}
+
+priv fn in_memory_k8s_state_new() -> InMemoryK8sState {
+    InMemoryK8sState {}
+}
+
+priv fn in_mem_key(ns: str, name: str) -> str {
+    "$ns/$name"
+}
+
+priv fn in_mem_next_rv(mut st: InMemoryK8sState) -> str {
+    let rv = "${st.next_rv}"
+    st.next_rv += 1u64
+    rv
+}
+
+priv fn in_mem_release(move store: Shared<Mutex<InMemoryK8sState>>) {
+    Shared.release_mutex(move store)
+}
+
+priv fn in_mem_pod_matches_selector(pod: Pod, selector: str) -> bool {
+    if selector.is_empty() {
+        return true
+    }
+    let parts = selector.split(",")
+    for i in 0u64..parts.len() {
+        let term = parts[i].trim()
+        if term.is_empty() {
+            continue
+        }
+        let eq_pos: Option<u64> = try {
+            .Some(term.find("=")?)
+        } catch {
+            NotFound { .. } => .None,
+        }
+        if eq_pos is .Some(pos) {
+            let k: view str = term[0u64..pos]
+            let v: view str = term[pos + 1u64..term.len()]
+            let got = pod.metadata.labels.lookup(k.to_owned()) ?? return false
+            if got != v.to_owned() {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// Deterministic in-memory `K8sApi` layer backed by `Shared<Mutex<InMemoryK8sState>>`.
+pub layer K8sApi.InMemory(move store: Shared<Mutex<InMemoryK8sState>>): K8sApi {
+    defer in_mem_release(move store)
+
+    fn get_cluster(ns: str, name: str) -> SolenCluster fails { K8sError } {
+        let key = in_mem_key(ns, name)
+        let res: Result<SolenCluster, K8sError> = Shared.with_mutex<InMemoryK8sState, Result<SolenCluster, K8sError>>(store, { mut st =>
+            match st.clusters.lookup(key) {
+                .Some(c) => .Ok(c),
+                .None => .Err(K8sError {
+                    status_code: 404u16,
+                    reason: "NotFound",
+                    message: "solenclusters \"$name\" not found",
+                }),
+            }
+        })
+        match res {
+            .Ok(c) => c,
+            .Err(err) => fail err,
+        }
+    }
+
+    fn list_clusters(ns: str) -> SolenClusterList fails { K8sError } {
+        Shared.with_mutex<InMemoryK8sState, SolenClusterList>(store, { mut st =>
+            let items: Vec<SolenCluster> = []
+            let vals = st.clusters.values_view()
+            for i in 0u64..vals.len() {
+                if ns.is_empty() || vals[i].metadata.r#namespace == ns {
+                    items.push(vals[i].clone())
+                }
+            }
+            SolenClusterList {
+                metadata: ListMeta { resourceVersion: "${st.next_rv}", r#continue: "" },
+                items,
+            }
+        })
+    }
+
+    fn patch_cluster_status(ns: str, name: str, status: SolenClusterStatus) fails { K8sError } {
+        let key = in_mem_key(ns, name)
+        let res: Result<(), K8sError> = Shared.with_mutex<InMemoryK8sState, Result<(), K8sError>>(store, { mut st =>
+            let existing = match st.clusters.lookup(key) {
+                .Some(c) => c,
+                .None => return .Err(K8sError {
+                    status_code: 404u16,
+                    reason: "NotFound",
+                    message: "solenclusters \"$name\" not found",
+                }),
+            }
+            let updated = SolenCluster {
+                metadata: ObjectMeta {
+                    resourceVersion: in_mem_next_rv(mut st),
+                    ..existing.metadata
+                },
+                status: status.clone(),
+                ..existing
+            }
+            st.clusters.insert(key, updated)
+            .Ok(())
+        })
+        if res is .Err(err) { fail err }
+    }
+
+    fn get_statefulset(ns: str, name: str) -> Option<StatefulSet> fails { K8sError } {
+        let key = in_mem_key(ns, name)
+        Shared.with_mutex<InMemoryK8sState, Option<StatefulSet>>(store, { mut st =>
+            st.statefulsets.lookup(key)
+        })
+    }
+
+    fn apply_statefulset(ns: str, name: str, body_json: str) fails { K8sError } {
+        let key = in_mem_key(ns, name)
+        Shared.with_mutex<InMemoryK8sState, ()>(store, { mut st =>
+            st.applied_statefulsets.insert(key.clone(), body_json.clone())
+            let parsed_opt: Option<StatefulSet> = try {
+                .Some(std.json.decode<StatefulSet>(body_json)?)
+            } catch {
+                std.json.Bad { .. } => .None,
+            }
+            if parsed_opt is .Some(sts) {
+                let saved = StatefulSet {
+                    metadata: ObjectMeta {
+                        name: name.clone(),
+                        r#namespace: ns.clone(),
+                        resourceVersion: in_mem_next_rv(mut st),
+                        ..sts.metadata
+                    },
+                    ..sts
+                }
+                st.statefulsets.insert(key, saved)
+            }
+        })
+    }
+
+    fn patch_statefulset_replicas(ns: str, name: str, replicas: u32) fails { K8sError } {
+        let key = in_mem_key(ns, name)
+        let res: Result<(), K8sError> = Shared.with_mutex<InMemoryK8sState, Result<(), K8sError>>(store, { mut st =>
+            let existing = match st.statefulsets.lookup(key) {
+                .Some(s) => s,
+                .None => return .Err(K8sError {
+                    status_code: 404u16,
+                    reason: "NotFound",
+                    message: "statefulsets \"$name\" not found",
+                }),
+            }
+            let updated = StatefulSet {
+                metadata: ObjectMeta {
+                    resourceVersion: in_mem_next_rv(mut st),
+                    ..existing.metadata
+                },
+                spec: StatefulSetSpecView {
+                    replicas,
+                    ..existing.spec
+                },
+                ..existing
+            }
+            st.statefulsets.insert(key, updated)
+            .Ok(())
+        })
+        if res is .Err(err) { fail err }
+    }
+
+    fn list_pods(ns: str, label_selector: str) -> Vec<Pod> fails { K8sError } {
+        Shared.with_mutex<InMemoryK8sState, Vec<Pod>>(store, { mut st =>
+            let out: Vec<Pod> = []
+            let vals = st.pods.values_view()
+            for i in 0u64..vals.len() {
+                if (ns.is_empty() || vals[i].metadata.r#namespace == ns)
+                    && in_mem_pod_matches_selector(vals[i], label_selector)
+                {
+                    out.push(vals[i].clone())
+                }
+            }
+            out
+        })
+    }
+
+    fn delete_pod(ns: str, name: str) fails { K8sError } {
+        let key = in_mem_key(ns, name)
+        Shared.with_mutex<InMemoryK8sState, ()>(store, { mut st =>
+            let _ = st.pods.remove(key)
+        })
+    }
+
+    fn apply_service(ns: str, name: str, body_json: str) fails { K8sError } {
+        let key = in_mem_key(ns, name)
+        Shared.with_mutex<InMemoryK8sState, ()>(store, { mut st =>
+            st.services.insert(key, body_json.clone())
+        })
+    }
+
+    fn apply_pdb(ns: str, name: str, body_json: str) fails { K8sError } {
+        let key = in_mem_key(ns, name)
+        Shared.with_mutex<InMemoryK8sState, ()>(store, { mut st =>
+            st.pdbs.insert(key, body_json.clone())
+        })
+    }
+
+    fn apply_servicemonitor(ns: str, name: str, body_json: str) fails { K8sError } {
+        let key = in_mem_key(ns, name)
+        Shared.with_mutex<InMemoryK8sState, ()>(store, { mut st =>
+            st.servicemonitors.insert(key, body_json.clone())
+        })
+    }
+
+    fn get_secret(ns: str, name: str) -> Option<Secret> fails { K8sError } {
+        let key = in_mem_key(ns, name)
+        Shared.with_mutex<InMemoryK8sState, Option<Secret>>(store, { mut st =>
+            st.secrets.lookup(key)
+        })
+    }
+
+    fn get_lease(ns: str, name: str) -> Option<Lease> fails { K8sError } {
+        let key = in_mem_key(ns, name)
+        let res: Result<Option<Lease>, K8sError> = Shared.with_mutex<InMemoryK8sState, Result<Option<Lease>, K8sError>>(store, { mut st =>
+            if st.inject_lease_error is .Some(err) {
+                return .Err(err.clone())
+            }
+            .Ok(st.leases.lookup(key))
+        })
+        match res {
+            .Ok(v) => v,
+            .Err(err) => fail err,
+        }
+    }
+
+    fn create_lease(ns: str, lease: Lease) -> Lease fails { K8sError } {
+        let key = in_mem_key(ns, lease.metadata.name)
+        let res: Result<Lease, K8sError> = Shared.with_mutex<InMemoryK8sState, Result<Lease, K8sError>>(store, { mut st =>
+            if st.inject_lease_error is .Some(err) {
+                return .Err(err.clone())
+            }
+            if st.leases.contains(key) {
+                return .Err(K8sError {
+                    status_code: 409u16,
+                    reason: "AlreadyExists",
+                    message: "leases \"${lease.metadata.name}\" already exists",
+                })
+            }
+            let base = lease.clone()
+            let saved = Lease {
+                metadata: ObjectMeta {
+                    r#namespace: ns.clone(),
+                    resourceVersion: in_mem_next_rv(mut st),
+                    ..base.metadata
+                },
+                ..base
+            }
+            st.leases.insert(key, saved.clone())
+            .Ok(saved)
+        })
+        match res {
+            .Ok(v) => v,
+            .Err(err) => fail err,
+        }
+    }
+
+    fn update_lease(ns: str, lease: Lease) -> Lease fails { K8sError } {
+        let key = in_mem_key(ns, lease.metadata.name)
+        let res: Result<Lease, K8sError> = Shared.with_mutex<InMemoryK8sState, Result<Lease, K8sError>>(store, { mut st =>
+            if st.inject_lease_error is .Some(err) {
+                return .Err(err.clone())
+            }
+            if st.inject_lease_update_error is .Some(err) {
+                return .Err(err.clone())
+            }
+            let existing = match st.leases.lookup(key) {
+                .Some(l) => l,
+                .None => return .Err(K8sError {
+                    status_code: 404u16,
+                    reason: "NotFound",
+                    message: "leases \"${lease.metadata.name}\" not found",
+                }),
+            }
+            if lease.metadata.resourceVersion != existing.metadata.resourceVersion {
+                return .Err(K8sError {
+                    status_code: 409u16,
+                    reason: "Conflict",
+                    message: "Optimistic concurrency failed: resourceVersion mismatch",
+                })
+            }
+            let base = lease.clone()
+            let saved = Lease {
+                metadata: ObjectMeta {
+                    r#namespace: ns.clone(),
+                    resourceVersion: in_mem_next_rv(mut st),
+                    ..base.metadata
+                },
+                ..base
+            }
+            st.leases.insert(key, saved.clone())
+            .Ok(saved)
+        })
+        match res {
+            .Ok(v) => v,
+            .Err(err) => fail err,
+        }
+    }
+
+    fn list_backups(ns: str) -> SolenBackupList fails { K8sError } {
+        Shared.with_mutex<InMemoryK8sState, SolenBackupList>(store, { mut st =>
+            let items: Vec<SolenBackup> = []
+            let vals = st.backups.values_view()
+            for i in 0u64..vals.len() {
+                if ns.is_empty() || vals[i].metadata.r#namespace == ns {
+                    items.push(vals[i].clone())
+                }
+            }
+            SolenBackupList {
+                metadata: ListMeta { resourceVersion: "${st.next_rv}", r#continue: "" },
+                items,
+            }
+        })
+    }
+
+    fn patch_backup_status(ns: str, name: str, status: SolenBackupStatus) fails { K8sError } {
+        let key = in_mem_key(ns, name)
+        let res: Result<(), K8sError> = Shared.with_mutex<InMemoryK8sState, Result<(), K8sError>>(store, { mut st =>
+            let existing = match st.backups.lookup(key) {
+                .Some(b) => b,
+                .None => return .Err(K8sError {
+                    status_code: 404u16,
+                    reason: "NotFound",
+                    message: "solenbackups \"$name\" not found",
+                }),
+            }
+            let updated = SolenBackup {
+                metadata: ObjectMeta {
+                    resourceVersion: in_mem_next_rv(mut st),
+                    ..existing.metadata
+                },
+                status: status.clone(),
+                ..existing
+            }
+            st.backups.insert(key, updated)
+            .Ok(())
+        })
+        if res is .Err(err) { fail err }
+    }
+
+    fn emit_event(ev: K8sEvent) fails { K8sError } {
+        Shared.with_mutex<InMemoryK8sState, ()>(store, { mut st =>
+            st.events.push(ev.clone())
+        })
+    }
+}

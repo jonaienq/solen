@@ -1,0 +1,318 @@
+namespace solen_operator
+
+/// Hard cap on inbound HTTP probe/metrics request bytes (8 KiB, Never-OOM).
+priv const HTTP_SRV_MAX_REQ_BYTES: u64 = 8_192u64
+
+/// Poll token for the operational HTTP listener socket.
+priv const HTTP_SRV_LISTEN_TOKEN: u64 = 1u64
+
+/// Parses a `host:port`, `:port`, or `[ipv6]:port` listen address into a `std.sys.SocketAddr`.
+pub fn parse_listen_addr(addr: str) -> Result<std.sys.SocketAddr, str> {
+    let trimmed = addr.trim()
+    if trimmed.is_empty() {
+        return .Err("listen address cannot be empty")
+    }
+    let host: str = "0.0.0.0"
+    let port_str: str = ""
+    if trimmed.starts_with("[") {
+        let close_idx = try {
+            trimmed.find("]")?
+        } catch {
+            NotFound { .. } => return .Err("unclosed IPv6 bracket in '$trimmed'"),
+        }
+        host = trimmed[1u64..close_idx].clone()
+        let rest = trimmed[(close_idx + 1u64)..trimmed.len()]
+        if !rest.starts_with(":") {
+            return .Err("missing :port after IPv6 address in '$trimmed'")
+        }
+        port_str = rest[1u64..rest.len()].clone()
+    } else if trimmed.starts_with(":") {
+        host = "0.0.0.0"
+        port_str = trimmed[1u64..trimmed.len()].clone()
+    } else {
+        let colon = try {
+            trimmed.find(":")?
+        } catch {
+            NotFound { .. } => return .Err("missing :port in '$trimmed'"),
+        }
+        host = trimmed[0u64..colon].clone()
+        port_str = trimmed[(colon + 1u64)..trimmed.len()].clone()
+    }
+    let port_u64 = try {
+        std.num.parse_u64(port_str)?
+    } catch {
+        std.Malformed { .. } => return .Err("invalid port '$port_str'"),
+        std.Overflow { .. } => return .Err("port out of range '$port_str'"),
+    }
+    if port_u64 > 65_535u64 {
+        return .Err("port out of range '$port_str'")
+    }
+    let port = port_u64.to_u16()
+    let parsed = try {
+        std.sys.SocketAddr.parse_ip(host, port)?
+    } catch {
+        std.Malformed { .. } => return .Err("invalid listen host '$host'"),
+    }
+    .Ok(parsed)
+}
+
+priv fn http_srv_parse_path(req_bytes: [u8]) -> (str, str) {
+    let line_end = for i in 0u64..req_bytes.len() {
+        if req_bytes[i] == '\r' || req_bytes[i] == '\n' {
+            break i
+        }
+    } else {
+        req_bytes.len()
+    }
+    let line = try {
+        std.text.from_utf8_slice(req_bytes[0u64..line_end])?
+    } catch {
+        std.Malformed { .. } => return ("", ""),
+    }
+    let parts = line.split(" ")
+    if parts.len() < 2u64 {
+        return ("", "")
+    }
+    let method = parts[0u64].clone()
+    let target = parts[1u64].clone()
+    let path = try {
+        let q = target.find("?")?
+        target[0u64..q].clone()
+    } catch {
+        NotFound { .. } => target,
+    }
+    (method, path)
+}
+
+priv fn http_srv_format_response(status_line: str, content_type: str, body: str) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(body.len() + 160u64)
+    b.push_str("HTTP/1.1 ")
+    b.push_str(status_line)
+    b.push_str("\r\nContent-Type: ")
+    b.push_str(content_type)
+    b.push_str("\r\nContent-Length: ")
+    b.push_u64(body.len())
+    b.push_str("\r\nConnection: close\r\n\r\n")
+    b.push_str(body)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Readiness status reported by `/readyz`.
+@derive(Copy, Eq, Show)
+pub enum ReadyState {
+    NotReady,
+    Ready,
+}
+
+/// Pure route dispatcher for `/healthz`, `/readyz`, and `/metrics`.
+pub fn format_operator_http_response(
+    req_bytes: [u8],
+    registry: metrics.Registry,
+    readiness: ReadyState,
+) -> Vec<u8> {
+    let (method, path) = http_srv_parse_path(req_bytes)
+    if method != "GET" && method != "HEAD" {
+        return http_srv_format_response(
+            "405 Method Not Allowed",
+            "text/plain; charset=utf-8",
+            "method not allowed\n",
+        )
+    }
+    if path == "/healthz" {
+        return http_srv_format_response("200 OK", "text/plain; charset=utf-8", "ok\n")
+    }
+    if path == "/readyz" {
+        if readiness == ReadyState.Ready {
+            return http_srv_format_response("200 OK", "text/plain; charset=utf-8", "ok\n")
+        }
+        return http_srv_format_response(
+            "503 Service Unavailable",
+            "text/plain; charset=utf-8",
+            "not ready\n",
+        )
+    }
+    if path == "/metrics" {
+        let body = registry.export_openmetrics()
+        return http_srv_format_response(
+            "200 OK",
+            "application/openmetrics-text; version=1.0.0; charset=utf-8",
+            body,
+        )
+    }
+    http_srv_format_response("404 Not Found", "text/plain; charset=utf-8", "not found\n")
+}
+
+priv fn http_srv_write_all(fd: std.os.Fd, data: std.bytes.Bytes) needs { std.sys.Net, std.sys.Clock } {
+    let off: u64 = 0u64
+    let deadline = std.sys.Clock.now() + 2_000_000_000u64
+    while off < data.len() {
+        match try std.sys.Net.send_from(fd, data, off) {
+            .Ok(wrote) => {
+                if wrote == 0u64 {
+                    break
+                }
+                off += wrote
+            },
+            .Err(err) => {
+                if err.kind is .WouldBlock {
+                    if std.sys.Clock.now() >= deadline {
+                        break
+                    }
+                    std.sys.Clock.sleep(std.time.millis(1i64))
+                    continue
+                }
+                break
+            },
+        }
+    }
+}
+
+priv fn http_srv_set_nonblocking(fd: std.os.Fd) -> bool needs { std.sys.Net } {
+    try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn http_srv_handle_conn(
+    move conn: std.os.Fd,
+    registry: metrics.Registry,
+    is_ready: bool,
+) needs { std.sys.Net, std.sys.Clock } {
+    let _ = http_srv_set_nonblocking(conn)
+    let req_buf = std.bytes.Bytes.with_capacity(512u64)
+    let deadline = std.sys.Clock.now() + 2_000_000_000u64
+    while req_buf.len() < HTTP_SRV_MAX_REQ_BYTES {
+        let rem = HTTP_SRV_MAX_REQ_BYTES - req_buf.len()
+        let chunk = if rem > 1024u64 { 1024u64 } else { rem }
+        match try std.sys.Net.recv_upto(conn, mut req_buf, chunk) {
+            .Ok(n) => {
+                if n == 0u64 {
+                    break
+                }
+                if http_srv_has_headers_end(req_buf.view_of()) {
+                    break
+                }
+            },
+            .Err(err) => {
+                if err.kind is .WouldBlock {
+                    if std.sys.Clock.now() >= deadline {
+                        break
+                    }
+                    std.sys.Clock.sleep(std.time.millis(1i64))
+                    continue
+                }
+                break
+            },
+        }
+    }
+    let readiness = if is_ready { ReadyState.Ready } else { ReadyState.NotReady }
+    let resp = format_operator_http_response(req_buf.view_of(), registry, readiness)
+    let resp_bytes = std.bytes.Bytes.from_vec(move resp)
+    http_srv_write_all(conn, resp_bytes)
+    std.sys.Net.close_quiet(move conn)
+}
+
+priv fn http_srv_has_headers_end(buf: [u8]) -> bool {
+    if buf.len() < 4u64 {
+        return false
+    }
+    for i in 0u64..(buf.len() - 3u64) {
+        if buf[i] == '\r' && buf[i + 1u64] == '\n' && buf[i + 2u64] == '\r' && buf[i + 3u64] == '\n' {
+            return true
+        }
+    }
+    false
+}
+
+/// Shared readiness & shutdown flags between controller loop and operational HTTP server.
+@derive(Copy, Eq)
+pub struct HttpServerFlags {
+    pub ready: bool = false
+    pub stop: bool = false
+}
+
+/// Runs the operational `/healthz`, `/readyz`, and `/metrics` HTTP server until `flags.stop` becomes `true`.
+pub fn serve_operator_http(
+    listener_raw_fd: i32,
+    move registry: metrics.Registry,
+    move flags: Shared<Mutex<HttpServerFlags>>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let listener = std.os.from_raw(listener_raw_fd)
+    defer Shared.release_mutex(move flags)
+    let _ = http_srv_set_nonblocking(listener)
+    let poller_res: Result<std.sys.Poller, std.sys.IoError> = try {
+        Result.Ok(std.sys.Poll.open()?)
+    } catch {
+        err => Result.Err(err),
+    }
+    let poller = match move poller_res {
+        .Ok(p) => move p,
+        .Err(_) => {
+            std.sys.Net.close_quiet(move listener)
+            registry.close()
+            return
+        },
+    }
+    let listen_raw_fd = listener.borrow().raw_fd()
+    let reg_ok: bool = try {
+        std.sys.Poll.register(
+            mut poller,
+            listen_raw_fd,
+            std.sys.Token { raw: HTTP_SRV_LISTEN_TOKEN },
+            std.sys.Interest.of(.Readable),
+        )?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let _ = reg_ok
+
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(8u64)
+    loop () {
+        let should_stop = Shared.with_mutex<HttpServerFlags, bool>(flags, { f => f.stop })
+        if should_stop {
+            break
+        }
+        events.clear()
+        let polled: u64 = try {
+            std.sys.Poll.wait(mut poller, mut events, .Some(100_000_000u64))?
+        } catch {
+            std.sys.IoError { .. } => 0u64,
+        }
+        let _ = polled
+        loop () {
+            let accepted: Option<std.os.Fd> = try {
+                Option.Some(std.sys.Net.accept(listener)?)
+            } catch {
+                std.sys.IoError { .. } => Option.None,
+            }
+            let .Some(peer_fd) = move accepted else {
+                break
+            }
+            let is_ready = Shared.with_mutex<HttpServerFlags, bool>(flags, { f => f.ready })
+            http_srv_handle_conn(move peer_fd, registry, is_ready)
+            continue()
+        }
+        continue()
+    }
+
+    let dereg_ok: bool = try {
+        std.sys.Poll.deregister(mut poller, listen_raw_fd)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let close_ok: bool = try {
+        std.sys.Poll.close(mut poller)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let _ = dereg_ok
+    let _ = close_ok
+    std.sys.Net.close_quiet(move listener)
+    registry.close()
+}

@@ -1,0 +1,928 @@
+namespace solen_operator
+
+/// Hard upper bound on a single RESP2 status/error/integer/header line (1 MiB).
+pub const MAX_RESP_LINE_BYTES: u64 = 1_048_576u64
+
+/// Hard upper bound on a single RESP2 bulk string payload (16 MiB).
+pub const MAX_RESP_BULK_BYTES: u64 = 16_777_216u64
+
+/// Hard upper bound on a single RESP2 array element count (65,536 elements).
+pub const MAX_RESP_ARRAY_LEN: u64 = 65_536u64
+
+/// Hard upper bound on RESP2 nested array recursion depth (prevents stack exhaustion).
+pub const MAX_RESP_DEPTH: u64 = 16u64
+
+/// Default TCP/TLS RESP2 operation timeout in milliseconds when caller passes `0`.
+priv const RESP_DEFAULT_TIMEOUT_MS: u64 = 5_000u64
+
+/// Read chunk size for non-blocking socket / TLS reads.
+priv const RESP_IO_CHUNK_BYTES: u64 = 16_384u64
+
+/// Decoded RESP2 wire value.
+@derive(Eq, Show)
+pub enum RespValue {
+    Simple(str),
+    Error(str),
+    Int(i64),
+    Bulk(Option<Vec<u8>>),
+    Array(Option<Vec<RespValue>>),
+}
+
+priv enum RespParseStep {
+    Value(RespValue),
+    Incomplete,
+    Malformed(str),
+}
+
+@derive(Copy, Eq)
+priv enum RespPollDir {
+    Read,
+    Write,
+}
+
+/// Encodes a RESP2 command (`*<argc>\r\n$<len>\r\n<arg>\r\n...`).
+pub fn resp_encode_command(args: [str]) -> Vec<u8> {
+    let total_est: u64 = 16u64
+    for i in 0u64..args.len() {
+        total_est += args[i].len() + 16u64
+    }
+    let out = std.bytes.Bytes.with_capacity(total_est)
+    out.push_byte('*')
+    out.push_u64(args.len())
+    out.push_bytes(b"\r\n")
+    for i in 0u64..args.len() {
+        let a = args[i]
+        out.push_byte('$')
+        out.push_u64(a.len())
+        out.push_bytes(b"\r\n")
+        out.push_str(a)
+        out.push_bytes(b"\r\n")
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+@derive(Copy)
+priv enum RespLineScan {
+    Found { end: u64, next: u64 },
+    Incomplete,
+    TooLong,
+}
+
+priv fn resp_find_crlf(buf: [u8], start: u64) -> RespLineScan {
+    let n = buf.len()
+    let max_end = if start <= std.u64.MAX - MAX_RESP_LINE_BYTES {
+        start + MAX_RESP_LINE_BYTES
+    } else {
+        std.u64.MAX
+    }
+    let i: u64 = start
+    while i < n {
+        if i > max_end {
+            return RespLineScan.TooLong
+        }
+        if buf[i] == '\r' {
+            if i + 1u64 >= n {
+                return RespLineScan.Incomplete
+            }
+            if buf[i + 1u64] == '\n' {
+                return RespLineScan.Found { end: i, next: i + 2u64 }
+            }
+        }
+        i += 1u64
+    }
+    if n > start && (n - start) > MAX_RESP_LINE_BYTES {
+        RespLineScan.TooLong
+    } else {
+        RespLineScan.Incomplete
+    }
+}
+
+priv fn resp_parse_i64_slice(bs: [u8]) -> Option<i64> {
+    if bs.len() == 0u64 {
+        return .None
+    }
+    let s = try {
+        std.text.from_utf8_slice(bs)?
+    } catch {
+        std.Malformed { .. } => return .None,
+    }
+    let v = try {
+        std.num.parse_i64(s)?
+    } catch {
+        std.Malformed { .. } | std.Overflow {} => return .None,
+    }
+    .Some(v)
+}
+
+priv fn resp_parse_step(buf: [u8], mut offset: u64, depth: u64) -> RespParseStep {
+    if depth > MAX_RESP_DEPTH {
+        return RespParseStep.Malformed("RESP nesting depth exceeded limit ($MAX_RESP_DEPTH)")
+    }
+    if offset >= buf.len() {
+        return RespParseStep.Incomplete
+    }
+    let start_off = offset
+    let prefix = buf[offset]
+    let line_start = offset + 1u64
+
+    if prefix == '+' || prefix == '-' || prefix == ':' {
+        match resp_find_crlf(buf, line_start) {
+            .Incomplete => return RespParseStep.Incomplete,
+            .TooLong => return RespParseStep.Malformed("RESP line exceeds $MAX_RESP_LINE_BYTES bytes"),
+            .Found { end, next } => {
+                let line = buf[line_start..end]
+                offset = next
+                if prefix == '+' {
+                    return RespParseStep.Value(RespValue.Simple(std.text.from_utf8_lossy(line)))
+                }
+                if prefix == '-' {
+                    return RespParseStep.Value(RespValue.Error(std.text.from_utf8_lossy(line)))
+                }
+                let .Some(iv) = resp_parse_i64_slice(line) else {
+                    offset = start_off
+                    return RespParseStep.Malformed("invalid RESP integer")
+                }
+                return RespParseStep.Value(RespValue.Int(iv))
+            },
+        }
+    }
+
+    if prefix == '$' {
+        match resp_find_crlf(buf, line_start) {
+            .Incomplete => return RespParseStep.Incomplete,
+            .TooLong => return RespParseStep.Malformed("RESP bulk header exceeds $MAX_RESP_LINE_BYTES bytes"),
+            .Found { end, next } => {
+                let .Some(len_i64) = resp_parse_i64_slice(buf[line_start..end]) else {
+                    return RespParseStep.Malformed("invalid RESP bulk length")
+                }
+                if len_i64 == -1i64 {
+                    offset = next
+                    return RespParseStep.Value(RespValue.Bulk(.None))
+                }
+                if len_i64 < -1i64 {
+                    return RespParseStep.Malformed("negative RESP bulk length ($len_i64)")
+                }
+                let len = len_i64.to_u64()
+                if len > MAX_RESP_BULK_BYTES {
+                    return RespParseStep.Malformed("RESP bulk length $len exceeds $MAX_RESP_BULK_BYTES bytes")
+                }
+                if buf.len() < next || (buf.len() - next) < len + 2u64 {
+                    return RespParseStep.Incomplete
+                }
+                let payload_end = next + len
+                if buf[payload_end] != '\r' || buf[payload_end + 1u64] != '\n' {
+                    return RespParseStep.Malformed("RESP bulk string missing CRLF terminator")
+                }
+                let out: Vec<u8> = Vec.with_capacity<u8>(len)
+                out.push_bytes(buf[next..payload_end])
+                offset = payload_end + 2u64
+                return RespParseStep.Value(RespValue.Bulk(.Some(out)))
+            },
+        }
+    }
+
+    if prefix == '*' {
+        if depth >= MAX_RESP_DEPTH {
+            return RespParseStep.Malformed("RESP array nesting depth exceeded limit ($MAX_RESP_DEPTH)")
+        }
+        match resp_find_crlf(buf, line_start) {
+            .Incomplete => return RespParseStep.Incomplete,
+            .TooLong => return RespParseStep.Malformed("RESP array header exceeds $MAX_RESP_LINE_BYTES bytes"),
+            .Found { end, next } => {
+                let .Some(cnt_i64) = resp_parse_i64_slice(buf[line_start..end]) else {
+                    return RespParseStep.Malformed("invalid RESP array length")
+                }
+                if cnt_i64 == -1i64 {
+                    offset = next
+                    return RespParseStep.Value(RespValue.Array(.None))
+                }
+                if cnt_i64 < -1i64 {
+                    return RespParseStep.Malformed("negative RESP array length ($cnt_i64)")
+                }
+                let count = cnt_i64.to_u64()
+                if count > MAX_RESP_ARRAY_LEN {
+                    return RespParseStep.Malformed("RESP array length $count exceeds $MAX_RESP_ARRAY_LEN")
+                }
+                let cur = next
+                let items: Vec<RespValue> = Vec.with_capacity<RespValue>(count)
+                for _ in 0u64..count {
+                    match resp_parse_step(buf, mut cur, depth + 1u64) {
+                        .Value(v) => items.push(move v),
+                        .Incomplete => {
+                            offset = start_off
+                            return RespParseStep.Incomplete
+                        },
+                        .Malformed(m) => {
+                            offset = start_off
+                            return RespParseStep.Malformed(m)
+                        },
+                    }
+                }
+                offset = cur
+                return RespParseStep.Value(RespValue.Array(.Some(items)))
+            },
+        }
+    }
+
+    RespParseStep.Malformed("unknown RESP type prefix byte $prefix")
+}
+
+/// Parses one bounded RESP2 value starting at `offset` (hard depth cap 16).
+/// Advances `offset` past the parsed value on `.Ok`.
+priv fn resp_parse_value(buf: [u8], mut offset: u64, depth: u64) -> Result<RespValue, AdminError> {
+    match resp_parse_step(buf, mut offset, depth) {
+        .Value(v) => .Ok(v),
+        .Incomplete => .Err(AdminError { message: "incomplete RESP2 frame" }),
+        .Malformed(msg) => .Err(AdminError { message: msg }),
+    }
+}
+
+/// Decodes a Solen hex node ID (e.g. 40-char hex) into its numeric low-16-bit `node_id`.
+priv fn resp_parse_hex_node_id(hex_id: str) -> Result<u32, AdminError> {
+    let s = hex_id.trim()
+    if s.is_empty() {
+        return .Err(AdminError { message: "empty hex node ID" })
+    }
+    let acc: u32 = 0u32
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        let nib: u32 = if b >= '0' && b <= '9' {
+            (b - '0').to_u32()
+        } else if b >= 'a' && b <= 'f' {
+            (b - 'a').to_u32() + 10u32
+        } else if b >= 'A' && b <= 'F' {
+            (b - 'A').to_u32() + 10u32
+        } else {
+            return .Err(AdminError { message: "invalid hex digit in node ID '$s'" })
+        }
+        acc = ((acc << 4u32) | nib) & 0xFFFFu32
+    }
+    .Ok(acc)
+}
+
+priv fn resp_parse_u16_str(s: str) -> Option<u16> {
+    let v = try {
+        std.num.parse_u64(s.trim())?
+    } catch {
+        std.Malformed { .. } | std.Overflow {} => return .None,
+    }
+    if v > 65_535u64 {
+        return .None
+    }
+    .Some(v.to_u16())
+}
+
+priv fn resp_strip_brackets(host: str) -> str {
+    let t = host.trim()
+    if t.len() >= 2u64 && t.byte(0u64) == '[' && t.byte(t.len() - 1u64) == ']' {
+        let inner: view str = t[1u64..(t.len() - 1u64)]
+        inner.to_owned()
+    } else {
+        t
+    }
+}
+
+/// Parses Solen `CLUSTER NODES` text output into `ClusterNodeInfo` records.
+/// Format per line: `<hex_id> <host>:<cport>@<busport> <flags> <master> <ping> <pong> <epoch> <link_state> [slots...]`.
+pub fn parse_cluster_nodes(raw: str) -> Vec<ClusterNodeInfo> {
+    let out: Vec<ClusterNodeInfo> = []
+    let lines = raw.lines()
+    for li in 0u64..lines.len() {
+        let stripped = lines[li].trim()
+        if stripped.is_empty() {
+            continue
+        }
+        let fields = std.text.split_whitespace(stripped)
+        if fields.len() < 8u64 {
+            continue
+        }
+        let hex_id = fields[0u64]
+        let .Ok(node_id) = resp_parse_hex_node_id(hex_id) else {
+            continue
+        }
+        let endpoint = fields[1u64]
+        let (host_client, cluster_port): (str, u16) = try {
+            let at_pair = std.text.rsplit_once(endpoint, "@")?
+            let cp = match resp_parse_u16_str(at_pair.after) {
+                .Some(p) => p,
+                .None => 0u16,
+            }
+            (at_pair.before, cp)
+        } catch {
+            std.NotFound {} => (endpoint.clone(), 0u16),
+        }
+        let (host, client_port): (str, u16) = try {
+            let col_pair = std.text.rsplit_once(host_client, ":")?
+            let .Some(p) = resp_parse_u16_str(col_pair.after) else {
+                continue
+            }
+            (resp_strip_brackets(col_pair.before), p)
+        } catch {
+            std.NotFound {} => continue,
+        }
+
+        let flag_tokens = fields[2u64].split(",")
+        let is_draining = for fi in 0u64..flag_tokens.len() {
+            if flag_tokens[fi] == "nofailover" {
+                break true
+            }
+        } else {
+            false
+        }
+        let is_failed = for fi in 0u64..flag_tokens.len() {
+            if flag_tokens[fi] == "fail" {
+                break true
+            }
+        } else {
+            false
+        }
+
+        let epoch = try {
+            std.num.parse_u64(fields[6u64])?
+        } catch {
+            std.Malformed { .. } | std.Overflow {} => 0u64,
+        }
+        let link_connected = fields[7u64] == "connected"
+
+        out.push(ClusterNodeInfo {
+            hex_id: hex_id.clone(),
+            node_id,
+            host,
+            client_port,
+            cluster_port,
+            is_draining,
+            is_failed,
+            link_connected,
+            epoch,
+        })
+    }
+    out
+}
+
+priv fn resp_value_as_str(val: RespValue) -> Option<str> {
+    match val {
+        .Simple(s) => .Some(s.clone()),
+        .Bulk(.Some(bs)) => .Some(std.text.from_utf8_lossy(bs.view_of())),
+        _ => .None,
+    }
+}
+
+/// Parses Solen `CLUSTER SLOTS` nested RESP2 array into `SlotGroupInfo` records.
+pub fn parse_cluster_slots(val: RespValue) -> Result<Vec<SlotGroupInfo>, AdminError> {
+    let entries = match val {
+        .Array(.Some(xs)) => xs,
+        .Error(msg) => return .Err(AdminError { message: msg.clone() }),
+        _ => return .Err(AdminError { message: "expected RESP array from CLUSTER SLOTS" }),
+    }
+    let groups: Vec<SlotGroupInfo> = Vec.with_capacity<SlotGroupInfo>(entries.len())
+    for i in 0u64..entries.len() {
+        let fields = match entries[i] {
+            .Array(.Some(fs)) => fs,
+            _ => return .Err(AdminError { message: "malformed CLUSTER SLOTS group entry" }),
+        }
+        if fields.len() < 3u64 {
+            return .Err(AdminError { message: "CLUSTER SLOTS group entry has fewer than 3 fields" })
+        }
+        let slot_start_i = match fields[0u64] {
+            .Int(v) => v,
+            _ => return .Err(AdminError { message: "CLUSTER SLOTS start slot is not an integer" }),
+        }
+        let slot_end_i = match fields[1u64] {
+            .Int(v) => v,
+            _ => return .Err(AdminError { message: "CLUSTER SLOTS end slot is not an integer" }),
+        }
+        if slot_start_i < 0i64 || slot_start_i > 16_383i64 || slot_end_i < 0i64 || slot_end_i > 16_383i64 {
+            return .Err(AdminError { message: "CLUSTER SLOTS range out of bounds ($slot_start_i..$slot_end_i)" })
+        }
+        let voter_ids: Vec<u32> = Vec.with_capacity<u32>(fields.len() - 2u64)
+        for ni in 2u64..fields.len() {
+            let node_tuple = match fields[ni] {
+                .Array(.Some(nt)) => nt,
+                _ => return .Err(AdminError { message: "malformed CLUSTER SLOTS node entry" }),
+            }
+            if node_tuple.len() < 3u64 {
+                return .Err(AdminError { message: "CLUSTER SLOTS node tuple missing hex ID" })
+            }
+            let .Some(hex_str) = resp_value_as_str(node_tuple[2u64]) else {
+                return .Err(AdminError { message: "CLUSTER SLOTS node ID is not a string" })
+            }
+            let .Ok(vid) = resp_parse_hex_node_id(hex_str) else {
+                return .Err(AdminError { message: "invalid hex node ID in CLUSTER SLOTS: '$hex_str'" })
+            }
+            voter_ids.push(vid)
+        }
+        if voter_ids.is_empty() {
+            return .Err(AdminError { message: "CLUSTER SLOTS group has no voters" })
+        }
+        groups.push(SlotGroupInfo {
+            slot_start: slot_start_i.to_u16(),
+            slot_end: slot_end_i.to_u16(),
+            primary_id: voter_ids[0u64],
+            voter_ids,
+        })
+    }
+    .Ok(groups)
+}
+
+/// Builds a `SolenEndpoint` targeting pod `<cluster>-<ordinal>` via headless Service DNS FQDN.
+pub fn cluster_pod_endpoint(
+    cluster: SolenCluster,
+    ordinal: u32,
+    password: str,
+    tls_ca_path: Option<str>,
+    tls_cert_path: Option<str>,
+    tls_key_path: Option<str>,
+) -> SolenEndpoint {
+    let fqdn = cluster_pod_fqdn(cluster, ordinal)
+    SolenEndpoint {
+        host: fqdn.clone(),
+        port: cluster.spec.clientPort,
+        password: password.clone(),
+        tls_ca_path: tls_ca_path.clone(),
+        tls_cert_path: tls_cert_path.clone(),
+        tls_key_path: tls_key_path.clone(),
+        server_name: .Some(fqdn),
+    }
+}
+
+/// Shared best-effort Kubernetes Event helper for reconcilers in `namespace solen_operator`.
+priv fn resp_emit_k8s_event(ev: K8sEvent) needs { K8sApi } {
+    match try K8sApi.emit_event(ev) {
+        .Ok(_) => {},
+        .Err(K8sError { .. }) => {},
+    }
+}
+
+priv fn resp_opt_has_text(opt: Option<str>) -> bool {
+    match opt {
+        .Some(s) => !s.trim().is_empty(),
+        .None => false,
+    }
+}
+
+priv fn resp_resolve_socket_addr(
+    host: str,
+    port: u16,
+) -> std.sys.SocketAddr needs { std.sys.Dns } fails { AdminError } {
+    let h = resp_strip_brackets(host)
+    if h.is_empty() {
+        fail AdminError { message: "empty endpoint host" }
+    }
+    if std.text.eq_ignore_ascii_case(h, "localhost") {
+        return std.sys.SocketAddr.localhost(port)
+    }
+    if (try std.sys.SocketAddr.parse_ip(h, port)) is .Ok(addr) {
+        return addr
+    }
+    let ips = try {
+        std.sys.Dns.resolve(h)?
+    } catch {
+        err => fail AdminError { message: "DNS resolution failed for '$h': $err" },
+    }
+    // Prefer IPv4 records first, falling back to IPv6.
+    for i in 0u64..ips.len() {
+        if (try std.sys.SocketAddr.parse_ip(ips[i], port)) is .Ok(addr) {
+            if addr.is_v4() {
+                return addr
+            }
+        }
+    }
+    for i in 0u64..ips.len() {
+        if (try std.sys.SocketAddr.parse_ip(ips[i], port)) is .Ok(addr) {
+            return addr
+        }
+    }
+    fail AdminError { message: "no usable IP address resolved for '$h'" }
+}
+
+priv fn resp_poll_wait(
+    mut poller: std.sys.Poller,
+    raw_fd: i32,
+    dir: RespPollDir,
+    deadline_ns: u64,
+) needs { std.sys.Poll, std.sys.Clock } fails { AdminError } {
+    let now = std.sys.Clock.now()
+    if now >= deadline_ns {
+        fail AdminError { message: "RESP operation timed out" }
+    }
+    let rem_ns = deadline_ns - now
+    let interest = match dir {
+        .Read => std.sys.Interest.of(.Readable),
+        .Write => std.sys.Interest.of(.Writable),
+    }
+    try {
+        std.sys.Poll.modify(mut poller, raw_fd, std.sys.Token { raw: 1u64 }, interest)?
+    } catch {
+        err => fail AdminError { message: "poll modify failed: $err" },
+    }
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(4u64)
+    let ready = try {
+        std.sys.Poll.wait(mut poller, mut events, .Some(rem_ns))?
+    } catch {
+        err => fail AdminError { message: "poll wait failed: $err" },
+    }
+    if ready == 0u64 && std.sys.Clock.now() >= deadline_ns {
+        fail AdminError { message: "RESP operation timed out" }
+    }
+}
+
+priv fn resp_tcp_write_all(
+    fd: std.os.Fd,
+    raw_fd: i32,
+    mut poller: std.sys.Poller,
+    move payload: Vec<u8>,
+    deadline_ns: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { AdminError } {
+    let tx = std.bytes.Bytes.from_vec(move payload)
+    let off: u64 = 0u64
+    while off < tx.len() {
+        let sent_res = try std.sys.Net.send_from(fd, tx, off)
+        match sent_res {
+            .Ok(n) => {
+                if n == 0u64 {
+                    resp_poll_wait(mut poller, raw_fd, RespPollDir.Write, deadline_ns)?
+                } else {
+                    off += n
+                }
+            },
+            .Err(err) => {
+                if err.kind is .WouldBlock {
+                    resp_poll_wait(mut poller, raw_fd, RespPollDir.Write, deadline_ns)?
+                } else {
+                    fail AdminError { message: "TCP send failed: $err" }
+                }
+            },
+        }
+    }
+}
+
+priv fn resp_tcp_read_value(
+    fd: std.os.Fd,
+    raw_fd: i32,
+    mut poller: std.sys.Poller,
+    mut rx: std.bytes.Bytes,
+    mut parse_off: u64,
+    deadline_ns: u64,
+) -> RespValue needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { AdminError } {
+    loop () {
+        match resp_parse_step(rx.view_of(), mut parse_off, 0u64) {
+            .Value(v) => return v,
+            .Malformed(m) => fail AdminError { message: m },
+            .Incomplete => {},
+        }
+        let recv_res = try std.sys.Net.recv_upto(fd, mut rx, RESP_IO_CHUNK_BYTES)
+        match recv_res {
+            .Ok(n) => {
+                if n == 0u64 {
+                    fail AdminError { message: "unexpected EOF reading RESP reply" }
+                }
+            },
+            .Err(err) => {
+                if err.kind is .WouldBlock {
+                    resp_poll_wait(mut poller, raw_fd, RespPollDir.Read, deadline_ns)?
+                } else {
+                    fail AdminError { message: "TCP recv failed: $err" }
+                }
+            },
+        }
+    }
+}
+
+priv fn resp_tls_handshake_loop(
+    mut conn: TlsConn,
+    raw_fd: i32,
+    mut poller: std.sys.Poller,
+    deadline_ns: u64,
+) needs { OpenSslTls, std.sys.Poll, std.sys.Clock } fails { AdminError } {
+    loop () {
+        match conn.handshake() {
+            .Complete => return,
+            .WantRead => resp_poll_wait(mut poller, raw_fd, RespPollDir.Read, deadline_ns)?,
+            .WantWrite => resp_poll_wait(mut poller, raw_fd, RespPollDir.Write, deadline_ns)?,
+            .Error { msg } => fail AdminError { message: "TLS handshake failed: $msg" },
+        }
+    }
+}
+
+priv fn resp_tls_write_all(
+    mut conn: TlsConn,
+    raw_fd: i32,
+    mut poller: std.sys.Poller,
+    payload: [u8],
+    deadline_ns: u64,
+) needs { OpenSslTls, std.sys.Poll, std.sys.Clock } fails { AdminError } {
+    let off: u64 = 0u64
+    while off < payload.len() {
+        match conn.write(payload[off..]) {
+            .Ok { bytes } => {
+                if bytes == 0u64 {
+                    resp_poll_wait(mut poller, raw_fd, RespPollDir.Write, deadline_ns)?
+                } else {
+                    off += bytes
+                }
+            },
+            .WantRead => resp_poll_wait(mut poller, raw_fd, RespPollDir.Read, deadline_ns)?,
+            .WantWrite => resp_poll_wait(mut poller, raw_fd, RespPollDir.Write, deadline_ns)?,
+            .Eof => fail AdminError { message: "unexpected EOF during TLS write" },
+            .Error { msg } => fail AdminError { message: "TLS write failed: $msg" },
+        }
+    }
+}
+
+priv fn resp_tls_read_value(
+    mut conn: TlsConn,
+    raw_fd: i32,
+    mut poller: std.sys.Poller,
+    mut rx: std.bytes.Bytes,
+    mut parse_off: u64,
+    deadline_ns: u64,
+) -> RespValue needs { OpenSslTls, std.sys.Poll, std.sys.Clock } fails { AdminError } {
+    let chunk: Vec<u8> = Vec.with_capacity<u8>(RESP_IO_CHUNK_BYTES)
+    for _ in 0u64..RESP_IO_CHUNK_BYTES {
+        chunk.push(0u8)
+    }
+    loop () {
+        match resp_parse_step(rx.view_of(), mut parse_off, 0u64) {
+            .Value(v) => return v,
+            .Malformed(m) => fail AdminError { message: m },
+            .Incomplete => {},
+        }
+        match conn.read(mut chunk.items.slice_mut(0u64, RESP_IO_CHUNK_BYTES)) {
+            .Ok { bytes } => {
+                if bytes > 0u64 {
+                    rx.push_bytes(chunk.view_of()[0u64..bytes])
+                }
+            },
+            .WantRead => resp_poll_wait(mut poller, raw_fd, RespPollDir.Read, deadline_ns)?,
+            .WantWrite => resp_poll_wait(mut poller, raw_fd, RespPollDir.Write, deadline_ns)?,
+            .Eof => fail AdminError { message: "unexpected EOF reading TLS RESP reply" },
+            .Error { msg } => fail AdminError { message: "TLS read failed: $msg" },
+        }
+    }
+}
+
+priv fn resp_check_auth_reply(val: RespValue) fails { AdminError } {
+    match val {
+        .Simple(s) => {
+            if !std.text.eq_ignore_ascii_case(s, "OK") {
+                fail AdminError { message: "unexpected AUTH reply: $s" }
+            }
+        },
+        .Bulk(.Some(bs)) => {
+            let text = std.text.from_utf8_lossy(bs.view_of())
+            if !std.text.eq_ignore_ascii_case(text, "OK") {
+                fail AdminError { message: "unexpected AUTH reply: $text" }
+            }
+        },
+        .Error(msg) => fail AdminError { message: "AUTH failed: $msg" },
+        _ => fail AdminError { message: "unexpected AUTH reply" },
+    }
+}
+
+priv fn resp_close_poller_quiet(mut poller: std.sys.Poller, raw_fd: i32) needs { std.sys.Poll } {
+    match try std.sys.Poll.deregister(mut poller, raw_fd) {
+        .Ok(_) => {},
+        .Err(std.sys.IoError { .. }) => {},
+    }
+    match try std.sys.Poll.close(mut poller) {
+        .Ok(_) => {},
+        .Err(std.sys.IoError { .. }) => {},
+    }
+}
+
+/// Executes a single RESP2 admin command against `ep` (with optional OpenSSL 3 TLS and `AUTH`).
+priv fn resp_exec_command(
+    ep: SolenEndpoint,
+    args: [str],
+    timeout_ms: u64,
+) -> RespValue needs { OpenSslTls, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock } fails { AdminError } {
+    let eff_ms = if timeout_ms == 0u64 { RESP_DEFAULT_TIMEOUT_MS } else { timeout_ms }
+    let deadline_ns = std.sys.Clock.now() + eff_ms * 1_000_000u64
+    let addr = resp_resolve_socket_addr(ep.host, ep.port)?
+    let connect_ts = std.os.Timespec {
+        sec: (eff_ms / 1_000u64).to_i64(),
+        nsec: ((eff_ms % 1_000u64) * 1_000_000u64).to_i64(),
+    }
+    let fd = try {
+        std.sys.Net.connect(addr, .Some(connect_ts))?
+    } catch {
+        err => fail AdminError { message: "TCP connect to ${ep.host}:${ep.port} failed: $err" },
+    }
+    defer std.sys.Net.close_quiet(move fd)
+
+    try {
+        std.sys.Net.set_nonblocking(fd, true)?
+    } catch {
+        err => fail AdminError { message: "failed to set non-blocking mode: $err" },
+    }
+
+    let raw_fd = fd.borrow().raw_fd()
+    let poller = try {
+        std.sys.Poll.open()?
+    } catch {
+        err => fail AdminError { message: "failed to open poller: $err" },
+    }
+    let reg_res = try std.sys.Poll.register(
+        mut poller,
+        raw_fd,
+        std.sys.Token { raw: 1u64 },
+        std.sys.Interest.of(.Readable),
+    )
+    if reg_res is .Err(err) {
+        match try std.sys.Poll.close(mut poller) {
+            .Ok(_) => {},
+            .Err(std.sys.IoError { .. }) => {},
+        }
+        fail AdminError { message: "failed to register socket with poller: $err" }
+    }
+
+    let use_tls = resp_opt_has_text(ep.tls_ca_path) || resp_opt_has_text(ep.tls_cert_path)
+    let rx = std.bytes.Bytes.with_capacity(4_096u64)
+    let parse_off: u64 = 0u64
+
+    if use_tls {
+        let sni: Option<str> = match ep.server_name {
+            .Some(s) if !s.is_empty() => .Some(s.clone()),
+            _ => .Some(resp_strip_brackets(ep.host)),
+        }
+        let tls_ctx = match TlsClientCtx.new(TlsClientConfig {
+            ca_path: ep.tls_ca_path.clone(),
+            cert_path: ep.tls_cert_path.clone(),
+            key_path: ep.tls_key_path.clone(),
+            server_name: sni.clone(),
+        }) {
+            .Ok(c) => c,
+            .Err(msg) => {
+                resp_close_poller_quiet(mut poller, raw_fd)
+                fail AdminError { message: "TLS context init failed: $msg" }
+            },
+        }
+        let tls_conn = match tls_ctx.connect_fd(raw_fd, sni) {
+            .Ok(c) => c,
+            .Err(msg) => {
+                TlsClientCtx.close(move tls_ctx)
+                resp_close_poller_quiet(mut poller, raw_fd)
+                fail AdminError { message: "TLS connect_fd failed: $msg" }
+            },
+        }
+        let outcome = try {
+            resp_tls_handshake_loop(mut tls_conn, raw_fd, mut poller, deadline_ns)?
+            if !ep.password.is_empty() {
+                let auth_args: [str; 2] = ["AUTH", ep.password.clone()]
+                let auth_wire = resp_encode_command(auth_args)
+                resp_tls_write_all(mut tls_conn, raw_fd, mut poller, auth_wire.view_of(), deadline_ns)?
+                let auth_rep = resp_tls_read_value(mut tls_conn, raw_fd, mut poller, mut rx, mut parse_off, deadline_ns)?
+                resp_check_auth_reply(auth_rep)?
+            }
+            let cmd_wire = resp_encode_command(args)
+            resp_tls_write_all(mut tls_conn, raw_fd, mut poller, cmd_wire.view_of(), deadline_ns)?
+            resp_tls_read_value(mut tls_conn, raw_fd, mut poller, mut rx, mut parse_off, deadline_ns)?
+        }
+        tls_conn.shutdown()
+        TlsConn.close(move tls_conn)
+        TlsClientCtx.close(move tls_ctx)
+        resp_close_poller_quiet(mut poller, raw_fd)
+        match outcome {
+            .Ok(v) => v,
+            .Err(e) => fail e,
+        }
+    } else {
+        let outcome = try {
+            if !ep.password.is_empty() {
+                let auth_args: [str; 2] = ["AUTH", ep.password.clone()]
+                let auth_wire = resp_encode_command(auth_args)
+                resp_tcp_write_all(fd, raw_fd, mut poller, move auth_wire, deadline_ns)?
+                let auth_rep = resp_tcp_read_value(fd, raw_fd, mut poller, mut rx, mut parse_off, deadline_ns)?
+                resp_check_auth_reply(auth_rep)?
+            }
+            let cmd_wire = resp_encode_command(args)
+            resp_tcp_write_all(fd, raw_fd, mut poller, move cmd_wire, deadline_ns)?
+            resp_tcp_read_value(fd, raw_fd, mut poller, mut rx, mut parse_off, deadline_ns)?
+        }
+        resp_close_poller_quiet(mut poller, raw_fd)
+        match outcome {
+            .Ok(v) => v,
+            .Err(e) => fail e,
+        }
+    }
+}
+
+/// Live TCP + optional OpenSSL 3 TLS RESP2 implementation of `service SolenAdmin`.
+pub layer SolenAdmin.Live(timeout_ms: u64): SolenAdmin needs { OpenSslTls, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock } {
+    fn ping(ep: SolenEndpoint) -> bool fails { AdminError } {
+        let cmd: [str; 1] = ["PING"]
+        let rep = resp_exec_command(ep, cmd, timeout_ms)?
+        match rep {
+            .Simple(s) => std.text.eq_ignore_ascii_case(s, "PONG"),
+            .Bulk(.Some(bs)) => std.text.eq_ignore_ascii_case(std.text.from_utf8_lossy(bs.view_of()), "PONG"),
+            .Error(msg) => fail AdminError { message: msg },
+            _ => false,
+        }
+    }
+
+    fn cluster_ready(ep: SolenEndpoint) -> bool fails { AdminError } {
+        let cmd: [str; 2] = ["CLUSTER", "READY"]
+        let rep = resp_exec_command(ep, cmd, timeout_ms)?
+        match rep {
+            .Simple(s) => std.text.eq_ignore_ascii_case(s, "OK"),
+            .Int(n) => n == 1i64,
+            .Bulk(.Some(bs)) => std.text.eq_ignore_ascii_case(std.text.from_utf8_lossy(bs.view_of()), "OK"),
+            .Error(_) => false,
+            _ => false,
+        }
+    }
+
+    fn cluster_nodes(ep: SolenEndpoint) -> Vec<ClusterNodeInfo> fails { AdminError } {
+        let cmd: [str; 2] = ["CLUSTER", "NODES"]
+        let rep = resp_exec_command(ep, cmd, timeout_ms)?
+        match rep {
+            .Bulk(.Some(bs)) => parse_cluster_nodes(std.text.from_utf8_lossy(bs.view_of())),
+            .Simple(s) => parse_cluster_nodes(s),
+            .Error(msg) => fail AdminError { message: msg },
+            _ => fail AdminError { message: "unexpected reply type from CLUSTER NODES" },
+        }
+    }
+
+    fn cluster_slots(ep: SolenEndpoint) -> Vec<SlotGroupInfo> fails { AdminError } {
+        let cmd: [str; 2] = ["CLUSTER", "SLOTS"]
+        let rep = resp_exec_command(ep, cmd, timeout_ms)?
+        match parse_cluster_slots(rep) {
+            .Ok(gs) => gs,
+            .Err(err) => fail err,
+        }
+    }
+
+    fn cluster_scaleup(ep: SolenEndpoint, peers_csv: str) fails { AdminError } {
+        let cmd: [str; 3] = ["CLUSTER", "SCALEUP", peers_csv.clone()]
+        let rep = resp_exec_command(ep, cmd, timeout_ms)?
+        match rep {
+            .Int(_) | .Simple(_) => {},
+            .Error(msg) => fail AdminError { message: msg },
+            _ => fail AdminError { message: "unexpected reply from CLUSTER SCALEUP" },
+        }
+    }
+
+    fn cluster_drainnode(ep: SolenEndpoint, node_ids_csv: str) fails { AdminError } {
+        let cmd: [str; 3] = ["CLUSTER", "DRAINNODE", node_ids_csv.clone()]
+        let rep = resp_exec_command(ep, cmd, timeout_ms)?
+        match rep {
+            .Int(_) | .Simple(_) => {},
+            .Error(msg) => fail AdminError { message: msg },
+            _ => fail AdminError { message: "unexpected reply from CLUSTER DRAINNODE" },
+        }
+    }
+
+    fn cluster_safetoexit(ep: SolenEndpoint, node_id: u32) -> bool fails { AdminError } {
+        let cmd: [str; 3] = ["CLUSTER", "SAFETOEXIT", "$node_id"]
+        let rep = resp_exec_command(ep, cmd, timeout_ms)?
+        match rep {
+            .Int(n) => n == 1i64,
+            .Error(msg) => fail AdminError { message: msg },
+            _ => fail AdminError { message: "unexpected reply from CLUSTER SAFETOEXIT" },
+        }
+    }
+
+    fn cluster_drain(ep: SolenEndpoint) fails { AdminError } {
+        let cmd: [str; 2] = ["CLUSTER", "DRAIN"]
+        let rep = resp_exec_command(ep, cmd, timeout_ms)?
+        match rep {
+            .Simple(_) | .Int(_) => {},
+            .Error(msg) => fail AdminError { message: msg },
+            _ => fail AdminError { message: "unexpected reply from CLUSTER DRAIN" },
+        }
+    }
+
+    fn acl_load(ep: SolenEndpoint) fails { AdminError } {
+        let cmd: [str; 2] = ["ACL", "LOAD"]
+        let rep = resp_exec_command(ep, cmd, timeout_ms)?
+        match rep {
+            .Simple(s) => {
+                if !std.text.eq_ignore_ascii_case(s, "OK") {
+                    fail AdminError { message: "unexpected reply from ACL LOAD: $s" }
+                }
+            },
+            .Error(msg) => fail AdminError { message: msg },
+            _ => fail AdminError { message: "unexpected reply from ACL LOAD" },
+        }
+    }
+
+    fn bgsave(ep: SolenEndpoint) -> str fails { AdminError } {
+        let cmd: [str; 1] = ["BGSAVE"]
+        let rep = resp_exec_command(ep, cmd, timeout_ms)?
+        match rep {
+            .Simple(s) => s,
+            .Bulk(.Some(bs)) => std.text.from_utf8_lossy(bs.view_of()),
+            .Error(_) => {
+                let fallback_cmd: [str; 1] = ["SAVE"]
+                let save_rep = resp_exec_command(ep, fallback_cmd, timeout_ms)?
+                match save_rep {
+                    .Simple(s) => s,
+                    .Bulk(.Some(bs)) => std.text.from_utf8_lossy(bs.view_of()),
+                    .Error(msg) => fail AdminError { message: msg },
+                    _ => fail AdminError { message: "unexpected reply from SAVE fallback" },
+                }
+            },
+            _ => fail AdminError { message: "unexpected reply from BGSAVE" },
+        }
+    }
+}

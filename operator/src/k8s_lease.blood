@@ -1,0 +1,272 @@
+namespace solen_operator
+
+/// Configuration for `coordination.k8s.io/v1` Lease-based leader election.
+@derive(Eq, Show)
+pub struct LeaseConfig {
+    pub r#namespace: str = "default"
+    pub name: str = "solen-operator-leader"
+    pub identity: str = ""
+    pub lease_duration_sec: u32 = 15u32
+    pub renew_deadline_sec: u32 = 10u32
+}
+
+/// Result of a single leader-election tick (`LeaseElector.step`).
+@derive(Eq, Show)
+pub enum LeaseState {
+    Leader,
+    Standby { holder: str },
+    SteppedDown { reason: str },
+}
+
+/// Deterministic, monotonic-clock leader elector backed by Kubernetes `Lease` CAS updates.
+@derive(Eq, Show)
+pub struct LeaseElector {
+    pub config: LeaseConfig
+    pub is_leader: bool
+    pub last_renew_mono_ms: u64
+    pub observed_holder: str
+    pub observed_holder_since_ms: u64
+    pub observed_rv: str
+    pub observed_renew_time: str
+    pub observed_transitions: u32
+}
+
+/// Creates a new `LeaseElector` starting in standby mode.
+pub fn LeaseElector.new(config: LeaseConfig) -> LeaseElector {
+    LeaseElector {
+        config: config.clone(),
+        is_leader: false,
+        last_renew_mono_ms: 0u64,
+        observed_holder: "",
+        observed_holder_since_ms: 0u64,
+        observed_rv: "",
+        observed_renew_time: "",
+        observed_transitions: 0u32,
+    }
+}
+
+/// Returns `true` while this replica currently owns the active leader lease.
+pub fn LeaseElector.is_leader(e: LeaseElector) -> bool {
+    e.is_leader
+}
+
+/// Returns the most recently observed holder identity (or `""` if none observed yet).
+pub fn LeaseElector.holder(e: LeaseElector) -> str {
+    e.observed_holder.clone()
+}
+
+priv fn lease_deadline_elapsed(now_mono_ms: u64, since_mono_ms: u64, budget_ms: u64) -> bool {
+    now_mono_ms >= since_mono_ms && (now_mono_ms - since_mono_ms) >= budget_ms
+}
+
+priv fn lease_record_acquired(mut e: LeaseElector, saved: Lease, now_mono_ms: u64) {
+    e.is_leader = true
+    e.last_renew_mono_ms = now_mono_ms
+    e.observed_holder = saved.spec.holderIdentity.clone()
+    e.observed_holder_since_ms = now_mono_ms
+    e.observed_rv = saved.metadata.resourceVersion.clone()
+    e.observed_renew_time = saved.spec.renewTime.clone()
+    e.observed_transitions = saved.spec.leaseTransitions
+}
+
+priv fn lease_record_observed(mut e: LeaseElector, lease: Lease, now_mono_ms: u64) {
+    e.observed_holder = lease.spec.holderIdentity.clone()
+    e.observed_holder_since_ms = now_mono_ms
+    e.observed_rv = lease.metadata.resourceVersion.clone()
+    e.observed_renew_time = lease.spec.renewTime.clone()
+    e.observed_transitions = lease.spec.leaseTransitions
+}
+
+priv fn lease_handle_transient_error(
+    mut e: LeaseElector,
+    now_mono_ms: u64,
+    renew_deadline_ms: u64,
+    err: K8sError,
+) -> LeaseState {
+    if e.is_leader {
+        if lease_deadline_elapsed(now_mono_ms, e.last_renew_mono_ms, renew_deadline_ms) {
+            e.is_leader = false
+            return LeaseState.SteppedDown {
+                reason: "renewal deadline exceeded (${err.reason}): ${err.message}",
+            }
+        }
+        return LeaseState.Leader
+    }
+    LeaseState.Standby { holder: e.observed_holder.clone() }
+}
+
+/// Advances leader election by one deterministic step using monotonic `now_mono_ms` and wall-clock `now_rfc3339`.
+///
+/// Safety invariants:
+/// - Renewal and takeover always use `K8sApi.update_lease` with the observed `resourceVersion` (CAS -> 409 on race).
+/// - A `409 Conflict` while holding leadership triggers an immediate fail-closed `LeaseState.SteppedDown`.
+/// - Failure to renew within `renew_deadline_sec` triggers fail-closed `LeaseState.SteppedDown`.
+/// - Standby takeover tracks monotonic time since the holder's `resourceVersion`/`renewTime` last changed,
+///   making expiry immune to wall-clock NTP skew.
+pub fn LeaseElector.step(
+    mut e: LeaseElector,
+    now_mono_ms: u64,
+    now_rfc3339: str,
+) -> LeaseState needs { K8sApi } {
+    let lease_duration_ms = e.config.lease_duration_sec.to_u64() * 1000u64
+    let renew_deadline_ms = e.config.renew_deadline_sec.to_u64() * 1000u64
+
+    let fetched: Result<Option<Lease>, K8sError> = try {
+        .Ok(K8sApi.get_lease(e.config.r#namespace, e.config.name)?)
+    } catch {
+        err => .Err(err),
+    }
+
+    let current_opt = match fetched {
+        .Ok(opt) => opt,
+        .Err(err) => return lease_handle_transient_error(mut e, now_mono_ms, renew_deadline_ms, err),
+    }
+
+    match current_opt {
+        .None => {
+            let initial = Lease {
+                apiVersion: "coordination.k8s.io/v1",
+                kind: "Lease",
+                metadata: ObjectMeta {
+                    name: e.config.name.clone(),
+                    r#namespace: e.config.r#namespace.clone(),
+                },
+                spec: LeaseSpec {
+                    holderIdentity: e.config.identity.clone(),
+                    leaseDurationSeconds: e.config.lease_duration_sec,
+                    acquireTime: now_rfc3339.clone(),
+                    renewTime: now_rfc3339.clone(),
+                    leaseTransitions: 0u32,
+                },
+            }
+            let created: Result<Lease, K8sError> = try {
+                .Ok(K8sApi.create_lease(e.config.r#namespace, initial)?)
+            } catch {
+                err => .Err(err),
+            }
+            match created {
+                .Ok(saved) => {
+                    lease_record_acquired(mut e, saved, now_mono_ms)
+                    LeaseState.Leader
+                },
+                .Err(err) => {
+                    if e.is_leader {
+                        if err.is_conflict() {
+                            e.is_leader = false
+                            return LeaseState.SteppedDown {
+                                reason: "lease create conflict (409): ${err.message}",
+                            }
+                        }
+                        return lease_handle_transient_error(mut e, now_mono_ms, renew_deadline_ms, err)
+                    }
+                    LeaseState.Standby { holder: e.observed_holder.clone() }
+                },
+            }
+        },
+        .Some(lease) => {
+            if lease.spec.holderIdentity == e.config.identity {
+                let acquire_ts = if lease.spec.acquireTime.is_empty() {
+                    now_rfc3339.clone()
+                } else {
+                    lease.spec.acquireTime.clone()
+                }
+                let updated = Lease {
+                    apiVersion: "coordination.k8s.io/v1",
+                    kind: "Lease",
+                    metadata: lease.metadata.clone(),
+                    spec: LeaseSpec {
+                        holderIdentity: e.config.identity.clone(),
+                        leaseDurationSeconds: e.config.lease_duration_sec,
+                        acquireTime: acquire_ts,
+                        renewTime: now_rfc3339.clone(),
+                        leaseTransitions: lease.spec.leaseTransitions,
+                    },
+                }
+                let renewed: Result<Lease, K8sError> = try {
+                    .Ok(K8sApi.update_lease(e.config.r#namespace, updated)?)
+                } catch {
+                    err => .Err(err),
+                }
+                match renewed {
+                    .Ok(saved) => {
+                        lease_record_acquired(mut e, saved, now_mono_ms)
+                        LeaseState.Leader
+                    },
+                    .Err(err) => {
+                        if err.is_conflict() {
+                            e.is_leader = false
+                            return LeaseState.SteppedDown {
+                                reason: "lease renewal conflict (409): ${err.message}",
+                            }
+                        }
+                        lease_handle_transient_error(mut e, now_mono_ms, renew_deadline_ms, err)
+                    },
+                }
+            } else {
+                if e.is_leader {
+                    e.is_leader = false
+                    let new_holder = lease.spec.holderIdentity.clone()
+                    lease_record_observed(mut e, lease, now_mono_ms)
+                    return LeaseState.SteppedDown {
+                        reason: "lease taken over by $new_holder",
+                    }
+                }
+
+                // An explicitly vacated lease (`holderIdentity == ""`) may be claimed immediately.
+                let vacated = lease.spec.holderIdentity.is_empty()
+                let changed = !vacated && (
+                    e.observed_holder.is_empty()
+                        || lease.spec.holderIdentity != e.observed_holder
+                        || lease.metadata.resourceVersion != e.observed_rv
+                        || lease.spec.renewTime != e.observed_renew_time
+                )
+                if changed {
+                    lease_record_observed(mut e, lease, now_mono_ms)
+                    return LeaseState.Standby { holder: e.observed_holder.clone() }
+                }
+
+                let effective_duration_ms = if lease.spec.leaseDurationSeconds > 0u32 {
+                    lease.spec.leaseDurationSeconds.to_u64() * 1000u64
+                } else {
+                    lease_duration_ms
+                }
+                let expired = vacated || lease_deadline_elapsed(now_mono_ms, e.observed_holder_since_ms, effective_duration_ms)
+                if !expired {
+                    return LeaseState.Standby { holder: lease.spec.holderIdentity.clone() }
+                }
+
+                let next_transitions = if lease.spec.leaseTransitions == 0xffff_ffffu32 {
+                    lease.spec.leaseTransitions
+                } else {
+                    lease.spec.leaseTransitions + 1u32
+                }
+                let takeover = Lease {
+                    apiVersion: "coordination.k8s.io/v1",
+                    kind: "Lease",
+                    metadata: lease.metadata.clone(),
+                    spec: LeaseSpec {
+                        holderIdentity: e.config.identity.clone(),
+                        leaseDurationSeconds: e.config.lease_duration_sec,
+                        acquireTime: now_rfc3339.clone(),
+                        renewTime: now_rfc3339.clone(),
+                        leaseTransitions: next_transitions,
+                    },
+                }
+                let taken: Result<Lease, K8sError> = try {
+                    .Ok(K8sApi.update_lease(e.config.r#namespace, takeover)?)
+                } catch {
+                    err => .Err(err),
+                }
+                match taken {
+                    .Ok(saved) => {
+                        lease_record_acquired(mut e, saved, now_mono_ms)
+                        LeaseState.Leader
+                    },
+                    .Err(_) => {
+                        LeaseState.Standby { holder: lease.spec.holderIdentity.clone() }
+                    },
+                }
+            }
+        },
+    }
+}

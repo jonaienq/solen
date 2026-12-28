@@ -1,0 +1,356 @@
+namespace solen_operator
+
+/// Outcome of one elastic scaling reconciliation tick.
+@derive(Eq, Show)
+pub enum ScaleOutcome {
+    Noop,
+    RefusedBelowRf { desired: u32, rf: u32 },
+    WaitingForPods { ready: u32, target: u32 },
+    ScaleUpIssued { joining_csv: str },
+    WaitingForClusterReady,
+    DrainIssued { departing_csv: str },
+    WaitingForSafeToExit { pending_ids: Vec<u32> },
+    ScaledDown { from: u32, to: u32 },
+    Error { detail: str },
+}
+
+priv fn scaler_vec_contains_u32(xs: [u32], needle: u32) -> bool {
+    for i in 0u64..xs.len() {
+        if xs[i] == needle {
+            return true
+        }
+    }
+    false
+}
+
+priv fn scaler_push_unique_u32(mut xs: Vec<u32>, val: u32) {
+    if !scaler_vec_contains_u32(xs.view_of(), val) {
+        xs.push(val)
+    }
+}
+
+priv fn scaler_join_u32_csv(xs: [u32]) -> str {
+    let out = std.bytes.Bytes.with_capacity(xs.len() * 4u64)
+    for i in 0u64..xs.len() {
+        if i > 0u64 {
+            out.push_byte(',')
+        }
+        out.push_u64(xs[i].to_u64())
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn scaler_find_pod_by_ordinal(pods: [Pod], sts_name: str, ordinal: u32) -> Option<u64> {
+    for i in 0u64..pods.len() {
+        if pod_ordinal(pods[i].metadata.name, sts_name) is .Some(ord) && ord == ordinal {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn scaler_count_ready_pods(pods: [Pod]) -> u32 {
+    let count: u32 = 0u32
+    for i in 0u64..pods.len() {
+        if pod_is_ready(pods[i]) && pods[i].metadata.deletionTimestamp.is_none() {
+            count += 1u32
+        }
+    }
+    count
+}
+
+/// Queries `CLUSTER NODES` against pod 0 first, falling back to the first reachable Ready pod.
+priv fn scaler_query_nodes(
+    cluster: SolenCluster,
+    pods: [Pod],
+    password: str,
+    tls_ca: Option<str>,
+    tls_cert: Option<str>,
+    tls_key: Option<str>,
+) -> Result<(SolenEndpoint, Vec<ClusterNodeInfo>), AdminError> needs { SolenAdmin } {
+    let pod0_ep = cluster_pod_endpoint(cluster, 0u32, password, tls_ca, tls_cert, tls_key)
+    let first_err: AdminError = match try SolenAdmin.cluster_nodes(pod0_ep) {
+        .Ok(nodes) => return .Ok((pod0_ep, nodes)),
+        .Err(err) => err,
+    }
+    for i in 0u64..pods.len() {
+        if !pod_is_ready(pods[i]) || pods[i].metadata.deletionTimestamp.is_some() {
+            continue
+        }
+        let .Some(ord) = pod_ordinal(pods[i].metadata.name, cluster.metadata.name) else {
+            continue
+        }
+        if ord == 0u32 {
+            continue
+        }
+        let ep = cluster_pod_endpoint(cluster, ord, password, tls_ca, tls_cert, tls_key)
+        if (try SolenAdmin.cluster_nodes(ep)) is .Ok(nodes) {
+            return .Ok((ep, nodes))
+        }
+    }
+    .Err(first_err)
+}
+
+/// Reconciles elastic cluster scale-up and safe quorum-preserving scale-down.
+pub fn reconcile_scale(
+    cluster: SolenCluster,
+    sts: StatefulSet,
+    pods: [Pod],
+    password: str,
+    tls_ca: Option<str>,
+    tls_cert: Option<str>,
+    tls_key: Option<str>,
+) -> ScaleOutcome needs { K8sApi, SolenAdmin } {
+    let ns = cluster.metadata.r#namespace
+    let name = cluster.metadata.name
+    let uid = cluster.metadata.uid
+    let desired = cluster.spec.replicas
+    let rf = cluster.spec.replicationFactor
+
+    // Fail-closed RF floor guard: NEVER allow scaling below replicationFactor.
+    if desired < rf {
+        resp_emit_k8s_event(K8sEvent {
+            r#namespace: ns.clone(),
+            involvedKind: "SolenCluster",
+            involvedName: name.clone(),
+            involvedUid: uid.clone(),
+            r#type: "Warning",
+            reason: "ScaleRefused",
+            message: "Refusing to scale cluster $name to $desired replicas (below replicationFactor $rf)",
+        })
+        return ScaleOutcome.RefusedBelowRf { desired, rf }
+    }
+
+    let (admin_ep, nodes) = match scaler_query_nodes(cluster, pods, password, tls_ca, tls_cert, tls_key) {
+        .Ok(pair) => pair,
+        .Err(err) => return ScaleOutcome.Error { detail: "CLUSTER NODES failed: ${err.message}" },
+    }
+
+    let active_ids: Vec<u32> = []
+    let draining_ids: Vec<u32> = []
+    let failed_ids: Vec<u32> = []
+    for i in 0u64..nodes.len() {
+        let n = nodes[i]
+        if n.is_failed {
+            scaler_push_unique_u32(mut failed_ids, n.node_id)
+        } else if n.is_draining {
+            scaler_push_unique_u32(mut draining_ids, n.node_id)
+        } else if n.is_active() {
+            scaler_push_unique_u32(mut active_ids, n.node_id)
+        }
+    }
+    active_ids.sort()
+    draining_ids.sort()
+    failed_ids.sort()
+
+    // Fail closed if any surviving member in 0..min(desired, sts.spec.replicas) is failed.
+    let min_surviving = if desired < sts.spec.replicas { desired } else { sts.spec.replicas }
+    let has_failed_survivor = for i in 0u64..failed_ids.len() {
+        if failed_ids[i] < min_surviving {
+            break true
+        }
+    } else {
+        false
+    }
+    if has_failed_survivor {
+        return ScaleOutcome.Error { detail: "cluster has failed surviving voter(s); postponing scale" }
+    }
+
+    // ---- Scale-Up (`desired > active` or missing ordinals in 0..desired) ----
+    let joining_ids: Vec<u32> = []
+    for ord in 0u32..desired {
+        if !scaler_vec_contains_u32(active_ids.view_of(), ord) {
+            joining_ids.push(ord)
+        }
+    }
+
+    if !joining_ids.is_empty() {
+        if sts.spec.replicas < desired {
+            let patch_res = try K8sApi.patch_statefulset_replicas(ns, name, desired)
+            if patch_res is .Err(err) {
+                return ScaleOutcome.Error { detail: "failed to scale up StatefulSet: ${err.message}" }
+            }
+            return ScaleOutcome.WaitingForPods {
+                ready: scaler_count_ready_pods(pods),
+                target: desired,
+            }
+        }
+
+        // Verify every joining pod is Ready in Kubernetes AND responds `PING == true`.
+        let ready_target_count: u32 = 0u32
+        let all_joining_ready = true
+        for ord in 0u32..desired {
+            let pod_ok = match scaler_find_pod_by_ordinal(pods, name, ord) {
+                .Some(idx) => pod_is_ready(pods[idx]) && pods[idx].metadata.deletionTimestamp.is_none(),
+                .None => false,
+            }
+            if !pod_ok {
+                if scaler_vec_contains_u32(joining_ids.view_of(), ord) {
+                    all_joining_ready = false
+                }
+                continue
+            }
+            if scaler_vec_contains_u32(joining_ids.view_of(), ord) {
+                let ep = cluster_pod_endpoint(cluster, ord, password, tls_ca, tls_cert, tls_key)
+                let ping_ok = match try SolenAdmin.ping(ep) {
+                    .Ok(ok) => ok,
+                    .Err(_) => false,
+                }
+                if ping_ok {
+                    ready_target_count += 1u32
+                } else {
+                    all_joining_ready = false
+                }
+            } else {
+                ready_target_count += 1u32
+            }
+        }
+
+        if !all_joining_ready {
+            return ScaleOutcome.WaitingForPods {
+                ready: ready_target_count,
+                target: desired,
+            }
+        }
+
+        // Build joining peers CSV and issue `CLUSTER SCALEUP`.
+        let peers_buf = std.bytes.Bytes.with_capacity(joining_ids.len() * 64u64)
+        for i in 0u64..joining_ids.len() {
+            if i > 0u64 {
+                peers_buf.push_byte(',')
+            }
+            peers_buf.push_str(cluster_peer_entry(cluster, joining_ids[i]))
+        }
+        let joining_csv = std.bytes.Bytes.into_str_lossy(move peers_buf)
+
+        let su_res = try SolenAdmin.cluster_scaleup(admin_ep, joining_csv)
+        if su_res is .Err(err) {
+            return ScaleOutcome.Error { detail: "CLUSTER SCALEUP failed: ${err.message}" }
+        }
+
+        let is_ready = match try SolenAdmin.cluster_ready(admin_ep) {
+            .Ok(r) => r,
+            .Err(_) => false,
+        }
+        if !is_ready {
+            return ScaleOutcome.WaitingForClusterReady
+        }
+        resp_emit_k8s_event(K8sEvent {
+            r#namespace: ns.clone(),
+            involvedKind: "SolenCluster",
+            involvedName: name.clone(),
+            involvedUid: uid.clone(),
+            r#type: "Normal",
+            reason: "ScaledUp",
+            message: "Issued CLUSTER SCALEUP ($joining_csv) and verified CLUSTER READY",
+        })
+        return ScaleOutcome.ScaleUpIssued { joining_csv }
+    }
+
+    // ---- Safe Scale-Down (`desired < sts.spec.replicas` or nodes with ID >= desired) ----
+    let departing_not_draining: Vec<u32> = []
+    let departing_all: Vec<u32> = []
+
+    for i in 0u64..nodes.len() {
+        let n = nodes[i]
+        if n.node_id >= desired {
+            scaler_push_unique_u32(mut departing_all, n.node_id)
+            if !n.is_draining {
+                scaler_push_unique_u32(mut departing_not_draining, n.node_id)
+            }
+        }
+    }
+    if sts.spec.replicas > desired {
+        for ord in desired..sts.spec.replicas {
+            scaler_push_unique_u32(mut departing_all, ord)
+        }
+    }
+    departing_not_draining.sort()
+    departing_all.sort()
+
+    if !departing_all.is_empty() {
+        // Second fail-closed RF check on surviving active nodes.
+        let surviving_active: u32 = 0u32
+        for i in 0u64..active_ids.len() {
+            if active_ids[i] < desired {
+                surviving_active += 1u32
+            }
+        }
+        if surviving_active < rf {
+            resp_emit_k8s_event(K8sEvent {
+                r#namespace: ns.clone(),
+                involvedKind: "SolenCluster",
+                involvedName: name.clone(),
+                involvedUid: uid.clone(),
+                r#type: "Warning",
+                reason: "ScaleRefused",
+                message: "Refusing scale-down: only $surviving_active surviving active voter(s) < RF=$rf",
+            })
+            return ScaleOutcome.RefusedBelowRf { desired, rf }
+        }
+
+        // Step 1: Issue `CLUSTER DRAINNODE` once for departing nodes not yet `nofailover`.
+        if !departing_not_draining.is_empty() {
+            let departing_csv = scaler_join_u32_csv(departing_not_draining.view_of())
+            let drain_res = try SolenAdmin.cluster_drainnode(admin_ep, departing_csv)
+            if drain_res is .Err(err) {
+                return ScaleOutcome.Error { detail: "CLUSTER DRAINNODE failed: ${err.message}" }
+            }
+            resp_emit_k8s_event(K8sEvent {
+                r#namespace: ns.clone(),
+                involvedKind: "SolenCluster",
+                involvedName: name.clone(),
+                involvedUid: uid.clone(),
+                r#type: "Normal",
+                reason: "DrainNodeIssued",
+                message: "Issued CLUSTER DRAINNODE $departing_csv prior to StatefulSet shrink",
+            })
+            return ScaleOutcome.DrainIssued { departing_csv }
+        }
+
+        // Step 2: Poll `CLUSTER SAFETOEXIT <id>` for EVERY departing node ID before shrinking STS.
+        let pending_ids: Vec<u32> = []
+        for i in 0u64..departing_all.len() {
+            let id = departing_all[i]
+            let safe = match try SolenAdmin.cluster_safetoexit(admin_ep, id) {
+                .Ok(ok) => ok,
+                .Err(_) => false,
+            }
+            if !safe {
+                pending_ids.push(id)
+            }
+        }
+        if !pending_ids.is_empty() {
+            return ScaleOutcome.WaitingForSafeToExit { pending_ids }
+        }
+
+        // Step 3: ONLY AFTER ALL departing nodes report SAFETOEXIT == 1, shrink StatefulSet.
+        if sts.spec.replicas > desired {
+            let old_replicas = sts.spec.replicas
+            let shrink_res = try K8sApi.patch_statefulset_replicas(ns, name, desired)
+            if shrink_res is .Err(err) {
+                return ScaleOutcome.Error { detail: "failed to shrink StatefulSet: ${err.message}" }
+            }
+            resp_emit_k8s_event(K8sEvent {
+                r#namespace: ns.clone(),
+                involvedKind: "SolenCluster",
+                involvedName: name.clone(),
+                involvedUid: uid.clone(),
+                r#type: "Normal",
+                reason: "ScaledDown",
+                message: "All departing nodes reported SAFETOEXIT=1; scaled StatefulSet from $old_replicas to $desired",
+            })
+            return ScaleOutcome.ScaledDown { from: old_replicas, to: desired }
+        }
+    }
+
+    // Steady-state readiness check (handles post-SCALEUP convergence ticks).
+    let steady_ready = match try SolenAdmin.cluster_ready(admin_ep) {
+        .Ok(r) => r,
+        .Err(_) => false,
+    }
+    if !steady_ready {
+        return ScaleOutcome.WaitingForClusterReady
+    }
+    ScaleOutcome.Noop
+}

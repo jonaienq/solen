@@ -59,7 +59,7 @@ Measured on `m1.local` (all 3 pods + 3 parallel `valkey-benchmark` clients on on
 ### Verified Drop-In Compatibility, Security & Chaos Resilience
 
 - **203 Redis/Valkey commands + official SDK compatibility (zero phantom commands):** Full `COMMAND`/`INFO`/`COUNT`/`GETKEYS`, Strings (`GETRANGE`/`SETRANGE`/`MSETEX`/`DELEX`/`LCS`/`COPY`), Hashes (`HEXPIRE`/`HSETEX`/`HGETEX`/`HGETDEL`/`HTTL`/`HPTTL`/`HPERSIST`/`HRANDFIELD`/`HSCAN`), Lists (`LPOS`/`LMPOP`/`BLMPOP`/`BLPOP`/`BRPOP`/`LMOVE`/`BLMOVE`/`RPOPLPUSH`/`BRPOPLPUSH`), Sets (`SMISMEMBER`/`SINTER`/`SUNION`/`SDIFF`/`SINTERCARD`/`*STORE`/`SSCAN`), Sorted Sets (`ZRANGE BYSCORE|BYLEX|REV|LIMIT`/`ZREVRANK`/`ZMSCORE`/`ZLEXCOUNT`/`ZUNION*`/`ZINTER*`/`ZDIFF*`/`ZMPOP`/`BZMPOP`/`BZPOPMIN`/`BZPOPMAX`/`ZSCAN`), Streams (`XADD <ms>-*`/`XLEN`/`XRANGE`/`XREVRANGE`/`XREAD BLOCK`/`XDEL`/`XTRIM MINID|MAXLEN`/`XSETID`/`XINFO`/`XGROUP`/`XREADGROUP NOACK`/`XCLAIM`/`XAUTOCLAIM`/`XACK`/`XPENDING`), Bitmaps (`SETBIT`/`GETBIT`/`BITCOUNT`/`BITPOS`/`BITOP`), HyperLogLog (`PFADD`/`PFCOUNT`/`PFMERGE` with strict CVE-2025-32023 sparse/dense validation), Pub/Sub & Sharded Pub/Sub, `WATCH`/`UNWATCH`/`MULTI`/`EXEC` (`EXECABORT`), bounded pure-Blood Lua 5.1 VM (`EVAL`/`EVALSHA`/`EVAL_RO`/`EVALSHA_RO`/`SCRIPT SHOW` with `pcall`/`xpcall`, `cjson`, `bit`, `table.sort`, metatables, heap/DAG caps, cross-core routing), TLS 1.3 + mTLS with zero-downtime cert hot-reload (`--tls-cert-file`/`--tls-key-file`/`--tls-ca-cert-file`/`--cluster-tls`), HMAC-SHA256 cluster-bus auth (`--cluster-secret`), multi-user `ACL` (`SETUSER`/`DELUSER`/`GETUSER`/`LIST`/`LOAD` + `--acl-file` + live epoch revocation), `SLOWLOG`, and non-blocking Prometheus `/metrics` (`--metrics-port`).
-- **Consolidated verification suites:** **132 / 132** guarded Blood tests (`0` lint findings), **80 / 80** compatibility checks across `standalone-1c`, `standalone-4c`, `cluster-moved`, and `cluster-proxy` (`tests/compat/test_redis_compat.py`), **117 / 117** consolidated peer regression checks ported from Valkey, DragonflyDB, Microsoft Garnet, and Apache Kvrocks (`tests/compat/test_peer_consolidated.py`), Valkey 8.1 TCL parity runner (`tests/compat/run_valkey_tcl.sh`), and official **`redis-py`**, **`ioredis`**, and **`go-redis/v9`** SDK suites (`tests/compat/test_clients_docker.sh`).
+- **Consolidated verification suites:** **132 / 132** guarded server tests + **29 / 29** guarded `solen-operator` tests (`0` lint findings across both packages), **80 / 80** compatibility checks across `standalone-1c`, `standalone-4c`, `cluster-moved`, and `cluster-proxy` (`tests/compat/test_redis_compat.py`), **117 / 117** consolidated peer regression checks ported from Valkey, DragonflyDB, Microsoft Garnet, and Apache Kvrocks (`tests/compat/test_peer_consolidated.py`), Valkey 8.1 TCL parity runner (`tests/compat/run_valkey_tcl.sh`), operator E2E binary verification (`operator/tests/test_operator_e2e.py`), and official **`redis-py`**, **`ioredis`**, and **`go-redis/v9`** SDK suites (`tests/compat/test_clients_docker.sh`).
 - **Jepsen-style linearizability & nemesis soak (`tests/compat/jepsen_nemesis.py`):**
   - `quorum-durable` (1-core, 30.5s): **781,521 ops** across 26 faults (rolling `kill -9`, live `3 -> 6 -> 4 -> 3` scaling to `{0:6, 1:6, 2:6, 3:6, 4:6, 5:6}`, and simultaneous all-pod `kill -9` + cold WAL restart) -> **0 linearizability violations**, **500/500 seeded keys intact**, **`[532, 532, 532]` exact convergence**.
   - `quorum-ram` (4-core, 25.9s): **708,057 ops** across 23 faults (rolling `kill -9` + live `3 -> 6 -> 4 -> 3`) -> **0 linearizability violations**, **500/500 seeded keys intact**, **`[532, 532, 532]` exact convergence**.
@@ -121,20 +121,26 @@ valkey-cli -p 17000 CLUSTER DRAINNODE "5,4,3"
 valkey-cli -p 17000 CLUSTER SAFETOEXIT 5   # wait for :1 before terminating each pod
 ```
 
-### Kubernetes, Helm & Zero-Data-Loss Autoscaler
+### Kubernetes Operator (`solen-operator`), Helm & Zero-Data-Loss Scaling
+
+`solen-operator` ([operator/](operator/)) is a native 1.5 MB Blood `0.0.25+` Kubernetes operator using OpenSSL 3 FFI (`http.Tls`, TLS 1.2/1.3, custom CA, mTLS, dual-stack IPv4/IPv6), Server-Side Apply, chunked NDJSON watch streams, and `coordination.k8s.io/v1` Lease leader election:
+
+- **CRDs with CEL validation & HPA/KEDA `/scale`:** `SolenCluster` ([operator/crds/solenclusters.solen.io.yaml](operator/crds/solenclusters.solen.io.yaml)) and `SolenBackup` ([operator/crds/solenbackups.solen.io.yaml](operator/crds/solenbackups.solen.io.yaml)).
+- **Quorum-safe lifecycle automation:** `OnDelete` StatefulSet topology with hostname-first peers, automatic `--join` on ordinals `>= rf`, `0400` file-mounted TLS/ACL Secrets (zero env-var passwords), RF-preserving elastic `3 <-> 6+` scaling (`CLUSTER SCALEUP` / `CLUSTER DRAINNODE` / `CLUSTER SAFETOEXIT`), strict 1-pod-at-a-time rolling upgrades, `NotReady` grace-period healing, zero-restart TLS/ACL hot-reload, cron/on-demand backups with retention pruning, and `/healthz`, `/readyz`, `/metrics`.
 
 ```sh
 helm install solen ./deploy/charts/solen \
-  --set replicaCount=3 \
+  --set replicas=3 \
   --set cores=4 \
   --set durability=quorum-durable \
   --set metrics.enabled=true \
-  --set autoscaler.enabled=true
+  --set operator.enabled=true
 ```
 
+- Native Blood Kubernetes Operator + CRDs + Dockerfile: [operator/](operator/)
 - Raw StatefulSet manifest: [deploy/k8s-cluster-rf3.yaml](deploy/k8s-cluster-rf3.yaml)
-- Zero-dependency StatefulSet autoscaler (`CLUSTER SCALEUP` / `CLUSTER DRAINNODE` / `CLUSTER SAFETOEXIT`): [deploy/k8s-autoscaler.yaml](deploy/k8s-autoscaler.yaml) & [deploy/autoscaler/solen_autoscaler.py](deploy/autoscaler/solen_autoscaler.py)
-- Production Helm v3 chart (StatefulSet, PDB, headless/client Services, NetworkPolicy, ServiceMonitor, optional autoscaler): [deploy/charts/solen/](deploy/charts/solen/)
+- Lightweight standalone autoscaler (`CLUSTER SCALEUP` / `CLUSTER DRAINNODE` / `CLUSTER SAFETOEXIT`): [deploy/k8s-autoscaler.yaml](deploy/k8s-autoscaler.yaml) & [deploy/autoscaler/solen_autoscaler.py](deploy/autoscaler/solen_autoscaler.py)
+- Production Helm v3 chart (CRDs, `solen-operator` Deployment/RBAC, StatefulSet, PDB, headless/client Services, ServiceMonitor): [deploy/charts/solen/](deploy/charts/solen/)
 - Docs site: [solen.bloodpkgs.org](https://solen.bloodpkgs.org/)
 
 ## License

@@ -1,0 +1,207 @@
+namespace solen_operator
+
+/// Nanoseconds per second for `schedule.CronSchedule` UTC epoch conversions.
+priv const BACKUP_NS_PER_SEC: i64 = 1_000_000_000i64
+
+/// Outcome of one `SolenBackup` reconciliation tick.
+@derive(Eq, Show)
+pub enum BackupOutcome {
+    Skipped,
+    NotDue { next_sec: u64 },
+    Completed { snapshot_id: str, pruned: u32 },
+    Failed { detail: str },
+}
+
+priv fn backup_pick_ready_pod(
+    cluster: SolenCluster,
+    pods: [Pod],
+) -> Option<(u32, str)> {
+    let best: Option<(u32, str)> = .None
+    for i in 0u64..pods.len() {
+        let p = pods[i]
+        if !pod_is_ready(p) || p.metadata.deletionTimestamp.is_some() {
+            continue
+        }
+        let .Some(ord) = pod_ordinal(p.metadata.name, cluster.metadata.name) else {
+            continue
+        }
+        match best {
+            .None => best = .Some((ord, p.metadata.name.clone())),
+            .Some((cur_ord, _)) => {
+                if ord < cur_ord {
+                    best = .Some((ord, p.metadata.name.clone()))
+                }
+            },
+        }
+    }
+    best
+}
+
+priv fn backup_next_sec_utc(cron: schedule.CronSchedule, after_sec: u64) -> Option<u64> {
+    let after_ns = after_sec.to_i64() * BACKUP_NS_PER_SEC
+    match cron.next_after_utc(after_ns) {
+        .Some(next_ns) if next_ns >= 0i64 => .Some((next_ns / BACKUP_NS_PER_SEC).to_u64()),
+        _ => .None,
+    }
+}
+
+priv fn backup_record_failure(
+    backup: SolenBackup,
+    detail: str,
+) -> BackupOutcome needs { K8sApi } {
+    let failed_status = SolenBackupStatus {
+        phase: "Failed",
+        lastBackupTimeSec: backup.status.lastBackupTimeSec,
+        nextScheduledTimeSec: backup.status.nextScheduledTimeSec,
+        lastSnapshotId: backup.status.lastSnapshotId.clone(),
+        message: detail.clone(),
+        history: backup.status.history.clone(),
+    }
+    match try K8sApi.patch_backup_status(backup.metadata.r#namespace, backup.metadata.name, failed_status) {
+        .Ok(_) => {},
+        .Err(K8sError { .. }) => {},
+    }
+    resp_emit_k8s_event(K8sEvent {
+        r#namespace: backup.metadata.r#namespace.clone(),
+        involvedKind: "SolenBackup",
+        involvedName: backup.metadata.name.clone(),
+        involvedUid: backup.metadata.uid.clone(),
+        r#type: "Warning",
+        reason: "BackupFailed",
+        message: detail.clone(),
+    })
+    BackupOutcome.Failed { detail: detail.clone() }
+}
+
+/// Reconciles on-demand and cron-scheduled `SolenBackup` snapshots with retention pruning.
+pub fn reconcile_backup(
+    backup: SolenBackup,
+    cluster: SolenCluster,
+    pods: [Pod],
+    now_epoch_sec: u64,
+    password: str,
+    tls_ca: Option<str>,
+    tls_cert: Option<str>,
+    tls_key: Option<str>,
+) -> BackupOutcome needs { K8sApi, SolenAdmin } {
+    let sched_expr = backup.spec.schedule.trim()
+    let parsed_cron: Option<schedule.CronSchedule> = .None
+
+    if sched_expr.is_empty() {
+        // On-demand backup: idempotently skip once completed.
+        if backup.status.phase == "Completed" {
+            return BackupOutcome.Skipped
+        }
+    } else {
+        let cron = match try schedule.CronSchedule.parse(sched_expr) {
+            .Ok(c) => c,
+            .Err(err) => return backup_record_failure(backup, "invalid cron schedule '$sched_expr': $err"),
+        }
+        if backup.status.lastBackupTimeSec > 0u64 {
+            let .Some(due_sec) = backup_next_sec_utc(cron, backup.status.lastBackupTimeSec) else {
+                return backup_record_failure(backup, "cron schedule '$sched_expr' has no next occurrence")
+            }
+            if now_epoch_sec < due_sec {
+                return BackupOutcome.NotDue { next_sec: due_sec }
+            }
+        } else if backup.status.nextScheduledTimeSec > 0u64 {
+            if now_epoch_sec < backup.status.nextScheduledTimeSec {
+                return BackupOutcome.NotDue { next_sec: backup.status.nextScheduledTimeSec }
+            }
+        } else {
+            let now_ns = now_epoch_sec.to_i64() * BACKUP_NS_PER_SEC
+            if !cron.matches_at_offset(now_ns, 0i64) {
+                let .Some(next_sec) = backup_next_sec_utc(cron, now_epoch_sec) else {
+                    return backup_record_failure(backup, "cron schedule '$sched_expr' has no next occurrence")
+                }
+                let scheduled_status = SolenBackupStatus {
+                    phase: "Scheduled",
+                    lastBackupTimeSec: 0u64,
+                    nextScheduledTimeSec: next_sec,
+                    lastSnapshotId: backup.status.lastSnapshotId.clone(),
+                    message: "Scheduled next backup at epoch $next_sec",
+                    history: backup.status.history.clone(),
+                }
+                match try K8sApi.patch_backup_status(
+                    backup.metadata.r#namespace,
+                    backup.metadata.name,
+                    scheduled_status,
+                ) {
+                    .Ok(_) => {},
+                    .Err(K8sError { .. }) => {},
+                }
+                return BackupOutcome.NotDue { next_sec }
+            }
+        }
+        parsed_cron = .Some(cron)
+    }
+
+    let .Some((ord, pod_name)) = backup_pick_ready_pod(cluster, pods) else {
+        return backup_record_failure(backup, "no ready pod available in cluster '${cluster.metadata.name}'")
+    }
+
+    let ep = cluster_pod_endpoint(cluster, ord, password, tls_ca, tls_cert, tls_key)
+    let ready_ok = match try SolenAdmin.cluster_ready(ep) {
+        .Ok(ok) => ok,
+        .Err(err) => return backup_record_failure(backup, "CLUSTER READY check failed on $pod_name: ${err.message}"),
+    }
+    if !ready_ok {
+        return backup_record_failure(backup, "cluster '${cluster.metadata.name}' is not ready for backup")
+    }
+
+    let reply_text = match try SolenAdmin.bgsave(ep) {
+        .Ok(text) => text,
+        .Err(err) => return backup_record_failure(backup, "BGSAVE failed on $pod_name: ${err.message}"),
+    }
+
+    let snapshot_id = "${cluster.metadata.name}-$now_epoch_sec"
+    let history = backup.status.history.clone()
+    history.push(SolenBackupRecord {
+        snapshotId: snapshot_id.clone(),
+        timestampSec: now_epoch_sec,
+        podName: pod_name.clone(),
+        status: "Completed",
+    })
+
+    let pruned: u32 = 0u32
+    let keep = backup.spec.retentionCount.to_u64()
+    if keep > 0u64 && history.len() > keep {
+        let drop_n = history.len() - keep
+        let kept: Vec<SolenBackupRecord> = Vec.with_capacity<SolenBackupRecord>(keep)
+        for i in drop_n..history.len() {
+            kept.push(history[i].clone())
+        }
+        history = kept
+        pruned = drop_n.to_u32()
+    }
+
+    let next_scheduled: u64 = match parsed_cron {
+        .Some(cron) => backup_next_sec_utc(cron, now_epoch_sec) ?? 0u64,
+        .None => 0u64,
+    }
+
+    let new_status = SolenBackupStatus {
+        phase: "Completed",
+        lastBackupTimeSec: now_epoch_sec,
+        nextScheduledTimeSec: next_scheduled,
+        lastSnapshotId: snapshot_id.clone(),
+        message: reply_text,
+        history,
+    }
+
+    let patch_res = try K8sApi.patch_backup_status(backup.metadata.r#namespace, backup.metadata.name, new_status)
+    if patch_res is .Err(err) {
+        return BackupOutcome.Failed { detail: "failed to patch backup status: ${err.message}" }
+    }
+
+    resp_emit_k8s_event(K8sEvent {
+        r#namespace: backup.metadata.r#namespace.clone(),
+        involvedKind: "SolenBackup",
+        involvedName: backup.metadata.name.clone(),
+        involvedUid: backup.metadata.uid.clone(),
+        r#type: "Normal",
+        reason: "BackupCompleted",
+        message: "Completed snapshot $snapshot_id on $pod_name (pruned $pruned old record(s))",
+    })
+    BackupOutcome.Completed { snapshot_id, pruned }
+}

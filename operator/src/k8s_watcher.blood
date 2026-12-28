@@ -1,0 +1,574 @@
+namespace solen_operator
+
+/// Hard 16 MiB Never-OOM line ceiling for NDJSON Kubernetes watch streams.
+pub const WATCH_MAX_LINE_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+
+/// Poll slice (50 ms) while handshaking a cancellable TLS watch stream.
+priv const WATCH_HANDSHAKE_SLICE_NS: u64 = 50_000_000u64
+
+/// Category of failure returned by `NdjsonWatchDecoder` / `parse_watch_event_json`.
+@derive(Copy, Eq, Show)
+pub enum WatchDecodeErrorKind {
+    LineTooLarge,
+    InvalidJson,
+    UnknownEventType,
+    InvalidUtf8,
+}
+
+/// Failure raised when a watch stream line violates the 16 MiB cap or NDJSON schema.
+@derive(Eq, Show)
+pub struct WatchDecodeError {
+    pub kind: WatchDecodeErrorKind
+    pub detail: str
+}
+
+/// Terminal outcome returned by `watch_clusters_once` / `watch_resource_once`.
+@derive(Eq, Show)
+pub enum WatchExitReason {
+    GoneRelistRequired,
+    StreamEnded,
+    Cancelled,
+    StoppedByCallback,
+    TransportError { detail: str },
+}
+
+/// Bounded streaming NDJSON watch line decoder with a hard Never-OOM line cap (default 16 MiB).
+pub struct NdjsonWatchDecoder {
+    priv buf: std.bytes.Bytes
+    priv max_line_bytes: u64
+}
+
+/// Creates an `NdjsonWatchDecoder` enforcing the default 16 MiB hard line limit.
+pub fn NdjsonWatchDecoder.new() -> NdjsonWatchDecoder {
+    NdjsonWatchDecoder {
+        buf: std.bytes.Bytes.new(),
+        max_line_bytes: WATCH_MAX_LINE_BYTES,
+    }
+}
+
+priv fn ndjson_decoder_with_max_line_bytes(max_line_bytes: u64) -> NdjsonWatchDecoder {
+    let cap = if max_line_bytes == 0u64 { WATCH_MAX_LINE_BYTES } else { max_line_bytes }
+    NdjsonWatchDecoder {
+        buf: std.bytes.Bytes.new(),
+        max_line_bytes: cap,
+    }
+}
+
+priv fn ndjson_decoder_buffered_len(d: NdjsonWatchDecoder) -> u64 {
+    d.buf.len()
+}
+
+priv fn watch_trim_ascii_ws_bounds(data: [u8]) -> (u64, u64) {
+    let start: u64 = 0u64
+    let end: u64 = data.len()
+    while start < end {
+        let b = data[start]
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+            start += 1u64
+        } else {
+            break
+        }
+    }
+    while end > start {
+        let b = data[end - 1u64]
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+            end -= 1u64
+        } else {
+            break
+        }
+    }
+    (start, end)
+}
+
+/// Parses a single Kubernetes NDJSON watch frame `{"type":"...","object":{...}}`
+/// using zero-allocation `std.json.Cursor` scanning while preserving `raw_object_json`.
+pub fn parse_watch_event_json(line: [u8]) -> WatchEvent fails { WatchDecodeError } {
+    let cur = std.json.Cursor.new(line)
+    let ev_type: str = try {
+        cur.field("type")?.as_str()?
+    } catch {
+        std.json.Bad { at, .. } => fail WatchDecodeError {
+            kind: WatchDecodeErrorKind.InvalidJson,
+            detail: "missing or invalid watch event \"type\" at byte $at",
+        },
+    }
+    let kind: WatchEventKind = if ev_type == "ADDED" {
+        WatchEventKind.Added
+    } else if ev_type == "MODIFIED" {
+        WatchEventKind.Modified
+    } else if ev_type == "DELETED" {
+        WatchEventKind.Deleted
+    } else if ev_type == "BOOKMARK" {
+        WatchEventKind.Bookmark
+    } else if ev_type == "ERROR" {
+        WatchEventKind.Error
+    } else {
+        fail WatchDecodeError {
+            kind: WatchDecodeErrorKind.UnknownEventType,
+            detail: "unknown Kubernetes watch event type \"$ev_type\"",
+        }
+    }
+    let obj = try {
+        cur.field("object")?
+    } catch {
+        std.json.Bad { at, .. } => fail WatchDecodeError {
+            kind: WatchDecodeErrorKind.InvalidJson,
+            detail: "missing or invalid watch event \"object\" at byte $at",
+        },
+    }
+    let raw_slice = try {
+        obj.raw()?
+    } catch {
+        std.json.Bad { at, .. } => fail WatchDecodeError {
+            kind: WatchDecodeErrorKind.InvalidJson,
+            detail: "malformed watch event \"object\" JSON at byte $at",
+        },
+    }
+    let raw_object_json = try {
+        std.text.from_utf8_slice(raw_slice)?
+    } catch {
+        std.Malformed { .. } => fail WatchDecodeError {
+            kind: WatchDecodeErrorKind.InvalidUtf8,
+            detail: "watch event \"object\" is not valid UTF-8",
+        },
+    }
+    let rv_opt: Option<str> = try {
+        match obj.opt_field("metadata")? {
+            .Some(meta) => meta.opt_str("resourceVersion")?,
+            .None => .None,
+        }
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let resource_version: str = rv_opt ?? ""
+    let error_code_u64: u64 = try {
+        obj.opt_u64("code")? ?? 0u64
+    } catch {
+        std.json.Bad { .. } => 0u64,
+    }
+    let error_code: u16 = if error_code_u64 > 65_535u64 { 65_535u16 } else { error_code_u64.to_u16() }
+    let err_msg_opt: Option<str> = try {
+        obj.opt_str("message")?
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let error_message: str = err_msg_opt ?? ""
+    WatchEvent {
+        kind,
+        resource_version,
+        raw_object_json,
+        error_code,
+        error_message,
+    }
+}
+
+priv fn watch_decode_line_into(line: [u8], mut out: Vec<WatchEvent>) fails { WatchDecodeError } {
+    let (s, e) = watch_trim_ascii_ws_bounds(line)
+    if s >= e {
+        return
+    }
+    let ev = parse_watch_event_json(line[s..e])?
+    out.push(ev)
+}
+
+/// Feeds an arbitrary transport byte chunk into the NDJSON decoder, appending any completed
+/// `WatchEvent` frames to `out`. Rejects any single line exceeding `max_line_bytes` BEFORE
+/// buffering it, guaranteeing bounded memory usage (Never-OOM).
+pub fn NdjsonWatchDecoder.push_chunk(
+    mut d: NdjsonWatchDecoder,
+    chunk: [u8],
+    mut out: Vec<WatchEvent>,
+) fails { WatchDecodeError } {
+    let pos: u64 = 0u64
+    let n = chunk.len()
+    while pos < n {
+        let nl_opt: Option<u64> = for i in pos..n {
+            if chunk[i] == '\n' {
+                break .Some(i)
+            }
+        } else {
+            .None
+        }
+        match nl_opt {
+            .Some(nl_idx) => {
+                let seg_len = nl_idx - pos
+                let line_len = d.buf.len() + seg_len
+                if line_len > d.max_line_bytes {
+                    d.buf.clear()
+                    fail WatchDecodeError {
+                        kind: WatchDecodeErrorKind.LineTooLarge,
+                        detail: "watch NDJSON line of $line_len bytes exceeds hard limit of ${d.max_line_bytes} bytes",
+                    }
+                }
+                if d.buf.is_empty() {
+                    watch_decode_line_into(chunk[pos..nl_idx], mut out)?
+                } else {
+                    if seg_len > 0u64 {
+                        d.buf.push_bytes(chunk[pos..nl_idx])
+                    }
+                    let res: Result<(), WatchDecodeError> = try {
+                        watch_decode_line_into(d.buf.view_of(), mut out)?
+                        .Ok(())
+                    } catch {
+                        err => .Err(err),
+                    }
+                    d.buf.clear()
+                    if res is .Err(err) {
+                        fail err
+                    }
+                }
+                pos = nl_idx + 1u64
+            },
+            .None => {
+                let tail_len = n - pos
+                let projected = d.buf.len() + tail_len
+                if projected > d.max_line_bytes {
+                    d.buf.clear()
+                    fail WatchDecodeError {
+                        kind: WatchDecodeErrorKind.LineTooLarge,
+                        detail: "watch NDJSON partial line of $projected bytes exceeds hard limit of ${d.max_line_bytes} bytes",
+                    }
+                }
+                if tail_len > 0u64 {
+                    d.buf.push_bytes(chunk[pos..n])
+                }
+                pos = n
+            },
+        }
+    }
+}
+
+/// Flushes any trailing unterminated NDJSON line at stream EOF.
+pub fn NdjsonWatchDecoder.finish(
+    mut d: NdjsonWatchDecoder,
+    mut out: Vec<WatchEvent>,
+) fails { WatchDecodeError } {
+    if d.buf.is_empty() {
+        return
+    }
+    let res: Result<(), WatchDecodeError> = try {
+        watch_decode_line_into(d.buf.view_of(), mut out)?
+        .Ok(())
+    } catch {
+        err => .Err(err),
+    }
+    d.buf.clear()
+    if res is .Err(err) {
+        fail err
+    }
+}
+
+// ============================================================================
+// Watch Reconnect Exponential Backoff (`schedule` package)
+// ============================================================================
+
+/// Exponential backoff with equal jitter powered by Blood's `schedule` package.
+pub struct WatchBackoff {
+    priv driver: schedule.Driver
+    priv prng_state: u64
+    priv max_ns: u64
+}
+
+@overflow(wrap)
+priv fn watch_splitmix64_next(mut state: u64) -> u64 {
+    state += 0x9e37_79b9_7f4a_7c15u64
+    let z = state
+    let z = (z ^ (z >> 30u64)) * 0xbf58_476d_1ce4_e5b9u64
+    let z = (z ^ (z >> 27u64)) * 0x94d0_49bb_1331_11ebu64
+    z ^ (z >> 31u64)
+}
+
+/// Creates a bounded exponential backoff schedule with equal jitter (`[delay/2, delay]`).
+pub fn WatchBackoff.new(
+    base_ms: u64 = 250u64,
+    max_ms: u64 = 30_000u64,
+    seed: u64 = 0x501e_0001u64,
+) -> WatchBackoff {
+    let eff_base_ms = if base_ms == 0u64 { 250u64 } else { base_ms }
+    let eff_max_ms = if max_ms < eff_base_ms { eff_base_ms } else { max_ms }
+    let base_ns = schedule.ms(eff_base_ms)
+    let max_ns = schedule.ms(eff_max_ms)
+    let sched: schedule.Schedule = try {
+        let s1 = schedule.exponential(base_ns).capped(max_ns)?
+        s1.jittered(schedule.Jitter.Equal)?
+    } catch {
+        schedule.Error { .. } => schedule.fixed(base_ns),
+    }
+    WatchBackoff {
+        driver: schedule.Driver.new(move sched),
+        prng_state: if seed == 0u64 { 0x501e_0001u64 } else { seed },
+        max_ns,
+    }
+}
+
+/// Computes the next reconnect delay in nanoseconds using `schedule.Driver`.
+pub fn WatchBackoff.next_delay_ns(mut b: WatchBackoff, now_ns: u64) -> u64 {
+    let entropy = watch_splitmix64_next(mut b.prng_state)
+    match b.driver.step(now_ns, entropy, .None) {
+        .Continue { delay_ns, .. } => delay_ns,
+        .Done => b.max_ns,
+    }
+}
+
+/// Resets the backoff progression after a healthy watch stream completes.
+pub fn WatchBackoff.reset(mut b: WatchBackoff) {
+    b.driver.reset()
+}
+
+/// Returns how many consecutive backoff steps have been issued since the last reset.
+pub fn WatchBackoff.attempts(b: WatchBackoff) -> u64 {
+    b.driver.steps()
+}
+
+// ============================================================================
+// Streaming Watch Executor (`?watch=true&allowWatchBookmarks=true`)
+// ============================================================================
+
+priv fn watch_build_path(base_path: str, resource_version: str) -> str {
+    if resource_version.is_empty() {
+        "$base_path?watch=true&allowWatchBookmarks=true"
+    } else {
+        "$base_path?watch=true&allowWatchBookmarks=true&resourceVersion=${k8s_url_encode_query_value(resource_version)}"
+    }
+}
+
+priv fn watch_drain_stream(
+    move stream: http.HttpStream,
+    mut resource_version: str,
+    cancel: std.tasks.CancelToken,
+    on_event: (WatchEvent) -> bool,
+) -> WatchExitReason needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    let status = stream.status()
+    if status == 410u16 {
+        http.HttpStream.close(move stream)
+        return WatchExitReason.GoneRelistRequired
+    }
+    if status < 200u16 || status >= 300u16 {
+        let err_body: str = try {
+            stream.read_all_text_with_cancel(cancel)?
+        } catch {
+            err => err.describe(),
+        }
+        http.HttpStream.close(move stream)
+        let parsed = k8s_parse_status_error(status, err_body)
+        return WatchExitReason.TransportError {
+            detail: "HTTP ${parsed.status_code} ${parsed.reason}: ${parsed.message}",
+        }
+    }
+
+    let decoder = NdjsonWatchDecoder.new()
+    let events: Vec<WatchEvent> = []
+    loop {
+        if cancel.is_cancelled() || std.tasks.scope_cancelled() {
+            http.HttpStream.close(move stream)
+            return WatchExitReason.Cancelled
+        }
+        let chunk_res: Result<Option<Vec<u8>>, http.ClientError> = try {
+            .Ok(stream.next_chunk_with_cancel(cancel)?)
+        } catch {
+            err => .Err(err),
+        }
+        match move chunk_res {
+            .Err(http.ClientError.Request { kind: http.RequestError.Cancelled, .. }) => {
+                http.HttpStream.close(move stream)
+                return WatchExitReason.Cancelled
+            },
+            .Err(err) => {
+                http.HttpStream.close(move stream)
+                if cancel.is_cancelled() || std.tasks.scope_cancelled() {
+                    return WatchExitReason.Cancelled
+                }
+                return WatchExitReason.TransportError { detail: err.describe() }
+            },
+            .Ok(.None) => {
+                events.clear()
+                let fin_res: Result<(), WatchDecodeError> = try {
+                    decoder.finish(mut events)?
+                    .Ok(())
+                } catch {
+                    err => .Err(err),
+                }
+                http.HttpStream.close(move stream)
+                if fin_res is .Err(err) {
+                    return WatchExitReason.TransportError { detail: err.detail }
+                }
+                for i in 0u64..events.len() {
+                    let ev = events[i].clone()
+                    if !ev.resource_version.is_empty() {
+                        resource_version = ev.resource_version.clone()
+                    }
+                    if ev.kind is .Error && ev.error_code == 410u16 {
+                        return WatchExitReason.GoneRelistRequired
+                    }
+                    if !on_event(ev) {
+                        return WatchExitReason.StoppedByCallback
+                    }
+                }
+                return WatchExitReason.StreamEnded
+            },
+            .Ok(.Some(chunk)) => {
+                events.clear()
+                let dec_res: Result<(), WatchDecodeError> = try {
+                    decoder.push_chunk(chunk.view_of(), mut events)?
+                    .Ok(())
+                } catch {
+                    err => .Err(err),
+                }
+                if dec_res is .Err(err) {
+                    http.HttpStream.close(move stream)
+                    return WatchExitReason.TransportError { detail: err.detail }
+                }
+                for i in 0u64..events.len() {
+                    let ev = events[i].clone()
+                    if !ev.resource_version.is_empty() {
+                        resource_version = ev.resource_version.clone()
+                    }
+                    if ev.kind is .Error && ev.error_code == 410u16 {
+                        http.HttpStream.close(move stream)
+                        return WatchExitReason.GoneRelistRequired
+                    }
+                    if !on_event(ev) {
+                        http.HttpStream.close(move stream)
+                        return WatchExitReason.StoppedByCallback
+                    }
+                }
+            },
+        }
+    }
+}
+
+/// Streams a single Kubernetes `?watch=true&allowWatchBookmarks=true` session on `base_path`,
+/// advancing `resource_version` on every frame (including `BOOKMARK`), enforcing the 16 MiB
+/// NDJSON line cap, and interrupting promptly on `cancel`.
+pub fn watch_resource_once(
+    cfg: K8sClientConfig,
+    base_path: str,
+    mut resource_version: str,
+    cancel: std.tasks.CancelToken,
+    on_event: (WatchEvent) -> bool,
+) -> WatchExitReason needs { OpenSslTls, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    if cancel.is_cancelled() || std.tasks.scope_cancelled() {
+        return WatchExitReason.Cancelled
+    }
+    let token: str = try {
+        k8s_read_bearer_token(cfg)?
+    } catch {
+        err => return WatchExitReason.TransportError { detail: "${err.reason}: ${err.message}" },
+    }
+    let path_and_query = watch_build_path(base_path, resource_version)
+    let url = k8s_format_url(cfg, path_and_query)
+    let timeout = http.ClientTimeout {
+        connect_ms: cfg.request_timeout_ms,
+        headers_ms: cfg.request_timeout_ms,
+        total_ms: 0u64,
+        idle_ms: 0u64,
+    }
+    let req: http.ClientRequest = try {
+        let r0 = http.ClientRequest.get(url)
+        let r1 = r0.with_header("Accept", "application/json")?
+        let r2 = if token.is_empty() { r1 } else { r1.with_bearer(token)? }
+        r2.with_timeout(timeout)
+    } catch {
+        http.InvalidHeader.EmptyName
+            | http.InvalidHeader.BadNameByte { .. }
+            | http.InvalidHeader.BadValueByte { .. }
+            | http.InvalidHeader.EmptyBearerToken =>
+                return WatchExitReason.TransportError { detail: "failed to construct watch HTTP request headers" },
+    }
+    let fd: std.os.Fd = try {
+        k8s_dial_tcp(cfg.api_host, cfg.api_port, cfg.request_timeout_ms)?
+    } catch {
+        err => return WatchExitReason.TransportError { detail: "${err.reason}: ${err.message}" },
+    }
+    if cancel.is_cancelled() || std.tasks.scope_cancelled() {
+        std.sys.Net.close_quiet(move fd)
+        return WatchExitReason.Cancelled
+    }
+    let stream_cfg = http.StreamConfig {
+        allow_http: !cfg.use_tls,
+        allow_private_ips: true,
+        max_body_bytes: .None,
+    }
+    if cfg.use_tls {
+        let tls_cfg = k8s_client_tls_config(cfg)
+        let server_name = k8s_url_parsed_host(url, cfg.api_host)
+        let raw_fd = std.os.into_raw(move fd)
+        provide { OpenSslHttpTls(tls_cfg) } {
+            let tls_stream_res: Result<http.TlsStream, http.ClientError> = try {
+                .Ok(http.Tls.connect_start(
+                    raw_fd.to_u64(),
+                    http.TlsConnectConfig {
+                        server_name,
+                        alpn_h2: false,
+                        timeout_ms: cfg.request_timeout_ms,
+                    },
+                )?)
+            } catch {
+                err => .Err(err),
+            }
+            let tls_stream = match move tls_stream_res {
+                .Ok(s) => s,
+                .Err(err) => {
+                    std.sys.Net.close_quiet(std.os.from_raw(raw_fd))
+                    return WatchExitReason.TransportError { detail: err.describe() }
+                },
+            }
+            // Drive TLS handshake in bounded slices so `CancelToken` interrupts promptly.
+            let hs_exit: Option<WatchExitReason> = loop {
+                if cancel.is_cancelled() || std.tasks.scope_cancelled() {
+                    break .Some(WatchExitReason.Cancelled)
+                }
+                let step: Result<Option<http.TlsAlpn>, http.ClientError> = try {
+                    .Ok(http.Tls.handshake_within(tls_stream, .Some(WATCH_HANDSHAKE_SLICE_NS))?)
+                } catch {
+                    err => .Err(err),
+                }
+                match step {
+                    .Ok(.Some(_)) => break .None,
+                    .Ok(.None) => (),
+                    .Err(http.ClientError.Request { kind: http.RequestError.Cancelled, .. }) => {
+                        break .Some(WatchExitReason.Cancelled)
+                    },
+                    .Err(err) => break .Some(WatchExitReason.TransportError { detail: err.describe() }),
+                }
+            }
+            if hs_exit is .Some(reason) {
+                http.Tls.close(move tls_stream)
+                return reason
+            }
+            try {
+                let s = http.HttpStream.open_tls_with_cancel(move tls_stream, req, stream_cfg, cancel)?
+                watch_drain_stream(move s, mut resource_version, cancel, on_event)
+            } catch {
+                http.ClientError.Request { kind: http.RequestError.Cancelled, .. } => WatchExitReason.Cancelled,
+                err => WatchExitReason.TransportError { detail: err.describe() },
+            }
+        }
+    } else {
+        provide { http.TlsNone } {
+            try {
+                let s = http.HttpStream.open_fd_with_cancel(move fd, req, stream_cfg, cancel)?
+                watch_drain_stream(move s, mut resource_version, cancel, on_event)
+            } catch {
+                http.ClientError.Request { kind: http.RequestError.Cancelled, .. } => WatchExitReason.Cancelled,
+                err => WatchExitReason.TransportError { detail: err.describe() },
+            }
+        }
+    }
+}
+
+/// Watches `SolenCluster` resources (`solen.io/v1alpha1`) in `ns` (or cluster-wide when `ns == ""`).
+pub fn watch_clusters_once(
+    cfg: K8sClientConfig,
+    ns: str,
+    mut resource_version: str,
+    cancel: std.tasks.CancelToken,
+    on_event: (WatchEvent) -> bool,
+) -> WatchExitReason needs { OpenSslTls, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    let base_path = if ns.is_empty() {
+        "/apis/solen.io/v1alpha1/solenclusters"
+    } else {
+        "/apis/solen.io/v1alpha1/namespaces/$ns/solenclusters"
+    }
+    watch_resource_once(cfg, base_path, mut resource_version, cancel, on_event)
+}

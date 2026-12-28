@@ -1,0 +1,742 @@
+namespace solen_operator
+
+/// Default handshake timeout (30 seconds in nanoseconds) when `TlsConnectConfig.timeout_ms == 0`.
+priv const K8S_TLS_DEFAULT_HANDSHAKE_TIMEOUT_NS: u64 = 30_000_000_000u64
+
+/// Poll wait slice (50 ms in nanoseconds) so ambient task-scope cancellation wakes promptly.
+priv const K8S_TLS_CANCEL_SLICE_NS: u64 = 50_000_000u64
+
+/// Hard ceiling on a single `read_within` scratch allocation (1 MiB, Never-OOM).
+priv const K8S_TLS_MAX_READ_CHUNK: u64 = 1_048_576u64
+
+/// Poll registration token for per-stream readiness polling.
+priv const K8S_TLS_POLL_TOKEN: std.sys.Token = std.sys.Token { raw: 1u64 }
+
+@derive(Copy, Eq)
+priv enum OpenSslSlotPhase {
+    Empty,
+    Handshaking,
+    Established,
+    Failed,
+}
+
+/// Active per-stream OpenSSL + readiness-poll bundle checked out during non-blocking I/O
+/// so the outer slot-table mutex is never held across `std.sys.Poll.wait`.
+priv struct OpenSslActiveConn {
+    conn: TlsConn
+    poller: std.sys.Poller
+    events: Vec<std.sys.PollEvent>
+    interest: std.sys.Interest
+    raw_fd: i32
+    server_name: str
+    alpn: http.TlsAlpn
+    handshake_deadline_ns: Option<u64>
+    phase: OpenSslSlotPhase
+}
+
+priv struct OpenSslTlsSlot {
+    gen: u32
+    phase: OpenSslSlotPhase
+    in_use: bool
+    active: Option<OpenSslActiveConn>
+    server_name: str
+    alpn: http.TlsAlpn
+}
+
+priv struct OpenSslTlsState {
+    cap: http.TlsMintCap
+    slots: Vec<OpenSslTlsSlot>
+    next_gen: u32
+}
+
+priv fn sat_add_u64(a: u64, b: u64) -> u64 {
+    if a > std.u64.MAX - b { std.u64.MAX } else { a + b }
+}
+
+priv fn sat_mul_ms_to_ns(ms: u64) -> u64 {
+    let limit = std.u64.MAX / 1_000_000u64
+    if ms >= limit { std.u64.MAX } else { ms * 1_000_000u64 }
+}
+
+priv fn tls_next_gen(cur: u32) -> u32 {
+    if cur == 0u32 || cur == 0xffff_ffffu32 { 1u32 } else { cur + 1u32 }
+}
+
+priv fn tls_client_err(url: str, kind: http.TlsErrorKind, detail: str) -> http.ClientError {
+    http.ClientError.Request {
+        method: http.Method.Get,
+        url: url.clone(),
+        kind: http.RequestError.Tls { kind, detail: detail.clone() },
+    }
+}
+
+priv fn tls_cancelled_err() -> http.ClientError {
+    http.ClientError.Request {
+        method: http.Method.Get,
+        url: "",
+        kind: http.RequestError.Cancelled,
+    }
+}
+
+priv fn tls_timeout_err(url: str, phase: http.TimeoutPhase) -> http.ClientError {
+    http.ClientError.Request {
+        method: http.Method.Get,
+        url: url.clone(),
+        kind: http.RequestError.Timeout { phase },
+    }
+}
+
+priv fn tls_ascii_lower(s: str) -> str {
+    let raw = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for i in 0u64..raw.len() {
+        let b = raw[i]
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn tls_classify_error_kind(msg: str, default_kind: http.TlsErrorKind) -> http.TlsErrorKind {
+    let low = tls_ascii_lower(msg)
+    if low.contains("expired") || low.contains("not yet valid") {
+        http.TlsErrorKind.Expired
+    } else if low.contains("hostname mismatch")
+        || low.contains("ip address mismatch")
+        || low.contains("subject alternative name")
+    {
+        http.TlsErrorKind.HostnameMismatch
+    } else if low.contains("self-signed")
+        || low.contains("self signed")
+        || low.contains("unable to get local issuer")
+        || low.contains("unknown ca")
+        || low.contains("unable to verify the first certificate")
+    {
+        http.TlsErrorKind.UnknownCa
+    } else if low.contains("certificate verify failed")
+        || low.contains("bad certificate")
+        || low.contains("certificate required")
+        || low.contains("private key")
+        || low.contains("load client")
+        || low.contains("ca bundle")
+    {
+        http.TlsErrorKind.BadCert
+    } else {
+        default_kind
+    }
+}
+
+priv fn tls_empty_slot() -> OpenSslTlsSlot {
+    OpenSslTlsSlot {
+        gen: 0u32,
+        phase: OpenSslSlotPhase.Empty,
+        in_use: false,
+        active: .None,
+        server_name: "",
+        alpn: http.TlsAlpn.None,
+    }
+}
+
+priv fn openssl_tls_state_new() -> OpenSslTlsState {
+    OpenSslTlsState {
+        cap: http.TlsIssuer.next(),
+        slots: [],
+        next_gen: 1u32,
+    }
+}
+
+priv fn openssl_tls_ctx_result_close(move ctx_res: Result<TlsClientCtx, str>) needs { OpenSslTls } {
+    match move ctx_res {
+        .Ok(ctx) => ctx.close(),
+        .Err(_) => (),
+    }
+}
+
+priv fn tls_poll_close_quiet(mut poller: std.sys.Poller, raw_fd: i32) needs { std.sys.Poll } {
+    if raw_fd >= 0i32 {
+        let dereg_ok: bool = try {
+            std.sys.Poll.deregister(mut poller, raw_fd)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        let _ = dereg_ok
+    }
+    let close_ok: bool = try {
+        std.sys.Poll.close(mut poller)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let _ = close_ok
+}
+
+priv fn openssl_active_close_all(move active: OpenSslActiveConn, close_fd: bool) needs { OpenSslTls, std.sys.Net, std.sys.Poll } {
+    let OpenSslActiveConn { conn, poller, events: _, interest: _, raw_fd, server_name: _, alpn: _, handshake_deadline_ns: _, phase: _ } = move active
+    conn.shutdown()
+    conn.close()
+    tls_poll_close_quiet(mut poller, raw_fd)
+    if close_fd && raw_fd >= 0i32 {
+        std.sys.Net.close_quiet(std.os.from_raw(raw_fd))
+    }
+}
+
+priv fn openssl_tls_state_shutdown(move store: Mutex<OpenSslTlsState>) needs { OpenSslTls, std.sys.Net, std.sys.Poll } {
+    let state = Mutex.into_inner(move store)
+    for i in 0u64..state.slots.len() {
+        let taken = std.mem.replace<OpenSslTlsSlot>(mut state.slots[i], tls_empty_slot())
+        if move taken.active is .Some(active) {
+            openssl_active_close_all(move active, true)
+        }
+    }
+}
+
+priv fn openssl_tls_set_nonblocking_borrowed(raw_fd: i32, server_name: str) needs { std.sys.Net } fails { http.ClientError } {
+    let tmp_fd = std.os.from_raw(raw_fd)
+    let res: Result<(), std.sys.IoError> = try {
+        std.sys.Net.set_nonblocking(tmp_fd, true)?
+        .Ok(())
+    } catch {
+        err => .Err(err),
+    }
+    let _ = std.os.into_raw(move tmp_fd)
+    if res is .Err(_) {
+        fail tls_client_err(server_name, http.TlsErrorKind.Handshake, "failed to configure non-blocking mode on TLS socket fd $raw_fd")
+    }
+}
+
+priv fn openssl_tls_register_slot(
+    store: view Mutex<OpenSslTlsState>,
+    move active: OpenSslActiveConn,
+) -> http.TlsStream {
+    Mutex.with<OpenSslTlsState, http.TlsStream>(store, { mut st =>
+        let gen = st.next_gen
+        st.next_gen = tls_next_gen(gen)
+        let sname = active.server_name.clone()
+        let alpn = active.alpn
+        let phase = active.phase
+        let slot_entry = OpenSslTlsSlot {
+            gen,
+            phase,
+            in_use: false,
+            active: .Some(active),
+            server_name: sname,
+            alpn,
+        }
+        let chosen: Option<u64> = for i in 0u64..st.slots.len() {
+            if st.slots[i].phase is .Empty && !st.slots[i].in_use && i <= 0xffff_ffffu64 {
+                break .Some(i)
+            }
+        } else {
+            .None
+        }
+        let slot_idx: u32 = match chosen {
+            .Some(idx) => {
+                let _ = std.mem.replace<OpenSslTlsSlot>(mut st.slots[idx], move slot_entry)
+                idx.to_u32()
+            },
+            .None => {
+                let idx = st.slots.len().to_u32()
+                st.slots.push(move slot_entry)
+                idx
+            },
+        }
+        http.TlsStream.mint(st.cap, slot_idx, gen)
+    })
+}
+
+priv fn openssl_tls_checkout(
+    store: view Mutex<OpenSslTlsState>,
+    s: http.TlsStream,
+) -> (u32, u32, OpenSslActiveConn) fails { http.ClientError } {
+    let res: Result<(u32, u32, OpenSslActiveConn), http.ClientError> = Mutex.with<OpenSslTlsState, Result<(u32, u32, OpenSslActiveConn), http.ClientError>>(store, { mut st =>
+        let .Some((slot_idx, gen)) = http.TlsStream.parts(st.cap, s) else {
+            return .Err(tls_client_err("", http.TlsErrorKind.Protocol, "foreign TLS stream issuer"))
+        }
+        let idx = slot_idx.to_u64()
+        if idx >= st.slots.len() {
+            return .Err(tls_client_err("", http.TlsErrorKind.Closed, "TLS stream slot out of range"))
+        }
+        if st.slots[idx].gen != gen || st.slots[idx].phase is .Empty {
+            return .Err(tls_client_err("", http.TlsErrorKind.Closed, "TLS stream is closed or stale"))
+        }
+        if st.slots[idx].phase is .Failed {
+            return .Err(tls_client_err(st.slots[idx].server_name, http.TlsErrorKind.Closed, "TLS stream is in failed state"))
+        }
+        if st.slots[idx].in_use {
+            return .Err(tls_client_err(st.slots[idx].server_name, http.TlsErrorKind.Protocol, "TLS stream is already in use"))
+        }
+        let taken = std.mem.replace<Option<OpenSslActiveConn>>(mut st.slots[idx].active, .None)
+        match move taken {
+            .Some(active) => {
+                st.slots[idx].in_use = true
+                .Ok((slot_idx, gen, active))
+            },
+            .None => .Err(tls_client_err(st.slots[idx].server_name, http.TlsErrorKind.Closed, "TLS stream is closed")),
+        }
+    })
+    match move res {
+        .Ok(v) => v,
+        .Err(err) => fail err,
+    }
+}
+
+priv fn openssl_tls_checkin(
+    store: view Mutex<OpenSslTlsState>,
+    slot_idx: u32,
+    gen: u32,
+    move active: OpenSslActiveConn,
+) needs { OpenSslTls, std.sys.Net, std.sys.Poll } {
+    let leftover: Option<OpenSslActiveConn> = Mutex.with<OpenSslTlsState, Option<OpenSslActiveConn>>(store, { mut st =>
+        let idx = slot_idx.to_u64()
+        if idx < st.slots.len() && st.slots[idx].gen == gen && st.slots[idx].in_use {
+            st.slots[idx].phase = active.phase
+            st.slots[idx].alpn = active.alpn
+            st.slots[idx].in_use = false
+            st.slots[idx].active = .Some(active)
+            .None
+        } else {
+            .Some(active)
+        }
+    })
+    if move leftover is .Some(orphan) {
+        openssl_active_close_all(move orphan, true)
+    }
+}
+
+priv fn openssl_tls_wait_ready(
+    mut active: OpenSslActiveConn,
+    want: std.sys.Interest,
+    deadline_ns: Option<u64>,
+) -> bool needs { std.sys.Poll, std.sys.Clock } fails { http.ClientError } {
+    if std.tasks.scope_cancelled() {
+        fail tls_cancelled_err()
+    }
+    if active.interest != want {
+        let mod_ok: bool = try {
+            std.sys.Poll.modify(mut active.poller, active.raw_fd, K8S_TLS_POLL_TOKEN, want)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !mod_ok {
+            fail tls_client_err(active.server_name, http.TlsErrorKind.Protocol, "failed to update TLS poll interest")
+        }
+        active.interest = want
+    }
+    loop {
+        if std.tasks.scope_cancelled() {
+            fail tls_cancelled_err()
+        }
+        let slice_ns: u64 = match deadline_ns {
+            .Some(dl) => {
+                let now = std.sys.Clock.now()
+                if now >= dl {
+                    return false
+                }
+                let rem = dl - now
+                if rem < K8S_TLS_CANCEL_SLICE_NS { rem } else { K8S_TLS_CANCEL_SLICE_NS }
+            },
+            .None => K8S_TLS_CANCEL_SLICE_NS,
+        }
+        let ready_n: u64 = try {
+            std.sys.Poll.wait(mut active.poller, mut active.events, .Some(slice_ns))?
+        } catch {
+            std.sys.IoError { .. } => {
+                fail tls_client_err(active.server_name, http.TlsErrorKind.Protocol, "TLS socket poll failed")
+            },
+        }
+        if std.tasks.scope_cancelled() {
+            fail tls_cancelled_err()
+        }
+        if ready_n > 0u64 {
+            return true
+        }
+        if deadline_ns is .Some(dl) {
+            if std.sys.Clock.now() >= dl {
+                return false
+            }
+        }
+    }
+}
+
+priv fn openssl_tls_connect_start_impl(
+    ctx_res: Result<TlsClientCtx, str>,
+    store: view Mutex<OpenSslTlsState>,
+    fd_raw_or_token: u64,
+    config: http.TlsConnectConfig,
+) -> http.TlsStream needs { OpenSslTls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { http.ClientError } {
+    if std.tasks.scope_cancelled() {
+        fail tls_cancelled_err()
+    }
+    if fd_raw_or_token > 2_147_483_647u64 {
+        fail tls_client_err(config.server_name, http.TlsErrorKind.Handshake, "invalid socket descriptor $fd_raw_or_token")
+    }
+    let raw_fd = fd_raw_or_token.to_i32()
+    if raw_fd < 0i32 {
+        fail tls_client_err(config.server_name, http.TlsErrorKind.Handshake, "negative socket descriptor $raw_fd")
+    }
+    let ctx_view = match ctx_res {
+        .Ok(c) => c,
+        .Err(msg) => fail tls_client_err(config.server_name, tls_classify_error_kind(msg, http.TlsErrorKind.BadCert), msg),
+    }
+    openssl_tls_set_nonblocking_borrowed(raw_fd, config.server_name)?
+    let sni: Option<str> = if config.server_name.is_empty() { .None } else { .Some(config.server_name.clone()) }
+    let conn = match ctx_view.connect_fd(raw_fd, sni) {
+        .Ok(c) => c,
+        .Err(msg) => fail tls_client_err(config.server_name, tls_classify_error_kind(msg, http.TlsErrorKind.Handshake), msg),
+    }
+    let poller: std.sys.Poller = try {
+        std.sys.Poll.open()?
+    } catch {
+        std.sys.IoError { .. } => {
+            conn.close()
+            fail tls_client_err(config.server_name, http.TlsErrorKind.Handshake, "failed to open readiness poller for TLS socket")
+        },
+    }
+    let reg_ok: bool = try {
+        std.sys.Poll.register(mut poller, raw_fd, K8S_TLS_POLL_TOKEN, std.sys.Interest.of(.Readable))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !reg_ok {
+        tls_poll_close_quiet(mut poller, -1i32)
+        conn.close()
+        fail tls_client_err(config.server_name, http.TlsErrorKind.Handshake, "failed to register TLS socket fd $raw_fd with poller")
+    }
+    let now = std.sys.Clock.now()
+    let hs_budget_ns = if config.timeout_ms == 0u64 {
+        K8S_TLS_DEFAULT_HANDSHAKE_TIMEOUT_NS
+    } else {
+        sat_mul_ms_to_ns(config.timeout_ms)
+    }
+    let active = OpenSslActiveConn {
+        conn,
+        poller,
+        events: Vec.with_capacity<std.sys.PollEvent>(4u64),
+        interest: std.sys.Interest.of(.Readable),
+        raw_fd,
+        server_name: config.server_name.clone(),
+        alpn: http.TlsAlpn.None,
+        handshake_deadline_ns: .Some(sat_add_u64(now, hs_budget_ns)),
+        phase: OpenSslSlotPhase.Handshaking,
+    }
+    openssl_tls_register_slot(store, move active)
+}
+
+priv fn openssl_tls_drive_handshake(
+    mut active: OpenSslActiveConn,
+    timeout_ns: Option<u64>,
+) -> Option<http.TlsAlpn> needs { OpenSslTls, std.sys.Poll, std.sys.Clock } fails { http.ClientError } {
+    if active.phase is .Established {
+        return .Some(active.alpn)
+    }
+    let start_ns = std.sys.Clock.now()
+    let call_dl: Option<u64> = match timeout_ns {
+        .Some(ns) => .Some(sat_add_u64(start_ns, ns)),
+        .None => .None,
+    }
+    let eff_dl: Option<u64> = match (call_dl, active.handshake_deadline_ns) {
+        (.Some(a), .Some(b)) => .Some(if a < b { a } else { b }),
+        (.Some(a), .None) => .Some(a),
+        (.None, .Some(b)) => .Some(b),
+        (.None, .None) => .None,
+    }
+    loop {
+        if std.tasks.scope_cancelled() {
+            fail tls_cancelled_err()
+        }
+        match active.conn.handshake() {
+            .Complete => {
+                active.phase = OpenSslSlotPhase.Established
+                active.alpn = http.TlsAlpn.None
+                return .Some(active.alpn)
+            },
+            .WantRead => {
+                if !openssl_tls_wait_ready(mut active, std.sys.Interest.of(.Readable), eff_dl)? {
+                    if active.handshake_deadline_ns is .Some(hs_dl) && std.sys.Clock.now() >= hs_dl {
+                        active.phase = OpenSslSlotPhase.Failed
+                        fail tls_timeout_err(active.server_name, http.TimeoutPhase.Connect)
+                    }
+                    return .None
+                }
+            },
+            .WantWrite => {
+                if !openssl_tls_wait_ready(mut active, std.sys.Interest.of(.Writable), eff_dl)? {
+                    if active.handshake_deadline_ns is .Some(hs_dl) && std.sys.Clock.now() >= hs_dl {
+                        active.phase = OpenSslSlotPhase.Failed
+                        fail tls_timeout_err(active.server_name, http.TimeoutPhase.Connect)
+                    }
+                    return .None
+                }
+            },
+            .Error { msg } => {
+                active.phase = OpenSslSlotPhase.Failed
+                fail tls_client_err(active.server_name, tls_classify_error_kind(msg, http.TlsErrorKind.Handshake), msg)
+            },
+        }
+    }
+}
+
+priv fn openssl_tls_handshake_within_impl(
+    store: view Mutex<OpenSslTlsState>,
+    s: http.TlsStream,
+    timeout_ns: Option<u64>,
+) -> Option<http.TlsAlpn> needs { OpenSslTls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { http.ClientError } {
+    let (slot_idx, gen, active) = openssl_tls_checkout(store, s)?
+    let res: Result<Option<http.TlsAlpn>, http.ClientError> = try {
+        .Ok(openssl_tls_drive_handshake(mut active, timeout_ns)?)
+    } catch {
+        err => .Err(err),
+    }
+    openssl_tls_checkin(store, slot_idx, gen, move active)
+    match res {
+        .Ok(v) => v,
+        .Err(err) => fail err,
+    }
+}
+
+priv fn openssl_tls_close_impl(
+    store: view Mutex<OpenSslTlsState>,
+    move s: http.TlsStream,
+    close_fd: bool,
+) needs { OpenSslTls, std.sys.Net, std.sys.Poll } {
+    let extracted: Option<OpenSslActiveConn> = Mutex.with<OpenSslTlsState, Option<OpenSslActiveConn>>(store, { mut st =>
+        let .Some((slot_idx, gen)) = http.TlsStream.unpack(st.cap, move s) else {
+            return .None
+        }
+        let idx = slot_idx.to_u64()
+        if idx >= st.slots.len() || st.slots[idx].gen != gen || st.slots[idx].phase is .Empty {
+            return .None
+        }
+        let taken = std.mem.replace<OpenSslTlsSlot>(mut st.slots[idx], tls_empty_slot())
+        taken.active
+    })
+    if move extracted is .Some(active) {
+        openssl_active_close_all(move active, close_fd)
+    }
+}
+
+priv fn openssl_tls_connect_impl(
+    ctx_res: Result<TlsClientCtx, str>,
+    store: view Mutex<OpenSslTlsState>,
+    fd_raw_or_token: u64,
+    config: http.TlsConnectConfig,
+) -> http.TlsOpened needs { OpenSslTls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { http.ClientError } {
+    let stream = openssl_tls_connect_start_impl(ctx_res, store, fd_raw_or_token, config)?
+    let hs_res: Result<http.TlsAlpn, http.ClientError> = try {
+        loop {
+            match openssl_tls_handshake_within_impl(store, stream, .None)? {
+                .Some(alpn) => break .Ok(alpn),
+                .None => (),
+            }
+        }
+    } catch {
+        err => .Err(err),
+    }
+    match hs_res {
+        .Ok(alpn) => http.TlsOpened { stream, alpn },
+        .Err(err) => {
+            // Contract of `http.Tls.connect`: on failure, caller retains ownership of fd.
+            openssl_tls_close_impl(store, move stream, false)
+            fail err
+        },
+    }
+}
+
+priv fn openssl_tls_drive_read(
+    mut active: OpenSslActiveConn,
+    max_bytes: u64,
+    timeout_ns: Option<u64>,
+) -> Option<Vec<u8>> needs { OpenSslTls, std.sys.Poll, std.sys.Clock } fails { http.ClientError } {
+    if active.phase is .Handshaking {
+        fail tls_client_err("", http.TlsErrorKind.Protocol, "TLS read called before handshake completed")
+    }
+    if max_bytes == 0u64 {
+        return .Some([])
+    }
+    let ask = if max_bytes > K8S_TLS_MAX_READ_CHUNK { K8S_TLS_MAX_READ_CHUNK } else { max_bytes }
+    let buf: Vec<u8> = Vec.with_capacity<u8>(ask)
+    for _ in 0u64..ask {
+        buf.push(0u8)
+    }
+    let deadline_ns: Option<u64> = match timeout_ns {
+        .Some(ns) => .Some(sat_add_u64(std.sys.Clock.now(), ns)),
+        .None => .None,
+    }
+    loop {
+        if std.tasks.scope_cancelled() {
+            fail tls_cancelled_err()
+        }
+        match active.conn.read(mut buf.items.slice_mut(0u64, ask)) {
+            .Ok { bytes } => {
+                buf.truncate(bytes)
+                return .Some(buf)
+            },
+            .Eof => return .Some([]),
+            .WantRead => {
+                if !openssl_tls_wait_ready(mut active, std.sys.Interest.of(.Readable), deadline_ns)? {
+                    return .None
+                }
+            },
+            .WantWrite => {
+                if !openssl_tls_wait_ready(mut active, std.sys.Interest.of(.Writable), deadline_ns)? {
+                    return .None
+                }
+            },
+            .Error { msg } => {
+                active.phase = OpenSslSlotPhase.Failed
+                fail tls_client_err("", tls_classify_error_kind(msg, http.TlsErrorKind.Protocol), msg)
+            },
+        }
+    }
+}
+
+priv fn openssl_tls_read_within_impl(
+    store: view Mutex<OpenSslTlsState>,
+    s: http.TlsStream,
+    max_bytes: u64,
+    timeout_ns: Option<u64>,
+) -> Option<Vec<u8>> needs { OpenSslTls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { http.ClientError } {
+    let (slot_idx, gen, active) = openssl_tls_checkout(store, s)?
+    let res: Result<Option<Vec<u8>>, http.ClientError> = try {
+        .Ok(openssl_tls_drive_read(mut active, max_bytes, timeout_ns)?)
+    } catch {
+        err => .Err(err),
+    }
+    openssl_tls_checkin(store, slot_idx, gen, move active)
+    match move res {
+        .Ok(v) => v,
+        .Err(err) => fail err,
+    }
+}
+
+priv fn openssl_tls_drive_write(
+    mut active: OpenSslActiveConn,
+    data: [u8],
+    timeout_ns: Option<u64>,
+) -> Option<u64> needs { OpenSslTls, std.sys.Poll, std.sys.Clock } fails { http.ClientError } {
+    if active.phase is .Handshaking {
+        fail tls_client_err("", http.TlsErrorKind.Protocol, "TLS write called before handshake completed")
+    }
+    if data.len() == 0u64 {
+        return .Some(0u64)
+    }
+    let deadline_ns: Option<u64> = match timeout_ns {
+        .Some(ns) => .Some(sat_add_u64(std.sys.Clock.now(), ns)),
+        .None => .None,
+    }
+    loop {
+        if std.tasks.scope_cancelled() {
+            fail tls_cancelled_err()
+        }
+        match active.conn.write(data) {
+            .Ok { bytes } => return .Some(bytes),
+            .Eof => {
+                active.phase = OpenSslSlotPhase.Failed
+                fail tls_client_err("", http.TlsErrorKind.Closed, "TLS peer closed connection during write")
+            },
+            .WantRead => {
+                if !openssl_tls_wait_ready(mut active, std.sys.Interest.of(.Readable), deadline_ns)? {
+                    return .None
+                }
+            },
+            .WantWrite => {
+                if !openssl_tls_wait_ready(mut active, std.sys.Interest.of(.Writable), deadline_ns)? {
+                    return .None
+                }
+            },
+            .Error { msg } => {
+                active.phase = OpenSslSlotPhase.Failed
+                fail tls_client_err("", tls_classify_error_kind(msg, http.TlsErrorKind.Protocol), msg)
+            },
+        }
+    }
+}
+
+priv fn openssl_tls_write_some_within_impl(
+    store: view Mutex<OpenSslTlsState>,
+    s: http.TlsStream,
+    data: [u8],
+    timeout_ns: Option<u64>,
+) -> Option<u64> needs { OpenSslTls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { http.ClientError } {
+    let (slot_idx, gen, active) = openssl_tls_checkout(store, s)?
+    let res: Result<Option<u64>, http.ClientError> = try {
+        .Ok(openssl_tls_drive_write(mut active, data, timeout_ns)?)
+    } catch {
+        err => .Err(err),
+    }
+    openssl_tls_checkin(store, slot_idx, gen, move active)
+    match res {
+        .Ok(v) => v,
+        .Err(err) => fail err,
+    }
+}
+
+priv fn openssl_tls_peer_info_impl(
+    store: view Mutex<OpenSslTlsState>,
+    s: http.TlsStream,
+) -> http.TlsPeerInfo fails { http.ClientError } {
+    let res: Result<http.TlsPeerInfo, http.ClientError> = Mutex.with<OpenSslTlsState, Result<http.TlsPeerInfo, http.ClientError>>(store, { mut st =>
+        let .Some((slot_idx, gen)) = http.TlsStream.parts(st.cap, s) else {
+            return .Err(tls_client_err("", http.TlsErrorKind.Protocol, "foreign TLS stream issuer"))
+        }
+        let idx = slot_idx.to_u64()
+        if idx >= st.slots.len() || st.slots[idx].gen != gen || st.slots[idx].phase is .Empty {
+            return .Err(tls_client_err("", http.TlsErrorKind.Closed, "TLS stream is closed or stale"))
+        }
+        match st.slots[idx].phase {
+            .Handshaking => .Err(tls_client_err("", http.TlsErrorKind.Protocol, "TLS handshake not complete")),
+            .Failed | .Empty => .Err(tls_client_err("", http.TlsErrorKind.Closed, "TLS stream is closed or failed")),
+            .Established => .Ok(http.TlsPeerInfo {
+                server_name: st.slots[idx].server_name.clone(),
+                alpn: st.slots[idx].alpn,
+            }),
+        }
+    })
+    match res {
+        .Ok(info) => info,
+        .Err(err) => fail err,
+    }
+}
+
+/// Production OpenSSL 3 `http.Tls` provider backed by `OpenSslTls`, `std.sys.Net`,
+/// `std.sys.Poll`, and `std.sys.Clock`. Uses zero `std.Unsafe` in Blood.
+pub layer OpenSslHttpTls(cfg: TlsClientConfig): http.Tls needs { OpenSslTls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let init_ctx: Result<TlsClientCtx, str> = TlsClientCtx.new(cfg)
+    defer openssl_tls_ctx_result_close(move init_ctx)
+    let store: Mutex<OpenSslTlsState> = Mutex.new<OpenSslTlsState>(openssl_tls_state_new())
+    defer openssl_tls_state_shutdown(move store)
+
+    fn connect(fd_raw_or_token: u64, config: http.TlsConnectConfig) -> http.TlsOpened fails { http.ClientError } {
+        openssl_tls_connect_impl(init_ctx, store, fd_raw_or_token, config)?
+    }
+
+    fn connect_start(fd_raw_or_token: u64, config: http.TlsConnectConfig) -> http.TlsStream fails { http.ClientError } {
+        openssl_tls_connect_start_impl(init_ctx, store, fd_raw_or_token, config)?
+    }
+
+    fn handshake_within(s: http.TlsStream, timeout_ns: Option<u64>) -> Option<http.TlsAlpn> fails { http.ClientError } {
+        openssl_tls_handshake_within_impl(store, s, timeout_ns)?
+    }
+
+    fn read_within(s: http.TlsStream, max_bytes: u64, timeout_ns: Option<u64>) -> Option<Vec<u8>> fails { http.ClientError } {
+        openssl_tls_read_within_impl(store, s, max_bytes, timeout_ns)?
+    }
+
+    fn write_some_within(s: http.TlsStream, data: [u8], timeout_ns: Option<u64>) -> Option<u64> fails { http.ClientError } {
+        openssl_tls_write_some_within_impl(store, s, data, timeout_ns)?
+    }
+
+    fn peer_info(s: http.TlsStream) -> http.TlsPeerInfo fails { http.ClientError } {
+        openssl_tls_peer_info_impl(store, s)?
+    }
+
+    fn close(move s: http.TlsStream) {
+        openssl_tls_close_impl(store, move s, true)
+    }
+}
