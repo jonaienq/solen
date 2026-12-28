@@ -21,24 +21,26 @@ Native host 4-core `aorta` (`-O3 --lto thin`, 256-entry CRC16 LUT, same 2M ops/v
 
 ### 3-Pod RF=3 Active-Active Multi-VSR+ Cluster (12 Consensus Groups)
 
-Measured on `m1.local` (all 3 pods + `valkey-benchmark` on one host, `-c 32 -P 16 -d 64 -r 10000`):
+Measured on `m1.local` (all 3 pods + 3 parallel `valkey-benchmark` clients on one host, `-c 32 -P 16 -d 64 -r 10000`, pipelined `ENG_OP_BATCH` VSR write coalescing + zero-alloc span parsing):
 
-| Configuration | SET throughput (p50) | GET throughput (p50) |
-|---|---:|---:|
-| 3 pods × 1 core, `quorum-ram`, cluster-aware (`MOVED`, 3 clients) | **518,508 rps** (2.52ms) | **2,390,464 rps** (0.21ms) |
-| 3 pods × 4 cores, `quorum-ram`, cluster-aware (`MOVED`, 3 clients) | **798,581 rps** (1.17ms) | **2,393,626 rps** (0.25ms) |
-| 3 pods × 1 core, `quorum-ram`, transparent proxy (3 clients) | **613,471 rps** (1.88ms) | **1,960,980 rps** (0.55ms) |
-| 3 pods × 4 cores, `quorum-ram`, transparent proxy (3 clients) | **669,542 rps** (1.05ms) | **1,251,330 rps** (0.50ms) |
-| 3 pods × 1 core, `quorum-ram`, cluster-aware (1 client) | **398,406 rps** (0.75ms) | **398,406 rps** (0.13ms) |
-| 3 pods × 1 core, `quorum-ram-wal`, cluster-aware (1 client) | **199,203 rps** (1.18ms) | **398,406 rps** (0.14ms) |
-| 3 pods × 1 core, `quorum-durable` (`fdatasync`), cluster-aware (1 client) | **119,522 rps** (1.21ms) | p50 **0.13ms** |
+| Configuration | Durability | SET throughput (p50) | GET throughput (p50) |
+|---|---|---:|---:|
+| 3 pods × 1 core, cluster-aware (`MOVED`) | `quorum-ram` | **664,599 rps** (2.00ms) | **2,994,012 rps** (0.20ms) |
+| 3 pods × 4 cores, cluster-aware (`MOVED`) | `quorum-ram` | **855,676 rps** (1.27ms) | **2,992,024 rps** (0.31ms) |
+| 3 pods × 1 core, transparent proxy | `quorum-ram` | **522,424 rps** (2.26ms) | **1,792,586 rps** (0.57ms) |
+| 3 pods × 4 cores, transparent proxy | `quorum-ram` | **531,398 rps** (1.23ms) | **1,228,995 rps** (0.52ms) |
+| 3 pods × 1 core, cluster-aware (`MOVED`) | `quorum-ram-wal` | **478,596 rps** (2.07ms) | **2,390,438 rps** (0.20ms) |
+| 3 pods × 1 core, cluster-aware (`MOVED`, `fdatasync`) | `quorum-durable` | **512,918 rps** (2.08ms) | **3,595,219 rps** (0.22ms) |
+| 3 pods × 4 cores, cluster-aware (`MOVED`, `fdatasync`) | `quorum-durable` | **326,323 rps** (2.02ms) | **1,794,026 rps** (0.33ms) |
 
-### Verified Chaos & Zero-Data-Loss Resilience
+### Verified Drop-In Compatibility & Chaos Resilience
 
-- **Live elastic `3 -> 6 -> 3` scaling under active writes:** 10,000 seeded keys + 49,081 live-written keys during 36 Ongaro §4.1 two-step (`3 → 4 → 3`) VSR swaps (`2.01s` scale-up, `0.80s` drain to `SAFETOEXIT=1`, pods `3..5` terminated) -> **59,081 / 59,081 keys intact (0 lost keys)**.
-- **Simultaneous all-pod `kill -9` cold disk recovery (`quorum-durable`):** 3-pod RF=3 cluster with 3,000 keys hard-killed simultaneously and cold-restarted from CRC32C segmented WAL -> **`[3000, 3000, 3000]` intact** + 500/500 post-recovery writes committed; standalone `kill -9` recovers 2,004/2,004 keys across strings, counters, hashes, lists, and zsets.
-- **3-pod × 4-core RF=3 `kill -9` failover & blank-RAM recovery:** 10,000 keys + cross-core `MSET`/`MGET`/`EXISTS`/`DEL`, pod 1 killed -> 0 lost keys, 500/500 writes committed during outage, blank-RAM reboot catches up to **`[10500, 10500, 10500]` in `0.40s`**, replicated 4-core `FLUSHALL` converges to `[0, 0, 0]`.
-- **30,000-key rolling restart & hot-key contention:** all 3 pods rolled + 20ms / 1s / 5s `kill -9` = 0 lost keys (`0.36s` blank-RAM recovery), 0 / 3,000 hot-key `GET` errors under 4 concurrent `INCR` writers.
+- **163 Redis/Valkey commands + official SDK compatibility:** Full `COMMAND`/`INFO`/`COUNT`/`GETKEYS`, Strings, Hashes (`HEXPIRE`/`HPTTL`/`HSCAN`), Lists (`BLPOP`/`BRPOP`/`LMOVE`/`BLMOVE`), Sets (`SINTER`/`SUNION`/`SDIFF`/`SINTERCARD`/`*STORE`/`SSCAN`), Sorted Sets (`BZPOPMIN`/`BZPOPMAX`/`ZSCAN`), Streams (`XADD`/`XLEN`/`XRANGE`/`XREVRANGE`/`XREAD`/`XDEL`/`XTRIM`/`XGROUP`/`XREADGROUP`/`XACK`/`XPENDING`), Bitmaps (`SETBIT`/`GETBIT`/`BITCOUNT`/`BITPOS`/`BITOP`), HyperLogLog (`PFADD`/`PFCOUNT`/`PFMERGE`), Pub/Sub & Sharded Pub/Sub, `WATCH`/`UNWATCH` optimistic transactions, bounded pure-Blood Lua 5.1 VM (`EVAL`/`EVALSHA`/`SCRIPT`), `AUTH`/`ACL`, `SLOWLOG`, and Prometheus `/metrics` (`--metrics-port`).
+- **80 / 80** compatibility suite checks pass across `standalone-1c`, `standalone-4c`, `cluster-moved`, and `cluster-proxy` (`tests/compat/test_redis_compat.py`); official **`redis-py`**, **`ioredis`**, and **`go-redis/v9`** SDK suites pass in both standalone and 3-pod RF=3 cluster modes (`tests/compat/test_clients_docker.sh`).
+- **Jepsen-style linearizability & nemesis soak (`tests/compat/jepsen_nemesis.py`):**
+  - `quorum-durable` (1-core, 30.5s): **781,521 ops** across 26 faults (rolling `kill -9`, live `3 -> 6 -> 4 -> 3` scaling to `{0:6, 1:6, 2:6, 3:6, 4:6, 5:6}`, and simultaneous all-pod `kill -9` + cold WAL restart) -> **0 linearizability violations**, **500/500 seeded keys intact**, **`[532, 532, 532]` exact convergence**.
+  - `quorum-ram` (4-core, 25.9s): **708,057 ops** across 23 faults (rolling `kill -9` + live `3 -> 6 -> 4 -> 3`) -> **0 linearizability violations**, **500/500 seeded keys intact**, **`[532, 532, 532]` exact convergence**.
+- **Live elastic `3 -> 6 -> 3` scaling under active writes:** 10,000 seeded keys + 49,081 live-written keys during 36 Ongaro §4.1 two-step (`3 → 4 → 3`) VSR swaps (`2.01s` scale-up, `0.80s` drain to `SAFETOEXIT=1`) -> **59,081 / 59,081 keys intact (0 lost keys)**.
 
 ## Architecture
 
@@ -59,9 +61,9 @@ blood build aorta.main -o target/aorta --opt 3 --lto thin
 ### Standalone (multi-core)
 
 ```sh
-./target/aorta --host 0.0.0.0 --port 6379 --cores 4
-# With group-committed disk WAL durability:
-./target/aorta --host 0.0.0.0 --port 6379 --durability quorum-durable --data-dir ./aorta-data
+./target/aorta --host 0.0.0.0 --port 6379 --cores 4 --metrics-port 9121
+# With authentication and group-committed disk WAL durability:
+./target/aorta --host 0.0.0.0 --port 6379 --requirepass secret --durability quorum-durable --data-dir ./aorta-data
 ```
 
 ### 3-Pod Multi-Core HA Cluster (RF=3)
@@ -96,7 +98,21 @@ valkey-cli -p 17000 CLUSTER DRAINNODE "5,4,3"
 valkey-cli -p 17000 CLUSTER SAFETOEXIT 5   # wait for :1 before terminating each pod
 ```
 
-See [deploy/k8s-cluster-rf3.yaml](deploy/k8s-cluster-rf3.yaml) for the Kubernetes StatefulSet manifest.
+### Kubernetes, Helm & Zero-Data-Loss Autoscaler
+
+```sh
+helm install aorta ./deploy/charts/aorta \
+  --set replicaCount=3 \
+  --set cores=4 \
+  --set durability=quorum-durable \
+  --set metrics.enabled=true \
+  --set autoscaler.enabled=true
+```
+
+- Raw StatefulSet manifest: [deploy/k8s-cluster-rf3.yaml](deploy/k8s-cluster-rf3.yaml)
+- Zero-dependency StatefulSet autoscaler (`CLUSTER SCALEUP` / `CLUSTER DRAINNODE` / `CLUSTER SAFETOEXIT`): [deploy/k8s-autoscaler.yaml](deploy/k8s-autoscaler.yaml) & [deploy/autoscaler/aorta_autoscaler.py](deploy/autoscaler/aorta_autoscaler.py)
+- Production Helm v3 chart (StatefulSet, PDB, headless/client Services, NetworkPolicy, ServiceMonitor, optional autoscaler): [deploy/charts/aorta/](deploy/charts/aorta/)
+- Docs site: [aorta.bloodpkgs.org](https://aorta.bloodpkgs.org/)
 
 ## License
 
