@@ -1470,7 +1470,14 @@ def _verify_cluster_convergence_and_failover(cl: SolenCluster, all_written: dict
 
     for nid in range(3):
         with RespClient("127.0.0.1", cl.client_ports[nid], timeout=10.0) as cp:
-            db = cp.cmd("DBSIZE")
+            db = None
+            dl_db = time.monotonic() + 5.0
+            while True:
+                db = cp.cmd("DBSIZE")
+                if isinstance(db, tuple) and len(db) == 2 and db[0] == "ERR" and "TRYAGAIN" in str(db[1]) and time.monotonic() < dl_db:
+                    time.sleep(0.05)
+                    continue
+                break
             info_m = cp.info_dict("memory")
             info_s = cp.info_dict("stats")
             um = int(info_m["used_memory"])

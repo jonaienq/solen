@@ -455,21 +455,31 @@ def test_cluster_features(bin_path: str):
 
         # 1. Cross-slot MSET / MGET / EXISTS / DEL spanning all 3 pods & all 12 groups!
         c0 = RespClient("127.0.0.1", 26700)
+
+        def _c0_retry(*args):
+            dl = time.monotonic() + 5.0
+            while True:
+                r = c0.cmd(*args)
+                if isinstance(r, tuple) and len(r) == 2 and r[0] == "ERR" and "TRYAGAIN" in str(r[1]) and time.monotonic() < dl:
+                    time.sleep(0.05)
+                    continue
+                return r
+
         mset_args = ["MSET"]
         keys = [f"xslot:key:{i}" for i in range(40)]
         for i, k in enumerate(keys):
             mset_args.extend([k, f"val:{i}"])
-        assert c0.cmd(*mset_args) == "OK"
-        mget_res = c0.cmd("MGET", *keys)
+        assert _c0_retry(*mset_args) == "OK"
+        mget_res = _c0_retry("MGET", *keys)
         assert mget_res == [f"val:{i}".encode() for i in range(40)], f"cross-slot MGET mismatch: {mget_res[:5]}"
-        assert c0.cmd("EXISTS", *keys) == 40
+        assert _c0_retry("EXISTS", *keys) == 40
         print("  [ok] Cross-slot MSET / MGET / EXISTS (40 keys across 12 groups & 3 pods)", flush=True)
 
         # 2. CLUSTERSCAN walking ALL keys across all 12 groups & 3 pods!
         seen = set()
         cursor = b"0"
         for _ in range(100):
-            res = c0.cmd("CLUSTERSCAN", cursor, "MATCH", "xslot:key:*", "COUNT", "20")
+            res = _c0_retry("CLUSTERSCAN", cursor, "MATCH", "xslot:key:*", "COUNT", "20")
             assert isinstance(res, list) and len(res) == 2, f"bad clusterscan {res}"
             cursor = res[0]
             for k in res[1]:
@@ -495,8 +505,8 @@ def test_cluster_features(bin_path: str):
         print("  [ok] Transparent multi-shard Lua EVAL across pods/cores", flush=True)
 
         # 4. Cross-slot DEL
-        assert c0.cmd("DEL", *keys[:10]) == 10
-        assert c0.cmd("EXISTS", *keys[:10]) == 0
+        assert _c0_retry("DEL", *keys[:10]) == 10
+        assert _c0_retry("EXISTS", *keys[:10]) == 0
         print("  [ok] Cross-slot DEL (10 keys across pods/cores)", flush=True)
 
         # 5. Cluster-wide VSR-replicated CONFIG SET & ACL SETUSER
