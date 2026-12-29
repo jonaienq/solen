@@ -21687,6 +21687,7 @@ priv struct RxClusterState {
     last_drain_reconcile_ms: u64
     last_leader_rebalance_ms: u64
     last_gossip_ms: u64
+    last_admin_pull_ms: u64 = 0u64
 }
 
 priv const RX_BUS_AUTH_NONCE_WINDOW: u64 = 64u64
@@ -22283,6 +22284,27 @@ priv fn rx_cluster_node_is_active_voter(st: RxClusterState, nid: u16) -> bool {
     false
 }
 
+/// Applies optimistic `on_pod_crash` placement failover while keeping multi-core ownership strict:
+/// each core only updates `primary_node` for groups it owns and syncs changed groups to siblings.
+priv fn rx_cluster_on_peer_crash(mut st: RxClusterState, pid: u16) {
+    let saved_prim: Vec<u16> = []
+    if st.num_cores > 1u64 {
+        for g in 0u64..st.node.placement.groups.len() {
+            saved_prim.push(st.node.placement.groups[g].primary_node)
+        }
+    }
+    let _ = st.node.placement.on_pod_crash(pid)
+    if st.num_cores > 1u64 {
+        for g in 0u64..st.node.placement.groups.len() {
+            if !st.node.owns_group(g) && g < saved_prim.len() {
+                st.node.placement.groups[g].primary_node = saved_prim[g]
+            } else if g < saved_prim.len() && st.node.placement.groups[g].primary_node != saved_prim[g] {
+                rx_cluster_sync_sibling_placement(mut st, g.to_u16())
+            }
+        }
+    }
+}
+
 /// Re-gossips all active cluster peers (`PeerAdd`) and locally owned group configs
 /// to `target_node_id` after an outbound peer link transitions to `Connected`.
 priv fn rx_cluster_gossip_mesh_to_peer(
@@ -22292,6 +22314,21 @@ priv fn rx_cluster_gossip_mesh_to_peer(
     target_node_id: u16,
     now_ms: u64,
 ) needs { std.sys.Poll, std.sys.Net, std.sys.Dns, OpenSslTls } {
+    // A freshly booted `--join` learner (all groups retired) may know from its boot probe that
+    // the cluster holds a newer `admin_epoch` (e.g., finalized `cluster_version`, `CONFIG SET`,
+    // or `ACL SETUSER`) while seed pods do not yet have this joiner in `st.peers` until
+    // `CLUSTER SCALEUP`. Pull `AdminSync` immediately over our authenticated outbound socket so
+    // `CLUSTER READY` converges before the operator issues `CLUSTER SCALEUP`.
+    if st.peer_max_admin_epoch > 0u64 && st.node.admin_epoch < st.peer_max_admin_epoch {
+        let _ = rx_enqueue_peer_vsr_frame(
+            mut st,
+            mut poll,
+            opt_tune_ring,
+            target_node_id,
+            BusFrame.StatusProbe { probe_id: 0u64 },
+            now_ms,
+        )
+    }
     // Only gossip cluster mesh once this pod actually participates in at least one non-retired
     // VSR group. A freshly booted `--join` learner (all groups retired) MUST NOT prematurely
     // gossip `PeerAdd` of itself to seed pods before `CLUSTER SCALEUP` schedules voter swaps!
@@ -22590,22 +22627,7 @@ priv fn rx_cluster_peer_watchdog_tick(
                 rx_cluster_gossip_mesh_to_peer(mut st, mut poll, opt_tune_ring, pid, now_ms)
             }
             if crashed_now {
-                let saved_prim: Vec<u16> = []
-                if st.num_cores > 1u64 {
-                    for g in 0u64..st.node.placement.groups.len() {
-                        saved_prim.push(st.node.placement.groups[g].primary_node)
-                    }
-                }
-                let _ = st.node.placement.on_pod_crash(pid)
-                if st.num_cores > 1u64 {
-                    for g in 0u64..st.node.placement.groups.len() {
-                        if !st.node.owns_group(g) && g < saved_prim.len() {
-                            st.node.placement.groups[g].primary_node = saved_prim[g]
-                        } else if g < saved_prim.len() && st.node.placement.groups[g].primary_node != saved_prim[g] {
-                            rx_cluster_sync_sibling_placement(mut st, g.to_u16())
-                        }
-                    }
-                }
+                rx_cluster_on_peer_crash(mut st, pid)
             }
         }
     }
@@ -22637,6 +22659,31 @@ priv fn rx_cluster_gossip_tick(
         let as_pids = st.peers.keys()
         for pi in 0u64..as_pids.len() {
             rx_cluster_maybe_send_admin_sync_to_peer(mut st, mut poll, opt_tune_ring, as_pids[pi], now_ms)
+        }
+    }
+    if !st.draining
+        && st.peer_max_admin_epoch > 0u64
+        && st.node.admin_epoch < st.peer_max_admin_epoch
+        && (st.last_admin_pull_ms == 0u64 || now_ms >= st.last_admin_pull_ms + 250u64)
+    {
+        st.last_admin_pull_ms = if now_ms == 0u64 { 1u64 } else { now_ms }
+        let ap_pids = st.peers.keys()
+        for pi in 0u64..ap_pids.len() {
+            let pid = ap_pids[pi]
+            let is_conn = match st.peers.get_view(pid) {
+                .Some(pv) => pv.state == RxPeerState.Connected,
+                .None => false,
+            }
+            if is_conn {
+                let _ = rx_enqueue_peer_vsr_frame(
+                    mut st,
+                    mut poll,
+                    opt_tune_ring,
+                    pid,
+                    BusFrame.StatusProbe { probe_id: 0u64 },
+                    now_ms,
+                )
+            }
         }
     }
     // Fast 10ms reconciliation of owned `Normal` VSR group primaries against `placement`:
@@ -30554,6 +30601,22 @@ priv fn rx_cluster_handle_bus_frames(
                 } else if peer_node_id_opt is .Some(pnid) {
                     let _ = rx_enqueue_peer_vsr_frame(mut st, mut poll, opt_tune_ring, pnid, reply_f, now_ms)
                 }
+                // Piggyback current admin state AFTER StatusReply so `--join` learners pulling
+                // `admin_epoch` converge before `CLUSTER SCALEUP` without changing the first
+                // reply frame (`StatusReply`) or leaking credentials to unauthorized sockets.
+                let can_send_admin = st.node.admin_epoch > 0u64
+                    && (!st.node.acl_is_auth_required() || rx_inbound_frame_allowed(st, inbound_id_opt))
+                if can_send_admin {
+                    let admin_f = BusFrame.AdminSync {
+                        admin_epoch: st.node.admin_epoch,
+                        payload: st.node.encode_admin_state(),
+                    }
+                    if inbound_id_opt is .Some(inb_id) {
+                        rx_enqueue_inbound_frame(mut st, inb_id, admin_f)
+                    } else if peer_node_id_opt is .Some(pnid) {
+                        let _ = rx_enqueue_peer_vsr_frame(mut st, mut poll, opt_tune_ring, pnid, admin_f, now_ms)
+                    }
+                }
             },
             .StatusReply { max_admin_epoch, .. } => {
                 if strict_bus_gate && !rx_inbound_frame_allowed(st, inbound_id_opt) {
@@ -33306,7 +33369,7 @@ priv fn rx_run_cluster_mc_worker(
                 }
                 if disconnected {
                     if was_connected {
-                        let _ = st.node.placement.on_pod_crash(pid)
+                        rx_cluster_on_peer_crash(mut st, pid)
                     }
                     rx_cluster_fail_peer_proxies(mut st, mut poll, opt_tune_ring, client_listen_raw, pid, now_ms, mut vsr_effects)
                     rx_cluster_drain_outputs(mut st, mut poll, opt_tune_ring, client_listen_raw, now_ms, mut vsr_effects, mut completed, sync_watch)

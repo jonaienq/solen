@@ -2378,12 +2378,24 @@ def test_section_5_failover_and_elastic_scale(bin_path: str) -> None:
         cl.assert_first_conn_noauth(victim, timeout=20.0)
         cl.wait_ready([0, 1, 2], timeout=35.0, auth=auth_s5)
 
-        # --- 5b. Scale 3 -> 5 via CLUSTER SCALEUP (with --requirepass + --cluster-secret!) ---
+        # --- 5b. Scale 3 -> 5 via CLUSTER SCALEUP (with --requirepass + --cluster-secret + finalized cluster_version!) ---
+        # Finalize cluster_version -> 2 (bumping admin_epoch >= 1) BEFORE starting --join pods,
+        # reproducing solen-operator's exact upgrade+scale-up flow: joining pods MUST pull
+        # AdminSync and pass CLUSTER READY BEFORE CLUSTER SCALEUP is issued!
+        fin_rep = cl.cmd_on(0, "CLUSTER", "UPGRADE", "FINALIZE", auth=auth_s5)
+        assert not is_err(fin_rep), f"CLUSTER UPGRADE FINALIZE failed: {fin_rep!r}"
         for nid in (3, 4):
-            cl.start_pod(nid, peer_ids=[0, 1, 2, 3, 4], join=True)
+            cl.start_pod(nid, peer_ids=[0, 1, 2, nid], join=True)
         for nid in (3, 4):
             cl.assert_first_conn_noauth(nid, timeout=20.0)
             cl.wait_ping(nid, timeout=20.0, auth=auth_s5)
+        cl.wait_ready([3, 4], timeout=15.0, auth=auth_s5)
+        for nid in (3, 4):
+            cinfo = cl.cmd_on(nid, "CLUSTER", "INFO", auth=auth_s5)
+            cinfo_s = cinfo.decode("utf-8", "replace") if isinstance(cinfo, bytes) else str(cinfo)
+            assert "cluster_version:2" in cinfo_s, (
+                f"--join pod {nid} did not sync finalized cluster_version=2 before SCALEUP:\n{cinfo_s}"
+            )
 
         new_csv = cl.peers_csv([3, 4])
         swaps_up = cl.cmd_on(0, "CLUSTER", "SCALEUP", new_csv, auth=auth_s5)
