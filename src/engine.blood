@@ -301,6 +301,8 @@ pub struct SolenNode {
     pub cgroup_pressure_limit_bytes: u64 = 0u64
     priv cgroup_pressure_last_epoch: u64 = 0u64
     priv evict_tick_backoff_until_ms: u64 = 0u64
+    pub drain_group_budget_bytes: u64 = 0u64
+    pub drain_group_budget_until_ms: u64 = 0u64
     priv group_ring_bytes: Vec<u64> = []
     priv group_ring_op_bytes: Vec<std.VecDeque<(u64, u64)>> = []
     priv pending: Vec<PendingWaiter>
@@ -2252,8 +2254,45 @@ pub fn SolenNode.compact_ram_rings_under_pressure(mut node: SolenNode) -> u64 {
     compacted
 }
 
+/// Sets a temporary per-group memory ceiling across primaries during active cluster scale-down
+/// (`CLUSTER DRAINNODE`) so surviving pods never exceed `maxmemory`/cgroup limits when absorbing
+/// drained groups. Strictly a no-op under `NoEviction`.
+pub fn SolenNode.set_drain_group_budget(mut node: SolenNode, budget_bytes: u64, until_ms: u64) {
+    if node.config.eviction is .NoEviction {
+        return
+    }
+    node.drain_group_budget_bytes = budget_bytes
+    node.drain_group_budget_until_ms = until_ms
+}
+
+/// Returns `true` when `group_id` is currently primary-owned, evictable, and still exceeds the
+/// active scale-down `drain_group_budget_bytes` (with 12.5% hysteresis) so checkpoint streaming
+/// defers briefly until `evict_over_budget_tick` shrinks the group first.
+pub fn SolenNode.group_needs_drain_shrink(node: SolenNode, group_id: u16, now_ms: u64) -> bool {
+    let budget = node.drain_group_budget_bytes
+    if budget == 0u64 || now_ms >= node.drain_group_budget_until_ms {
+        return false
+    }
+    let pol = node.config.eviction
+    if pol is .NoEviction {
+        return false
+    }
+    let gidx = group_id.to_u64()
+    if gidx >= node.stores.len() || !eng_store_can_cluster_evict(node, gidx) {
+        return false
+    }
+    let is_volatile = (pol is .VolatileTtl) || (pol is .VolatileSieve)
+    if is_volatile && node.stores[gidx].ttl.tracked == 0u64 {
+        return false
+    }
+    let hi = budget + (budget / 8u64)
+    node.stores[gidx].table.memory_bytes() > hi
+}
+
 /// Proactively evicts cold keys on tick (or right after a scale-down checkpoint install) whenever
-/// live data memory exceeds the effective budget (`min(maxmemory_bytes, cgroup_pressure_limit_bytes)`).
+/// live data memory exceeds the effective budget (`min(maxmemory_bytes, cgroup_pressure_limit_bytes)`),
+/// or when an active scale-down `drain_group_budget_bytes` requires shrinking primaries ahead of
+/// consolidation onto fewer pods.
 /// In cluster mode, selects primary-owned victims and proposes replicated `ENG_OP_EVICT_DEL` ops;
 /// in standalone mode, evicts locally. Returns count of victims selected/evicted.
 pub fn SolenNode.evict_over_budget_tick(
@@ -2261,27 +2300,83 @@ pub fn SolenNode.evict_over_budget_tick(
     now_ms: u64,
     mut vsr_effects: Vec<vsr.Effect>,
 ) -> u64 {
-    let limit = eng_effective_maxmemory(node)
-    if limit == 0u64 {
-        return 0u64
+    if node.drain_group_budget_bytes > 0u64 && now_ms >= node.drain_group_budget_until_ms {
+        node.drain_group_budget_bytes = 0u64
+        node.drain_group_budget_until_ms = 0u64
     }
     let pol = node.config.eviction
     if pol is .NoEviction {
         return 0u64
     }
     let is_volatile = (pol is .VolatileTtl) || (pol is .VolatileSieve)
-    if is_volatile && now_ms < node.evict_tick_backoff_until_ms {
-        return 0u64
-    }
     let n_stores = node.stores.len()
     if n_stores == 0u64 {
         return 0u64
     }
+    let is_cluster = node.vsr_node.router.num_nodes > 1u8
+
+    // Fast scale-down pre-shrink pass: shrink any primary-owned group exceeding `drain_group_budget_bytes`
+    // so draining groups fit cleanly onto fewer surviving pods before checkpoint transfer.
+    let drain_evicts: u64 = 0u64
+    if is_cluster && node.drain_group_budget_bytes > 0u64 && !(is_volatile && now_ms < node.evict_tick_backoff_until_ms) {
+        let _ = eng_sync_inflight_mem(mut node)
+        let d_budget = node.drain_group_budget_bytes
+        let d_bytes: u64 = 0u64
+        let max_drain_evicts: u64 = 256u64
+        let max_drain_bytes: u64 = 4u64 * 1_048_576u64
+        for si in 0u64..n_stores {
+            if drain_evicts >= max_drain_evicts || d_bytes >= max_drain_bytes {
+                break
+            }
+            if !eng_store_can_cluster_evict(node, si) {
+                continue
+            }
+            if is_volatile && node.stores[si].ttl.tracked == 0u64 {
+                continue
+            }
+            let inflight_ge = if si < node.pending_group_evict_bytes.len() {
+                node.pending_group_evict_bytes[si]
+            } else {
+                0u64
+            }
+            let queued_ge = if node.pending_replicated_evicts.is_empty() {
+                0u64
+            } else {
+                eng_pending_evict_bytes_for_group(node, si.to_u16())
+            }
+            let cur_g = node.stores[si].table.memory_bytes()
+            while eng_sat_sub_u64(cur_g, inflight_ge + queued_ge) > d_budget
+                && drain_evicts < max_drain_evicts
+                && d_bytes < max_drain_bytes
+            {
+                if eng_cluster_peek_victim_in_store(mut node, si, pol) is .Some(vkey) {
+                    let eb = eng_entry_estimated_bytes(node.stores[si], vkey.view_of())
+                    let freed = if eb > 0u64 { eb } else { 48u64 + vkey.len() }
+                    queued_ge += freed
+                    d_bytes += freed
+                    node.pending_replicated_evicts.push((si.to_u16(), move vkey))
+                    drain_evicts += 1u64
+                } else {
+                    break
+                }
+            }
+        }
+        if !node.pending_replicated_evicts.is_empty() {
+            let _ = node.drain_replicated_evictions(now_ms, mut vsr_effects)
+        }
+    }
+
+    let limit = eng_effective_maxmemory(node)
+    if limit == 0u64 {
+        return drain_evicts
+    }
+    if is_volatile && now_ms < node.evict_tick_backoff_until_ms {
+        return drain_evicts
+    }
     let cur_mem = node.total_memory_bytes()
     if cur_mem <= limit {
-        return 0u64
+        return drain_evicts
     }
-    let is_cluster = node.vsr_node.router.num_nodes > 1u8
     if is_cluster {
         let (_, inflight_e) = eng_sync_inflight_mem(mut node)
         let queued_freed = if node.pending_replicated_evicts.is_empty() { 0u64 } else { eng_pending_evict_bytes(node) }
@@ -2290,9 +2385,9 @@ pub fn SolenNode.evict_over_budget_tick(
         // in-flight writes already passed `eng_ensure_memory`, so including `inflight_w` here would
         // cause false evictions during concurrent overlapping overwrites below `maxmemory`.
         if eng_sat_sub_u64(cur_mem, inflight_e + queued_freed) <= limit {
-            return 0u64
+            return drain_evicts
         }
-        let evicts: u64 = 0u64
+        let evicts: u64 = drain_evicts
         let tick_bytes: u64 = 0u64
         while eng_sat_sub_u64(cur_mem, inflight_e + queued_freed) > limit
             && evicts < ENG_MAX_EVICTS_PER_TICK
@@ -2574,8 +2669,15 @@ priv fn eng_ensure_memory(mut node: SolenNode, target_gid: u16, incoming_bytes: 
                 owned_groups += 1u64
             }
         }
-        let use_grp_cap = !(pol is .NoEviction) && owned_groups > 1u64
-        let grp_limit = (limit * 3u64) / 4u64
+        let base_grp_cap = !(pol is .NoEviction) && owned_groups > 1u64
+        let base_grp_limit = (limit * 3u64) / 4u64
+        let has_drain_budget = !(pol is .NoEviction) && node.drain_group_budget_bytes > 0u64
+        let use_grp_cap = base_grp_cap || has_drain_budget
+        let grp_limit = if has_drain_budget && (!base_grp_cap || node.drain_group_budget_bytes < base_grp_limit) {
+            node.drain_group_budget_bytes
+        } else {
+            base_grp_limit
+        }
         let eff_inflight_w = inflight_w + node.staged_write_resv_bytes
         let t_staged_w = if node.staged_write_resv_bytes > 0u64
             && (node.staged_write_resv_gid.to_u64() % n_stores) == t_gidx

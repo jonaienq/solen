@@ -21651,6 +21651,7 @@ priv struct RxClusterState {
     cp_reassembly: Map<u16, RxCpReassembly>
     outbound_cp_transfers: Map<u64, RxOutboundCpTransfer>
     pod_cp_tx_active: Shared<Atomic<u64>>
+    pod_cp_rx_active: Shared<Atomic<u64>>
     group_swaps: Map<u16, RxGroupSwap>
     core_reconfiguring_counts: Vec<u64>
     last_local_reconf_count: u64
@@ -23574,7 +23575,12 @@ priv fn rx_cluster_pump_cp_transfer(
     }
     let total_bytes = tx.payload.len()
     let max_c = BUS_CHECKPOINT_CHUNK_MAX_BYTES
-    let win_chunks = rx_cp_effective_window(st.limits.cgroup_memory_limit_bytes)
+    let base_win = rx_cp_effective_window(st.limits.cgroup_memory_limit_bytes)
+    let win_chunks = if st.limits.cgroup_memory_limit_bytes > 0u64 && tx.acked_idx == 0u32 {
+        1u32
+    } else {
+        base_win
+    }
     let bulk_cap = rx_cp_effective_bulk_cap(st.limits.cgroup_memory_limit_bytes)
     let win_limit = if tx.acked_idx + win_chunks < tx.total_chunks {
         tx.acked_idx + win_chunks
@@ -23689,11 +23695,21 @@ priv fn rx_cluster_tick_outbound_cp_transfers(
         let k = ks[i]
         let action: u8 = match st.outbound_cp_transfers.get_view(k) {
             .Some(tx) => {
+                let eff_win = if st.limits.cgroup_memory_limit_bytes > 0u64 && tx.acked_idx == 0u32 {
+                    1u32
+                } else {
+                    win_chunks
+                }
+                let retransmit_ms = if st.limits.cgroup_memory_limit_bytes > 0u64 && tx.acked_idx == 0u32 {
+                    500u64
+                } else {
+                    RX_CP_TX_RETRANSMIT_MS
+                }
                 if tx.acked_idx >= tx.total_chunks || now_ms >= tx.last_progress_ms + RX_CP_TX_STALE_MS {
                     1u8
-                } else if now_ms >= tx.last_activity_ms + RX_CP_TX_RETRANSMIT_MS {
+                } else if now_ms >= tx.last_activity_ms + retransmit_ms {
                     2u8
-                } else if tx.next_send_idx < tx.total_chunks && tx.next_send_idx < tx.acked_idx + win_chunks {
+                } else if tx.next_send_idx < tx.total_chunks && tx.next_send_idx < tx.acked_idx + eff_win {
                     3u8
                 } else {
                     0u8
@@ -24266,6 +24282,15 @@ priv fn rx_cluster_handle_checkpoint_chunk(
             if st.cp_reassembly.len() >= RX_CP_REASSEMBLY_MAX_GROUPS {
                 return
             }
+            if st.limits.cgroup_memory_limit_bytes > 0u64
+                && !rx_cp_tx_try_reserve_raw(
+                    st.pod_cp_rx_active,
+                    st.limits.cgroup_memory_limit_bytes,
+                    st.cp_reassembly.len(),
+                )
+            {
+                return
+            }
             RxCpReassembly {
                 group_id,
                 cp_op,
@@ -24309,6 +24334,7 @@ priv fn rx_cluster_handle_checkpoint_chunk(
         let out = std.bytes.Bytes.with_capacity(state.total_bytes)
         for i in 0u64..state.chunks.len() {
             out.push_bytes(state.chunks[i].view_of())
+            state.chunks[i] = []
         }
         // Release raw chunk buffers BEFORE installing the shadow DashTable to avoid 3x peak RAM.
         state.chunks.clear()
@@ -24330,6 +24356,7 @@ priv fn rx_cluster_handle_checkpoint_chunk(
             )
         }
         joined.clear()
+        rx_cp_tx_release_raw(st.pod_cp_rx_active, st.limits.cgroup_memory_limit_bytes)
         if st.limits.cgroup_memory_limit_bytes > 0u64 {
             st.trim_requested = true
         }
@@ -24351,7 +24378,12 @@ priv fn rx_cluster_sweep_cp_reassembly(mut st: RxClusterState, now_ms: u64) {
             .None => false,
         }
         if expired {
-            let _ = st.cp_reassembly.remove(gid)
+            if st.cp_reassembly.remove(gid).is_some() {
+                rx_cp_tx_release_raw(st.pod_cp_rx_active, st.limits.cgroup_memory_limit_bytes)
+                if st.limits.cgroup_memory_limit_bytes > 0u64 {
+                    st.trim_requested = true
+                }
+            }
         }
     }
 }
@@ -24544,7 +24576,11 @@ priv fn rx_cluster_plan_and_dispatch_swaps(
             total_swaps += 1u64
             let add0 = to_add[0u64]
             if prim == st.self_node_id {
-                let sent = rx_cluster_send_group_checkpoint(mut st, mut poll, opt_tune_ring, gid, add0, now_ms)
+                let sent = if st.node.group_needs_drain_shrink(gid, now_ms) {
+                    false
+                } else {
+                    rx_cluster_send_group_checkpoint(mut st, mut poll, opt_tune_ring, gid, add0, now_ms)
+                }
                 let sw = RxGroupSwap {
                     group_id: gid,
                     add_node: add0,
@@ -24576,7 +24612,11 @@ priv fn rx_cluster_plan_and_dispatch_swaps(
             for pi in 1u64..pairs {
                 q.push_back((to_add[pi], to_rem[pi]))
             }
-            let sent = rx_cluster_send_group_checkpoint(mut st, mut poll, opt_tune_ring, gid, to_add[0u64], now_ms)
+            let sent = if st.node.group_needs_drain_shrink(gid, now_ms) {
+                false
+            } else {
+                rx_cluster_send_group_checkpoint(mut st, mut poll, opt_tune_ring, gid, to_add[0u64], now_ms)
+            }
             let sw = RxGroupSwap {
                 group_id: gid,
                 add_node: to_add[0u64],
@@ -24835,11 +24875,65 @@ priv fn rx_cluster_try_handle_admin(
         }
         remaining.sort()
         st.rebalance_target_nodes = remaining.clone()
+        // When draining down to fewer pods under an evictable `maxmemory` policy, propagate a
+        // post-drain per-group budget across all pods BEFORE streaming checkpoints so every
+        // group shrinks to fit cleanly onto the surviving pods without triggering cgroup OOMKill.
+        let pod_maxmem = st.node.config.maxmemory_bytes * st.num_cores
+        if pod_maxmem > 0u64 && !(st.node.config.eviction is .NoEviction) && !remaining.is_empty() {
+            let ng_u64 = st.node.vsr_node.groups.len()
+            let total_slots = ng_u64 * rf
+            let target_raw = (total_slots + remaining.len() - 1u64) / remaining.len()
+            let target_per_pod = if target_raw == 0u64 {
+                1u64
+            } else if target_raw > ng_u64 {
+                ng_u64
+            } else {
+                target_raw
+            }
+            let per_grp_raw = ((pod_maxmem * 75u64) / 100u64) / target_per_pod
+            let per_grp = if per_grp_raw < 65_536u64 { 65_536u64 } else { per_grp_raw }
+            st.node.set_drain_group_budget(per_grp, now_ms + 60_000u64)
+            if st.limits.cgroup_memory_limit_bytes > 0u64 {
+                st.trim_requested = true
+            }
+            let pids_b = st.peers.keys()
+            for pi in 0u64..pids_b.len() {
+                let b_args: Vec<Vec<u8>> = [
+                    rx_vec_copy(b"CLUSTER"),
+                    rx_vec_copy(b"GROUPBUDGET"),
+                    std.bytes.of_str("$per_grp"),
+                    rx_vec_copy(b"60000"),
+                ]
+                let _ = rx_cluster_send_control_cmd(
+                    mut st,
+                    mut poll,
+                    opt_tune_ring,
+                    pids_b[pi],
+                    RespCommand { args: move b_args },
+                    now_ms,
+                )
+            }
+        }
         let scheduled = rx_cluster_plan_and_dispatch_swaps(mut st, mut poll, opt_tune_ring, remaining, now_ms)
         rx_cluster_sync_live_reconfiguring_groups(mut st)
         let out = std.bytes.Bytes.new()
         resp_write_int(mut out, scheduled.to_i64())
         return .Some(std.bytes.Bytes.into_vec(move out))
+    }
+
+    if cmd_eq_ascii(sub, "GROUPBUDGET") && cmd.args.len() == 4u64 {
+        let .Ok(budget_bytes) = try parse_u64_bytes(cmd.args[2u64].view_of()) else {
+            return .Some(rx_vec_copy(b"-ERR invalid budget\r\n"))
+        }
+        let .Ok(ttl_ms) = try parse_u64_bytes(cmd.args[3u64].view_of()) else {
+            return .Some(rx_vec_copy(b"-ERR invalid ttl\r\n"))
+        }
+        let capped_ttl = if ttl_ms > 300_000u64 { 300_000u64 } else { ttl_ms }
+        st.node.set_drain_group_budget(budget_bytes, now_ms + capped_ttl)
+        if st.limits.cgroup_memory_limit_bytes > 0u64 {
+            st.trim_requested = true
+        }
+        return .Some(rx_vec_copy(b"+OK\r\n"))
     }
 
     if cmd_eq_ascii(sub, "SWAP") && cmd.args.len() >= 5u64 && ((cmd.args.len() - 3u64) % 2u64) == 0u64 {
@@ -24883,7 +24977,11 @@ priv fn rx_cluster_try_handle_admin(
                 q.push_back((a.to_u16(), r.to_u16()))
             }
         }
-        let sent = rx_cluster_send_group_checkpoint(mut st, mut poll, opt_tune_ring, gid, first_add, now_ms)
+        let sent = if st.node.group_needs_drain_shrink(gid, now_ms) {
+            false
+        } else {
+            rx_cluster_send_group_checkpoint(mut st, mut poll, opt_tune_ring, gid, first_add, now_ms)
+        }
         let sw = RxGroupSwap {
             group_id: gid,
             add_node: first_add,
@@ -25478,6 +25576,8 @@ priv fn rx_cluster_drive_swaps(
                 }
                 if has_pinned_tx {
                     sw.last_action_ms = now_ms
+                } else if st.node.group_needs_drain_shrink(gid, now_ms) && now_ms < sw.stage_since_ms + 8_000u64 {
+                    sw.last_action_ms = 0u64
                 } else {
                     let sent = rx_cluster_send_group_checkpoint(mut st, mut poll, opt_tune_ring, gid, sw.add_node, now_ms)
                     sw.last_action_ms = if sent { now_ms } else { 0u64 }
@@ -29678,10 +29778,13 @@ priv fn rx_cluster_drain_outputs(
                         last_req_ms: req_ms,
                     })
                 },
-                vsr.Effect.ConfigChanged { group_id, .. } => {
+                vsr.Effect.ConfigChanged { group_id, retired, .. } => {
                     rx_cluster_broadcast_group_config(mut st, mut poll, opt_tune_ring, group_id, now_ms)
                     rx_cluster_sync_sibling_placement(mut st, group_id)
                     rx_cluster_fail_demoted_group_waiters(mut st, group_id, mut dirty_clients)
+                    if retired && st.limits.cgroup_memory_limit_bytes > 0u64 {
+                        st.trim_requested = true
+                    }
                     if st.wal.enabled {
                         match try st.wal.persist_meta(st.node) {
                             .Ok(_) => {},
@@ -31258,6 +31361,7 @@ priv fn rx_run_cluster_poll(
         cp_reassembly: Map.new(),
         outbound_cp_transfers: Map.new(),
         pod_cp_tx_active: Shared.new_atomic(0u64),
+        pod_cp_rx_active: Shared.new_atomic(0u64),
         group_swaps: Map.new(),
         core_reconfiguring_counts: Vec.filled<u64>(1u64, 0u64),
         last_local_reconf_count: 0u64,
@@ -32224,7 +32328,11 @@ priv fn rx_run_cluster_poll(
     for (_, _) in move st.outbound_cp_transfers.into_entries() {
         rx_cp_tx_release_raw(st.pod_cp_tx_active, st.limits.cgroup_memory_limit_bytes)
     }
+    for (_, _) in move st.cp_reassembly.into_entries() {
+        rx_cp_tx_release_raw(st.pod_cp_rx_active, st.limits.cgroup_memory_limit_bytes)
+    }
     Shared.release_atomic(move st.pod_cp_tx_active)
+    Shared.release_atomic(move st.pod_cp_rx_active)
     std.sync.Channel.release(move s3_job_ch)
     std.sync.Channel.release(move s3_result_ch)
     std.sys.Waker.release(move s3_waker)
@@ -32581,6 +32689,7 @@ priv fn rx_run_cluster_mc_worker(
     trim_ch: std.sync.Channel<u64>,
     trim_done: Shared<Atomic<u64>>,
     pod_cp_tx_active: Shared<Atomic<u64>>,
+    pod_cp_rx_active: Shared<Atomic<u64>>,
 ) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.tasks.Tasks, std.sys.Process, std.sys.Stdio, std.sys.Random, OpenSslTls } {
     tls_pin_core_thread(core_id, num_cores)
     let core_cluster_port = cfg.cluster_port + core_id.to_u16()
@@ -32991,6 +33100,7 @@ priv fn rx_run_cluster_mc_worker(
         cp_reassembly: Map.new(),
         outbound_cp_transfers: Map.new(),
         pod_cp_tx_active: pod_cp_tx_active.share(),
+        pod_cp_rx_active: pod_cp_rx_active.share(),
         group_swaps: Map.new(),
         core_reconfiguring_counts: Vec.filled<u64>(num_cores, 0u64),
         last_local_reconf_count: 0u64,
@@ -34082,7 +34192,11 @@ priv fn rx_run_cluster_mc_worker(
     for (_, _) in move st.outbound_cp_transfers.into_entries() {
         rx_cp_tx_release_raw(st.pod_cp_tx_active, st.limits.cgroup_memory_limit_bytes)
     }
+    for (_, _) in move st.cp_reassembly.into_entries() {
+        rx_cp_tx_release_raw(st.pod_cp_rx_active, st.limits.cgroup_memory_limit_bytes)
+    }
     Shared.release_atomic(move st.pod_cp_tx_active)
+    Shared.release_atomic(move st.pod_cp_rx_active)
     std.sync.Channel.release(move s3_job_ch)
     std.sync.Channel.release(move s3_result_ch)
     std.sys.Waker.release(move s3_waker)
@@ -34125,6 +34239,7 @@ priv fn rx_run_cluster_multicore(
     let trim_done = Shared.new_atomic(0u64)
     let trim_stop = Shared.new_atomic(0u32)
     let pod_cp_tx_active = Shared.new_atomic(0u64)
+    let pod_cp_rx_active = Shared.new_atomic(0u64)
     let workers_done = Shared.new_atomic(0u32)
     let sig_watcher = rx_open_signals()
 
@@ -34155,6 +34270,7 @@ priv fn rx_run_cluster_multicore(
                     trim_ch,
                     trim_done,
                     pod_cp_tx_active,
+                    pod_cp_rx_active,
                 )
             }
             rx_flag_set(workers_done)
@@ -34196,6 +34312,7 @@ priv fn rx_run_cluster_multicore(
     Shared.release_atomic(move trim_stop)
     Shared.release_atomic(move trim_done)
     Shared.release_atomic(move pod_cp_tx_active)
+    Shared.release_atomic(move pod_cp_rx_active)
     std.sync.Channel.release(move trim_ch)
     Shared.release_atomic(move workers_done)
     std.sync.Channel.release(move sync_lua_resp_ch)
