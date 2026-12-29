@@ -1,0 +1,265 @@
+apiVersion: chainsaw.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: backup-and-ha-operator-failover
+spec:
+  description: |
+    Validates SolenBackup durability guards, multi-pod snapshot execution, and active-passive HA
+    solen-operator Lease failover:
+    - Ephemeral quorum-ram SolenCluster -> SolenBackup fails honestly (status.phase=Failed).
+    - Orphaned SolenBackup targeting nonexistent cluster -> status.phase=Failed (TargetClusterNotFound).
+    - Persistent 3-pod quorum-ram-wal cluster -> SolenBackup succeeds (status.phase=Completed) and
+      writes real snapshot files to /var/lib/solen across pods.
+    - Graceful SIGTERM on active operator leader -> fast Lease vacation (<10s) to standby pod.
+    - Hard SIGKILL on new active leader -> Lease expiry failover and continued live reconciliation.
+  steps:
+    - name: verify-ephemeral-and-orphaned-backup-refusals
+      try:
+        - apply:
+            resource:
+              apiVersion: solen.io/v1alpha1
+              kind: SolenCluster
+              metadata:
+                name: solen-ephem
+              spec:
+                replicas: 1
+                replicationFactor: 1
+                groups: 12
+                cores: 1
+                image: solen:kind-test
+                durability: quorum-ram
+                storage:
+                  enabled: false
+                resources:
+                  requests:
+                    cpu: 100m
+                    memory: 128Mi
+                  limits:
+                    memory: 512Mi
+        - assert:
+            resource:
+              apiVersion: solen.io/v1alpha1
+              kind: SolenCluster
+              metadata:
+                name: solen-ephem
+              status:
+                phase: Ready
+                readyReplicas: 1
+                activeNodes: 1
+        - apply:
+            resource:
+              apiVersion: solen.io/v1alpha1
+              kind: SolenBackup
+              metadata:
+                name: bk-ephem-should-fail
+              spec:
+                clusterName: solen-ephem
+                retentionCount: 2
+        - apply:
+            resource:
+              apiVersion: solen.io/v1alpha1
+              kind: SolenBackup
+              metadata:
+                name: bk-orphan-should-fail
+              spec:
+                clusterName: does-not-exist
+                retentionCount: 2
+        - assert:
+            resource:
+              apiVersion: solen.io/v1alpha1
+              kind: SolenBackup
+              metadata:
+                name: bk-ephem-should-fail
+              status:
+                phase: Failed
+        - assert:
+            resource:
+              apiVersion: solen.io/v1alpha1
+              kind: SolenBackup
+              metadata:
+                name: bk-orphan-should-fail
+              status:
+                phase: Failed
+                (contains(message, 'TargetClusterNotFound')): true
+      catch:
+        - podLogs:
+            namespace: solen-system
+            selector: app.kubernetes.io/component=operator
+        - events: {}
+
+    - name: verify-persistent-cluster-backup-and-snapshots
+      try:
+        - apply:
+            resource:
+              apiVersion: solen.io/v1alpha1
+              kind: SolenCluster
+              metadata:
+                name: solen-bk
+              spec:
+                replicas: 3
+                replicationFactor: 3
+                groups: 12
+                cores: 2
+                image: solen:kind-test
+                durability: quorum-ram-wal
+                eviction: noeviction
+                proxyRedirects: true
+                storage:
+                  enabled: true
+                  size: 256Mi
+                resources:
+                  requests:
+                    cpu: 100m
+                    memory: 128Mi
+                  limits:
+                    memory: 512Mi
+        - apply:
+            resource:
+              apiVersion: v1
+              kind: Pod
+              metadata:
+                name: solen-toolbox
+              spec:
+                restartPolicy: Never
+                securityContext:
+                  runAsNonRoot: true
+                  runAsUser: 10001
+                  runAsGroup: 10001
+                  seccompProfile:
+                    type: RuntimeDefault
+                containers:
+                  - name: probe
+                    image: solen-probe:kind-test
+                    imagePullPolicy: IfNotPresent
+                    command: ["python3", "-c", "import time; time.sleep(3600)"]
+                    securityContext:
+                      allowPrivilegeEscalation: false
+                      readOnlyRootFilesystem: true
+                      capabilities:
+                        drop: ["ALL"]
+        - assert:
+            resource:
+              apiVersion: solen.io/v1alpha1
+              kind: SolenCluster
+              metadata:
+                name: solen-bk
+              status:
+                phase: Ready
+                readyReplicas: 3
+                activeNodes: 3
+        - assert:
+            resource:
+              apiVersion: v1
+              kind: Pod
+              metadata:
+                name: solen-toolbox
+              status:
+                phase: Running
+        - script:
+            content: |
+              set -euo pipefail
+              VIP="solen-bk.${NAMESPACE}.svc.cluster.local"
+              kubectl --kubeconfig="${KUBECONFIG_PATH}" --context="${KUBE_CONTEXT}" -n "${NAMESPACE}" exec solen-toolbox -- \
+                python3 /usr/local/bin/solen_probe.py seed --hosts "${VIP}" --count 120 --prefix bk
+        - apply:
+            resource:
+              apiVersion: solen.io/v1alpha1
+              kind: SolenBackup
+              metadata:
+                name: bk-persistent-ok
+              spec:
+                clusterName: solen-bk
+                retentionCount: 3
+        - assert:
+            resource:
+              apiVersion: solen.io/v1alpha1
+              kind: SolenBackup
+              metadata:
+                name: bk-persistent-ok
+              status:
+                phase: Completed
+                (lastSnapshotId != ''): true
+        - script:
+            content: |
+              set -euo pipefail
+              SNAPS="$(kubectl --kubeconfig="${KUBECONFIG_PATH}" --context="${KUBE_CONTEXT}" -n "${NAMESPACE}" exec solen-bk-0 -- \
+                /bin/sh -c 'find /var/lib/solen -name "snap-*.bin" 2>/dev/null | wc -l')"
+              echo "==> Snapshot files on solen-bk-0: ${SNAPS}"
+              test "${SNAPS}" -ge 1
+      catch:
+        - podLogs:
+            selector: app.kubernetes.io/instance=solen-bk
+        - podLogs:
+            namespace: solen-system
+            selector: app.kubernetes.io/component=operator
+        - events: {}
+
+    - name: verify-ha-operator-graceful-and-hard-lease-failover
+      try:
+        - script:
+            content: |
+              set -euo pipefail
+              # 1. Confirm 2 operator replicas and identify current Lease holder.
+              kubectl --kubeconfig="${KUBECONFIG_PATH}" --context="${KUBE_CONTEXT}" -n solen-system rollout status \
+                deployment -l app.kubernetes.io/component=operator --timeout=60s
+              HOLDER1="$(kubectl --kubeconfig="${KUBECONFIG_PATH}" --context="${KUBE_CONTEXT}" -n solen-system get lease solen-operator-leader -o jsonpath='{.spec.holderIdentity}')"
+              test -n "${HOLDER1}"
+              echo "==> Current active operator leader: ${HOLDER1}"
+
+              # 2. Graceful delete (SIGTERM) -> operator MUST vacate Lease so standby takes over fast (<10s)!
+              T0="$(date +%s)"
+              kubectl --kubeconfig="${KUBECONFIG_PATH}" --context="${KUBE_CONTEXT}" -n solen-system delete pod "${HOLDER1}" --wait=false
+              HOLDER2=""
+              for i in $(seq 1 20); do
+                CUR="$(kubectl --kubeconfig="${KUBECONFIG_PATH}" --context="${KUBE_CONTEXT}" -n solen-system get lease solen-operator-leader -o jsonpath='{.spec.holderIdentity}')"
+                if [ -n "${CUR}" ] && [ "${CUR}" != "${HOLDER1}" ]; then
+                  HOLDER2="${CUR}"
+                  break
+                fi
+                sleep 0.5
+              done
+              T1="$(date +%s)"
+              ELAPSED=$((T1 - T0))
+              echo "==> Graceful SIGTERM Lease handover: ${HOLDER1} -> ${HOLDER2} in ~${ELAPSED}s"
+              test -n "${HOLDER2}"
+              test "${ELAPSED}" -le 12
+
+              # Wait for replacement operator pod so we have 2 Ready replicas again.
+              kubectl --kubeconfig="${KUBECONFIG_PATH}" --context="${KUBE_CONTEXT}" -n solen-system rollout status \
+                deployment -l app.kubernetes.io/component=operator --timeout=90s
+
+              # 3. Hard SIGKILL on HOLDER2 -> standby must take over after Lease TTL expiry (~15s).
+              echo "==> Hard-killing new leader ${HOLDER2} (--grace-period=0 --force)..."
+              kubectl --kubeconfig="${KUBECONFIG_PATH}" --context="${KUBE_CONTEXT}" -n solen-system delete pod "${HOLDER2}" --grace-period=0 --force
+              HOLDER3=""
+              for i in $(seq 1 45); do
+                CUR="$(kubectl --kubeconfig="${KUBECONFIG_PATH}" --context="${KUBE_CONTEXT}" -n solen-system get lease solen-operator-leader -o jsonpath='{.spec.holderIdentity}')"
+                if [ -n "${CUR}" ] && [ "${CUR}" != "${HOLDER2}" ]; then
+                  HOLDER3="${CUR}"
+                  break
+                fi
+                sleep 1
+              done
+              echo "==> Hard-kill Lease failover complete: ${HOLDER2} -> ${HOLDER3}"
+              test -n "${HOLDER3}"
+
+              # 4. Prove the new leader actively reconciles a live cluster scale (3 -> 4)!
+              kubectl --kubeconfig="${KUBECONFIG_PATH}" --context="${KUBE_CONTEXT}" -n "${NAMESPACE}" patch solencluster solen-bk --type=merge -p '{"spec":{"replicas":4}}'
+        - assert:
+            resource:
+              apiVersion: solen.io/v1alpha1
+              kind: SolenCluster
+              metadata:
+                name: solen-bk
+              status:
+                phase: Ready
+                replicas: 4
+                readyReplicas: 4
+                activeNodes: 4
+      catch:
+        - podLogs:
+            namespace: solen-system
+            selector: app.kubernetes.io/component=operator
+        - events:
+            namespace: solen-system
+        - events: {}

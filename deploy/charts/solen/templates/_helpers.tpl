@@ -105,12 +105,14 @@ Pods with ordinal >= rf dynamically extend this list with rf..ordinal and pass -
 {{- define "solen.seedPeers" -}}
 {{- $fullname := include "solen.fullname" . -}}
 {{- $headless := include "solen.headlessServiceName" . -}}
+{{- $ns := .Release.Namespace -}}
+{{- $domain := .Values.clusterDomain | default "cluster.local" -}}
 {{- $clientPort := int .Values.ports.client -}}
 {{- $clusterBase := int .Values.ports.clusterBase -}}
 {{- $rf := int .Values.rf -}}
 {{- $peers := list -}}
 {{- range $i := until $rf -}}
-{{- $peers = append $peers (printf "%d=%s-%d.%s:%d:%d" $i $fullname $i $headless $clientPort $clusterBase) -}}
+{{- $peers = append $peers (printf "%d=%s-%d.%s.%s.svc.%s:%d:%d" $i $fullname $i $headless $ns $domain $clientPort $clusterBase) -}}
 {{- end -}}
 {{- join "," $peers }}
 {{- end }}

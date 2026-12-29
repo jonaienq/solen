@@ -51,14 +51,24 @@ pub fn reconcile_upgrade(
     tls_cert: Option<str>,
     tls_key: Option<str>,
 ) -> UpgradeOutcome needs { K8sApi, SolenAdmin } {
+    let ns = cluster.metadata.r#namespace
+    let name = cluster.metadata.name
+    let uid = cluster.metadata.uid
+
+    // Initial bootstrap (StatefulSet controller has not populated any revision yet) is not an upgrade.
+    if sts.status.observedGeneration == 0u64 && sts.status.updateRevision.is_empty() {
+        return UpgradeOutcome.UpToDate
+    }
+
+    // Wait for kube-controller-manager to observe the latest StatefulSet generation before reading updateRevision.
+    if sts.metadata.generation > 0u64 && sts.status.observedGeneration < sts.metadata.generation {
+        return UpgradeOutcome.WaitingForPodReady { pod_name: "$name-sts-revision" }
+    }
+
     let target_rev = sts.status.updateRevision
     if target_rev.is_empty() {
         return UpgradeOutcome.UpToDate
     }
-
-    let ns = cluster.metadata.r#namespace
-    let name = cluster.metadata.name
-    let uid = cluster.metadata.uid
 
     // Identify stale pods (`controller-revision-hash != sts.status.updateRevision`).
     let best_stale_idx: Option<u64> = .None
@@ -88,11 +98,24 @@ pub fn reconcile_upgrade(
         return UpgradeOutcome.UpToDate
     }
 
-    // STRICT 1-POD GATE: if ANY pod is NotReady or terminating, wait before deleting another pod.
+    // STRICT 1-POD GATE: if ANY pod is terminating, or ANY pod other than `best_stale_idx` is NotReady, wait.
+    // Exempting a NotReady `best_stale_idx` (when all other pods are Ready) allows automatic rollback from CrashLoopBackOff/ImagePullBackOff!
+    let target_is_not_ready = false
     for i in 0u64..pods.len() {
         let p = pods[i]
-        if p.metadata.deletionTimestamp.is_some() || !pod_is_ready(p) {
+        if p.metadata.deletionTimestamp.is_some() {
             return UpgradeOutcome.WaitingForPodReady { pod_name: p.metadata.name.clone() }
+        }
+        if !pod_is_ready(p) {
+            let is_target_stale = match best_stale_idx {
+                .Some(tidx) => i == tidx,
+                .None => false,
+            }
+            if is_target_stale {
+                target_is_not_ready = true
+            } else {
+                return UpgradeOutcome.WaitingForPodReady { pod_name: p.metadata.name.clone() }
+            }
         }
     }
 
@@ -112,53 +135,60 @@ pub fn reconcile_upgrade(
         }
     }
 
-    // Quorum & cluster readiness check before touching any pod.
-    let .Some(admin_ep) = upgrader_find_admin_endpoint(cluster, pods, password, tls_ca, tls_cert, tls_key) else {
-        return UpgradeOutcome.BlockedClusterNotReady
-    }
-    let ready_ok = match try SolenAdmin.cluster_ready(admin_ep) {
-        .Ok(r) => r,
-        .Err(_) => false,
-    }
-    if !ready_ok {
-        return UpgradeOutcome.BlockedClusterNotReady
-    }
-
-    let nodes = match try SolenAdmin.cluster_nodes(admin_ep) {
-        .Ok(ns_list) => ns_list,
-        .Err(_) => return UpgradeOutcome.BlockedClusterNotReady,
-    }
-    let cluster_unhealthy = for i in 0u64..nodes.len() {
-        let n = nodes[i]
-        if n.is_failed || n.is_draining || !n.link_connected {
-            break true
-        }
-    } else {
-        false
-    }
-    if cluster_unhealthy {
-        return UpgradeOutcome.BlockedClusterNotReady
-    }
-
     let .Some(target_idx) = best_stale_idx else {
         return UpgradeOutcome.Error { detail: "unable to parse ordinal for stale pod in $name" }
     }
     let target_name = pods[target_idx].metadata.name.clone()
     let target_ord = best_stale_ord
-    let target_ep = cluster_pod_endpoint(cluster, target_ord, password, tls_ca, tls_cert, tls_key)
 
-    // Issue `CLUSTER DRAIN` on the target pod before deletion.
-    // On single-node RF=1 clusters, fail closed if drain errors while reachable; on RF>=2, quorum is already verified healthy.
-    let drain_res = try SolenAdmin.cluster_drain(target_ep)
-    if drain_res is .Err(err) {
-        if cluster.spec.replicationFactor <= 1u32 {
-            let reachable = match try SolenAdmin.ping(target_ep) {
-                .Ok(ok) => ok,
-                .Err(_) => false,
+    // Quorum & cluster readiness check before touching any pod (skipped only when rolling back a broken sole RF=1 pod).
+    let need_quorum_check = !target_is_not_ready || cluster.spec.replicationFactor > 1u32
+    if need_quorum_check {
+        let .Some(admin_ep) = upgrader_find_admin_endpoint(cluster, pods, password, tls_ca, tls_cert, tls_key) else {
+            return UpgradeOutcome.BlockedClusterNotReady
+        }
+        let ready_ok = match try SolenAdmin.cluster_ready(admin_ep) {
+            .Ok(r) => r,
+            .Err(_) => false,
+        }
+        if !ready_ok {
+            return UpgradeOutcome.BlockedClusterNotReady
+        }
+
+        let nodes = match try SolenAdmin.cluster_nodes(admin_ep) {
+            .Ok(ns_list) => ns_list,
+            .Err(_) => return UpgradeOutcome.BlockedClusterNotReady,
+        }
+        let cluster_unhealthy = for i in 0u64..nodes.len() {
+            let n = nodes[i]
+            if target_is_not_ready && n.node_id == target_ord {
+                continue
             }
-            if reachable {
-                return UpgradeOutcome.Error {
-                    detail: "CLUSTER DRAIN failed on RF=1 pod $target_name: ${err.message}",
+            if n.is_failed || n.is_draining || !n.link_connected {
+                break true
+            }
+        } else {
+            false
+        }
+        if cluster_unhealthy {
+            return UpgradeOutcome.BlockedClusterNotReady
+        }
+    }
+
+    // Issue `CLUSTER DRAIN` on Ready target pods before deletion; skip draining pods that are already NotReady.
+    if !target_is_not_ready {
+        let target_ep = cluster_pod_endpoint(cluster, target_ord, password, tls_ca, tls_cert, tls_key)
+        let drain_res = try SolenAdmin.cluster_drain(target_ep)
+        if drain_res is .Err(err) {
+            if cluster.spec.replicationFactor <= 1u32 {
+                let reachable = match try SolenAdmin.ping(target_ep) {
+                    .Ok(ok) => ok,
+                    .Err(_) => false,
+                }
+                if reachable {
+                    return UpgradeOutcome.Error {
+                        detail: "CLUSTER DRAIN failed on RF=1 pod $target_name: ${err.message}",
+                    }
                 }
             }
         }
@@ -176,7 +206,11 @@ pub fn reconcile_upgrade(
         involvedUid: uid.clone(),
         r#type: "Normal",
         reason: "RollingUpgradePod",
-        message: "Drained and deleted pod $target_name (ordinal $target_ord) for rolling upgrade to $target_rev",
+        message: if target_is_not_ready {
+            "Deleted NotReady stale pod $target_name (ordinal $target_ord) for rolling upgrade/rollback to $target_rev"
+        } else {
+            "Drained and deleted pod $target_name (ordinal $target_ord) for rolling upgrade to $target_rev"
+        },
     })
     UpgradeOutcome.DrainedAndDeleted {
         pod_name: target_name,

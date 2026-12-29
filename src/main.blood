@@ -47,12 +47,58 @@ priv fn main_log_startup(cfg: ServerConfig) needs { std.sys.Stdio } {
     }
 }
 
-/// Sends a single RESP command to `host_port` (`host:port`) with a 5s timeout and checks for `+OK\r\n`.
-/// Used by Kubernetes readinessProbe (`--check-ready`) and preStop (`--send-drain`) without external tools.
+priv fn main_env_non_empty(name: str) -> Option<str> needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(v) => {
+            let trimmed = v.trim()
+            if trimmed.is_empty() { .None } else { .Some(trimmed) }
+        },
+        .None => .None,
+    }
+}
+
+priv fn main_probe_wait_fd(
+    mut poll: std.sys.Poller,
+    fd: i32,
+    mut watched_mask: u8,
+    want_mask: u8,
+    clk: RxClock,
+    deadline_ms: u64,
+    mut evs: Vec<std.sys.PollEvent>,
+) -> bool needs { std.sys.Poll, std.sys.Clock } {
+    let now_ms = rx_clock_now_ms(clk)
+    if now_ms >= deadline_ms {
+        return false
+    }
+    let rem_ms = deadline_ms - now_ms
+    let (ok_w, new_wm) = rx_update_watch(mut poll, fd, 1u64, watched_mask, want_mask)
+    if !ok_w {
+        return false
+    }
+    watched_mask = new_wm
+    evs.clear()
+    let wait_ns = rem_ms * 1_000_000u64
+    let res = try std.sys.Poll.wait(mut poll, mut evs, .Some(wait_ns))
+    match res {
+        .Ok(_) => {
+            if evs.is_empty() {
+                rx_clock_now_ms(clk) < deadline_ms
+            } else {
+                !evs[0u64].error
+            }
+        },
+        .Err(err) => err.is_interrupted() && rx_clock_now_ms(clk) < deadline_ms,
+    }
+}
+
+/// Sends a single RESP command to `host_port` (`host:port`) with a 4s deadline over plaintext or TLS
+/// (with optional `AUTH` from `SOLEN_REQUIREPASS` / `SOLEN_REQUIREPASS_FILE`) and checks `expected_reply`.
+/// Used by Kubernetes readiness (`--check-ready`), liveness (`--check-live`), and preStop (`--send-drain`).
 priv fn main_probe_resp(
     host_port: str,
     wire_cmd: str,
-) -> u8 needs { std.sys.Net, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    expected_reply: [u8],
+) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Stdio, OpenSslTls } {
     let pair = try {
         std.text.rsplit_once(host_port.trim(), ":")?
     } catch {
@@ -61,6 +107,7 @@ priv fn main_probe_resp(
             return 2u8
         },
     }
+    let host = pair.before.trim()
     let port_u64 = try {
         std.num.parse_u64(pair.after.trim())?
     } catch {
@@ -73,40 +120,30 @@ priv fn main_probe_resp(
         std.sys.Stdio.eprintln("solen: probe port out of range in '$host_port'")
         return 2u8
     }
-    let .Some(addr) = rx_resolve_addr(pair.before.trim(), port_u64.to_u16()) else {
+    let .Some(addr) = rx_resolve_addr(host, port_u64.to_u16()) else {
         std.sys.Stdio.eprintln("solen: could not resolve probe host '$host_port'")
         return 1u8
     }
-    let fd = try {
-        std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 5i64, nsec: 0i64 }))?
-    } catch {
-        err => {
-            std.sys.Stdio.eprintln("solen: probe connect failed: $err")
-            return 1u8
-        },
-    }
-    let tx = std.bytes.Bytes.new()
+
     let probe_pass: str = match std.sys.Env.var("SOLEN_REQUIREPASS") {
         .Some(p) => p,
         .None => "",
     }
     if probe_pass.is_empty() {
-        if std.sys.Env.var("SOLEN_REQUIREPASS_FILE") is .Some(pfile) {
-            if !pfile.trim().is_empty() {
-                probe_pass = try {
-                    cfg_read_secret_file(pfile.trim(), "SOLEN_REQUIREPASS_FILE")?
-                } catch {
-                    ConfigError.InvalidFlag { detail }
-                    | ConfigError.MalformedClusterConfig { detail } => {
-                        std.sys.Stdio.eprintln("solen: probe failed to read SOLEN_REQUIREPASS_FILE: $detail")
-                        std.sys.Net.close_quiet(move fd)
-                        return 1u8
-                    },
-                }
+        if main_env_non_empty("SOLEN_REQUIREPASS_FILE") is .Some(pfile) {
+            probe_pass = try {
+                cfg_read_secret_file(pfile, "SOLEN_REQUIREPASS_FILE")?
+            } catch {
+                ConfigError.InvalidFlag { detail }
+                | ConfigError.MalformedClusterConfig { detail } => {
+                    std.sys.Stdio.eprintln("solen: probe failed to read SOLEN_REQUIREPASS_FILE: $detail")
+                    return 1u8
+                },
             }
         }
     }
     let has_auth: bool = !probe_pass.is_empty()
+    let tx = std.bytes.Bytes.new()
     if has_auth {
         tx.push_str("*2\r\n$4\r\nAUTH\r\n$")
         tx.push_u64(probe_pass.len())
@@ -115,38 +152,239 @@ priv fn main_probe_resp(
         tx.push_str("\r\n")
     }
     tx.push_str(wire_cmd)
-    let send_ok = try {
-        let off: u64 = 0u64
-        while off < tx.len() {
-            let n = std.sys.Net.send_from(fd, tx, off)?
-            if n == 0u64 {
-                break
-            }
-            off += n
+
+    let want = std.bytes.Bytes.with_capacity(16u64)
+    if has_auth {
+        want.push_bytes(b"+OK\r\n")
+    }
+    want.push_bytes(expected_reply)
+
+    let ca_env = main_env_non_empty("SOLEN_TLS_CA_CERT_FILE")
+    let cert_env = main_env_non_empty("SOLEN_TLS_CERT_FILE")
+    let key_env = main_env_non_empty("SOLEN_TLS_KEY_FILE")
+    let use_tls = ca_env.is_some() || cert_env.is_some()
+
+    let tls_ctx_opt: Option<TlsClientCtx> = if use_tls {
+        let eff_ca: Option<str> = match ca_env {
+            .Some(ca) => .Some(ca),
+            .None => cert_env.clone(),
         }
-        off >= tx.len()
+        let has_pair = cert_env.is_some() && key_env.is_some()
+        let tcfg = TlsClientConfig {
+            ca_path: eff_ca,
+            cert_path: if has_pair { cert_env } else { .None },
+            key_path: if has_pair { key_env } else { .None },
+            server_name: .Some(host.clone()),
+        }
+        match TlsClientCtx.new(tcfg) {
+            .Ok(ctx) => .Some(move ctx),
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("solen: probe TLS init failed: $msg")
+                return 1u8
+            },
+        }
+    } else {
+        .None
+    }
+
+    let clk = rx_clock_new()
+    let deadline_ms = rx_clock_now_ms(clk) + 4_000u64
+
+    let fd = try {
+        std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 4i64, nsec: 0i64 }))?
+    } catch {
+        err => {
+            std.sys.Stdio.eprintln("solen: probe connect failed: $err")
+            rx_tls_client_ctx_close_opt(mut tls_ctx_opt)
+            return 1u8
+        },
+    }
+    let nb_ok: bool = try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        true
     } catch {
         std.sys.IoError { .. } => false,
     }
-    if !send_ok {
-        std.sys.Net.close_quiet(move fd)
+    let raw_fd = std.os.into_raw(move fd)
+    if !nb_ok {
+        rx_close_fd(raw_fd)
+        rx_tls_client_ctx_close_opt(mut tls_ctx_opt)
         return 1u8
     }
-    let rx = std.bytes.Bytes.with_capacity(256u64)
-    let _ = try {
-        std.sys.Net.recv_upto(fd, mut rx, 256u64)?
+
+    let poll = try {
+        std.sys.Poll.open()?
     } catch {
-        std.sys.IoError { .. } => 0u64,
+        err => {
+            std.sys.Stdio.eprintln("solen: probe poller failed: $err")
+            rx_close_fd(raw_fd)
+            rx_tls_client_ctx_close_opt(mut tls_ctx_opt)
+            return 1u8
+        },
     }
-    std.sys.Net.close_quiet(move fd)
-    let v = rx.view_of()
-    if has_auth {
-        if v.len() >= 10u64 && std.bytes.eq(v[0u64..10u64], b"+OK\r\n+OK\r\n") {
-            0u8
-        } else {
-            1u8
+
+    let tls_conn_opt: Option<TlsConn> = if tls_ctx_opt is .Some(ctx) {
+        match ctx.connect_fd(raw_fd, .Some(host.clone())) {
+            .Ok(conn) => .Some(move conn),
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("solen: probe TLS connect failed: $msg")
+                std.sys.Poll.close(mut poll) ?? ()
+                rx_close_fd(raw_fd)
+                rx_tls_client_ctx_close_opt(mut tls_ctx_opt)
+                return 1u8
+            },
         }
-    } else if v.len() >= 5u64 && std.bytes.eq(v[0u64..5u64], b"+OK\r\n") {
+    } else {
+        .None
+    }
+
+    let watched_mask: u8 = RX_WATCH_NONE
+    let evs: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(4u64)
+    let ok: bool = true
+
+    // 1. Non-blocking TLS handshake (if TLS enabled)
+    if tls_conn_opt is .Some(_) {
+        loop {
+            let .Some(conn_raw) = std.mem.replace(mut tls_conn_opt, Option<TlsConn>.None) else {
+                ok = false
+                break
+            }
+            let conn = move conn_raw
+            let hs = conn.handshake()
+            tls_conn_opt = .Some(move conn)
+            match hs {
+                .Complete => break,
+                .WantRead => {
+                    if !main_probe_wait_fd(mut poll, raw_fd, mut watched_mask, RX_WATCH_READ, clk, deadline_ms, mut evs) {
+                        ok = false
+                        break
+                    }
+                },
+                .WantWrite => {
+                    if !main_probe_wait_fd(mut poll, raw_fd, mut watched_mask, RX_WATCH_WRITE, clk, deadline_ms, mut evs) {
+                        ok = false
+                        break
+                    }
+                },
+                .Error { .. } => {
+                    ok = false
+                    break
+                },
+            }
+        }
+    }
+
+    // 2. Non-blocking full write loop (TLS or plaintext)
+    let tx_off: u64 = 0u64
+    while ok && tx_off < tx.len() {
+        if tls_conn_opt is .Some(_) {
+            let .Some(conn_raw) = std.mem.replace(mut tls_conn_opt, Option<TlsConn>.None) else {
+                ok = false
+                break
+            }
+            let conn = move conn_raw
+            let wr = conn.write(tx.view_of()[tx_off..tx.len()])
+            tls_conn_opt = .Some(move conn)
+            match wr {
+                .Ok { bytes } => {
+                    tx_off += bytes
+                },
+                .WantRead => {
+                    if !main_probe_wait_fd(mut poll, raw_fd, mut watched_mask, RX_WATCH_READ, clk, deadline_ms, mut evs) {
+                        ok = false
+                    }
+                },
+                .WantWrite => {
+                    if !main_probe_wait_fd(mut poll, raw_fd, mut watched_mask, RX_WATCH_WRITE, clk, deadline_ms, mut evs) {
+                        ok = false
+                    }
+                },
+                .Eof | .Error { .. } => {
+                    ok = false
+                },
+            }
+        } else {
+            match rx_write_some(raw_fd, tx, tx_off) {
+                .Moved { n } => {
+                    if n == 0u64 {
+                        ok = false
+                    } else {
+                        tx_off += n
+                    }
+                },
+                .Blocked => {
+                    if !main_probe_wait_fd(mut poll, raw_fd, mut watched_mask, RX_WATCH_WRITE, clk, deadline_ms, mut evs) {
+                        ok = false
+                    }
+                },
+                .Ended | .Failed => {
+                    ok = false
+                },
+            }
+        }
+    }
+
+    // 3. Non-blocking multi-read loop until expected reply bytes arrive or prefix diverges / deadline expires
+    let rx = std.bytes.Bytes.with_capacity(256u64)
+    let scratch = Vec.filled<u8>(256u64, 0u8)
+    let want_v = want.view_of()
+    while ok && rx.len() < want_v.len() {
+        let cur_len = rx.len()
+        if cur_len > 0u64 && !std.bytes.eq(rx.view_of(), want_v[0u64..cur_len]) {
+            break
+        }
+        if tls_conn_opt is .Some(_) {
+            let .Some(conn_raw) = std.mem.replace(mut tls_conn_opt, Option<TlsConn>.None) else {
+                break
+            }
+            let conn = move conn_raw
+            let rd = conn.read(mut scratch.items.slice_mut(0u64, 256u64))
+            let has_pending = conn.pending() > 0u64
+            tls_conn_opt = .Some(move conn)
+            match rd {
+                .Ok { bytes } => {
+                    if bytes > 0u64 {
+                        rx.push_bytes(scratch.view_of()[0u64..bytes])
+                    }
+                    if has_pending {
+                        continue
+                    }
+                },
+                .WantRead => {
+                    if !main_probe_wait_fd(mut poll, raw_fd, mut watched_mask, RX_WATCH_READ, clk, deadline_ms, mut evs) {
+                        break
+                    }
+                },
+                .WantWrite => {
+                    if !main_probe_wait_fd(mut poll, raw_fd, mut watched_mask, RX_WATCH_WRITE, clk, deadline_ms, mut evs) {
+                        break
+                    }
+                },
+                .Eof | .Error { .. } => break,
+            }
+        } else {
+            match rx_read_some(raw_fd, mut rx, 256u64) {
+                .Moved { .. } => {},
+                .Blocked => {
+                    if !main_probe_wait_fd(mut poll, raw_fd, mut watched_mask, RX_WATCH_READ, clk, deadline_ms, mut evs) {
+                        break
+                    }
+                },
+                .Ended | .Failed => break,
+            }
+        }
+    }
+
+    rx_tls_close_opt(mut tls_conn_opt)
+    rx_tls_client_ctx_close_opt(mut tls_ctx_opt)
+    if watched_mask != RX_WATCH_NONE {
+        std.sys.Poll.deregister(mut poll, raw_fd) ?? ()
+    }
+    std.sys.Poll.close(mut poll) ?? ()
+    rx_close_fd(raw_fd)
+
+    let v = rx.view_of()
+    if ok && v.len() >= want_v.len() && std.bytes.eq(v[0u64..want_v.len()], want_v) {
         0u8
     } else {
         1u8
@@ -154,8 +392,9 @@ priv fn main_probe_resp(
 }
 
 /// Process entrypoint for the `solen` KV server.
-/// Supports `--version`, `--check-ready host:port`, and `--send-drain host:port` for Kubernetes probes/hooks,
-/// otherwise loads CLI/env config (fail-closed exit `2`), logs telemetry, and launches the fused reactor.
+/// Supports `--version`, `--check-ready host:port`, `--check-live host:port`, and `--send-drain host:port`
+/// for Kubernetes probes/hooks, otherwise loads CLI/env config (fail-closed exit `2`), logs telemetry,
+/// and launches the fused reactor.
 pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks, OpenSslTls } {
         std.sys.Process.ignore_sigpipe()
@@ -166,11 +405,15 @@ pub fn main() -> u8 {
         }
         if args.len() >= 1u64 && args[0u64] == "--check-ready" {
             let target = if args.len() >= 2u64 { args[1u64] } else { "127.0.0.1:6379" }
-            return main_probe_resp(target, "*2\r\n$7\r\nCLUSTER\r\n$5\r\nREADY\r\n")
+            return main_probe_resp(target, "*2\r\n$7\r\nCLUSTER\r\n$5\r\nREADY\r\n", b"+OK\r\n")
+        }
+        if args.len() >= 1u64 && args[0u64] == "--check-live" {
+            let target = if args.len() >= 2u64 { args[1u64] } else { "127.0.0.1:6379" }
+            return main_probe_resp(target, "*1\r\n$4\r\nPING\r\n", b"+PONG\r\n")
         }
         if args.len() >= 1u64 && args[0u64] == "--send-drain" {
             let target = if args.len() >= 2u64 { args[1u64] } else { "127.0.0.1:6379" }
-            return main_probe_resp(target, "*2\r\n$7\r\nCLUSTER\r\n$5\r\nDRAIN\r\n")
+            return main_probe_resp(target, "*2\r\n$7\r\nCLUSTER\r\n$5\r\nDRAIN\r\n", b"+OK\r\n")
         }
         try {
             let full = load_server_config_with_limits()?

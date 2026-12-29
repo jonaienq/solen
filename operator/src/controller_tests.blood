@@ -3,6 +3,7 @@ namespace solen_operator
 priv struct CtrlMockSolenState {
     ready: bool
     nodes: Vec<ClusterNodeInfo>
+    fail_nodes: bool
     safe_to_exit: Set<u32>
     scaleup_calls: Vec<str>
     drainnode_calls: Vec<str>
@@ -10,12 +11,14 @@ priv struct CtrlMockSolenState {
     acl_load_calls: Vec<str>
     bgsave_calls: Vec<str>
     last_passwords: Vec<str>
+    seen_tls_ca: Vec<Option<str>>
 }
 
 priv fn ctrl_mock_solen_new() -> CtrlMockSolenState {
     CtrlMockSolenState {
         ready: true,
         nodes: [],
+        fail_nodes: false,
         safe_to_exit: Set.new<u32>(),
         scaleup_calls: [],
         drainnode_calls: [],
@@ -23,6 +26,7 @@ priv fn ctrl_mock_solen_new() -> CtrlMockSolenState {
         acl_load_calls: [],
         bgsave_calls: [],
         last_passwords: [],
+        seen_tls_ca: [],
     }
 }
 
@@ -46,14 +50,37 @@ priv layer CtrlMockAdmin(move st: Shared<Mutex<CtrlMockSolenState>>): SolenAdmin
         })
     }
     fn cluster_nodes(ep: SolenEndpoint) -> Vec<ClusterNodeInfo> fails { AdminError } {
-        Shared.with_mutex<CtrlMockSolenState, Vec<ClusterNodeInfo>>(st, { mut s =>
+        let res: Result<Vec<ClusterNodeInfo>, AdminError> = Shared.with_mutex<CtrlMockSolenState, Result<Vec<ClusterNodeInfo>, AdminError>>(st, { mut s =>
             s.last_passwords.push(ep.password.clone())
-            s.nodes.clone()
+            s.seen_tls_ca.push(ep.tls_ca_path.clone())
+            if s.fail_nodes {
+                return .Err(AdminError { message: "mock pod unreachable" })
+            }
+            .Ok(s.nodes.clone())
         })
+        match res {
+            .Ok(ns) => ns,
+            .Err(err) => fail err,
+        }
     }
     fn cluster_slots(ep: SolenEndpoint) -> Vec<SlotGroupInfo> fails { AdminError } {
         let _ = ep
-        []
+        Shared.with_mutex<CtrlMockSolenState, Vec<SlotGroupInfo>>(st, { s =>
+            let vids: Vec<u32> = []
+            for i in 0u64..s.nodes.len() {
+                vids.push(s.nodes[i].node_id)
+            }
+            if vids.is_empty() {
+                []
+            } else {
+                [SlotGroupInfo {
+                    slot_start: 0u16,
+                    slot_end: 16_383u16,
+                    primary_id: vids[0u64],
+                    voter_ids: vids,
+                }]
+            }
+        })
     }
     fn cluster_scaleup(ep: SolenEndpoint, peers_csv: str) fails { AdminError } {
         let _ = ep
@@ -138,6 +165,8 @@ test "controller_full_sweep_reconciles_cluster_backup_and_metrics" {
         spec: SolenClusterSpec {
             replicas: 3u32,
             replicationFactor: 3u32,
+            durability: "quorum-ram-wal",
+            storage: SolenStorageSpec { enabled: true, size: "20Gi" },
             auth: SolenAuthSpec {
                 secretName: "cache-auth",
                 passwordKey: "password",
@@ -182,6 +211,7 @@ test "controller_full_sweep_reconciles_cluster_backup_and_metrics" {
     let engine = ControllerEngine.new(ControllerConfig { watch_namespace: "prod" }, move op_metrics)
 
     provide {
+        std.sys.Host,
         K8sApi.InMemory(k8s_shared.share()),
         CtrlMockAdmin(solen_shared.share()),
     } {
@@ -263,6 +293,7 @@ test "controller_precedence_scale_down_blocks_concurrent_rolling_upgrade" {
     let engine = ControllerEngine.new(ControllerConfig { watch_namespace: "prod" }, move op_metrics)
 
     provide {
+        std.sys.Host,
         K8sApi.InMemory(k8s_shared.share()),
         CtrlMockAdmin(solen_shared.share()),
     } {
@@ -325,4 +356,318 @@ test "server_parse_listen_addr_and_http_routes" {
     assert nf_str.starts_with("HTTP/1.1 404 Not Found")
 
     op_m.close()
+}
+
+test "controller_noop_status_skips_redundant_patch_and_preserves_lastTransitionTime" {
+    let k8s_state = in_memory_k8s_state_new()
+    let cluster = SolenCluster {
+        metadata: ObjectMeta {
+            name: "cache",
+            r#namespace: "prod",
+            uid: "uid-noop-1",
+            resourceVersion: "10",
+            generation: 2u64,
+        },
+        spec: SolenClusterSpec { replicas: 3u32, replicationFactor: 3u32 },
+    }
+    k8s_state.clusters.insert("prod/cache", cluster.clone())
+    k8s_state.statefulsets.insert("prod/cache", StatefulSet {
+        metadata: ObjectMeta { name: "cache", r#namespace: "prod" },
+        spec: StatefulSetSpecView { replicas: 3u32, serviceName: "cache-headless" },
+        status: StatefulSetStatusView {
+            replicas: 3u32,
+            readyReplicas: 3u32,
+            currentRevision: "rev-1",
+            updateRevision: "rev-1",
+        },
+    })
+    for ord in 0u32..3u32 {
+        k8s_state.pods.insert("prod/cache-$ord", ctrl_make_ready_pod("prod", "cache", ord, "rev-1"))
+    }
+
+    let k8s_shared = Shared.new_mutex(move k8s_state)
+    let solen_st = ctrl_mock_solen_new()
+    for ord in 0u32..3u32 {
+        solen_st.nodes.push(ctrl_make_node(ord, false))
+    }
+    let solen_shared = Shared.new_mutex(move solen_st)
+
+    let op_metrics = OperatorMetrics.new()
+    let engine = ControllerEngine.new(ControllerConfig { watch_namespace: "prod" }, move op_metrics)
+
+    provide {
+        std.sys.Host,
+        K8sApi.InMemory(k8s_shared.share()),
+        CtrlMockAdmin(solen_shared.share()),
+    } {
+        // Sweep 1 at t1: patches /status and sets Ready lastTransitionTime = t1.
+        let s1 = engine.reconcile_all(1_000u64, 1_700_000_000u64, "2026-12-28T18:00:00Z")
+        assert s1.is_ok()
+        assert Shared.with_mutex<InMemoryK8sState, u64>(k8s_shared, { st => st.status_patch_count }) == 1u64
+
+        // Sweep 2 at t2 (later timestamp, unchanged cluster): MUST preserve lastTransitionTime = t1
+        // AND skip redundant K8sApi.patch_cluster_status!
+        let s2 = engine.reconcile_all(2_000u64, 1_700_000_060u64, "2026-12-28T18:01:00Z")
+        assert s2.is_ok()
+        assert Shared.with_mutex<InMemoryK8sState, u64>(k8s_shared, { st => st.status_patch_count }) == 1u64
+
+        Shared.with_mutex<InMemoryK8sState, ()>(k8s_shared, { st =>
+            let .Some(c_after) = st.clusters.get_view("prod/cache") else {
+                assert false
+                return
+            }
+            assert c_after.status.conditions.len() == 1u64
+            assert c_after.status.conditions[0u64].r#type == "Ready"
+            assert c_after.status.conditions[0u64].status == "True"
+            assert c_after.status.conditions[0u64].lastTransitionTime == "2026-12-28T18:00:00Z"
+        })
+    }
+
+    engine.metrics.close()
+    Shared.release_mutex(move k8s_shared)
+    Shared.release_mutex(move solen_shared)
+}
+
+test "controller_honest_status_healer_gc_orphaned_backup_and_per_cluster_tls_gating" {
+    let k8s_state = in_memory_k8s_state_new()
+    // Cluster has TLS disabled, even though operator has pod_tls_ca_path configured!
+    let cluster = SolenCluster {
+        metadata: ObjectMeta { name: "plain", r#namespace: "prod", uid: "uid-plain", generation: 1u64 },
+        spec: SolenClusterSpec {
+            replicas: 3u32,
+            replicationFactor: 3u32,
+            tls: SolenTlsSpec { enabled: false },
+        },
+    }
+    k8s_state.clusters.insert("prod/plain", cluster.clone())
+    k8s_state.statefulsets.insert("prod/plain", StatefulSet {
+        metadata: ObjectMeta { name: "plain", r#namespace: "prod" },
+        spec: StatefulSetSpecView { replicas: 3u32, serviceName: "plain-headless" },
+        status: StatefulSetStatusView { replicas: 3u32, readyReplicas: 3u32, currentRevision: "r1", updateRevision: "r1" },
+    })
+    for ord in 0u32..3u32 {
+        k8s_state.pods.insert("prod/plain-$ord", ctrl_make_ready_pod("prod", "plain", ord, "r1"))
+    }
+    // Orphaned backup pointing at nonexistent cluster "ghost".
+    k8s_state.backups.insert("prod/orphan-bk", SolenBackup {
+        metadata: ObjectMeta { name: "orphan-bk", r#namespace: "prod", uid: "uid-orphan" },
+        spec: SolenBackupSpec { clusterName: "ghost" },
+    })
+
+    let k8s_shared = Shared.new_mutex(move k8s_state)
+    let solen_st = ctrl_mock_solen_new()
+    // Simulate all pods unreachable via RESP -> activeNodes MUST be 0 (not fabricated readyReplicas) and phase Degraded!
+    solen_st.fail_nodes = true
+    let solen_shared = Shared.new_mutex(move solen_st)
+
+    let op_metrics = OperatorMetrics.new()
+    let engine = ControllerEngine.new(
+        ControllerConfig {
+            watch_namespace: "prod",
+            pod_tls_ca_path: .Some("/etc/op-tls/ca.crt"),
+            pod_tls_cert_path: .Some("/etc/op-tls/tls.crt"),
+            pod_tls_key_path: .Some("/etc/op-tls/tls.key"),
+        },
+        move op_metrics,
+    )
+
+    provide {
+        std.sys.Host,
+        K8sApi.InMemory(k8s_shared.share()),
+        CtrlMockAdmin(solen_shared.share()),
+    } {
+        let sweep = engine.reconcile_all(1_000u64, 1_700_000_000u64, "2026-12-28T18:00:00Z")
+        assert sweep is .Ok(sw) && sw.clusters_reconciled == 1u64 && sw.errors == 1u64
+        assert controller_healer_count(engine) == 1u64
+
+        // Verify per-cluster TLS gating: cluster.spec.tls.enabled == false -> tls_ca_path MUST be .None!
+        Shared.with_mutex<CtrlMockSolenState, ()>(solen_shared, { s =>
+            assert !s.seen_tls_ca.is_empty()
+            for i in 0u64..s.seen_tls_ca.len() {
+                assert s.seen_tls_ca[i].is_none()
+            }
+        })
+
+        // Verify honest status: activeNodes == 0 (NOT fabricated 3) and phase == Degraded!
+        // Verify orphaned backup marked Failed with TargetClusterNotFound!
+        Shared.with_mutex<InMemoryK8sState, ()>(k8s_shared, { st =>
+            let .Some(c_after) = st.clusters.get_view("prod/plain") else {
+                assert false
+                return
+            }
+            assert c_after.status.activeNodes == 0u32
+            assert c_after.status.phase == "Degraded"
+            assert !c_after.status.conditions.is_empty() && c_after.status.conditions[0u64].status == "False"
+
+            let .Some(bk_after) = st.backups.get_view("prod/orphan-bk") else {
+                assert false
+                return
+            }
+            assert bk_after.status.phase == "Failed"
+            assert bk_after.status.message.contains("TargetClusterNotFound")
+        })
+
+        // Delete the cluster -> next sweep MUST prune engine.healers to 0 (no memory leak)!
+        Shared.with_mutex<InMemoryK8sState, ()>(k8s_shared, { mut st =>
+            let _ = st.clusters.remove("prod/plain")
+        })
+        let sweep2 = engine.reconcile_all(2_000u64, 1_700_000_010u64, "2026-12-28T18:00:10Z")
+        assert sweep2.is_ok()
+        assert controller_healer_count(engine) == 0u64
+    }
+
+    engine.metrics.close()
+    Shared.release_mutex(move k8s_shared)
+    Shared.release_mutex(move solen_shared)
+}
+
+test "main_watch_event_filter_ignores_status_only_modified_and_triggers_on_generation_or_deletion" {
+    let gens: Map<str, u64> = Map.new<str, u64>()
+    gens.insert("prod/demo", 3u64)
+
+    let ev_status_only = WatchEvent {
+        kind: WatchEventKind.Modified,
+        resource_version: "100",
+        raw_object_json: r#"{"metadata":{"name":"demo","namespace":"prod","generation":3}}"#,
+        error_code: 0u16,
+        error_message: "",
+    }
+    assert !watch_event_should_trigger(ev_status_only, gens)
+
+    let ev_spec_bump = WatchEvent {
+        kind: WatchEventKind.Modified,
+        resource_version: "101",
+        raw_object_json: r#"{"metadata":{"name":"demo","namespace":"prod","generation":4}}"#,
+        error_code: 0u16,
+        error_message: "",
+    }
+    assert watch_event_should_trigger(ev_spec_bump, gens)
+
+    let ev_deleting = WatchEvent {
+        kind: WatchEventKind.Modified,
+        resource_version: "102",
+        raw_object_json: r#"{"metadata":{"name":"demo","namespace":"prod","generation":3,"deletionTimestamp":"2026-12-28T18:00:00Z"}}"#,
+        error_code: 0u16,
+        error_message: "",
+    }
+    assert watch_event_should_trigger(ev_deleting, gens)
+
+    let ev_added = WatchEvent {
+        kind: WatchEventKind.Added,
+        resource_version: "103",
+        raw_object_json: r#"{"metadata":{"name":"new","namespace":"prod","generation":1}}"#,
+        error_code: 0u16,
+        error_message: "",
+    }
+    assert watch_event_should_trigger(ev_added, gens)
+
+    let ev_deleted = WatchEvent {
+        kind: WatchEventKind.Deleted,
+        resource_version: "104",
+        raw_object_json: r#"{"metadata":{"name":"demo","namespace":"prod","generation":3}}"#,
+        error_code: 0u16,
+        error_message: "",
+    }
+    assert watch_event_should_trigger(ev_deleted, gens)
+
+    let ev_bookmark = WatchEvent {
+        kind: WatchEventKind.Bookmark,
+        resource_version: "105",
+        raw_object_json: r#"{"metadata":{"resourceVersion":"105"}}"#,
+        error_code: 0u16,
+        error_message: "",
+    }
+    assert !watch_event_should_trigger(ev_bookmark, gens)
+}
+
+test "controller_materializes_per_cluster_tls_secret_for_admin_connections" {
+    let k8s_state = in_memory_k8s_state_new()
+    let cluster = SolenCluster {
+        metadata: ObjectMeta { name: "secure", r#namespace: "tls-ns", uid: "uid-tls-1", generation: 1u64 },
+        spec: SolenClusterSpec {
+            replicas: 3u32,
+            replicationFactor: 3u32,
+            tls: SolenTlsSpec {
+                enabled: true,
+                secretName: "secure-tls",
+                caSecretName: "secure-ca",
+                requireClientCert: true,
+            },
+        },
+    }
+    k8s_state.clusters.insert("tls-ns/secure", cluster.clone())
+
+    // "CA-PEM" -> "Q0EtUEVN", "CERT-PEM" -> "Q0VSVC1QRU0=", "KEY-PEM" -> "S0VZLUVN"
+    let ca_data: Map<str, str> = Map.new<str, str>()
+    ca_data.insert("ca.crt", "Q0EtUEVN")
+    k8s_state.secrets.insert("tls-ns/secure-ca", Secret {
+        metadata: ObjectMeta { name: "secure-ca", r#namespace: "tls-ns", resourceVersion: "11" },
+        data: move ca_data,
+    })
+    let tls_data: Map<str, str> = Map.new<str, str>()
+    tls_data.insert("tls.crt", "Q0VSVC1QRU0=")
+    tls_data.insert("tls.key", "S0VZLUVN")
+    k8s_state.secrets.insert("tls-ns/secure-tls", Secret {
+        metadata: ObjectMeta { name: "secure-tls", r#namespace: "tls-ns", resourceVersion: "12" },
+        data: move tls_data,
+    })
+
+    k8s_state.statefulsets.insert("tls-ns/secure", StatefulSet {
+        metadata: ObjectMeta { name: "secure", r#namespace: "tls-ns" },
+        spec: StatefulSetSpecView { replicas: 3u32, serviceName: "secure-headless" },
+        status: StatefulSetStatusView { replicas: 3u32, readyReplicas: 3u32, currentRevision: "r1", updateRevision: "r1" },
+    })
+    for ord in 0u32..3u32 {
+        k8s_state.pods.insert("tls-ns/secure-$ord", ctrl_make_ready_pod("tls-ns", "secure", ord, "r1"))
+    }
+
+    let k8s_shared = Shared.new_mutex(move k8s_state)
+    let solen_st = ctrl_mock_solen_new()
+    for ord in 0u32..3u32 {
+        solen_st.nodes.push(ctrl_make_node(ord, false))
+    }
+    let solen_shared = Shared.new_mutex(move solen_st)
+
+    let cache_dir = "/tmp/solen-op-tls-unit-test"
+    let op_metrics = OperatorMetrics.new()
+    let engine = ControllerEngine.new(
+        ControllerConfig {
+            watch_namespace: "tls-ns",
+            tls_cache_dir: cache_dir,
+        },
+        move op_metrics,
+    )
+
+    provide {
+        std.sys.Host,
+        K8sApi.InMemory(k8s_shared.share()),
+        CtrlMockAdmin(solen_shared.share()),
+    } {
+        let sweep = engine.reconcile_all(1_000u64, 1_700_000_000u64, "2026-12-28T18:00:00Z")
+        assert sweep is .Ok(sw) && sw.clusters_reconciled == 1u64 && sw.errors == 0u64
+
+        Shared.with_mutex<CtrlMockSolenState, ()>(solen_shared, { s =>
+            assert !s.seen_tls_ca.is_empty()
+            assert s.seen_tls_ca[0u64] == .Some("/tmp/solen-op-tls-unit-test/tls-ns_secure_ca.crt")
+        })
+        let ca_ok: bool = try {
+            std.sys.Fs.read_text("/tmp/solen-op-tls-unit-test/tls-ns_secure_ca.crt")?.trim() == "CA-PEM"
+        } catch {
+            std.sys.IoError { .. } | std.Malformed { .. } => false,
+        }
+        assert ca_ok
+        let cert_ok: bool = try {
+            std.sys.Fs.read_text("/tmp/solen-op-tls-unit-test/tls-ns_secure_tls.crt")?.trim() == "CERT-PEM"
+        } catch {
+            std.sys.IoError { .. } | std.Malformed { .. } => false,
+        }
+        assert cert_ok
+        let _ = try std.sys.Fs.remove("/tmp/solen-op-tls-unit-test/tls-ns_secure_ca.crt")
+        let _ = try std.sys.Fs.remove("/tmp/solen-op-tls-unit-test/tls-ns_secure_tls.crt")
+        let _ = try std.sys.Fs.remove("/tmp/solen-op-tls-unit-test/tls-ns_secure_tls.key")
+    }
+
+    engine.metrics.close()
+    Shared.release_mutex(move k8s_shared)
+    Shared.release_mutex(move solen_shared)
 }

@@ -14,7 +14,7 @@ pub struct OperatorRuntimeConfig {
     pub renew_deadline_sec: u32 = 10u32
     pub metrics_addr: str = "0.0.0.0:8080"
     pub sync_interval_sec: u64 = 15u64
-    pub resp_timeout_ms: u64 = 5_000u64
+    pub resp_timeout_ms: u64 = 2_000u64
     pub pod_tls_ca_path: Option<str> = .None
     pub pod_tls_cert_path: Option<str> = .None
     pub pod_tls_key_path: Option<str> = .None
@@ -74,7 +74,7 @@ pub fn OperatorRuntimeConfig.from_env() -> OperatorRuntimeConfig needs { std.sys
     let renew_dl = env_u64_or("SOLEN_OPERATOR_RENEW_DEADLINE_SECS", 10u64)
     let metrics_addr = env_str_or("SOLEN_OPERATOR_METRICS_ADDR", "0.0.0.0:8080")
     let sync_sec = env_u64_or("SOLEN_OPERATOR_SYNC_SECS", 15u64)
-    let resp_ms = env_u64_or("SOLEN_OPERATOR_RESP_TIMEOUT_MS", 5_000u64)
+    let resp_ms = env_u64_or("SOLEN_OPERATOR_RESP_TIMEOUT_MS", 2_000u64)
     let api_host = env_str_or("SOLEN_OPERATOR_API_HOST", "")
     let api_port = env_u64_or("SOLEN_OPERATOR_API_PORT", 0u64)
     let api_insec = env_str_or("SOLEN_OPERATOR_API_INSECURE", "false")
@@ -149,13 +149,54 @@ priv fn build_k8s_client_config(rcfg: OperatorRuntimeConfig) -> Result<K8sClient
             ca_cert_path: if rcfg.api_insecure { .None } else { .Some(K8S_SA_CA_PATH) },
             client_cert_path: .None,
             client_key_path: .None,
-            request_timeout_ms: 15_000u64,
+            request_timeout_ms: 5_000u64,
         })
     }
     try {
         .Ok(K8sClientConfig.from_in_cluster_env()?)
     } catch {
         err => .Err(err),
+    }
+}
+
+/// Decides whether a watch event should immediately trigger a controller resync.
+/// Triggers on `Added`, `Deleted`, or a `Modified` event whose `metadata.generation` changed
+/// or `metadata.deletionTimestamp` appeared; ignores status-only `Modified` events to avoid watch storms.
+pub fn watch_event_should_trigger(ev: WatchEvent, observed_gens: Map<str, u64>) -> bool {
+    match ev.kind {
+        .Added => true,
+        .Deleted => true,
+        .Bookmark => false,
+        .Error => false,
+        .Modified => {
+            let meta_opt: Option<(str, str, u64, bool)> = try {
+                let cur = std.json.Cursor.new(ev.raw_object_json)
+                let meta = cur.field("metadata")?
+                let ns_raw = meta.opt_str("namespace")? ?? ""
+                let ns = if ns_raw.is_empty() { "default" } else { ns_raw }
+                let name = meta.opt_str("name")? ?? ""
+                let gen = meta.opt_u64("generation")? ?? 0u64
+                let del_ts = meta.opt_str("deletionTimestamp")?
+                let has_del = match del_ts {
+                    .Some(ts) => !ts.is_empty(),
+                    .None => false,
+                }
+                .Some((ns, name, gen, has_del))
+            } catch {
+                std.json.Bad { .. } => .None,
+            }
+            let .Some((ns, name, gen, has_del)) = meta_opt else {
+                return true
+            }
+            if name.is_empty() || has_del {
+                return true
+            }
+            let key = "$ns/$name"
+            match observed_gens.lookup(key) {
+                .Some(prev_gen) => gen != prev_gen,
+                .None => true,
+            }
+        },
     }
 }
 
@@ -206,6 +247,7 @@ priv fn run_operator_loop(
         pod_tls_ca_path: rcfg.pod_tls_ca_path.clone(),
         pod_tls_cert_path: rcfg.pod_tls_cert_path.clone(),
         pod_tls_key_path: rcfg.pod_tls_key_path.clone(),
+        tls_cache_dir: "/tmp/solen-op-tls",
     }
     let engine = ControllerEngine.new(ctrl_cfg, move op_metrics)
     let lease_cfg = LeaseConfig {
@@ -223,9 +265,11 @@ priv fn run_operator_loop(
     )
 
     let last_rv = ""
+    let observed_gens: Map<str, u64> = Map.new<str, u64>()
     let sync_interval_ms = rcfg.sync_interval_sec * 1_000u64
     let last_sync_ms: u64 = 0u64
     let fast_requeue = false
+    let api_ready = false
     let max_watch_sec: u64 = if rcfg.renew_deadline_sec > 4u32 {
         (rcfg.renew_deadline_sec / 2u32).to_u64()
     } else {
@@ -243,8 +287,6 @@ priv fn run_operator_loop(
             K8sApi.Live(k8s_cfg.clone()),
             SolenAdmin.Live(rcfg.resp_timeout_ms),
         } {
-            Shared.with_mutex<HttpServerFlags, ()>(flags, { mut f => f.ready = true })
-
             while !Shared.with_mutex<HttpServerFlags, bool>(flags, { f => f.stop }) {
                 // Check POSIX SIGINT / SIGTERM non-blockingly.
                 if sigs_opt is .Some(w) {
@@ -268,6 +310,11 @@ priv fn run_operator_loop(
                 let now_epoch_sec = if wall.ns > 0i64 { (wall.ns / 1_000_000_000i64).to_u64() } else { 0u64 }
 
                 let lease_state = elector.step(now_mono_ms, now_micro_rfc3339)
+                if !api_ready && (lease_state is .Leader || !elector.observed_rv.is_empty()) {
+                    api_ready = true
+                    Shared.with_mutex<HttpServerFlags, ()>(flags, { mut f => f.ready = true })
+                }
+
                 match lease_state {
                     .Leader => {
                         engine.metrics.leader_active.set(1i64)
@@ -278,6 +325,7 @@ priv fn run_operator_loop(
                                     if !sweep.resource_version.is_empty() {
                                         last_rv = sweep.resource_version
                                     }
+                                    observed_gens = sweep.observed_generations
                                     for ei in 0u64..sweep.error_messages.len() {
                                         std.sys.Stdio.eprintln("solen-operator: reconcile error: ${sweep.error_messages[ei]}")
                                     }
@@ -303,7 +351,7 @@ priv fn run_operator_loop(
                         }
 
                         // Run bounded streaming watch window (< renew_deadline/2 so Lease stays fresh);
-                        // on cluster mutation break out and reconcile immediately.
+                        // trigger immediate resync only on Added/Deleted or generation/deletionTimestamp changes.
                         let watch_timeout_sec = if fast_requeue { 2u64 } else { max_watch_sec }
                         let watch_exit = watch_clusters_once(
                             k8s_cfg,
@@ -311,14 +359,7 @@ priv fn run_operator_loop(
                             mut last_rv,
                             cancel_src.token(),
                             { ev =>
-                                let trigger = match ev.kind {
-                                    .Added => true,
-                                    .Modified => true,
-                                    .Deleted => true,
-                                    .Bookmark => false,
-                                    .Error => false,
-                                }
-                                if trigger {
+                                if watch_event_should_trigger(ev, observed_gens) {
                                     false
                                 } else {
                                     !Shared.with_mutex<HttpServerFlags, bool>(flags, { f => f.stop })
@@ -333,6 +374,9 @@ priv fn run_operator_loop(
                             .GoneRelistRequired => {
                                 last_rv = ""
                                 last_sync_ms = 0u64
+                                let delay_ns = backoff.next_delay_ns(std.sys.Clock.now())
+                                let sleep_ms = delay_ns / 1_000_000u64
+                                std.sys.Clock.sleep(std.time.millis(if sleep_ms < 50u64 { 50i64 } else { sleep_ms.to_i64() }))
                             },
                             .Cancelled => break,
                             .TransportError { .. } => {
@@ -358,6 +402,13 @@ priv fn run_operator_loop(
                         std.sys.Clock.sleep(std.time.millis(2_000i64))
                     },
                 }
+            }
+
+            // Gracefully vacate leader Lease on shutdown so standby replicas can take over immediately.
+            if elector.is_leader() {
+                let release_ts = format_k8s_microtime(std.sys.Clock.wall())
+                elector.release(release_ts)
+                engine.metrics.leader_active.set(0i64)
             }
         }
 

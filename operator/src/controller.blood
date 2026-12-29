@@ -95,6 +95,7 @@ pub struct ControllerConfig {
     pub pod_tls_ca_path: Option<str> = .None
     pub pod_tls_cert_path: Option<str> = .None
     pub pod_tls_key_path: Option<str> = .None
+    pub tls_cache_dir: str = ""
 }
 
 /// Outcome summary for reconciling one `SolenCluster`.
@@ -120,6 +121,7 @@ pub struct SweepSummary {
     pub errors: u64
     pub transitioning: u64 = 0u64
     pub error_messages: Vec<str> = []
+    pub observed_generations: Map<str, u64> = Map.new()
 }
 
 /// Top-level controller coordinating topology, secrets, health, upgrades, scaling, and backups.
@@ -127,6 +129,11 @@ pub struct ControllerEngine {
     pub config: ControllerConfig
     priv healers: Map<str, HealerTracker>
     pub metrics: OperatorMetrics
+}
+
+/// Internal test accessor returning the number of tracked per-cluster healer entries.
+priv fn controller_healer_count(engine: ControllerEngine) -> u64 {
+    engine.healers.len()
 }
 
 /// Creates a new `ControllerEngine` owning fresh per-cluster `HealerTracker` state and metrics.
@@ -181,6 +188,124 @@ priv fn resolve_cluster_password(cluster: SolenCluster) -> str needs { K8sApi } 
     }
 }
 
+priv fn controller_safe_path_token(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let bs = std.bytes.of_str(raw)
+    for i in 0u64..bs.len() {
+        let b = bs[i]
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '-'
+            || b == '_'
+        out.push_byte(if ok { b } else { '_' })
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn controller_read_secret_key(
+    ns: str,
+    secret_name: str,
+    key: str,
+) -> Option<str> needs { K8sApi } {
+    if secret_name.is_empty() || key.is_empty() {
+        return .None
+    }
+    let sec_opt = try {
+        K8sApi.get_secret(ns, secret_name)?
+    } catch {
+        K8sError { .. } => return .None,
+    }
+    let .Some(sec) = sec_opt else {
+        return .None
+    }
+    let .Some(b64) = sec.data.lookup(key) else {
+        return .None
+    }
+    match decode_k8s_secret_base64(b64) {
+        .Ok(v) if !v.is_empty() => .Some(v),
+        _ => .None,
+    }
+}
+
+priv fn controller_write_pem_file(path: str, pem: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.write(path, std.bytes.of_str("$pem\n"))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// Resolves TLS CA / optional client cert+key paths for operator -> Solen pod admin connections.
+/// Honors static `ControllerConfig.pod_tls_*_path` overrides when set, and otherwise materializes
+/// per-cluster Secret data (`caSecretName` / `secretName`) into `tls_cache_dir` so multi-cluster
+/// TLS and mTLS clusters work out of the box without mounting per-cluster Secrets on the operator.
+priv fn resolve_cluster_tls_paths(
+    cluster: SolenCluster,
+    cfg: ControllerConfig,
+) -> (Option<str>, Option<str>, Option<str>) needs { K8sApi, std.sys.Fs } {
+    if !cluster.spec.tls.enabled {
+        return (.None, .None, .None)
+    }
+    if cfg.pod_tls_ca_path.is_some() || cfg.pod_tls_cert_path.is_some() {
+        return (
+            cfg.pod_tls_ca_path.clone(),
+            cfg.pod_tls_cert_path.clone(),
+            cfg.pod_tls_key_path.clone(),
+        )
+    }
+    if cfg.tls_cache_dir.is_empty() {
+        return (.None, .None, .None)
+    }
+    let dir_ok = try {
+        std.sys.Fs.make_dir_all(cfg.tls_cache_dir)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !dir_ok {
+        return (.None, .None, .None)
+    }
+
+    let ns = if cluster.metadata.r#namespace.is_empty() { "default" } else { cluster.metadata.r#namespace }
+    let prefix = "${cfg.tls_cache_dir}/${controller_safe_path_token(ns)}_${controller_safe_path_token(cluster.metadata.name)}"
+
+    let ca_pem: Option<str> = if !cluster.spec.tls.caSecretName.is_empty() {
+        controller_read_secret_key(ns, cluster.spec.tls.caSecretName, "ca.crt")
+    } else {
+        match controller_read_secret_key(ns, cluster.spec.tls.secretName, "ca.crt") {
+            .Some(v) => .Some(v),
+            .None => controller_read_secret_key(ns, cluster.spec.tls.secretName, "tls.crt"),
+        }
+    }
+
+    let ca_path: Option<str> = match ca_pem {
+        .Some(pem) => {
+            let p = "${prefix}_ca.crt"
+            if controller_write_pem_file(p, pem) { .Some(p) } else { .None }
+        },
+        .None => .None,
+    }
+
+    let cert_path: Option<str> = .None
+    let key_path: Option<str> = .None
+    if cluster.spec.tls.requireClientCert && !cluster.spec.tls.secretName.is_empty() {
+        let c_opt = controller_read_secret_key(ns, cluster.spec.tls.secretName, "tls.crt")
+        let k_opt = controller_read_secret_key(ns, cluster.spec.tls.secretName, "tls.key")
+        if c_opt is .Some(cpem) && k_opt is .Some(kpem) {
+            let cp = "${prefix}_tls.crt"
+            let kp = "${prefix}_tls.key"
+            if controller_write_pem_file(cp, cpem) && controller_write_pem_file(kp, kpem) {
+                cert_path = .Some(cp)
+                key_path = .Some(kp)
+            }
+        }
+    }
+
+    (ca_path, cert_path, key_path)
+}
+
 priv fn controller_cluster_key(cluster: SolenCluster) -> str {
     let ns = if cluster.metadata.r#namespace.is_empty() { "default" } else { cluster.metadata.r#namespace }
     "$ns/${cluster.metadata.name}"
@@ -231,12 +356,29 @@ priv fn controller_query_node_counts(
     .None
 }
 
+priv fn controller_preserve_transition_time(
+    existing: [Condition],
+    cond_type: str,
+    new_status: str,
+    now_rfc3339: str,
+) -> str {
+    for i in 0u64..existing.len() {
+        let c = existing[i]
+        if c.r#type == cond_type && c.status == new_status && !c.lastTransitionTime.is_empty() {
+            return c.lastTransitionTime.clone()
+        }
+    }
+    now_rfc3339.clone()
+}
+
 priv fn controller_build_conditions(
     cluster: SolenCluster,
+    existing_conditions: [Condition],
     ready_replicas: u32,
     active_nodes: u32,
     scale_outcome: ScaleOutcome,
     upgrade_outcome: UpgradeOutcome,
+    secret_sync: SecretSyncResult,
     heal_outcomes: [HealOutcome],
     now_rfc3339: str,
 ) -> Vec<Condition> {
@@ -262,7 +404,9 @@ priv fn controller_build_conditions(
         false
     }
     let scale_refused = scale_outcome is .RefusedBelowRf { .. }
-    let has_err = (scale_outcome is .Error { .. }) || (upgrade_outcome is .Error { .. })
+    let has_err = (scale_outcome is .Error { .. })
+        || (upgrade_outcome is .Error { .. })
+        || secret_sync.error.is_some()
 
     let is_ready = ready_replicas >= cluster.spec.replicas
         && active_nodes >= cluster.spec.replicas
@@ -270,17 +414,19 @@ priv fn controller_build_conditions(
         && !is_upgrading
         && !has_grace_exceeded
         && !scale_refused
+        && !has_err
 
+    let ready_status = if is_ready { "True" } else { "False" }
     conds.push(Condition {
         r#type: "Ready",
-        status: if is_ready { "True" } else { "False" },
-        reason: if is_ready { "ClusterReady" } else if is_upgrading { "Upgrading" } else if is_scaling { "Scaling" } else { "NotReady" },
+        status: ready_status,
+        reason: if is_ready { "ClusterReady" } else if is_upgrading { "Upgrading" } else if is_scaling { "Scaling" } else if has_err { "ReconcileError" } else { "NotReady" },
         message: if is_ready {
             "All $ready_replicas/${cluster.spec.replicas} pods and $active_nodes Multi-VSR+ nodes are active"
         } else {
             "Ready pods=$ready_replicas/${cluster.spec.replicas}, active nodes=$active_nodes"
         },
-        lastTransitionTime: now_rfc3339.clone(),
+        lastTransitionTime: controller_preserve_transition_time(existing_conditions, "Ready", ready_status, now_rfc3339),
         observedGeneration: gen,
     })
 
@@ -290,7 +436,7 @@ priv fn controller_build_conditions(
             status: "True",
             reason: "ElasticScaleInProgress",
             message: "Safe Multi-VSR+ scale transition in progress",
-            lastTransitionTime: now_rfc3339.clone(),
+            lastTransitionTime: controller_preserve_transition_time(existing_conditions, "Scaling", "True", now_rfc3339),
             observedGeneration: gen,
         })
     }
@@ -301,7 +447,7 @@ priv fn controller_build_conditions(
             status: "True",
             reason: "RollingUpgradeInProgress",
             message: "Strict 1-pod-at-a-time quorum-gated rolling upgrade in progress",
-            lastTransitionTime: now_rfc3339.clone(),
+            lastTransitionTime: controller_preserve_transition_time(existing_conditions, "Upgrading", "True", now_rfc3339),
             observedGeneration: gen,
         })
     }
@@ -311,21 +457,26 @@ priv fn controller_build_conditions(
             "ScaleRefusedBelowRF"
         } else if has_grace_exceeded {
             "PodNotReadyGraceExceeded"
+        } else if secret_sync.error.is_some() {
+            "SecretSyncError"
         } else {
             "ReconcileError"
+        }
+        let deg_msg = if scale_refused {
+            "Desired replicas (${cluster.spec.replicas}) is below replicationFactor (${cluster.spec.replicationFactor})"
+        } else if has_grace_exceeded {
+            "One or more pods remained NotReady past grace period"
+        } else if secret_sync.error is .Some(sec_err) {
+            sec_err.clone()
+        } else {
+            "Transient reconciliation error occurred"
         }
         conds.push(Condition {
             r#type: "Degraded",
             status: "True",
             reason,
-            message: if scale_refused {
-                "Desired replicas (${cluster.spec.replicas}) is below replicationFactor (${cluster.spec.replicationFactor})"
-            } else if has_grace_exceeded {
-                "One or more pods remained NotReady past grace period"
-            } else {
-                "Transient reconciliation error occurred"
-            },
-            lastTransitionTime: now_rfc3339.clone(),
+            message: deg_msg,
+            lastTransitionTime: controller_preserve_transition_time(existing_conditions, "Degraded", "True", now_rfc3339),
             observedGeneration: gen,
         })
     }
@@ -339,9 +490,13 @@ priv fn controller_compute_phase(
     active_nodes: u32,
     scale_outcome: ScaleOutcome,
     upgrade_outcome: UpgradeOutcome,
+    secret_sync: SecretSyncResult,
     heal_outcomes: [HealOutcome],
 ) -> str {
     if scale_outcome is .RefusedBelowRf { .. } {
+        return "Degraded"
+    }
+    if (scale_outcome is .Error { .. }) || (upgrade_outcome is .Error { .. }) || secret_sync.error.is_some() {
         return "Degraded"
     }
     let has_grace_exceeded = for i in 0u64..heal_outcomes.len() {
@@ -383,7 +538,7 @@ pub fn ControllerEngine.reconcile_cluster(
     cluster: SolenCluster,
     now_mono_ms: u64,
     now_rfc3339: str,
-) -> Result<ClusterReconcileSummary, K8sError> needs { K8sApi, SolenAdmin } {
+) -> Result<ClusterReconcileSummary, K8sError> needs { K8sApi, SolenAdmin, std.sys.Fs } {
     let ns = if cluster.metadata.r#namespace.is_empty() { "default" } else { cluster.metadata.r#namespace }
     let name = cluster.metadata.name
 
@@ -432,9 +587,7 @@ pub fn ControllerEngine.reconcile_cluster(
     }
 
     let password = resolve_cluster_password(cluster)
-    let tls_ca = engine.config.pod_tls_ca_path.clone()
-    let tls_cert = engine.config.pod_tls_cert_path.clone()
-    let tls_key = engine.config.pod_tls_key_path.clone()
+    let (tls_ca, tls_cert, tls_key) = resolve_cluster_tls_paths(cluster, engine.config)
 
     // 2. Zero-restart secret observation (TLS 5s hot-reload + live ACL LOAD).
     let secret_sync = reconcile_secrets(
@@ -511,7 +664,7 @@ pub fn ControllerEngine.reconcile_cluster(
         engine.metrics.upgrades_total.inc()
     }
 
-    // 5. Compute live node counts & patch SolenCluster /status subresource.
+    // 5. Compute live node counts & patch SolenCluster /status subresource (skipping no-op diffs).
     let ready_replicas = controller_count_ready_pods(pods.view_of())
     let (active_nodes, draining_nodes) = match controller_query_node_counts(
         cluster,
@@ -522,7 +675,7 @@ pub fn ControllerEngine.reconcile_cluster(
         tls_key,
     ) {
         .Some(pair) => pair,
-        .None => (ready_replicas, 0u32),
+        .None => (0u32, 0u32),
     }
 
     let phase = controller_compute_phase(
@@ -531,14 +684,17 @@ pub fn ControllerEngine.reconcile_cluster(
         active_nodes,
         scale_outcome,
         upgrade_outcome,
+        secret_sync,
         heal_outcomes.view_of(),
     )
     let conds = controller_build_conditions(
         cluster,
+        cluster.status.conditions.view_of(),
         ready_replicas,
         active_nodes,
         scale_outcome,
         upgrade_outcome,
+        secret_sync,
         heal_outcomes.view_of(),
         now_rfc3339,
     )
@@ -556,9 +712,11 @@ pub fn ControllerEngine.reconcile_cluster(
         lastObservedAclRv: secret_sync.acl_rv.clone(),
         conditions: move conds,
     }
-    match try K8sApi.patch_cluster_status(ns, name, status) {
-        .Ok(_) => {},
-        .Err(_) => engine.metrics.reconcile_errors_total.inc(),
+    if status != cluster.status {
+        match try K8sApi.patch_cluster_status(ns, name, status) {
+            .Ok(_) => {},
+            .Err(_) => engine.metrics.reconcile_errors_total.inc(),
+        }
     }
     engine.metrics.reconciles_total.inc()
 
@@ -581,7 +739,7 @@ pub fn ControllerEngine.reconcile_all(
     now_mono_ms: u64,
     now_epoch_sec: u64,
     now_rfc3339: str,
-) -> Result<SweepSummary, K8sError> needs { K8sApi, SolenAdmin } {
+) -> Result<SweepSummary, K8sError> needs { K8sApi, SolenAdmin, std.sys.Fs } {
     let cluster_list = try {
         K8sApi.list_clusters(engine.config.watch_namespace)?
     } catch {
@@ -592,6 +750,7 @@ pub fn ControllerEngine.reconcile_all(
     engine.metrics.clusters_managed.set(cluster_count.to_i64())
 
     let clusters_by_key: Map<str, SolenCluster> = Map.new<str, SolenCluster>()
+    let observed_generations: Map<str, u64> = Map.new<str, u64>()
     let clusters_ok: u64 = 0u64
     let errs: u64 = 0u64
     let transitioning: u64 = 0u64
@@ -604,6 +763,7 @@ pub fn ControllerEngine.reconcile_all(
         }
         let ckey = controller_cluster_key(c)
         clusters_by_key.insert(ckey.clone(), c.clone())
+        observed_generations.insert(ckey.clone(), c.metadata.generation)
         match engine.reconcile_cluster(c, now_mono_ms, now_rfc3339) {
             .Ok(summary) => {
                 clusters_ok += 1u64
@@ -618,6 +778,18 @@ pub fn ControllerEngine.reconcile_all(
         }
     }
 
+    // Prune per-cluster healer state for clusters that no longer exist.
+    let stale_healer_keys: Vec<str> = []
+    let hkeys = engine.healers.keys_view()
+    for i in 0u64..hkeys.len() {
+        if !clusters_by_key.contains(hkeys[i]) {
+            stale_healer_keys.push(hkeys[i].clone())
+        }
+    }
+    for i in 0u64..stale_healer_keys.len() {
+        let _ = engine.healers.remove(stale_healer_keys[i])
+    }
+
     let backups_ok: u64 = 0u64
     let backup_list_res: Result<SolenBackupList, K8sError> = try {
         Result.Ok(K8sApi.list_backups(engine.config.watch_namespace)?)
@@ -627,12 +799,43 @@ pub fn ControllerEngine.reconcile_all(
     if backup_list_res is .Ok(blist) {
         for bi in 0u64..blist.items.len() {
             let bk = blist.items[bi].clone()
-            if bk.metadata.deletionTimestamp.is_some() || bk.spec.clusterName.is_empty() {
+            if bk.metadata.deletionTimestamp.is_some() {
                 continue
             }
             let bns = if bk.metadata.r#namespace.is_empty() { "default" } else { bk.metadata.r#namespace }
             let target_key = "$bns/${bk.spec.clusterName}"
-            let .Some(target_cluster) = clusters_by_key.lookup(target_key) else {
+            let target_opt: Option<SolenCluster> = if bk.spec.clusterName.is_empty() {
+                .None
+            } else {
+                clusters_by_key.lookup(target_key)
+            }
+            let .Some(target_cluster) = target_opt else {
+                let msg = "TargetClusterNotFound: SolenCluster '${bk.spec.clusterName}' not found in namespace '$bns'"
+                if bk.status.phase != "Failed" || bk.status.message != msg {
+                    let failed_status = SolenBackupStatus {
+                        phase: "Failed",
+                        lastBackupTimeSec: bk.status.lastBackupTimeSec,
+                        nextScheduledTimeSec: bk.status.nextScheduledTimeSec,
+                        lastSnapshotId: bk.status.lastSnapshotId.clone(),
+                        message: msg.clone(),
+                        history: bk.status.history.clone(),
+                    }
+                    match try K8sApi.patch_backup_status(bns, bk.metadata.name, failed_status) {
+                        .Ok(_) => {},
+                        .Err(K8sError { .. }) => {},
+                    }
+                    resp_emit_k8s_event(K8sEvent {
+                        r#namespace: bns.clone(),
+                        involvedKind: "SolenBackup",
+                        involvedName: bk.metadata.name.clone(),
+                        involvedUid: bk.metadata.uid.clone(),
+                        r#type: "Warning",
+                        reason: "TargetClusterNotFound",
+                        message: msg,
+                    })
+                }
+                engine.metrics.reconcile_errors_total.inc()
+                errs += 1u64
                 continue
             }
             let selector = "app.kubernetes.io/name=solen,app.kubernetes.io/instance=${target_cluster.metadata.name}"
@@ -645,15 +848,16 @@ pub fn ControllerEngine.reconcile_all(
                 },
             }
             let pw = resolve_cluster_password(target_cluster)
+            let (btls_ca, btls_cert, btls_key) = resolve_cluster_tls_paths(target_cluster, engine.config)
             let bout = reconcile_backup(
                 bk,
                 target_cluster,
                 pods.view_of(),
                 now_epoch_sec,
                 pw,
-                engine.config.pod_tls_ca_path,
-                engine.config.pod_tls_cert_path,
-                engine.config.pod_tls_key_path,
+                btls_ca,
+                btls_cert,
+                btls_key,
             )
             match bout {
                 .Completed { .. } => {
@@ -676,5 +880,6 @@ pub fn ControllerEngine.reconcile_all(
         errors: errs,
         transitioning,
         error_messages,
+        observed_generations,
     })
 }

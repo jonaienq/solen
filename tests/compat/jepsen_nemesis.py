@@ -771,6 +771,32 @@ class ClusterHarness:
             time.sleep(0.15)
         raise TimeoutError(f"timed out waiting for balanced placement across {sorted(expected_nodes)}; last={last_counts}")
 
+    def wait_balanced_primaries(self, expected_nodes: Set[int], timeout_s: float = 35.0) -> Dict[int, int]:
+        """Waits until CLUSTER SLOTS shows primary leadership spread across every pod in `expected_nodes`."""
+        deadline = time.monotonic() + timeout_s
+        port_to_nid = {self.pods[nid].client_port: nid for nid in self.pods}
+        last_counts: Dict[int, int] = {}
+        while time.monotonic() < deadline:
+            try:
+                slots = self.admin_cmd(0, "CLUSTER", "SLOTS")
+                counts: Dict[int, int] = {nid: 0 for nid in expected_nodes}
+                for entry in slots:
+                    if len(entry) >= 3:
+                        p = int(entry[2][1])
+                        nid = port_to_nid.get(p)
+                        if nid in counts:
+                            counts[nid] += 1
+                last_counts = counts
+                if all(counts[nid] > 0 for nid in expected_nodes) and sum(counts.values()) == len(slots):
+                    self.topo.refresh_slots_from_any()
+                    return counts
+            except Exception:
+                pass
+            time.sleep(0.2)
+        raise TimeoutError(
+            f"timed out waiting for balanced primaries across {sorted(expected_nodes)}; last={last_counts}"
+        )
+
     def wait_safe_to_exit(self, departing_ids: Sequence[int], check_nodes: Sequence[int], timeout_s: float = 40.0) -> None:
         deadline = time.monotonic() + timeout_s
         while time.monotonic() < deadline:
@@ -965,7 +991,8 @@ def run_jepsen(args: argparse.Namespace) -> int:
                     log_nemesis("scaleup_dispatched", f"CLUSTER SCALEUP scheduled {swaps} swaps")
                     counts = harness.wait_balanced_voters({0, 1, 2, 3, 4, 5}, timeout_s=45.0)
                     harness.wait_cluster_ready([0, 1, 2, 3, 4, 5], timeout_s=35.0)
-                    log_nemesis("scaleup_verified", f"6-pod cluster READY & balanced voters={counts}")
+                    prim_counts = harness.wait_balanced_primaries({0, 1, 2, 3, 4, 5}, timeout_s=35.0)
+                    log_nemesis("scaleup_verified", f"6-pod cluster READY & balanced voters={counts} primaries={prim_counts}")
                     time.sleep(2.0)
 
                     # Partial drain 6 -> 4

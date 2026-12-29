@@ -15,11 +15,13 @@ Kubernetes Operator for [Solen](../README.md), written in Blood (`0.0.26+`).
 - **Admission invariants via Kubernetes CEL**: `SolenCluster` and `SolenBackup` enforce invariants directly in the CRD OpenAPI v3 schema (`x-kubernetes-validations`) with no webhook server or TLS certificate bootstrap:
   - `spec.replicas >= spec.replicationFactor`
   - `spec.replicationFactor in [1, 3, 5]` (immutable after creation)
+  - `spec.groups`, `spec.cores`, `spec.clientPort`, `spec.clusterBasePort`, `spec.storage.enabled`, and `spec.storage.storageClassName` are immutable after creation
+  - `spec.clusterBasePort + spec.cores - 1 <= 65535`
   - `spec.tls.secretName != ''` when `spec.tls.enabled == true`
   - `spec.tls.caSecretName != ''` when `spec.tls.requireClientCert == true`
   - `spec.clusterName != ''` and `spec.retentionCount >= 1` on `SolenBackup`
-- **Active-passive HA leader election**: runs `replicas: 2` by default using a `coordination.k8s.io/v1` `Lease` (`SOLEN_OPERATOR_LEASE_NAME`) with per-pod identity (`SOLEN_OPERATOR_IDENTITY`).
-- **PSS Restricted and file-mounted secrets**: runs as non-root UID/GID `10001`, `readOnlyRootFilesystem: true`, `allowPrivilegeEscalation: false`, `capabilities.drop: ["ALL"]`, `RuntimeDefault` seccomp profile, and read-only `0400` file-mounted TLS/auth/ACL secrets.
+- **Active-passive HA leader election**: runs `replicas: 2` by default using a `coordination.k8s.io/v1` `Lease` (`SOLEN_OPERATOR_LEASE_NAME`) with per-pod identity (`SOLEN_OPERATOR_IDENTITY`) and graceful `SIGTERM` Lease vacation for fast standby takeover.
+- **PSS Restricted and file-mounted secrets**: runs as non-root UID/GID `10001`, `readOnlyRootFilesystem: true`, `allowPrivilegeEscalation: false`, `capabilities.drop: ["ALL"]`, `RuntimeDefault` seccomp profile, `enableServiceLinks: false`, and read-only `0400` file-mounted TLS/auth/ACL secrets. The operator automatically materializes per-cluster TLS Secrets into `/tmp/solen-op-tls` for multi-cluster TLS/mTLS admin connections.
 - **Observability**: serves `/metrics` (Prometheus), `/healthz` (liveness), and `/readyz` (readiness) on `SOLEN_OPERATOR_METRICS_ADDR` (default `:8080`).
 
 ## CRD examples
@@ -112,6 +114,26 @@ Build the multi-stage container image:
 
 ```bash
 docker build -t ghcr.io/jonaienq/solen-operator:v0.1.0 operator/
+```
+
+### Kyverno Chainsaw Kind E2E suite
+
+Run the declarative [Kyverno Chainsaw](https://github.com/kyverno/chainsaw) end-to-end test suite against an isolated Kind cluster (6 scenarios covering 1-pod WAL recovery, CRD CEL admission & immutability, 3-pod HA hard/graceful pod kills under continuous dual-mode VIP+Cluster client load, `3 -> 4 -> 5 -> 3 -> 4` elastic scaling + primary leadership rebalancing + PVC cleanup, rolling upgrade & broken-image rollback, mTLS + ACL zero-restart rotation, multi-pod backups, and HA operator Lease failover):
+
+```bash
+operator/tests/run_chainsaw_kind.sh
+```
+
+Run a single Chainsaw scenario (e.g. elastic scaling):
+
+```bash
+TEST_FILTER=03-elastic-scale-rebalance operator/tests/run_chainsaw_kind.sh
+```
+
+Run across the multi-version Kubernetes compatibility matrix (`v1.27` through `v1.37`):
+
+```bash
+operator/tests/run_chainsaw_k8s_matrix.sh
 ```
 
 ## Helm installation

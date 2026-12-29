@@ -187,8 +187,17 @@ def make_handler(store: MockK8sStore):
                     self._send_json(200, body)
                     return
                 if self.path.startswith("/apis/apps/v1/namespaces/prod/statefulsets/demo"):
-                    store.applied_sts = body
-                    self._send_json(200, body)
+                    if store.applied_sts is None:
+                        store.applied_sts = body
+                    else:
+                        # Simulate Kubernetes Server-Side Apply field merge: preserve immutable/omitted fields.
+                        merged_spec = dict(store.applied_sts.get("spec", {}))
+                        merged_spec.update(body.get("spec", {}))
+                        merged = dict(store.applied_sts)
+                        merged.update(body)
+                        merged["spec"] = merged_spec
+                        store.applied_sts = merged
+                    self._send_json(200, store.applied_sts)
                     return
                 if "/solenclusters/demo/status" in self.path:
                     store.status_patches.append(body)
@@ -261,12 +270,17 @@ def main() -> int:
             assert all(h == "Bearer e2e-sa-token" for h in store.auth_headers), f"unexpected auth headers: {store.auth_headers[:3]}"
             assert "demo-headless" in store.applied_services, "missing headless Service SSA"
             assert store.applied_services["demo-headless"]["spec"]["publishNotReadyAddresses"] is True
+            assert store.applied_services["demo-headless"]["metadata"]["labels"].get("app.kubernetes.io/component") == "headless"
             assert "demo" in store.applied_services, "missing client Service SSA"
             assert store.applied_pdb is not None, "missing PDB SSA"
             assert store.applied_pdb["spec"]["maxUnavailable"] == 1
+            assert store.applied_pdb["spec"]["unhealthyPodEvictionPolicy"] == "AlwaysAllow"
             assert store.applied_sts is not None, "missing StatefulSet SSA"
             assert store.applied_sts["spec"]["updateStrategy"]["type"] == "OnDelete"
             assert store.applied_sts["spec"]["podManagementPolicy"] == "Parallel"
+            pod_spec = store.applied_sts["spec"]["template"]["spec"]
+            assert pod_spec["enableServiceLinks"] is False
+            assert pod_spec["securityContext"]["fsGroupChangePolicy"] == "OnRootMismatch"
             assert len(store.status_patches) >= 1, "missing /status patch"
             assert len(store.watch_requests) >= 1, "missing streaming ?watch=true request"
             assert any("allowWatchBookmarks=true" in w for w in store.watch_requests)
@@ -284,11 +298,14 @@ def main() -> int:
         assert "solen_operator_clusters_managed 1" in body_m, f"missing clusters gauge in:\n{body_m}"
         assert "solen_operator_reconciles_total" in body_m, f"missing reconciles counter in:\n{body_m}"
 
-        # Graceful SIGTERM shutdown verification
+        # Graceful SIGTERM shutdown verification (including Lease release!)
         proc.send_signal(signal.SIGTERM)
         rc = proc.wait(timeout=5)
         assert rc == 0, f"expected graceful exit 0 on SIGTERM, got {rc}\nstderr={proc.stderr.read()}"
-        print("[PASS] solen-operator E2E: Lease, SSA (STS/Services/PDB), /status, Watch, /healthz, /readyz, /metrics, SIGTERM exit 0")
+        with store.lock:
+            assert store.lease is not None
+            assert store.lease["spec"]["holderIdentity"] == "", f"expected vacated Lease on SIGTERM, got {store.lease}"
+        print("[PASS] solen-operator E2E: Lease acquire+release, SSA (STS/Services/PDB), /status, Watch, /healthz, /readyz, /metrics, SIGTERM exit 0")
         return 0
     finally:
         if proc.poll() is None:
