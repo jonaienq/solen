@@ -882,13 +882,20 @@ def seed_extended_dataset(
     for gi in range(3):
         t = tags[gi]
         k_cas = f"{prefix}:{{{t}}}:cas"
-        assert exec_fn("SET", k_cas, "v1") == "OK"
-        assert exec_fn("SET", k_cas, "v2", "IFEQ", "wrong") is None
-        assert exec_fn("SET", k_cas, "v2", "IFEQ", "v1") == "OK"
-        assert exec_fn("GET", k_cas) == b"v2"
-        assert exec_fn("SET", k_cas, "v3", "IFNE", "v2") is None
-        assert exec_fn("SET", k_cas, "v3", "IFNE", "other") == "OK"
-        assert exec_fn("GET", k_cas) == b"v3"
+        r0 = exec_fn("SET", k_cas, "v1")
+        assert r0 == "OK", f"SET {k_cas} v1 got {r0!r}"
+        r1 = exec_fn("SET", k_cas, "v2", "IFEQ", "wrong")
+        assert r1 is None, f"SET {k_cas} IFEQ wrong got {r1!r}"
+        r2 = exec_fn("SET", k_cas, "v2", "IFEQ", "v1")
+        assert r2 == "OK", f"SET {k_cas} IFEQ v1 got {r2!r}"
+        r3 = exec_fn("GET", k_cas)
+        assert r3 == b"v2", f"GET {k_cas} after IFEQ v1 got {r3!r}"
+        r4 = exec_fn("SET", k_cas, "v3", "IFNE", "v2")
+        assert r4 is None, f"SET {k_cas} IFNE v2 got {r4!r}"
+        r5 = exec_fn("SET", k_cas, "v3", "IFNE", "other")
+        assert r5 == "OK", f"SET {k_cas} IFNE other got {r5!r}"
+        r6 = exec_fn("GET", k_cas)
+        assert r6 == b"v3", f"GET {k_cas} after IFNE other got {r6!r}"
         manifest["cas_keys"].append(k_cas)
         manifest["all_keys"].append(k_cas)
 
@@ -1507,7 +1514,14 @@ def _run_placement_mode(bin_path: str, mode: str, base_c: int, base_cl: int, bas
 
         def exec_fn(*args: Any) -> Any:
             if proxy_mode:
-                return cl.cmd_on(0, *args)
+                dl = time.monotonic() + 5.0
+                while True:
+                    r = cl.cmd_on(0, *args)
+                    if isinstance(r, tuple) and len(r) == 2 and r[0] == "ERR" and "TRYAGAIN" in str(r[1]):
+                        if time.monotonic() < dl:
+                            time.sleep(0.05)
+                            continue
+                    return r
             return cl.exec_redir([0, 1, 2], *args)
 
         manifest = seed_extended_dataset(exec_fn, slot_map, prefix=f"p2{mode}", per_group_extra=True)

@@ -166,9 +166,15 @@ def probe_pod_memory_and_metrics(
         def _metric(name: str) -> Optional[float]:
             m = re.search(rf"^{name}\s+([0-9eE.+-]+)$", txt, re.M)
             return float(m.group(1)) if m else None
-        um = _metric("solen_memory_used_bytes") or _metric("solen_used_memory_bytes")
-        mm = _metric("solen_memory_max_bytes") or _metric("solen_maxmemory_bytes")
-        ev = _metric("solen_evictions_total") or _metric("solen_evicted_keys_total")
+        def _first_metric(*names: str) -> Optional[float]:
+            for nm in names:
+                v = _metric(nm)
+                if v is not None:
+                    return v
+            return None
+        um = _first_metric("solen_memory_used_bytes", "solen_used_memory_bytes")
+        mm = _first_metric("solen_memory_max_bytes", "solen_maxmemory_bytes")
+        ev = _first_metric("solen_evicted_keys_total", "solen_evictions_total")
         kt = _metric("solen_keys_total")
         tl = _metric("solen_reactor_tick_lag_ms")
         if um is not None:
