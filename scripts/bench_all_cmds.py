@@ -504,6 +504,7 @@ def build_server_specs(args: argparse.Namespace) -> List[Dict[str, Any]]:
             "id": "solen",
             "label": f"solen ({args.cores}c, io_uring)",
             "docker_args": common + [
+                "--entrypoint", "",
                 "-v", f"{solen_bin}:/usr/local/bin/solen:ro",
                 args.solen_base_image,
                 "/usr/local/bin/solen",

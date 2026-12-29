@@ -8,45 +8,57 @@ High-performance, drop-in Redis/Valkey/DragonflyDB KV store written in [Blood](h
 
 Apple M1 Max (Arch Linux ARM64), identical Docker `--network host` containers with pinned P-cores (`--server-cpus 2-5`, `--client-cpus 6-9`), 4 cores/threads per server, 4 parallel workers × 32 pipelined clients (`-P 16`), `solen` built with Blood `0.0.26` (`--opt 3 --lto full --pgo` via [scripts/build_pgo.sh](scripts/build_pgo.sh)), measured via [scripts/bench_all_cmds.py](scripts/bench_all_cmds.py):
 
-- **Beats Valkey 8.1.13 on 53 / 55 commands** (`2.08×` geometric mean; `HEXPIRE` is unsupported on Valkey 8.1)
-- **Beats DragonflyDB df-v2.2.1 on 55 / 56 commands** (`1.41×` geometric mean)
-- **Beats Redis 8.12.2 on 45 / 56 commands** (`1.33×` geometric mean; **#1 overall on 44 / 56 commands**)
+- **Beats Valkey 8.1.13 on 53 / 55 commands** (`2.14×` geometric mean; `HEXPIRE` is unsupported on Valkey 8.1)
+- **Beats DragonflyDB df-v2.2.1 on 53 / 56 commands** (`1.43×` geometric mean)
+- **Beats Redis 8.12.2 on 49 / 56 commands** (`1.39×` geometric mean; **#1 overall on 48 / 56 commands**)
 
 | Command | `solen` (4c, Blood + `io_uring`) | Redis 8.12.2 (4 io-threads) | Valkey 8.1.13 (4 io-threads) | DragonflyDB 2.2.1 (4 proactors) | vs Redis | vs Valkey | vs DragonflyDB |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| **PING** | **5,970,149** | 5,797,102 | 4,284,352 | 5,842,800 | **+3%** | **+39%** | **+2%** |
-| **SET** | **4,055,271** | 3,783,760 | 1,963,199 | 3,193,651 | **+7%** | **2.07×** | **+27%** |
-| **GET** | **4,406,056** | 4,056,296 | 2,556,563 | 3,685,937 | **+9%** | **+72%** | **+20%** |
-| **INCR** | **4,409,178** | 4,164,012 | 2,614,548 | 3,655,996 | **+6%** | **+69%** | **+21%** |
-| **MSET (4 keys)** | **1,782,634** | 1,084,035 | 709,855 | 984,014 | **+64%** | **2.51×** | **+81%** |
-| **MGET (4 keys)** | **2,212,461** | 1,789,807 | 1,208,470 | 1,120,685 | **+24%** | **+83%** | **+97%** |
-| **EXPIRE** | **4,519,836** | 2,707,299 | 1,914,095 | 3,252,140 | **+67%** | **2.36×** | **+39%** |
-| **TTL** | **5,111,976** | 4,721,192 | 2,469,136 | 3,902,903 | **+8%** | **2.07×** | **+31%** |
-| **HSET** | **4,025,490** | 3,795,407 | 2,150,538 | 3,078,300 | **+6%** | **+87%** | **+31%** |
-| **HGET** | **4,575,643** | 4,259,877 | 2,535,677 | 3,279,570 | **+7%** | **+80%** | **+40%** |
-| **HMGET (4f)** | **3,027,392** | 2,541,198 | 1,513,733 | 2,040,896 | **+19%** | **2.00×** | **+48%** |
-| **HINCRBY** | **4,510,926** | 3,299,347 | 1,944,275 | 3,089,313 | **+37%** | **2.32×** | **+46%** |
-| **HEXPIRE** | **4,124,150** | 2,156,381 | N/A | 2,721,214 | **+91%** | — | **+52%** |
-| **LPUSH** | **4,129,592** | 638,470 | 559,832 | 2,684,991 | **6.47×** | **7.38×** | **+54%** |
-| **LPOP** | **4,212,183** | 554,790 | 495,663 | 2,589,570 | **7.59×** | **8.50×** | **+63%** |
-| **LLEN** | **5,298,246** | 4,866,287 | 2,867,493 | 4,071,538 | **+9%** | **+85%** | **+30%** |
-| **SADD** | **3,814,003** | 1,860,485 | 1,423,497 | 2,904,525 | **2.05×** | **2.68×** | **+31%** |
-| **SCARD** | **5,194,805** | 4,795,263 | 2,857,143 | 4,160,338 | **+8%** | **+82%** | **+25%** |
-| **SPOP** | **3,030,566** | 1,429,879 | 488,848 | 2,407,867 | **2.12×** | **6.20×** | **+26%** |
-| **ZADD** | **2,684,744** | 896,863 | 656,007 | 2,010,076 | **2.99×** | **4.09×** | **+34%** |
-| **ZCARD** | **5,178,155** | 4,860,708 | 2,768,467 | 4,103,535 | **+7%** | **+87%** | **+26%** |
-| **ZRANK** | **4,821,027** | 3,076,923 | 1,977,759 | 3,485,889 | **+57%** | **2.44×** | **+38%** |
-| **ZINCRBY** | **2,857,658** | 1,117,318 | 861,146 | 2,099,781 | **2.56×** | **3.32×** | **+36%** |
-| **ZPOPMIN** | **2,873,299** | 2,188,893 | 1,627,689 | 2,645,338 | **+31%** | **+77%** | **+9%** |
-| **XADD** | **4,021,209** | 1,801,802 | 1,265,823 | 2,475,444 | **2.23×** | **3.18×** | **+62%** |
-| **XLEN** | **5,281,157** | 4,909,612 | 2,812,047 | 3,851,784 | **+8%** | **+88%** | **+37%** |
-| **XREAD (5)** | **1,156,089** | 583,536 | 474,781 | 540,562 | **+98%** | **2.43×** | **2.14×** |
-| **SETBIT** | **4,697,570** | 4,479,000 | 2,194,932 | 3,307,237 | **+5%** | **2.14×** | **+42%** |
-| **BITCOUNT** | **5,047,874** | 4,680,141 | 2,427,938 | 3,661,689 | **+8%** | **2.08×** | **+38%** |
-| **PFADD** | **3,720,722** | 1,584,177 | 1,162,796 | 2,388,336 | **2.35×** | **3.20×** | **+56%** |
-| **PUBLISH** | **4,887,040** | 4,693,506 | 2,689,098 | 2,597,566 | **+4%** | **+82%** | **+88%** |
-| **EVAL (INCR)** | **1,526,850** | 747,797 | 622,578 | 1,144,499 | **2.04×** | **2.45×** | **+33%** |
-| **EVALSHA (INCR)** | **1,735,581** | 887,949 | 705,470 | 1,307,218 | **+95%** | **2.46×** | **+33%** |
+| **PING** | 5,882,352 | 5,656,160 | 4,288,007 | **5,906,183** | **+4%** | **+37%** | -0% |
+| **SET** | **4,101,410** | 3,792,889 | 1,939,402 | 3,219,355 | **+8%** | **2.11×** | **+27%** |
+| **GET** | **4,953,704** | 4,568,378 | 2,572,427 | 3,611,794 | **+8%** | **+93%** | **+37%** |
+| **INCR** | **4,275,462** | 4,150,095 | 2,631,636 | 3,644,704 | **+3%** | **+62%** | **+17%** |
+| **MSET (4 keys)** | **1,590,476** | 1,076,722 | 701,754 | 986,441 | **+48%** | **2.27×** | **+61%** |
+| **MGET (4 keys)** | **2,199,818** | 1,785,785 | 1,152,766 | 1,298,729 | **+23%** | **+91%** | **+69%** |
+| **EXISTS** | **5,196,137** | 4,880,630 | 2,812,047 | 3,934,512 | **+6%** | **+85%** | **+32%** |
+| **TYPE** | **5,064,493** | 4,402,724 | 2,662,252 | 3,878,970 | **+15%** | **+90%** | **+31%** |
+| **EXPIRE** | **4,025,986** | 2,662,252 | 1,907,062 | 3,265,471 | **+51%** | **2.11×** | **+23%** |
+| **DEL** | **4,651,162** | 3,864,734 | 2,439,024 | 3,540,100 | **+20%** | **+91%** | **+31%** |
+| **HSET** | **4,041,016** | 2,898,703 | 2,162,162 | 3,131,638 | **+39%** | **+87%** | **+29%** |
+| **HGET** | **5,000,000** | 4,424,888 | 2,519,704 | 3,194,573 | **+13%** | **+98%** | **+57%** |
+| **HMGET (4f)** | **3,168,354** | 2,500,635 | 1,542,928 | 2,025,381 | **+27%** | **2.05×** | **+56%** |
+| **HINCRBY** | **4,696,374** | 3,333,449 | 2,020,228 | 3,041,869 | **+41%** | **2.32×** | **+54%** |
+| **HLEN** | **5,370,337** | 5,018,516 | 2,893,642 | 3,639,161 | **+7%** | **+86%** | **+48%** |
+| **HEXPIRE** | **3,362,069** | 2,110,862 | N/A | 2,581,182 | **+59%** | — | **+30%** |
+| **LPUSH** | **4,021,227** | 639,748 | 560,224 | 2,735,324 | **6.29×** | **7.18×** | **+47%** |
+| **RPUSH** | **4,376,998** | 3,712,838 | 2,059,212 | 3,102,163 | **+18%** | **2.13×** | **+41%** |
+| **LPOP** | **4,325,703** | 543,478 | 495,510 | 2,527,816 | **7.96×** | **8.73×** | **+71%** |
+| **RPOP** | **4,290,126** | 3,018,998 | 2,002,513 | 3,107,109 | **+42%** | **2.14×** | **+38%** |
+| **LLEN** | **5,316,264** | 5,032,442 | 2,904,446 | 4,071,326 | **+6%** | **+83%** | **+31%** |
+| **SADD** | **4,125,699** | 1,944,184 | 1,422,226 | 2,877,923 | **2.12×** | **2.90×** | **+43%** |
+| **SISMEMBER** | **5,179,015** | 4,709,889 | 2,543,739 | 3,739,316 | **+10%** | **2.04×** | **+39%** |
+| **SCARD** | **5,351,351** | 4,640,337 | 2,872,559 | 4,201,663 | **+15%** | **+86%** | **+27%** |
+| **SPOP** | **3,077,105** | 1,445,351 | 547,009 | 2,614,546 | **2.13×** | **5.63×** | **+18%** |
+| **SINTER (2x20)** | **1,696,865** | 654,155 | 517,476 | 854,917 | **2.59×** | **3.28×** | **+98%** |
+| **ZADD** | **2,631,636** | 919,018 | 704,536 | 2,054,444 | **2.86×** | **3.74×** | **+28%** |
+| **ZSCORE** | **5,063,697** | 4,020,202 | 2,216,084 | 3,571,852 | **+26%** | **2.28×** | **+42%** |
+| **ZCARD** | **5,387,881** | 4,955,977 | 2,758,816 | 3,810,215 | **+9%** | **+95%** | **+41%** |
+| **ZRANK** | **5,194,805** | 3,131,344 | 2,051,309 | 3,534,130 | **+66%** | **2.53×** | **+47%** |
+| **ZRANGE (10)** | **2,287,015** | 2,063,281 | 1,476,115 | 2,016,748 | **+11%** | **+55%** | **+13%** |
+| **ZINCRBY** | **3,119,712** | 1,127,561 | 863,931 | 2,097,025 | **2.77×** | **3.61×** | **+49%** |
+| **ZPOPMIN** | **2,822,107** | 2,247,191 | 1,629,335 | 2,680,684 | **+26%** | **+73%** | **+5%** |
+| **XADD** | **4,068,396** | 1,822,575 | 1,315,790 | 2,540,376 | **2.23×** | **3.09×** | **+60%** |
+| **XLEN** | **5,196,137** | 4,552,721 | 2,898,551 | 4,092,152 | **+14%** | **+79%** | **+27%** |
+| **XRANGE (10)** | **692,671** | 485,334 | 412,170 | 654,712 | **+43%** | **+68%** | **+6%** |
+| **XREAD (5)** | **1,190,476** | 583,095 | 497,824 | 553,256 | **2.04×** | **2.39×** | **2.15×** |
+| **SETBIT** | **4,869,090** | 4,409,435 | 2,366,864 | 3,305,898 | **+10%** | **2.06×** | **+47%** |
+| **GETBIT** | **5,388,849** | 4,741,206 | 2,605,891 | 3,864,824 | **+14%** | **2.07×** | **+39%** |
+| **BITCOUNT** | **5,333,807** | 4,660,309 | 2,635,936 | 3,820,588 | **+14%** | **2.02×** | **+40%** |
+| **PFADD** | **4,537,392** | 1,616,181 | 1,203,926 | 2,456,882 | **2.81×** | **3.77×** | **+85%** |
+| **PFCOUNT** | **4,804,934** | 4,597,228 | 2,758,621 | 106,918 | **+5%** | **+74%** | **44.94×** |
+| **PUBLISH** | **5,926,251** | 4,838,252 | 2,618,792 | 2,610,191 | **+22%** | **2.26×** | **2.27×** |
+| **EVAL (INCR)** | **1,418,440** | 748,449 | 621,121 | 1,152,747 | **+90%** | **2.28×** | **+23%** |
+| **EVALSHA (INCR)** | **1,629,402** | 882,040 | 701,754 | 1,311,490 | **+85%** | **2.32×** | **+24%** |
 
 Reproduce the full 56-command suite on any Linux host with Docker:
 
@@ -68,12 +80,21 @@ Measured on `m1.local` (all 3 pods + 3 parallel `valkey-benchmark` clients on on
 | 3 pods × 1 core, cluster-aware (`MOVED`, `fdatasync`) | `quorum-durable` | **512,918 rps** (2.08ms) | **3,595,219 rps** (0.22ms) |
 | 3 pods × 4 cores, cluster-aware (`MOVED`, `fdatasync`) | `quorum-durable` | **326,323 rps** (2.02ms) | **1,794,026 rps** (0.33ms) |
 
-### Verified Drop-In Compatibility, Security & Chaos Resilience
+### Verified Drop-In Compatibility, Killer Features, Storage Durability & Chaos Resilience
 
-- **203 Redis/Valkey commands + official SDK compatibility (zero phantom commands):** Full `COMMAND`/`INFO`/`COUNT`/`GETKEYS`, Strings (`GETRANGE`/`SETRANGE`/`MSETEX`/`DELEX`/`LCS`/`COPY`), Hashes (`HEXPIRE`/`HSETEX`/`HGETEX`/`HGETDEL`/`HTTL`/`HPTTL`/`HPERSIST`/`HRANDFIELD`/`HSCAN`), Lists (`LPOS`/`LMPOP`/`BLMPOP`/`BLPOP`/`BRPOP`/`LMOVE`/`BLMOVE`/`RPOPLPUSH`/`BRPOPLPUSH`), Sets (`SMISMEMBER`/`SINTER`/`SUNION`/`SDIFF`/`SINTERCARD`/`*STORE`/`SSCAN`), Sorted Sets (`ZRANGE BYSCORE|BYLEX|REV|LIMIT`/`ZREVRANK`/`ZMSCORE`/`ZLEXCOUNT`/`ZUNION*`/`ZINTER*`/`ZDIFF*`/`ZMPOP`/`BZMPOP`/`BZPOPMIN`/`BZPOPMAX`/`ZSCAN`), Streams (`XADD <ms>-*`/`XLEN`/`XRANGE`/`XREVRANGE`/`XREAD BLOCK`/`XDEL`/`XTRIM MINID|MAXLEN`/`XSETID`/`XINFO`/`XGROUP`/`XREADGROUP NOACK`/`XCLAIM`/`XAUTOCLAIM`/`XACK`/`XPENDING`), Bitmaps (`SETBIT`/`GETBIT`/`BITCOUNT`/`BITPOS`/`BITOP`), HyperLogLog (`PFADD`/`PFCOUNT`/`PFMERGE` with strict CVE-2025-32023 sparse/dense validation), Pub/Sub & Sharded Pub/Sub, `WATCH`/`UNWATCH`/`MULTI`/`EXEC` (`EXECABORT`), bounded pure-Blood Lua 5.1 VM (`EVAL`/`EVALSHA`/`EVAL_RO`/`EVALSHA_RO`/`SCRIPT SHOW` with `pcall`/`xpcall`, `cjson`, `bit`, `table.sort`, metatables, heap/DAG caps, cross-core routing), TLS 1.3 + mTLS with zero-downtime cert hot-reload (`--tls-cert-file`/`--tls-key-file`/`--tls-ca-cert-file`/`--cluster-tls`), HMAC-SHA256 cluster-bus auth (`--cluster-secret`), multi-user `ACL` (`SETUSER`/`DELUSER`/`GETUSER`/`LIST`/`LOAD` + `--acl-file` + live epoch revocation), `SLOWLOG`, and non-blocking Prometheus `/metrics` (`--metrics-port`).
-- **Consolidated verification suites:** **132 / 132** guarded server tests + **29 / 29** guarded `solen-operator` tests (`0` lint findings across both packages), **80 / 80** compatibility checks across `standalone-1c`, `standalone-4c`, `cluster-moved`, and `cluster-proxy` (`tests/compat/test_redis_compat.py`), **117 / 117** consolidated peer regression checks ported from Valkey, DragonflyDB, Microsoft Garnet, and Apache Kvrocks (`tests/compat/test_peer_consolidated.py`), Valkey 8.1 TCL parity runner (`tests/compat/run_valkey_tcl.sh`), operator E2E binary verification (`operator/tests/test_operator_e2e.py`), and official **`redis-py`**, **`ioredis`**, and **`go-redis/v9`** SDK suites (`tests/compat/test_clients_docker.sh`).
+- **Full Redis/Valkey parity + built-in native modules (zero C-module CVEs):**
+  - **Atomic compound ops:** `SET IFEQ|IFNE|IFDEQ|IFDNE`, `INCR`/`INCRBY` + `EX|PX|EXAT|PXAT`, `MSETEX`, `HSETEX`, `DELEX`.
+  - **Per-member TTL across Hashes, Sets, and Sorted Sets:** `HEXPIRE*`/`HTTL`/`HPTTL`/`HPERSIST`, `SEXPIRE*`/`STTL`/`SPTTL`/`SPERSIST`, `ZEXPIRE*`/`ZTTL`/`ZPTTL`/`ZPERSIST` with zero-overhead `has_ttl` gates and bounded periodic field-expiry sweeps.
+  - **Bounded Client-Side Caching & Reactive Events:** `CLIENT TRACKING` (hard FIFO cap, invalidation on eviction, O(1) disconnect cleanup), `notify-keyspace-events`, and reactive `OBSERVE`/`UNOBSERVE` push subscriptions.
+  - **Zero-Sidecar Telemetry:** constant-memory HeavyKeeper `HOTKEYS`, `MEMORY PREFIXES`, `MEMORY BIGKEYS`, and extended Prometheus `/metrics` (`solen_wal_io_failed`, `solen_prefix_memory_bytes`, `solen_disk_free_bytes`, etc.).
+  - **Cross-Slot Cluster Ergonomics:** transparent cross-slot `MGET`/`MSET`/`DEL`/`UNLINK`/`EXISTS`, cluster-wide `CLUSTERSCAN` (and transparent cluster-wide `SCAN` in proxy mode), multi-shard Lua across cores and pods, plus VSR-replicated cluster-wide `ACL`/`CONFIG`/`FUNCTION`.
+  - **RDB v11 & Pure-Blood SigV4 S3 Auto-Recovery:** `DUMP`/`RESTORE`, `BGSAVE RDB`, `RDBLOAD` (CRC64-Jones + LZF), streaming `BGSAVE S3` / periodic drive & S3/GCS/MinIO snapshots, and 5-layer fenced S3 cold-start auto-recovery on total PVC loss.
+  - **Native Built-in Data Structures:** Geo (`GEO*`), JSON (`JSON.*`), Scalable Bloom (`BF.*`), Cuckoo (`CF.*`), and HNSW Vector Sets (`VADD`/`VSIM`/...) — all VSR-replicated and RDB/snapshot-serializable.
+  - **Storage & Corruption Hardening (0% hot-path cost):** per-group WAL GC with `WAL_GROUP_RETIRED_CP`, open-before-close rotation, `ENOSPC` pre-allocated `.solen-ballast` + `ftruncate` + sticky `io_failed`, dual ping-pong `meta-a.bin`/`meta-b.bin`, streaming `ASNP` v3 with DashTable COW barriers, `<= 1 MiB` chunked bus checkpoints, and corrupt-WAL/snapshot quarantine into non-voting VSR §4.3 `Recovering`.
+- **Consolidated verification suites:** **196 / 196** guarded server tests + **49 / 49** guarded `solen-operator` tests + **56 / 56** `vsr-blood` tests (`0` lint findings across all packages), **80 / 80** compatibility checks across `standalone-1c`, `standalone-4c`, `cluster-moved`, and `cluster-proxy` (`tests/compat/test_redis_compat.py`), **117 / 117** consolidated peer regression checks ported from Valkey, DragonflyDB, Microsoft Garnet, and Apache Kvrocks (`tests/compat/test_peer_consolidated.py`), **16 / 16** live killer-feature + S3 total-wipe auto-recovery + 3-pod 2-core cluster E2E tests (`tests/compat/test_killer_features_e2e.py`), **36 / 36** Kyverno Chainsaw Kubernetes E2E matrix passes across `v1.27.16 → v1.37.0` (plus fresh `6 / 6` on `v1.37.0`), operator E2E binary verification (`operator/tests/test_operator_e2e.py`), and official **`redis-py`**, **`ioredis`**, and **`go-redis/v9`** SDK suites (`tests/compat/test_clients_docker.sh`).
 - **Jepsen-style linearizability & nemesis soak (`tests/compat/jepsen_nemesis.py`):**
   - `quorum-durable` (1-core, 30.5s): **781,521 ops** across 26 faults (rolling `kill -9`, live `3 -> 6 -> 4 -> 3` scaling to `{0:6, 1:6, 2:6, 3:6, 4:6, 5:6}`, and simultaneous all-pod `kill -9` + cold WAL restart) -> **0 linearizability violations**, **500/500 seeded keys intact**, **`[532, 532, 532]` exact convergence**.
+  - `quorum-ram` (2-core, 19.0s, Blood `0.0.26` LTO+PGO): **575,465 ops** (`30.3k ops/s`) across 15 faults (rolling `kill -9` + live `3 -> 6 -> 4 -> 3`) -> **0 linearizability violations**, **0 indeterminate writes**, **500/500 seeded keys intact**, **`[532, 532, 532]` exact convergence**.
   - `quorum-ram` (4-core, 25.9s): **708,057 ops** across 23 faults (rolling `kill -9` + live `3 -> 6 -> 4 -> 3`) -> **0 linearizability violations**, **500/500 seeded keys intact**, **`[532, 532, 532]` exact convergence**.
 - **Live elastic `3 -> 6 -> 3` scaling under active writes:** 10,000 seeded keys + 49,081 live-written keys during 36 Ongaro §4.1 two-step (`3 → 4 → 3`) VSR swaps (`2.01s` scale-up, `0.80s` drain to `SAFETOEXIT=1`) -> **59,081 / 59,081 keys intact (0 lost keys)**.
 
@@ -140,7 +161,7 @@ valkey-cli -p 17000 CLUSTER SAFETOEXIT 5   # wait for :1 before terminating each
 `solen-operator` ([operator/](operator/)) is a native 1.5 MB Blood `0.0.26+` Kubernetes operator using OpenSSL 3 FFI (`http.Tls`, TLS 1.2/1.3, custom CA, mTLS, dual-stack IPv4/IPv6), Server-Side Apply, chunked NDJSON watch streams, and `coordination.k8s.io/v1` Lease leader election:
 
 - **CRDs with CEL validation & HPA/KEDA `/scale`:** `SolenCluster` ([operator/crds/solenclusters.solen.io.yaml](operator/crds/solenclusters.solen.io.yaml)) and `SolenBackup` ([operator/crds/solenbackups.solen.io.yaml](operator/crds/solenbackups.solen.io.yaml)).
-- **Quorum-safe lifecycle automation:** `OnDelete` StatefulSet topology with hostname-first peers, automatic `--join` on ordinals `>= rf`, `0400` file-mounted TLS/ACL Secrets (zero env-var passwords), RF-preserving elastic `3 <-> 6+` scaling (`CLUSTER SCALEUP` / `CLUSTER DRAINNODE` / `CLUSTER SAFETOEXIT`), strict 1-pod-at-a-time rolling upgrades, `NotReady` grace-period healing, zero-restart TLS/ACL hot-reload, cron/on-demand backups with retention pruning, and `/healthz`, `/readyz`, `/metrics`.
+- **Quorum-safe lifecycle automation:** `OnDelete` StatefulSet topology with hostname-first peers, 5-minute `startupProbe` restore grace window, automatic `--join` on ordinals `>= rf`, `0400` file-mounted TLS/ACL Secrets (zero env-var passwords), RF-preserving elastic `3 <-> 6+` scaling (`CLUSTER SCALEUP` / `CLUSTER DRAINNODE` / `CLUSTER SAFETOEXIT`), strict 1-pod-at-a-time rolling upgrades, quorum-safe `NotReady` healing, online PVC auto-expansion (`spec.storage.autoExpand`), zero-restart TLS/ACL hot-reload, cron/on-demand local & S3 SigV4 backups (`spec.backup.s3`, `SolenBackup.spec.s3`) with retention pruning, and `/healthz`, `/readyz`, `/metrics`.
 
 ```sh
 helm install solen ./deploy/charts/solen \

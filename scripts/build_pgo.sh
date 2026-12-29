@@ -55,14 +55,16 @@ if [[ -n "$CLI_BIN" ]]; then
   (for i in $(seq 0 99); do echo "RPUSH l:1 item_$i"; done) | "$CLI_BIN" -h 127.0.0.1 -p "$PORT" --pipe >/dev/null
   (for i in $(seq 0 19); do echo "SADD s:1 m$i"; done) | "$CLI_BIN" -h 127.0.0.1 -p "$PORT" --pipe >/dev/null
   (for i in $(seq 0 19); do echo "SADD {si}:a m$i"; done; for i in $(seq 10 29); do echo "SADD {si}:b m$i"; done) | "$CLI_BIN" -h 127.0.0.1 -p "$PORT" --pipe >/dev/null
-  (for i in $(seq 0 19); do echo "ZADD z:1 $i m$i"; done) | "$CLI_BIN" -h 127.0.0.1 -p "$PORT" --pipe >/dev/null
+  (for i in $(seq 0 49); do echo "ZADD z:1 $((i * 10)) m$i"; done) | "$CLI_BIN" -h 127.0.0.1 -p "$PORT" --pipe >/dev/null
   (for i in $(seq 0 199); do echo "PFADD pf:1 e$i"; done) | "$CLI_BIN" -h 127.0.0.1 -p "$PORT" --pipe >/dev/null
-  "$CLI_BIN" -h 127.0.0.1 -p "$PORT" SETBIT bm:1 100 1 >/dev/null
-  "$CLI_BIN" -h 127.0.0.1 -p "$PORT" XADD st:1 "*" f v >/dev/null
+  "$CLI_BIN" -h 127.0.0.1 -p "$PORT" SETBIT bm:1 1023 1 >/dev/null
+  "$CLI_BIN" -h 127.0.0.1 -p "$PORT" SETBIT bm:1 512 1 >/dev/null
+  (for i in $(seq 0 49); do echo "XADD st:1 * f1 val-$i"; done) | "$CLI_BIN" -h 127.0.0.1 -p "$PORT" --pipe >/dev/null
 fi
 "$BENCH_BIN" -h 127.0.0.1 -p "$PORT" -c 32 -P 16 -n 50000 -r 10000 \
   -t ping,set,get,incr,lpush,rpush,lpop,rpop,sadd,hset,spop,zadd,zpopmin,mset -q >/dev/null
-"$BENCH_BIN" -h 127.0.0.1 -p "$PORT" -c 32 -P 16 -n 30000 -r 10000 -q MGET key:__rand_int__ key:__rand_int__ key:__rand_int__ key:__rand_int__ >/dev/null
+"$BENCH_BIN" -h 127.0.0.1 -p "$PORT" -c 32 -P 16 -n 30000 -r 10000 -q MSET m0:__rand_int__ v0 m1:__rand_int__ v1 m2:__rand_int__ v2 m3:__rand_int__ v3 >/dev/null
+"$BENCH_BIN" -h 127.0.0.1 -p "$PORT" -c 32 -P 16 -n 30000 -r 10000 -q MGET m0:__rand_int__ m1:__rand_int__ m2:__rand_int__ m3:__rand_int__ >/dev/null
 "$BENCH_BIN" -h 127.0.0.1 -p "$PORT" -c 32 -P 16 -n 20000 -r 10000 -q DECR ctr:__rand_int__ >/dev/null
 "$BENCH_BIN" -h 127.0.0.1 -p "$PORT" -c 32 -P 16 -n 20000 -r 10000 -q INCRBY ctr:__rand_int__ 5 >/dev/null
 "$BENCH_BIN" -h 127.0.0.1 -p "$PORT" -c 32 -P 16 -n 20000 -q STRLEN str:1 >/dev/null
@@ -73,14 +75,16 @@ fi
 "$BENCH_BIN" -h 127.0.0.1 -p "$PORT" -c 32 -P 16 -n 20000 -r 10000 -q EXPIRE key:__rand_int__ 3600 >/dev/null
 "$BENCH_BIN" -h 127.0.0.1 -p "$PORT" -c 32 -P 16 -n 20000 -r 10000 -q TTL key:__rand_int__ >/dev/null
 "$BENCH_BIN" -h 127.0.0.1 -p "$PORT" -c 32 -P 16 -n 20000 -r 10000 -q DEL del:__rand_int__ >/dev/null
-"$BENCH_BIN" -h 127.0.0.1 -p "$PORT" -c 32 -P 16 -n 20000 -r 10000 -q HSET h:__rand_int__ f0 val0 >/dev/null
+"$BENCH_BIN" -h 127.0.0.1 -p "$PORT" -c 32 -P 16 -n 20000 -r 1000 -q HSET h:__rand_int__ f0 val0 >/dev/null
 "$BENCH_BIN" -h 127.0.0.1 -p "$PORT" -c 32 -P 16 -n 20000 -q HGET h:1 f0 >/dev/null
 "$BENCH_BIN" -h 127.0.0.1 -p "$PORT" -c 32 -P 16 -n 20000 -q HMGET h:1 f0 f1 f2 f3 >/dev/null
-"$BENCH_BIN" -h 127.0.0.1 -p "$PORT" -c 32 -P 16 -n 20000 -r 10000 -q HINCRBY hnum:__rand_int__ c 1 >/dev/null
+"$BENCH_BIN" -h 127.0.0.1 -p "$PORT" -c 32 -P 16 -n 20000 -r 1000 -q HINCRBY hnum:__rand_int__ c 1 >/dev/null
 "$BENCH_BIN" -h 127.0.0.1 -p "$PORT" -c 32 -P 16 -n 20000 -q HLEN h:1 >/dev/null
 "$BENCH_BIN" -h 127.0.0.1 -p "$PORT" -c 32 -P 16 -n 20000 -q HGETALL h:1 >/dev/null
-"$BENCH_BIN" -h 127.0.0.1 -p "$PORT" -c 32 -P 16 -n 20000 -r 10000 -q HDEL h:__rand_int__ f0 >/dev/null
-"$BENCH_BIN" -h 127.0.0.1 -p "$PORT" -c 32 -P 16 -n 20000 -r 10000 -q HEXPIRE h:__rand_int__ 3600 FIELDS 1 f0 >/dev/null
+"$BENCH_BIN" -h 127.0.0.1 -p "$PORT" -c 32 -P 16 -n 10000 -q HKEYS h:1 >/dev/null
+"$BENCH_BIN" -h 127.0.0.1 -p "$PORT" -c 32 -P 16 -n 10000 -q HVALS h:1 >/dev/null
+"$BENCH_BIN" -h 127.0.0.1 -p "$PORT" -c 32 -P 16 -n 20000 -r 1000 -q HDEL h:__rand_int__ f0 >/dev/null
+"$BENCH_BIN" -h 127.0.0.1 -p "$PORT" -c 32 -P 16 -n 20000 -q HEXPIRE h:1 3600 FIELDS 1 f0 >/dev/null
 "$BENCH_BIN" -h 127.0.0.1 -p "$PORT" -c 32 -P 16 -n 20000 -q LLEN l:1 >/dev/null
 "$BENCH_BIN" -h 127.0.0.1 -p "$PORT" -c 32 -P 16 -n 20000 -q LRANGE l:1 0 9 >/dev/null
 "$BENCH_BIN" -h 127.0.0.1 -p "$PORT" -c 32 -P 16 -n 15000 -q LRANGE l:1 0 99 >/dev/null
@@ -88,18 +92,20 @@ fi
 "$BENCH_BIN" -h 127.0.0.1 -p "$PORT" -c 32 -P 16 -n 20000 -q SCARD s:1 >/dev/null
 "$BENCH_BIN" -h 127.0.0.1 -p "$PORT" -c 32 -P 16 -n 20000 -q SMEMBERS s:1 >/dev/null
 "$BENCH_BIN" -h 127.0.0.1 -p "$PORT" -c 32 -P 16 -n 20000 -q SINTER "{si}:a" "{si}:b" >/dev/null
-"$BENCH_BIN" -h 127.0.0.1 -p "$PORT" -c 32 -P 16 -n 20000 -q ZSCORE z:1 m5 >/dev/null
-"$BENCH_BIN" -h 127.0.0.1 -p "$PORT" -c 32 -P 16 -n 20000 -q ZRANK z:1 m5 >/dev/null
+"$BENCH_BIN" -h 127.0.0.1 -p "$PORT" -c 32 -P 16 -n 20000 -q ZSCORE z:1 m10 >/dev/null
+"$BENCH_BIN" -h 127.0.0.1 -p "$PORT" -c 32 -P 16 -n 20000 -q ZRANK z:1 m10 >/dev/null
 "$BENCH_BIN" -h 127.0.0.1 -p "$PORT" -c 32 -P 16 -n 20000 -q ZCARD z:1 >/dev/null
 "$BENCH_BIN" -h 127.0.0.1 -p "$PORT" -c 32 -P 16 -n 20000 -q ZRANGE z:1 0 9 >/dev/null
-"$BENCH_BIN" -h 127.0.0.1 -p "$PORT" -c 32 -P 16 -n 20000 -r 10000 -q ZINCRBY z:__rand_int__ 1.5 m0 >/dev/null
-"$BENCH_BIN" -h 127.0.0.1 -p "$PORT" -c 32 -P 16 -n 20000 -r 10000 -q PFADD pf:__rand_int__ e:__rand_int__ >/dev/null
+"$BENCH_BIN" -h 127.0.0.1 -p "$PORT" -c 32 -P 16 -n 20000 -q ZINCRBY z:1 1 m10 >/dev/null
+"$BENCH_BIN" -h 127.0.0.1 -p "$PORT" -c 32 -P 16 -n 20000 -r 1000 -q PFADD pf:__rand_int__ e:__rand_int__ >/dev/null
 "$BENCH_BIN" -h 127.0.0.1 -p "$PORT" -c 32 -P 16 -n 20000 -q PFCOUNT pf:1 >/dev/null
-"$BENCH_BIN" -h 127.0.0.1 -p "$PORT" -c 32 -P 16 -n 20000 -r 10000 -q SETBIT bm:__rand_int__ 100 1 >/dev/null
-"$BENCH_BIN" -h 127.0.0.1 -p "$PORT" -c 32 -P 16 -n 20000 -q GETBIT bm:1 100 >/dev/null
+"$BENCH_BIN" -h 127.0.0.1 -p "$PORT" -c 32 -P 16 -n 20000 -r 1000 -q SETBIT bm:__rand_int__ 512 1 >/dev/null
+"$BENCH_BIN" -h 127.0.0.1 -p "$PORT" -c 32 -P 16 -n 20000 -q GETBIT bm:1 512 >/dev/null
 "$BENCH_BIN" -h 127.0.0.1 -p "$PORT" -c 32 -P 16 -n 20000 -q BITCOUNT bm:1 >/dev/null
-"$BENCH_BIN" -h 127.0.0.1 -p "$PORT" -c 32 -P 16 -n 20000 -r 10000 -q XADD st:__rand_int__ MAXLEN 1000 "*" f v >/dev/null
+"$BENCH_BIN" -h 127.0.0.1 -p "$PORT" -c 32 -P 16 -n 20000 -r 200 -q XADD st:__rand_int__ "*" f1 val-000 >/dev/null
 "$BENCH_BIN" -h 127.0.0.1 -p "$PORT" -c 32 -P 16 -n 20000 -q XLEN st:1 >/dev/null
+"$BENCH_BIN" -h 127.0.0.1 -p "$PORT" -c 32 -P 16 -n 20000 -q XRANGE st:1 - + COUNT 10 >/dev/null
+"$BENCH_BIN" -h 127.0.0.1 -p "$PORT" -c 32 -P 16 -n 20000 -q XREAD COUNT 5 STREAMS st:1 0-0 >/dev/null
 "$BENCH_BIN" -h 127.0.0.1 -p "$PORT" -c 32 -P 16 -n 10000 -r 10000 -q PUBLISH ch:__rand_int__ msg >/dev/null
 "$BENCH_BIN" -h 127.0.0.1 -p "$PORT" -c 32 -P 16 -n 10000 -r 10000 -q EVAL 'return redis.call("INCR", KEYS[1])' 1 lua:__rand_int__ >/dev/null
 if [[ -n "$CLI_BIN" ]]; then
