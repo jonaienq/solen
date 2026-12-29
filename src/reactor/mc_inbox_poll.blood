@@ -1,0 +1,1428 @@
+namespace solen
+
+priv fn rx_mc_drain_inbox_poll(
+    core_id: u64,
+    num_cores: u64,
+    num_groups: u16,
+    mut node: SolenNode,
+    mut poll: std.sys.Poller,
+    mut clients: Map<u64, RxMcPollConn>,
+    channels: Vec<std.sync.Channel<RxCoreMsg>>,
+    req_recycle: Vec<std.sync.Channel<RxFastReqBatch>>,
+    resp_recycle: Vec<std.sync.Channel<RxFastRespBatch>>,
+    peer_wakers: Vec<RxWake>,
+    sync_lua_resp_ch: std.sync.Channel<Vec<u8>>,
+    mut retry_queues: Vec<std.VecDeque<RxCoreMsg>>,
+    mut inbox_buf: Vec<RxCoreMsg>,
+    mut remote_batches: Vec<Vec<RxCrossReq>>,
+    mut resp_batches: Vec<Vec<RxCrossResp>>,
+    mut fast_resp_batches: Vec<RxFastRespBatch>,
+    mut extra_core_msgs: Vec<(u64, RxCoreMsg)>,
+    mut move_st: RxMcMoveState,
+    mut blocked_waiters: Map<u64, (u64, u64, u64)>,
+    mut xblock_waiters: Vec<RxCrossBlockWaiter>,
+    mut dirty_cids: Vec<u64>,
+    mut tmp_reply: std.bytes.Bytes,
+    mut vsr_effects: Vec<vsr.Effect>,
+    now_ms: u64,
+    stop_flag: Shared<Atomic<u32>>,
+    watch_active: Shared<Atomic<u32>>,
+    watch_vers: Shared<Mutex<RxWatchTable>>,
+    pubsub_active: Shared<Atomic<u32>>,
+    xblock_active: Shared<Atomic<u32>>,
+    active_clients: Shared<Atomic<u64>>,
+    mut core_has_subs: bool,
+    auth_required: bool,
+    reads_paused: bool,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio, OpenSslTls } {
+    let chs = channels.view_linear()
+    let _ = std.sync.Channel.drain(chs[core_id], mut inbox_buf)
+    if inbox_buf.is_empty() {
+        return
+    }
+    dirty_cids.clear()
+    for mi in 0u64..inbox_buf.len() {
+        let msg = std.mem.replace(mut inbox_buf[mi], RxCoreMsg.Empty)
+        match move msg {
+            .Empty => {},
+            .FastReqBatch { from_core, batch } => {
+                {
+                    let raw_v = batch.raw.view_of()
+                    let spans_v = batch.spans.view_of()
+                    let watch_on = rx_flag_load(watch_active)
+                    let xblock_on = rx_flag_load(xblock_active)
+                    let has_move_locks = !move_st.locked_move_keys.is_empty()
+                    rx_fast_resp_ensure_cap(mut fast_resp_batches[from_core])
+                    for ri in 0u64..batch.items.len() {
+                        let meta = batch.items[ri]
+                        let sc = RespSliceCmd { arg_offset: meta.arg_offset, arg_count: meta.arg_count }
+                        if has_move_locks && meta.arg_count >= 2u64 {
+                            let s1 = spans_v[meta.arg_offset + 1u64]
+                            let k1_locked = move_st.locked_move_keys.index_of_slice_opt(raw_v[s1.start..s1.end]).is_some()
+                            let k2_locked = meta.fast_op == ENG_FAST_SINTER2
+                                && meta.arg_count >= 3u64
+                                && {
+                                    let s2 = spans_v[meta.arg_offset + 2u64]
+                                    move_st.locked_move_keys.index_of_slice_opt(raw_v[s2.start..s2.end]).is_some()
+                                }
+                            if k1_locked || k2_locked {
+                                let dcmd = resp_materialize_slice_cmd(raw_v, spans_v, sc)
+                                if !dcmd.args.is_empty() && dcmd.args[0u64].is_empty() {
+                                    dcmd.args[0u64] = rx_vec_copy(rx_fast_op_name(meta.fast_op))
+                                }
+                                move_st.move_deferred.push((from_core, meta.conn_id, meta.seq, meta.part_idx, meta.resp3, move dcmd))
+                                continue
+                            }
+                        }
+                        let exp_before = if watch_on { node.total_expired } else { 0u64 }
+                        let r_start = fast_resp_batches[from_core].raw.len()
+                        if !vsr_effects.is_empty() {
+                            vsr_effects.clear()
+                        }
+                        let _ = node.exec_slice_routed(
+                            meta.conn_id,
+                            meta.resp3,
+                            meta.fast_op,
+                            meta.slot,
+                            meta.gid,
+                            raw_v,
+                            spans_v,
+                            sc,
+                            now_ms,
+                            mut fast_resp_batches[from_core].raw,
+                            mut vsr_effects,
+                        )
+                        let r_end = fast_resp_batches[from_core].raw.len()
+                        if watch_on && meta.arg_count >= 2u64 {
+                            let s0 = spans_v[meta.arg_offset]
+                            let s1 = spans_v[meta.arg_offset + 1u64]
+                            let op_sl = raw_v[s0.start..s0.end]
+                            let key_sl = raw_v[s1.start..s1.end]
+                            let rep_sl = fast_resp_batches[from_core].raw.view_range(r_start, r_end)
+                            let mutated = if op_sl.is_empty() {
+                                !eng_fast_op_is_readonly(meta.fast_op) && (rep_sl.is_empty() || rep_sl[0u64] != '-')
+                            } else {
+                                !rx_is_fast_readonly_op(op_sl) && rx_mc_watch_reply_mutated(op_sl, rep_sl)
+                            }
+                            if mutated || node.total_expired > exp_before {
+                                rx_mc_watch_touch_key(watch_active, watch_vers, key_sl)
+                            }
+                        }
+                        if xblock_on && meta.arg_count >= 3u64 {
+                            let rep_sl = fast_resp_batches[from_core].raw.view_range(r_start, r_end)
+                            if !rep_sl.is_empty() && rep_sl[0u64] != '-' {
+                                let s0 = spans_v[meta.arg_offset]
+                                let s1 = spans_v[meta.arg_offset + 1u64]
+                                let raw_op = raw_v[s0.start..s0.end]
+                                let op_sl: [u8] = if !raw_op.is_empty() {
+                                    raw_op
+                                } else if meta.fast_op == ENG_FAST_LPUSH {
+                                    b"LPUSH"
+                                } else if meta.fast_op == ENG_FAST_RPUSH {
+                                    b"RPUSH"
+                                } else if meta.fast_op == ENG_FAST_ZADD {
+                                    b"ZADD"
+                                } else if meta.fast_op == ENG_FAST_XADD {
+                                    b"XADD"
+                                } else {
+                                    b""
+                                }
+                                if !op_sl.is_empty() {
+                                    let key_sl = raw_v[s1.start..s1.end]
+                                    let pcnt: u64 = if meta.fast_op == ENG_FAST_LPUSH || meta.fast_op == ENG_FAST_RPUSH || cmd_eq_ascii(op_sl, "LPUSH") || cmd_eq_ascii(op_sl, "RPUSH") {
+                                        meta.arg_count - 2u64
+                                    } else {
+                                        1u64
+                                    }
+                                    let _ = rx_mc_maybe_emit_key_pushed(
+                                        core_id,
+                                        num_cores,
+                                        op_sl,
+                                        key_sl,
+                                        pcnt,
+                                        xblock_active,
+                                        mut extra_core_msgs,
+                                    )
+                                }
+                            }
+                        }
+                        fast_resp_batches[from_core].items.push(RxFastRespMeta {
+                            conn_id: meta.conn_id,
+                            seq: meta.seq,
+                            part_idx: meta.part_idx,
+                            start: r_start,
+                            end: r_end,
+                        })
+                    }
+                }
+                rx_fast_req_recycle(req_recycle, from_core, move batch)
+            },
+            .FastRespBatch { from_core, batch } => {
+                {
+                    let raw_v = batch.raw.view_of()
+                    for ri in 0u64..batch.items.len() {
+                        let meta = batch.items[ri]
+                        let cid = meta.conn_id
+                        if clients.index_of_opt(cid) is .Some(cidx) {
+                            let needs_resume: bool = false
+                            clients.with_value_mut(cidx) { mut c =>
+                                rx_apply_mc_reply_slice(mut c.st, meta.seq, meta.part_idx, raw_v[meta.start..meta.end])
+                                if !c.st.queued_cmds.is_empty() && !c.st.is_blocked {
+                                    needs_resume = true
+                                }
+                            }
+                            if needs_resume {
+                                if clients.remove(cid) is .Some(c_raw) {
+                                    let c = move c_raw
+                                    rx_mc_resume_queued_cmds(
+                                        core_id,
+                                        num_cores,
+                                        num_groups,
+                                        mut node,
+                                        mut c.st,
+                                        now_ms,
+                                        mut vsr_effects,
+                                        mut tmp_reply,
+                                        mut remote_batches,
+                                        mut extra_core_msgs,
+                                        mut move_st,
+                                        mut blocked_waiters,
+                                        mut xblock_waiters,
+                                        channels,
+                                        peer_wakers,
+                                        sync_lua_resp_ch,
+                                        stop_flag,
+                                        watch_active,
+                                        watch_vers,
+                                        pubsub_active,
+                                        xblock_active,
+                                        mut core_has_subs,
+                                    )
+                                    clients.insert(cid, move c)
+                                }
+                            }
+                            if dirty_cids.is_empty() || dirty_cids[dirty_cids.len() - 1u64] != cid {
+                                dirty_cids.push(cid)
+                            }
+                        }
+                    }
+                }
+                rx_fast_resp_recycle(resp_recycle, from_core, move batch)
+            },
+            .ReqBatch { from_core, items } => {
+                let watch_on = rx_flag_load(watch_active)
+                let xblock_on = rx_flag_load(xblock_active)
+                let measure_dur = node.metrics.slowlog_threshold_us < 10_000u64
+                let extra_blk = if xblock_on { rx_mc_count_blocking_xwaiters(xblock_waiters.view_of()) } else { 0u64 }
+                for req in move items {
+                    let q_cid = req.conn_id
+                    let q_seq = req.seq
+                    let q_part = req.part_idx
+                    let q_r3 = req.resp3
+                    if !move_st.locked_move_keys.is_empty() && rx_cmd_touches_locked_key(req.cmd, move_st.locked_move_keys) {
+                        move_st.move_deferred.push((from_core, q_cid, q_seq, q_part, q_r3, move req.cmd))
+                        continue
+                    }
+                    if rx_is_acl_load_cmd(req.cmd) {
+                        let rep = rx_exec_acl_load(mut node, req.cmd.args.len())
+                        resp_batches[from_core].push(RxCrossResp {
+                            conn_id: q_cid,
+                            seq: q_seq,
+                            part_idx: q_part,
+                            bytes: move rep,
+                        })
+                        continue
+                    }
+                    if !req.cmd.args.is_empty() && cmd_eq_ascii(req.cmd.args[0u64].view_of(), "RDBLOAD") {
+                        vsr_effects.clear()
+                        let rep = rx_exec_local_rdbload(mut node, req.cmd, now_ms, mut vsr_effects)
+                        resp_batches[from_core].push(RxCrossResp {
+                            conn_id: q_cid,
+                            seq: q_seq,
+                            part_idx: q_part,
+                            bytes: move rep,
+                        })
+                        continue
+                    }
+                    if !req.cmd.args.is_empty() && cmd_eq_ascii(req.cmd.args[0u64].view_of(), "CLUSTERSCAN") {
+                        let rep: Vec<u8> = match rx_parse_clusterscan_opts(req.cmd) {
+                            .Ok(opts) => rx_exec_clusterscan_local_group(node, req.cmd, opts, now_ms, false),
+                            .Err(msg) => {
+                                tmp_reply.clear()
+                                resp_write_error(mut tmp_reply, msg)
+                                rx_vec_copy(tmp_reply.view_of())
+                            },
+                        }
+                        resp_batches[from_core].push(RxCrossResp {
+                            conn_id: q_cid,
+                            seq: q_seq,
+                            part_idx: q_part,
+                            bytes: move rep,
+                        })
+                        continue
+                    }
+                    let t0: u64 = if measure_dur { std.sys.Clock.now() } else { 0u64 }
+                    let exp_before = if watch_on { node.total_expired } else { 0u64 }
+                    tmp_reply.clear()
+                    vsr_effects.clear()
+                    let outc = rx_mc_exec_cmd_or_cross_lua(
+                        core_id,
+                        num_cores,
+                        num_groups,
+                        mut node,
+                        q_cid,
+                        q_r3,
+                        req.cmd,
+                        now_ms,
+                        mut tmp_reply,
+                        mut vsr_effects,
+                        channels,
+                        peer_wakers,
+                        sync_lua_resp_ch,
+                        stop_flag,
+                    )
+                    if measure_dur {
+                        let t1 = std.sys.Clock.now()
+                        let dur_us: u64 = if t1 > t0 { (t1 - t0) / 1_000u64 } else { 0u64 }
+                        if !req.cmd.args.is_empty() {
+                            node.metrics.record_duration_us(
+                                req.cmd.args[0u64].view_of(),
+                                dur_us,
+                                now_ms,
+                                req.cmd.args.view_of(),
+                            )
+                        }
+                    }
+                    if outc is .Blocked {
+                        blocked_waiters.insert(q_cid, (from_core, q_seq, q_part))
+                    } else {
+                        let rep_v = tmp_reply.view_of()
+                        if watch_on {
+                            rx_mc_watch_touch_cmd_checked(watch_active, watch_vers, req.cmd, rep_v)
+                            if node.total_expired > exp_before && req.cmd.args.len() >= 2u64 {
+                                rx_mc_watch_touch_key(watch_active, watch_vers, req.cmd.args[1u64].view_of())
+                            }
+                        }
+                        if xblock_on && req.cmd.args.len() >= 3u64 && !rep_v.is_empty() && rep_v[0u64] != '-' {
+                            let pcnt = rx_mc_cmd_push_count(req.cmd)
+                            if pcnt > 0u64 {
+                                let _ = rx_mc_maybe_emit_key_pushed(
+                                    core_id,
+                                    num_cores,
+                                    req.cmd.args[0u64].view_of(),
+                                    req.cmd.args[1u64].view_of(),
+                                    pcnt,
+                                    xblock_active,
+                                    mut extra_core_msgs,
+                                )
+                            }
+                        }
+                        let resp_vec: Vec<u8> = if extra_blk > 0u64
+                            && !req.cmd.args.is_empty()
+                            && cmd_eq_ascii(req.cmd.args[0u64].view_of(), "INFO")
+                        {
+                            rx_info_add_extra_blocked(rep_v, extra_blk)
+                        } else {
+                            rx_vec_copy(rep_v)
+                        }
+                        resp_batches[from_core].push(RxCrossResp {
+                            conn_id: q_cid,
+                            seq: q_seq,
+                            part_idx: q_part,
+                            bytes: move resp_vec,
+                        })
+                    }
+                }
+            },
+            .RespBatch { items } => {
+                for resp in move items {
+                    let cid = resp.conn_id
+                    let rseq = resp.seq
+                    let rpart = resp.part_idx
+                    let rbytes = move resp.bytes
+                    if clients.index_of_opt(cid) is .Some(cidx) {
+                        let needs_resume: bool = false
+                        clients.with_value_mut(cidx) { mut c =>
+                            rx_apply_mc_reply_slice(mut c.st, rseq, rpart, rbytes.view_of())
+                            if !c.st.queued_cmds.is_empty() && !c.st.is_blocked {
+                                needs_resume = true
+                            }
+                        }
+                        if needs_resume {
+                            if clients.remove(cid) is .Some(c_raw) {
+                                let c = move c_raw
+                                rx_mc_resume_queued_cmds(
+                                    core_id,
+                                    num_cores,
+                                    num_groups,
+                                    mut node,
+                                    mut c.st,
+                                    now_ms,
+                                    mut vsr_effects,
+                                    mut tmp_reply,
+                                    mut remote_batches,
+                                    mut extra_core_msgs,
+                                    mut move_st,
+                                    mut blocked_waiters,
+                                    mut xblock_waiters,
+                                    channels,
+                                    peer_wakers,
+                                    sync_lua_resp_ch,
+                                    stop_flag,
+                                    watch_active,
+                                    watch_vers,
+                                    pubsub_active,
+                                    xblock_active,
+                                    mut core_has_subs,
+                                )
+                                clients.insert(cid, move c)
+                            }
+                        }
+                        if dirty_cids.is_empty() || dirty_cids[dirty_cids.len() - 1u64] != cid {
+                            dirty_cids.push(cid)
+                        }
+                    }
+                }
+            },
+            .RenameTake { from_core, conn_id, seq, part_idx, dst_core, nx, src_key, dst_key } => {
+                if move_st.locked_move_keys.contains(src_key) {
+                    let op_b = if nx { rx_vec_copy(b"RENAMENX") } else { rx_vec_copy(b"RENAME") }
+                    move_st.move_deferred.push((
+                        from_core,
+                        conn_id,
+                        seq,
+                        part_idx,
+                        false,
+                        RespCommand { args: [move op_b, move src_key, move dst_key] },
+                    ))
+                } else {
+                    match node.peek_key_for_move(src_key.view_of(), now_ms) {
+                        .Some(pair) => {
+                            let move_id = rx_mc_lock_move_key(mut move_st, src_key.clone(), now_ms)
+                            rx_send_core_msg(
+                                channels,
+                                peer_wakers,
+                                mut retry_queues,
+                                dst_core,
+                                RxCoreMsg.RenamePut {
+                                    from_core,
+                                    conn_id,
+                                    seq,
+                                    part_idx,
+                                    src_core: core_id,
+                                    move_id,
+                                    nx,
+                                    src_key: move src_key,
+                                    dst_key: move dst_key,
+                                    expire_at_ms: pair.0,
+                                    encoded_val: move pair.1,
+                                },
+                            )
+                        },
+                        .None => {
+                            resp_batches[from_core].push(RxCrossResp {
+                                conn_id,
+                                seq,
+                                part_idx,
+                                bytes: rx_vec_copy(b"-ERR no such key\r\n"),
+                            })
+                        },
+                    }
+                }
+            },
+            .RenamePut { from_core, conn_id, seq, part_idx, src_core, move_id, nx, src_key, dst_key, expire_at_ms, encoded_val } => {
+                let dst_locked_idx: Option<u64> = if !move_st.locked_move_keys.is_empty() {
+                    move_st.locked_move_keys.index_of_opt(dst_key)
+                } else {
+                    .None
+                }
+                let delete_src: bool = false
+                let reply_vec = if nx {
+                    let rc = node.insert_moved_key_nx(
+                        move dst_key,
+                        expire_at_ms,
+                        encoded_val.view_of(),
+                        now_ms,
+                    )
+                    if rc == 1i8 {
+                        delete_src = true
+                        rx_mc_watch_touch_key(watch_active, watch_vers, src_key.view_of())
+                        rx_vec_copy(b":1\r\n")
+                    } else if rc == 0i8 {
+                        rx_vec_copy(b":0\r\n")
+                    } else {
+                        rx_vec_copy(b"-OOM command not allowed when used memory > 'maxmemory'.\r\n")
+                    }
+                } else {
+                    let ok = node.insert_moved_key(
+                        move dst_key,
+                        expire_at_ms,
+                        encoded_val.view_of(),
+                        now_ms,
+                    )
+                    if ok {
+                        delete_src = true
+                        rx_mc_watch_touch_key(watch_active, watch_vers, src_key.view_of())
+                        rx_vec_copy(b"+OK\r\n")
+                    } else {
+                        rx_vec_copy(b"-OOM command not allowed when used memory > 'maxmemory'.\r\n")
+                    }
+                }
+                if delete_src {
+                    if dst_locked_idx is .Some(lidx) {
+                        move_st.locked_move_keys.with_value_mut(lidx) { mut ent =>
+                            ent.overwritten = true
+                        }
+                    }
+                }
+                rx_send_core_msg(
+                    channels,
+                    peer_wakers,
+                    mut retry_queues,
+                    src_core,
+                    RxCoreMsg.RenameFinishSrc { src_key: move src_key, move_id, delete_src },
+                )
+                resp_batches[from_core].push(RxCrossResp {
+                    conn_id,
+                    seq,
+                    part_idx,
+                    bytes: move reply_vec,
+                })
+            },
+            .RenameFinishSrc { src_key, move_id, delete_src } => {
+                let (should_delete, should_unlock) = match move_st.locked_move_keys.get_view(src_key) {
+                    .Some(ent) => (
+                        delete_src && ent.move_id == move_id && !ent.overwritten,
+                        ent.move_id == move_id,
+                    ),
+                    .None => (false, false),
+                }
+                if should_delete {
+                    let _ = node.delete_moved_source_key(src_key.view_of(), now_ms)
+                    rx_mc_watch_touch_key(watch_active, watch_vers, src_key.view_of())
+                }
+                if should_unlock {
+                    let _ = move_st.locked_move_keys.remove(src_key)
+                }
+                let loc_reps = rx_mc_drain_move_deferred(
+                    core_id,
+                    num_cores,
+                    num_groups,
+                    mut node,
+                    mut move_st,
+                    now_ms,
+                    mut vsr_effects,
+                    mut tmp_reply,
+                    mut resp_batches,
+                    mut extra_core_msgs,
+                    mut blocked_waiters,
+                    mut xblock_waiters,
+                    channels,
+                    peer_wakers,
+                    sync_lua_resp_ch,
+                    mut retry_queues,
+                    stop_flag,
+                    watch_active,
+                    watch_vers,
+                    xblock_active,
+                )
+                for lrep in move loc_reps {
+                    let (lcid, lseq, lpart, lbytes) = move lrep
+                    if clients.index_of_opt(lcid) is .Some(cidx) {
+                        let needs_resume: bool = false
+                        clients.with_value_mut(cidx) { mut c =>
+                            rx_apply_mc_reply_slice(mut c.st, lseq, lpart, lbytes.view_of())
+                            if !c.st.queued_cmds.is_empty() && !c.st.is_blocked {
+                                needs_resume = true
+                            }
+                        }
+                        if needs_resume {
+                            if clients.remove(lcid) is .Some(c_raw) {
+                                let c = move c_raw
+                                rx_mc_resume_queued_cmds(
+                                    core_id,
+                                    num_cores,
+                                    num_groups,
+                                    mut node,
+                                    mut c.st,
+                                    now_ms,
+                                    mut vsr_effects,
+                                    mut tmp_reply,
+                                    mut remote_batches,
+                                    mut extra_core_msgs,
+                                    mut move_st,
+                                    mut blocked_waiters,
+                                    mut xblock_waiters,
+                                    channels,
+                                    peer_wakers,
+                                    sync_lua_resp_ch,
+                                    stop_flag,
+                                    watch_active,
+                                    watch_vers,
+                                    pubsub_active,
+                                    xblock_active,
+                                    mut core_has_subs,
+                                )
+                                clients.insert(lcid, move c)
+                            }
+                        }
+                        if dirty_cids.is_empty() || dirty_cids[dirty_cids.len() - 1u64] != lcid {
+                            dirty_cids.push(lcid)
+                        }
+                    }
+                }
+            },
+            .FetchKey { from_core, conn_id, seq, part_idx, key } => {
+                let (present, exp_ms, enc): (bool, u64, Vec<u8>) = match rx_mc_read_key_encoded(node, key.view_of(), now_ms) {
+                    .Some(pair) => (true, pair.0, move pair.1),
+                    .None => (false, NO_EXPIRE, []),
+                }
+                rx_send_core_msg(
+                    channels,
+                    peer_wakers,
+                    mut retry_queues,
+                    from_core,
+                    RxCoreMsg.FetchKeyResp {
+                        conn_id,
+                        seq,
+                        part_idx,
+                        present,
+                        expire_at_ms: exp_ms,
+                        encoded_val: move enc,
+                    },
+                )
+            },
+            .FetchKeyResp { conn_id, seq, part_idx, present, expire_at_ms, encoded_val } => {
+                if clients.remove(conn_id) is .Some(c_raw) {
+                    let c = move c_raw
+                    rx_mc_apply_fetch_resp(
+                        core_id,
+                        num_cores,
+                        num_groups,
+                        mut node,
+                        mut c.st,
+                        seq,
+                        part_idx,
+                        present,
+                        expire_at_ms,
+                        move encoded_val,
+                        now_ms,
+                        mut vsr_effects,
+                        mut tmp_reply,
+                        mut remote_batches,
+                        mut extra_core_msgs,
+                        mut move_st,
+                        watch_active,
+                        watch_vers,
+                    )
+                    clients.insert(conn_id, move c)
+                    dirty_cids.push(conn_id)
+                }
+            },
+            .PutKey {
+                from_core,
+                conn_id,
+                seq,
+                part_idx,
+                dst_key,
+                expire_at_ms,
+                encoded_val,
+                replace,
+                delete_if_empty,
+                reply_bytes,
+            } => {
+                let wrote = rx_mc_apply_put_key(
+                    mut node,
+                    dst_key.clone(),
+                    expire_at_ms,
+                    encoded_val.view_of(),
+                    replace,
+                    delete_if_empty,
+                    now_ms,
+                )
+                if wrote {
+                    rx_mc_mark_move_overwritten(mut move_st, dst_key.view_of())
+                    rx_mc_watch_touch_key(watch_active, watch_vers, dst_key.view_of())
+                }
+                let rep_vec = if wrote || replace {
+                    move reply_bytes
+                } else {
+                    rx_vec_copy(b":0\r\n")
+                }
+                resp_batches[from_core].push(RxCrossResp {
+                    conn_id,
+                    seq,
+                    part_idx,
+                    bytes: move rep_vec,
+                })
+            },
+            .ListMovePop {
+                from_core,
+                conn_id,
+                seq,
+                part_idx,
+                resp3,
+                dst_core,
+                src_key,
+                dst_key,
+                src_left,
+                dst_left,
+            } => {
+                if !move_st.locked_move_keys.is_empty() && move_st.locked_move_keys.contains(src_key) {
+                    move_st.deferred_list_pops.push(RxDeferredListPop {
+                        from_core,
+                        conn_id,
+                        seq,
+                        part_idx,
+                        resp3,
+                        dst_core,
+                        src_key: move src_key,
+                        dst_key: move dst_key,
+                        src_left,
+                        dst_left,
+                    })
+                } else {
+                    let _ = rx_mc_exec_list_move_pop(
+                        core_id,
+                        mut node,
+                        from_core,
+                        conn_id,
+                        seq,
+                        part_idx,
+                        resp3,
+                        dst_core,
+                        move src_key,
+                        move dst_key,
+                        src_left,
+                        dst_left,
+                        now_ms,
+                        mut vsr_effects,
+                        mut tmp_reply,
+                        mut resp_batches,
+                        channels,
+                        peer_wakers,
+                        mut retry_queues,
+                        watch_active,
+                        watch_vers,
+                        false,
+                    )
+                }
+            },
+            .ListMovePush {
+                from_core,
+                conn_id,
+                seq,
+                part_idx,
+                src_core,
+                src_key,
+                dst_key,
+                src_left,
+                dst_left,
+                elem,
+            } => {
+                if !move_st.locked_move_keys.is_empty() && move_st.locked_move_keys.contains(dst_key) {
+                    move_st.deferred_list_pushes.push(RxDeferredListPush {
+                        from_core,
+                        conn_id,
+                        seq,
+                        part_idx,
+                        src_core,
+                        src_key: move src_key,
+                        dst_key: move dst_key,
+                        src_left,
+                        dst_left,
+                        elem: move elem,
+                    })
+                } else {
+                    let _ = rx_mc_exec_list_move_push(
+                        core_id,
+                        num_cores,
+                        num_groups,
+                        mut node,
+                        from_core,
+                        conn_id,
+                        seq,
+                        part_idx,
+                        src_core,
+                        move src_key,
+                        move dst_key,
+                        src_left,
+                        dst_left,
+                        move elem,
+                        now_ms,
+                        mut vsr_effects,
+                        mut tmp_reply,
+                        mut resp_batches,
+                        mut extra_core_msgs,
+                        mut xblock_waiters,
+                        channels,
+                        peer_wakers,
+                        mut retry_queues,
+                        watch_active,
+                        watch_vers,
+                        xblock_active,
+                        false,
+                    )
+                }
+            },
+            .ListMoveRestore { key, to_left, elem } => {
+                if !move_st.locked_move_keys.is_empty() && move_st.locked_move_keys.contains(key) {
+                    move_st.deferred_list_restores.push((move key, to_left, move elem))
+                } else {
+                    let op_b: [u8] = if to_left { b"LPUSH" } else { b"RPUSH" }
+                    let rest_cmd = RespCommand {
+                        args: [rx_vec_copy(op_b), move key, move elem],
+                    }
+                    tmp_reply.clear()
+                    vsr_effects.clear()
+                    let _ = node.exec_command(0u64, false, rest_cmd, now_ms, mut tmp_reply, mut vsr_effects)
+                }
+            },
+            .WatchExec { from_core, conn_id, seq, resp3, watched, queue } => {
+                if !move_st.locked_move_keys.is_empty()
+                    && rx_tx_touches_locked_key(watched.view_of(), queue.view_of(), move_st.locked_move_keys)
+                {
+                    move_st.deferred_txs.push(RxDeferredWatchTx {
+                        from_core,
+                        conn_id,
+                        seq,
+                        resp3,
+                        watched: move watched,
+                        queue: move queue,
+                    })
+                } else {
+                    let tx_rep = rx_mc_exec_watch_tx(
+                        core_id,
+                        num_cores,
+                        mut node,
+                        conn_id,
+                        resp3,
+                        watched.view_of(),
+                        move queue,
+                        now_ms,
+                        mut vsr_effects,
+                        mut tmp_reply,
+                        watch_active,
+                        watch_vers,
+                        xblock_active,
+                        mut extra_core_msgs,
+                    )
+                    resp_batches[from_core].push(RxCrossResp {
+                        conn_id,
+                        seq,
+                        part_idx: 0u64,
+                        bytes: move tx_rep,
+                    })
+                }
+            },
+            .KeyPushed { key, is_zset, is_stream, count } => {
+                rx_mc_handle_key_pushed(
+                    core_id,
+                    num_cores,
+                    num_groups,
+                    key.view_of(),
+                    is_zset,
+                    is_stream,
+                    count,
+                    mut xblock_waiters,
+                    mut extra_core_msgs,
+                )
+            },
+            .XBlockProbe { from_core, conn_id, seq, key_idx, resp3, matched_key, cmd } => {
+                if !move_st.locked_move_keys.is_empty() && move_st.locked_move_keys.contains(matched_key) {
+                    move_st.deferred_xprobes.push(RxDeferredXBlockProbe {
+                        from_core,
+                        conn_id,
+                        seq,
+                        key_idx,
+                        resp3,
+                        matched_key: move matched_key,
+                        cmd: move cmd,
+                    })
+                } else {
+                    tmp_reply.clear()
+                    vsr_effects.clear()
+                    let _ = node.exec_command(conn_id, resp3, cmd, now_ms, mut tmp_reply, mut vsr_effects)
+                    let rep_v = tmp_reply.view_of()
+                    if !rep_v.is_empty() && rep_v[0u64] != '-' && !rx_is_null_or_empty_resp(rep_v) {
+                        rx_mc_watch_touch_key(watch_active, watch_vers, matched_key.view_of())
+                        rx_mc_watch_touch_cmd(watch_active, watch_vers, cmd)
+                    }
+                    rx_send_core_msg(
+                        channels,
+                        peer_wakers,
+                        mut retry_queues,
+                        from_core,
+                        RxCoreMsg.XBlockProbeResp {
+                            conn_id,
+                            seq,
+                            key_idx,
+                            matched_key: move matched_key,
+                            reply_bytes: rx_vec_copy(rep_v),
+                        },
+                    )
+                }
+            },
+            .XBlockProbeResp { conn_id, seq, key_idx, matched_key, reply_bytes } => {
+                if rx_mc_handle_xblock_probe_resp(
+                    core_id,
+                    num_cores,
+                    num_groups,
+                    conn_id,
+                    seq,
+                    key_idx,
+                    matched_key.view_of(),
+                    reply_bytes.view_of(),
+                    now_ms,
+                    mut xblock_waiters,
+                    mut extra_core_msgs,
+                    xblock_active,
+                ) is .Some(win) {
+                    let (wcid, wseq, wbytes) = move win
+                    if clients.remove(wcid) is .Some(c_raw) {
+                        let c = move c_raw
+                        rx_apply_mc_reply(mut c.st, wseq, 0u64, move wbytes)
+                        rx_mc_resume_queued_cmds(
+                            core_id,
+                            num_cores,
+                            num_groups,
+                            mut node,
+                            mut c.st,
+                            now_ms,
+                            mut vsr_effects,
+                            mut tmp_reply,
+                            mut remote_batches,
+                            mut extra_core_msgs,
+                            mut move_st,
+                            mut blocked_waiters,
+                            mut xblock_waiters,
+                            channels,
+                            peer_wakers,
+                            sync_lua_resp_ch,
+                            stop_flag,
+                            watch_active,
+                            watch_vers,
+                            pubsub_active,
+                            xblock_active,
+                            mut core_has_subs,
+                        )
+                        clients.insert(wcid, move c)
+                        dirty_cids.push(wcid)
+                    }
+                }
+            },
+            .FireAndForget { cmd } => {
+                tmp_reply.clear()
+                vsr_effects.clear()
+                let _ = node.exec_command(0u64, false, cmd, now_ms, mut tmp_reply, mut vsr_effects)
+                rx_mc_watch_touch_cmd_checked(watch_active, watch_vers, cmd, tmp_reply.view_of())
+            },
+            .PubSubPublish { is_sharded, channel, message } => {
+                let _ = node.publish_cross_core(is_sharded, channel.view_of(), message.view_of())
+            },
+            .ClientDisconnect { conn_id } => {
+                rx_mc_cleanup_xblock_conn(mut xblock_waiters, conn_id, xblock_active)
+                let _ = blocked_waiters.remove(conn_id)
+                node.on_client_disconnect(conn_id)
+                node.on_client_disconnect_state(conn_id)
+            },
+            .ClientPush { conn_id, bytes } => {
+                if clients.remove(conn_id) is .Some(c_raw) {
+                    let c = move c_raw
+                    c.st.write_buf.push_bytes(bytes.view_of())
+                    clients.insert(conn_id, move c)
+                    dirty_cids.push(conn_id)
+                }
+            },
+            .SyncExec { cmd, resp3 } => {
+                if !move_st.locked_move_keys.is_empty() && rx_cmd_touches_locked_key(cmd, move_st.locked_move_keys) {
+                    let _ = std.sync.Channel.send(
+                        sync_lua_resp_ch,
+                        rx_vec_copy(b"-TRYAGAIN key migration in progress\r\n"),
+                    )
+                } else {
+                    tmp_reply.clear()
+                    vsr_effects.clear()
+                    let _ = node.exec_command(0u64, resp3, cmd, now_ms, mut tmp_reply, mut vsr_effects)
+                    let rep_v = tmp_reply.view_of()
+                    rx_mc_watch_touch_cmd_checked(watch_active, watch_vers, cmd, rep_v)
+                    if cmd.args.len() >= 3u64 && !rep_v.is_empty() && rep_v[0u64] != '-' {
+                        let pcnt = rx_mc_cmd_push_count(cmd)
+                        if pcnt > 0u64 {
+                            let _ = rx_mc_maybe_emit_key_pushed(
+                                core_id,
+                                num_cores,
+                                cmd.args[0u64].view_of(),
+                                cmd.args[1u64].view_of(),
+                                pcnt,
+                                xblock_active,
+                                mut extra_core_msgs,
+                            )
+                        }
+                    }
+                    let _ = std.sync.Channel.send(sync_lua_resp_ch, rx_vec_copy(rep_v))
+                }
+            },
+            .RdbDumpReq { from_core, conn_id, seq, part_idx } => {
+                let (cnt, raw) = rx_encode_node_rdb_entries(node, now_ms)
+                rx_send_core_msg(
+                    channels,
+                    peer_wakers,
+                    mut retry_queues,
+                    from_core,
+                    RxCoreMsg.RdbDumpResp {
+                        conn_id,
+                        seq,
+                        part_idx,
+                        entry_count: cnt,
+                        raw_entries: move raw,
+                    },
+                )
+            },
+            .RdbDumpResp { conn_id, seq, part_idx, entry_count, raw_entries } => {
+                if clients.remove(conn_id) is .Some(c_raw) {
+                    let c = move c_raw
+                    rx_apply_rdb_dump_resp(
+                        mut c.st.pending_slots,
+                        mut c.st.pending_raw,
+                        mut c.st.write_buf,
+                        seq,
+                        part_idx,
+                        entry_count,
+                        move raw_entries,
+                    )
+                    clients.insert(conn_id, move c)
+                    dirty_cids.push(conn_id)
+                }
+            },
+            .StatsCollectReq { from_core, conn_id, seq, part_idx, kind, limit } => {
+                let hks: Vec<(Vec<u8>, u64)> = if kind == RX_STATS_KIND_HOTKEYS { node.collect_hotkey_stats(limit) } else { [] }
+                let pfs: Vec<PrefixStats> = if kind == RX_STATS_KIND_PREFIXES { node.collect_prefix_stats(limit) } else { [] }
+                let bks: Vec<BigKeyEntry> = if kind == RX_STATS_KIND_BIGKEYS { node.collect_bigkey_stats(limit) } else { [] }
+                rx_send_core_msg(
+                    channels,
+                    peer_wakers,
+                    mut retry_queues,
+                    from_core,
+                    RxCoreMsg.StatsCollectResp {
+                        conn_id,
+                        seq,
+                        part_idx,
+                        kind,
+                        hotkeys: move hks,
+                        prefixes: move pfs,
+                        bigkeys: move bks,
+                    },
+                )
+            },
+            .StatsCollectResp { conn_id, seq, part_idx, kind: _, hotkeys, prefixes, bigkeys } => {
+                if clients.remove(conn_id) is .Some(c_raw) {
+                    let c = move c_raw
+                    rx_apply_stats_gather_resp(
+                        mut c.st.pending_slots,
+                        mut c.st.pending_raw,
+                        mut c.st.write_buf,
+                        seq,
+                        part_idx,
+                        move hotkeys,
+                        move prefixes,
+                        move bigkeys,
+                    )
+                    clients.insert(conn_id, move c)
+                    dirty_cids.push(conn_id)
+                }
+            },
+            .KseSubSync { conn_id, resp3, cmd } => {
+                tmp_reply.clear()
+                vsr_effects.clear()
+                let _ = node.exec_command(conn_id, resp3, cmd, now_ms, mut tmp_reply, mut vsr_effects)
+            },
+            .ClientResp3 { conn_id, resp3 } => {
+                node.tracking.set_conn_resp3(conn_id, resp3)
+                node.kse.set_conn_resp3(conn_id, resp3)
+            },
+            .AdminSyncBlob { payload } => {
+                let _ = node.apply_admin_state(payload.view_of())
+            },
+            .GroupPlacement { .. } | .PeerAdd { .. } | .ReconfigCount { .. } | .AdminOp { .. } => {},
+        }
+    }
+    inbox_buf.clear()
+
+    // Coalesce outbound `FastRespBatch` and `RespBatch` per origin core (at most 1 channel push + 1 wake each!).
+    for origin in 0u64..num_cores {
+        if !fast_resp_batches[origin].items.is_empty() {
+            let fresh = rx_fast_resp_take_or_new(resp_recycle, core_id)
+            let batch = std.mem.replace(mut fast_resp_batches[origin], move fresh)
+            rx_send_core_msg(
+                channels,
+                peer_wakers,
+                mut retry_queues,
+                origin,
+                RxCoreMsg.FastRespBatch { from_core: core_id, batch: move batch },
+            )
+        }
+        if !resp_batches[origin].is_empty() {
+            let items = std.mem.take(mut resp_batches[origin])
+            rx_send_core_msg(
+                channels,
+                peer_wakers,
+                mut retry_queues,
+                origin,
+                RxCoreMsg.RespBatch { items: move items },
+            )
+        }
+    }
+
+    // Flush coalesced replies once per dirty client socket.
+    for di in 0u64..dirty_cids.len() {
+        rx_mc_poll_flush_client(
+            core_id,
+            num_cores,
+            mut node,
+            mut poll,
+            mut clients,
+            dirty_cids[di],
+            mut blocked_waiters,
+            mut xblock_waiters,
+            mut extra_core_msgs,
+            watch_active,
+            watch_vers,
+            xblock_active,
+            active_clients,
+            auth_required,
+            reads_paused,
+        )
+    }
+}
+
+priv struct RxMcUringConn {
+    fd: i32
+    st: RxMcClientState
+    read_buf: std.bytes.Bytes
+    send_inflight: bool
+    send_off: u64
+    recv_armed: bool
+    last_active_ms: u64
+}
+
+priv fn rx_mc_uring_conn_new(fd: i32, conn_id: u64, now_ms: u64) -> RxMcUringConn {
+    RxMcUringConn {
+        fd,
+        st: rx_mc_client_state_new(conn_id),
+        read_buf: std.bytes.Bytes.with_capacity(4096u64),
+        send_inflight: false,
+        send_off: 0u64,
+        recv_armed: false,
+        last_active_ms: now_ms,
+    }
+}
+
+priv fn rx_mc_uring_kick_send(
+    mut ring: std.sys.Uring,
+    mut c: RxMcUringConn,
+) -> bool needs { std.sys.Net } {
+    if c.send_inflight || c.st.write_buf.is_empty() {
+        return true
+    }
+    let fd = c.fd
+    let cid = c.st.conn_id
+    let tx = std.mem.take(mut c.st.write_buf)
+    let pushed = rx_uring_push_send(mut ring, fd, move tx, 0u64, RX_UD_SEND | cid)
+    match move pushed {
+        .Queued => {
+            c.send_inflight = true
+            c.send_off = 0u64
+            true
+        },
+        .Empty { buf } => {
+            c.st.write_buf = move buf
+            true
+        },
+        .Full { buf } => {
+            c.st.write_buf = move buf
+            false
+        },
+    }
+}
+
+priv fn rx_mc_uring_flush_client(
+    core_id: u64,
+    num_cores: u64,
+    mut node: SolenNode,
+    mut ring: std.sys.Uring,
+    mut clients: Map<u64, RxMcUringConn>,
+    cid: u64,
+    mut blocked_waiters: Map<u64, (u64, u64, u64)>,
+    mut xblock_waiters: Vec<RxCrossBlockWaiter>,
+    mut extra_core_msgs: Vec<(u64, RxCoreMsg)>,
+    watch_active: Shared<Atomic<u32>>,
+    watch_vers: Shared<Mutex<RxWatchTable>>,
+    xblock_active: Shared<Atomic<u32>>,
+    active_clients: Shared<Atomic<u64>>,
+) needs { std.sys.Net } {
+    if clients.index_of_opt(cid) is .Some(cidx) {
+        let should_close: bool = false
+        clients.with_value_mut(cidx) { mut c =>
+            if c.st.write_buf.len() > MAX_CONN_WRITE_BUF {
+                c.st.closing = true
+            }
+            let _ = rx_mc_uring_kick_send(mut ring, mut c)
+            if c.st.closing && (c.st.pending_slots.is_empty() || c.st.is_blocked) && !c.send_inflight && c.st.write_buf.is_empty() {
+                should_close = true
+            }
+        }
+        if !should_close {
+            return
+        }
+    } else {
+        return
+    }
+    let .Some(c) = clients.remove(cid) else { return }
+    let cfd = c.fd
+    let had_pending = !c.st.pending_slots.is_empty() || c.st.is_blocked
+    rx_mc_watch_clear(mut c.st, watch_active, watch_vers)
+    if c.recv_armed {
+        let _ = ring.push_cancel_recv(RX_UD_RECV | cid, RX_UD_CANCEL)
+    }
+    rx_close_fd(cfd)
+    rx_mc_notify_disconnect(
+        core_id,
+        num_cores,
+        cid,
+        had_pending,
+        mut node,
+        mut blocked_waiters,
+        mut xblock_waiters,
+        mut extra_core_msgs,
+        xblock_active,
+        active_clients,
+    )
+}
+
+priv fn rx_mc_drain_push_and_async_uring(
+    core_id: u64,
+    num_cores: u64,
+    num_groups: u16,
+    mut node: SolenNode,
+    mut ring: std.sys.Uring,
+    mut clients: Map<u64, RxMcUringConn>,
+    channels: Vec<std.sync.Channel<RxCoreMsg>>,
+    peer_wakers: Vec<RxWake>,
+    sync_lua_resp_ch: std.sync.Channel<Vec<u8>>,
+    mut retry_queues: Vec<std.VecDeque<RxCoreMsg>>,
+    mut remote_batches: Vec<Vec<RxCrossReq>>,
+    mut resp_batches: Vec<Vec<RxCrossResp>>,
+    mut extra_core_msgs: Vec<(u64, RxCoreMsg)>,
+    mut move_st: RxMcMoveState,
+    mut blocked_waiters: Map<u64, (u64, u64, u64)>,
+    mut xblock_waiters: Vec<RxCrossBlockWaiter>,
+    mut ps_deliveries: Vec<PubSubDelivery>,
+    mut async_reps: Vec<CompletedReply>,
+    mut extra_reps: Vec<CompletedReply>,
+    mut vsr_effects: Vec<vsr.Effect>,
+    mut tmp_reply: std.bytes.Bytes,
+    now_ms: u64,
+    stop_flag: Shared<Atomic<u32>>,
+    watch_active: Shared<Atomic<u32>>,
+    watch_vers: Shared<Mutex<RxWatchTable>>,
+    pubsub_active: Shared<Atomic<u32>>,
+    xblock_active: Shared<Atomic<u32>>,
+    active_clients: Shared<Atomic<u64>>,
+    mut core_has_subs: bool,
+) needs { std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    if node.has_pending_pubsub_or_pushes() {
+        ps_deliveries.clear()
+        let pushes = node.drain_pending_pubsub_and_pushes(mut ps_deliveries)
+        if !ps_deliveries.is_empty() {
+            let items = std.mem.take(mut ps_deliveries)
+            for d in move items {
+                let d_cid = d.conn_id
+                let owner_core = (d_cid >> 44u64) & 0xffu64
+                if owner_core == core_id || num_cores <= 1u64 {
+                    if clients.remove(d_cid) is .Some(c_raw) {
+                        let c = move c_raw
+                        c.st.write_buf.push_bytes(d.payload.view_of())
+                        clients.insert(d_cid, move c)
+                        rx_mc_uring_flush_client(
+                            core_id,
+                            num_cores,
+                            mut node,
+                            mut ring,
+                            mut clients,
+                            d_cid,
+                            mut blocked_waiters,
+                            mut xblock_waiters,
+                            mut extra_core_msgs,
+                            watch_active,
+                            watch_vers,
+                            xblock_active,
+                            active_clients,
+                        )
+                    }
+                } else if owner_core < num_cores {
+                    extra_core_msgs.push((owner_core, RxCoreMsg.ClientPush { conn_id: d_cid, bytes: move d.payload }))
+                }
+            }
+        }
+        if !pushes.is_empty() {
+            for pair in move pushes {
+                let (p_cid, pbytes) = move pair
+                let owner_core = (p_cid >> 44u64) & 0xffu64
+                if owner_core == core_id || num_cores <= 1u64 {
+                    if clients.remove(p_cid) is .Some(c_raw) {
+                        let c = move c_raw
+                        c.st.write_buf.push_bytes(pbytes.view_of())
+                        clients.insert(p_cid, move c)
+                        rx_mc_uring_flush_client(
+                            core_id,
+                            num_cores,
+                            mut node,
+                            mut ring,
+                            mut clients,
+                            p_cid,
+                            mut blocked_waiters,
+                            mut xblock_waiters,
+                            mut extra_core_msgs,
+                            watch_active,
+                            watch_vers,
+                            xblock_active,
+                            active_clients,
+                        )
+                    }
+                } else if owner_core < num_cores {
+                    extra_core_msgs.push((owner_core, RxCoreMsg.ClientPush { conn_id: p_cid, bytes: move pbytes }))
+                }
+            }
+        }
+    }
+
+    async_reps.clear()
+    if !extra_reps.is_empty() {
+        let extras = std.mem.take(mut extra_reps)
+        for r in move extras {
+            async_reps.push(move r)
+        }
+    }
+    node.drain_async_replies(mut async_reps)
+    if !async_reps.is_empty() {
+        let reps = std.mem.take(mut async_reps)
+        for rep in move reps {
+            let rcid = rep.conn_id
+            if blocked_waiters.remove(rcid) is .Some(w) {
+                let (reply_core, seq, part_idx) = w
+                if reply_core == core_id {
+                    if clients.remove(rcid) is .Some(c_raw) {
+                        let c = move c_raw
+                        rx_apply_mc_reply(mut c.st, seq, part_idx, move rep.bytes)
+                        rx_mc_resume_queued_cmds(
+                            core_id,
+                            num_cores,
+                            num_groups,
+                            mut node,
+                            mut c.st,
+                            now_ms,
+                            mut vsr_effects,
+                            mut tmp_reply,
+                            mut remote_batches,
+                            mut extra_core_msgs,
+                            mut move_st,
+                            mut blocked_waiters,
+                            mut xblock_waiters,
+                            channels,
+                            peer_wakers,
+                            sync_lua_resp_ch,
+                            stop_flag,
+                            watch_active,
+                            watch_vers,
+                            pubsub_active,
+                            xblock_active,
+                            mut core_has_subs,
+                        )
+                        clients.insert(rcid, move c)
+                        rx_mc_uring_flush_client(
+                            core_id,
+                            num_cores,
+                            mut node,
+                            mut ring,
+                            mut clients,
+                            rcid,
+                            mut blocked_waiters,
+                            mut xblock_waiters,
+                            mut extra_core_msgs,
+                            watch_active,
+                            watch_vers,
+                            xblock_active,
+                            active_clients,
+                        )
+                    }
+                } else if reply_core < num_cores {
+                    resp_batches[reply_core].push(RxCrossResp {
+                        conn_id: rcid,
+                        seq,
+                        part_idx,
+                        bytes: move rep.bytes,
+                    })
+                }
+            } else if clients.remove(rcid) is .Some(c_raw) {
+                let c = move c_raw
+                c.st.write_buf.push_bytes(rep.bytes.view_of())
+                if c.st.is_blocked {
+                    c.st.is_blocked = false
+                }
+                rx_mc_resume_queued_cmds(
+                    core_id,
+                    num_cores,
+                    num_groups,
+                    mut node,
+                    mut c.st,
+                    now_ms,
+                    mut vsr_effects,
+                    mut tmp_reply,
+                    mut remote_batches,
+                    mut extra_core_msgs,
+                    mut move_st,
+                    mut blocked_waiters,
+                    mut xblock_waiters,
+                    channels,
+                    peer_wakers,
+                    sync_lua_resp_ch,
+                    stop_flag,
+                    watch_active,
+                    watch_vers,
+                    pubsub_active,
+                    xblock_active,
+                    mut core_has_subs,
+                )
+                clients.insert(rcid, move c)
+                rx_mc_uring_flush_client(
+                    core_id,
+                    num_cores,
+                    mut node,
+                    mut ring,
+                    mut clients,
+                    rcid,
+                    mut blocked_waiters,
+                    mut xblock_waiters,
+                    mut extra_core_msgs,
+                    watch_active,
+                    watch_vers,
+                    xblock_active,
+                    active_clients,
+                )
+            }
+        }
+        for origin in 0u64..num_cores {
+            if !resp_batches[origin].is_empty() {
+                let items = std.mem.take(mut resp_batches[origin])
+                rx_send_core_msg(
+                    channels,
+                    peer_wakers,
+                    mut retry_queues,
+                    origin,
+                    RxCoreMsg.RespBatch { items: move items },
+                )
+            }
+        }
+    }
+}

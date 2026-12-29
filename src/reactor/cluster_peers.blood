@@ -1,0 +1,2188 @@
+namespace solen
+
+priv struct RxPeerConn {
+    spec: PeerSpec
+    state: RxPeerState
+    fd: i32
+    watched_mask: u8
+    negotiated_version: u8
+    legacy_v1: bool
+    hello_sent: bool
+    received_any_frame: bool
+    tls: Option<TlsConn>
+    tls_ready: bool
+    tls_want_write: bool
+    tls_want_read: bool
+    next_retry_ms: u64
+    retry_backoff_ms: u64
+    connect_start_ms: u64
+    connected_at_ms: u64
+    last_inb_reset_ms: u64
+    last_ping_sent_ms: u64
+    last_pong_ms: u64
+    synced_admin_epoch: u64
+    last_admin_sync_ms: u64
+    read_buf: std.bytes.Bytes
+    write_buf: std.bytes.Bytes
+    write_off: u64
+    bulk_write_buf: std.bytes.Bytes
+    bulk_write_off: u64
+    bulk_frame_lens: std.VecDeque<u64>
+    bulk_frame_rem: u64
+}
+
+priv fn rx_peer_conn_new(spec: PeerSpec) -> RxPeerConn {
+    RxPeerConn {
+        spec: spec.clone(),
+        state: RxPeerState.Disconnected,
+        fd: -1i32,
+        watched_mask: RX_WATCH_NONE,
+        negotiated_version: BUS_VERSION,
+        legacy_v1: false,
+        hello_sent: false,
+        received_any_frame: false,
+        tls: .None,
+        tls_ready: true,
+        tls_want_write: false,
+        tls_want_read: false,
+        next_retry_ms: 0u64,
+        retry_backoff_ms: RX_PEER_RETRY_MS,
+        connect_start_ms: 0u64,
+        connected_at_ms: 0u64,
+        last_inb_reset_ms: 0u64,
+        last_ping_sent_ms: 0u64,
+        last_pong_ms: 0u64,
+        synced_admin_epoch: 0u64,
+        last_admin_sync_ms: 0u64,
+        read_buf: std.bytes.Bytes.with_capacity(8192u64),
+        write_buf: std.bytes.Bytes.with_capacity(8192u64),
+        write_off: 0u64,
+        bulk_write_buf: std.bytes.Bytes.new(),
+        bulk_write_off: 0u64,
+        bulk_frame_lens: std.VecDeque.new<u64>(),
+        bulk_frame_rem: 0u64,
+    }
+}
+
+priv fn rx_bus_frame_is_bulk(frame: BusFrame) -> bool {
+    frame is .CheckpointChunk { .. }
+}
+
+priv fn rx_peer_hi_pending_write(p: RxPeerConn) -> u64 {
+    if p.write_buf.len() > p.write_off {
+        p.write_buf.len() - p.write_off
+    } else {
+        0u64
+    }
+}
+
+priv fn rx_peer_bulk_pending_write(p: RxPeerConn) -> u64 {
+    if p.bulk_write_buf.len() > p.bulk_write_off {
+        p.bulk_write_buf.len() - p.bulk_write_off
+    } else {
+        0u64
+    }
+}
+
+priv fn rx_peer_pending_write(p: RxPeerConn) -> u64 {
+    rx_peer_hi_pending_write(p) + rx_peer_bulk_pending_write(p)
+}
+
+/// Enqueues `frame` into `p.bulk_write_buf` (for `CheckpointChunk`, subject to `RX_PEER_BULK_SOFT_CAP`)
+/// or `p.write_buf` (`hi_prio`: VSR consensus, heartbeats, control, proxy frames) using `p.negotiated_version`.
+priv fn rx_peer_enqueue_frame_tiered(mut p: RxPeerConn, frame: BusFrame) -> bool {
+    let ver = if bus_version_supported(p.negotiated_version) { p.negotiated_version } else { BUS_VERSION }
+    if rx_bus_frame_is_bulk(frame) {
+        if rx_peer_bulk_pending_write(p) >= RX_PEER_BULK_SOFT_CAP
+            || rx_peer_pending_write(p) >= RX_PEER_MAX_WRITE_BUF
+        {
+            return false
+        }
+        let before = p.bulk_write_buf.len()
+        if (try encode_bus_frame_version(frame, ver, mut p.bulk_write_buf)) is .Ok(_) {
+            let flen = p.bulk_write_buf.len() - before
+            if flen > 0u64 {
+                p.bulk_frame_lens.push_back(flen)
+            }
+            return true
+        }
+        return false
+    }
+    if rx_peer_hi_pending_write(p) >= RX_PEER_MAX_WRITE_BUF {
+        return false
+    }
+    (try encode_bus_frame_version(frame, ver, mut p.write_buf)).is_ok()
+}
+
+priv struct RxInboundPeer {
+    id: u64
+    fd: i32
+    watched_mask: u8
+    bus_authed: bool
+    negotiated_version: u8
+    peer_node_id: Option<u16>
+    inb_gossiped: bool
+    inb_reset_checked: bool
+    tls: Option<TlsConn>
+    tls_ready: bool
+    tls_want_write: bool
+    tls_want_read: bool
+    read_buf: std.bytes.Bytes
+    write_buf: std.bytes.Bytes
+    write_off: u64
+    bulk_write_buf: std.bytes.Bytes
+    bulk_write_off: u64
+    bulk_frame_lens: std.VecDeque<u64>
+    bulk_frame_rem: u64
+}
+
+priv fn rx_inbound_peer_new(id: u64, fd: i32, bus_authed: bool) -> RxInboundPeer {
+    RxInboundPeer {
+        id,
+        fd,
+        watched_mask: RX_WATCH_NONE,
+        bus_authed,
+        negotiated_version: BUS_VERSION,
+        peer_node_id: .None,
+        inb_gossiped: false,
+        inb_reset_checked: false,
+        tls: .None,
+        tls_ready: true,
+        tls_want_write: false,
+        tls_want_read: false,
+        read_buf: std.bytes.Bytes.with_capacity(8192u64),
+        write_buf: std.bytes.Bytes.with_capacity(4096u64),
+        write_off: 0u64,
+        bulk_write_buf: std.bytes.Bytes.new(),
+        bulk_write_off: 0u64,
+        bulk_frame_lens: std.VecDeque.new<u64>(),
+        bulk_frame_rem: 0u64,
+    }
+}
+
+priv fn rx_inbound_hi_pending_write(p: RxInboundPeer) -> u64 {
+    if p.write_buf.len() > p.write_off {
+        p.write_buf.len() - p.write_off
+    } else {
+        0u64
+    }
+}
+
+priv fn rx_inbound_bulk_pending_write(p: RxInboundPeer) -> u64 {
+    if p.bulk_write_buf.len() > p.bulk_write_off {
+        p.bulk_write_buf.len() - p.bulk_write_off
+    } else {
+        0u64
+    }
+}
+
+priv fn rx_inbound_pending_write(p: RxInboundPeer) -> u64 {
+    rx_inbound_hi_pending_write(p) + rx_inbound_bulk_pending_write(p)
+}
+
+priv fn rx_inbound_enqueue_frame_tiered(mut inb: RxInboundPeer, frame: BusFrame) -> bool {
+    let ver = if bus_version_supported(inb.negotiated_version) { inb.negotiated_version } else { BUS_VERSION }
+    if rx_bus_frame_is_bulk(frame) {
+        if rx_inbound_bulk_pending_write(inb) >= RX_PEER_BULK_SOFT_CAP
+            || rx_inbound_pending_write(inb) >= RX_PEER_MAX_WRITE_BUF
+        {
+            return false
+        }
+        let before = inb.bulk_write_buf.len()
+        if (try encode_bus_frame_version(frame, ver, mut inb.bulk_write_buf)) is .Ok(_) {
+            let flen = inb.bulk_write_buf.len() - before
+            if flen > 0u64 {
+                inb.bulk_frame_lens.push_back(flen)
+            }
+            return true
+        }
+        return false
+    }
+    if rx_inbound_hi_pending_write(inb) >= RX_PEER_MAX_WRITE_BUF {
+        return false
+    }
+    (try encode_bus_frame_version(frame, ver, mut inb.write_buf)).is_ok()
+}
+
+@derive(Copy, Eq)
+priv struct RxPendingCp {
+    cp_op: u64
+    cp_view: u64
+    cp_checksum: u64
+    from_node: u16
+    last_req_ms: u64
+}
+
+priv const RX_CROSS_FANOUT_CONN_BIT: u64 = 1u64 << 61u64
+
+@derive(Copy, Eq)
+priv struct RxClusterWaiter {
+    reply_core: u64
+    conn_id: u64
+    seq: u64
+    part_idx: u64
+    group_id: Option<u16>
+}
+
+@derive(Copy, Eq)
+priv struct RxLocalProxyWaiter {
+    reply_core: u64
+    conn_id: u64
+    seq: u64
+    part_idx: u64
+    peer_node_id: u16
+}
+
+priv struct RxClusterCrossFanOut {
+    reply_core: u64
+    conn_id: u64
+    seq: u64
+    part_idx: u64
+    expected: u64
+    received: u64
+    first_err: Option<Vec<u8>>
+    ok_reply: Option<Vec<u8>> = .None
+}
+
+/// Bounded in-flight chunked checkpoint reassembly buffer for one VSR group.
+priv struct RxCpReassembly {
+    group_id: u16
+    cp_op: u64
+    cp_view: u64
+    cp_checksum: u64
+    total_chunks: u32
+    total_bytes: u64
+    received_count: u32
+    contiguous_idx: u32
+    received_flags: Vec<bool>
+    chunks: Vec<Vec<u8>>
+    buf: Vec<u8>
+    updated_ms: u64
+}
+
+/// Flow-controlled, sliding-window, resumable outbound chunked checkpoint transfer state.
+priv struct RxOutboundCpTransfer {
+    target_node_id: u16
+    inbound_id_opt: Option<u64>
+    prefer_outbound: bool
+    group_id: u16
+    snapshot_op: u64
+    snapshot_view: u64
+    cp_checksum: u64
+    payload: Vec<u8>
+    total_chunks: u32
+    next_send_idx: u32
+    acked_idx: u32
+    last_activity_ms: u64
+    last_progress_ms: u64
+}
+
+priv fn rx_cp_tx_key(target_node_id: u16, group_id: u16) -> u64 {
+    (target_node_id.to_u64() << 16u64) | group_id.to_u64()
+}
+
+@derive(Copy, Eq)
+priv struct RxRemoteProxyWaiter {
+    inbound_id: u64
+    req_id: u64
+    group_id: Option<u16>
+    op: u64
+}
+
+priv const RX_SWAP_NO_REMOVE: u16 = 0xffffu16
+
+@derive(Copy, Eq)
+priv enum RxSwapStage {
+    SyncingLearner,
+    AddingVoter,
+    SettlingExpanded,
+    TransferringPrimary,
+    RemovingVoter,
+}
+
+priv struct RxGroupSwap {
+    group_id: u16
+    add_node: u16
+    remove_node: u16
+    stage: RxSwapStage
+    stage_since_ms: u64
+    last_action_ms: u64
+    queued_swaps: std.VecDeque<(u16, u16)>
+}
+
+priv struct RxClusterState {
+    self_node_id: u16
+    core_id: u64
+    num_cores: u64
+    boot_ms: u64
+    booted_blank: bool
+    reached_quorum_once: bool
+    metrics_listen_raw: i32
+    limits: ReactorLimits
+    reads_paused: bool
+    closed_clients: u64
+    bus_auth_boot_salt: u64
+    bus_auth_nonce_seq: u64
+    seen_bus_auth_nonces: Map<u16, Vec<u64>>
+    peer_max_admin_epoch: u64
+    s3_periodic_in_flight: bool
+    next_s3_job_id: u64
+    s3_pending_explicit: Map<u64, RxS3ExplicitWaiter>
+    s3_queued_jobs: Vec<RxS3UploadJob>
+    vsr_msgs_rx: u64
+    peer_known_commit: Vec<u64>
+    group_peer_seen: Vec<bool>
+    last_snap_op: Vec<u64>
+    last_s3_snap_op: Vec<u64>
+    s3_last_backup_ts: u64
+    s3_backup_errors: u64
+    last_periodic_snap_ms: u64
+    last_s3_backup_ms: u64
+    last_wal_recovery_ms: u64
+    node: SolenNode
+    wal: WalStore
+    write_batcher: GroupWriteBatcher
+    clients: Map<u64, RxClusterClientConn>
+    metrics_conns: Map<u64, RxMetricsConn>
+    peers: Map<u16, RxPeerConn>
+    inbound_peers: Map<u64, RxInboundPeer>
+    pending_cp: Map<u16, RxPendingCp>
+    cp_reassembly: Map<u16, RxCpReassembly>
+    outbound_cp_transfers: Map<u64, RxOutboundCpTransfer>
+    pod_cp_tx_active: Shared<Atomic<u64>>
+    pod_cp_rx_active: Shared<Atomic<u64>>
+    group_swaps: Map<u16, RxGroupSwap>
+    core_reconfiguring_counts: Vec<u64>
+    last_local_reconf_count: u64
+    rebalance_target_nodes: Vec<u16>
+    local_vsr_waiters: Map<u64, RxClusterWaiter>
+    local_proxy_waiters: Map<u64, RxLocalProxyWaiter>
+    remote_proxy_waiters: Map<u64, RxRemoteProxyWaiter>
+    cross_fanouts: Map<u64, RxClusterCrossFanOut>
+    out_reqs: Vec<Vec<RxCrossReq>>
+    out_resps: Vec<Vec<RxCrossResp>>
+    extra_core_msgs: Vec<(u64, RxCoreMsg)>
+    sync_lua_ready_replies: Vec<Vec<u8>>
+    pending_multislot_lua: Vec<(u64, u64, u64, u64, bool, RespCommand)>
+    next_conn_id: u64
+    next_metrics_id: u64
+    next_wait_id: u64
+    next_inbound_id: u64
+    next_proxy_req_id: u64
+    next_proxy_conn_seq: u64
+    next_cross_fanout_id: u64
+    draining: bool
+    drain_start_ms: u64
+    drain_deadline_ms: u64
+    client_tls_cfg: Option<TlsServerConfig>
+    client_tls_ctx: Option<TlsServerCtx>
+    cluster_tls_srv_cfg: Option<TlsServerConfig>
+    cluster_tls_srv_ctx: Option<TlsServerCtx>
+    cluster_tls_cli_cfg: Option<TlsClientConfig>
+    cluster_tls_cli_ctx: Option<TlsClientCtx>
+    acl_file_fp: [u8; 32]
+    requirepass_file_fp: [u8; 32]
+    tls_reload_ticks: u64
+    wal_io_failed: bool
+    trim_requested: bool = false
+    last_drain_reconcile_ms: u64
+    last_leader_rebalance_ms: u64
+    last_gossip_ms: u64
+    last_admin_pull_ms: u64 = 0u64
+}
+
+priv const RX_BUS_AUTH_NONCE_WINDOW: u64 = 64u64
+
+/// Computes a non-zero 40-bit boot salt with 24+ bits of monotonic counter headroom for bus auth nonces.
+priv fn rx_make_bus_auth_boot_salt(raw_seed: u64) -> u64 {
+    let masked = raw_seed & 0x00ff_ffff_ffff_0000u64
+    if masked == 0u64 { 0x009e_3779_b97f_0000u64 } else { masked }
+}
+
+/// Returns the next strictly non-zero, monotonically increasing, boot-salted outbound bus auth nonce.
+priv fn rx_next_bus_auth_nonce(mut st: RxClusterState) -> u64 {
+    st.bus_auth_nonce_seq += 1u64
+    let n = st.bus_auth_boot_salt + st.bus_auth_nonce_seq
+    if n == 0u64 { 1u64 } else { n }
+}
+
+/// Rejects zero or replayed `(node_id, nonce)` pairs within the bounded 64-entry per-peer replay window.
+priv fn rx_check_and_record_bus_auth_nonce(
+    mut seen: Map<u16, Vec<u64>>,
+    node_id: u16,
+    nonce: u64,
+) -> bool {
+    if nonce == 0u64 {
+        return false
+    }
+    if seen.remove(node_id) is .Some(hist_raw) {
+        let hist = move hist_raw
+        for i in 0u64..hist.len() {
+            if hist[i] == nonce {
+                seen.insert(node_id, move hist)
+                return false
+            }
+        }
+        if hist.len() >= RX_BUS_AUTH_NONCE_WINDOW {
+            hist.drop_front(1u64)
+        }
+        hist.push(nonce)
+        seen.insert(node_id, move hist)
+        return true
+    }
+    let hist: Vec<u64> = Vec.with_capacity<u64>(RX_BUS_AUTH_NONCE_WINDOW)
+    hist.push(nonce)
+    seen.insert(node_id, move hist)
+    true
+}
+
+/// Returns `true` when `limits` explicitly enables required mTLS on the inter-pod cluster bus.
+priv fn rx_cluster_has_mtls_cfg(limits: ReactorLimits) -> bool {
+    limits.cluster_tls
+        && limits.tls_client_auth == TlsClientAuth.Required
+        && !limits.tls_cert_file.is_empty()
+        && !limits.tls_key_file.is_empty()
+        && !limits.tls_ca_cert_file.is_empty()
+}
+
+/// Returns `true` if executing `cmd` would activate client authentication (`requirepass` or ACL default-user auth).
+priv fn rx_cmd_would_enable_auth(node: SolenNode, cmd: RespCommand) -> bool {
+    if cmd.args.len() < 2u64 {
+        return false
+    }
+    let op = cmd.args[0u64].view_of()
+    if cmd_eq_ascii(op, "CONFIG") && cmd.args.len() >= 4u64 && cmd_eq_ascii(cmd.args[1u64].view_of(), "SET") {
+        let i: u64 = 2u64
+        while i + 1u64 < cmd.args.len() {
+            if cmd_eq_ascii(cmd.args[i].view_of(), "requirepass") && !cmd.args[i + 1u64].is_empty() {
+                return true
+            }
+            i += 2u64
+        }
+        return false
+    }
+    if cmd_eq_ascii(op, "ACL") && cmd.args.len() >= 3u64 && cmd_eq_ascii(cmd.args[1u64].view_of(), "SETUSER") {
+        if std.bytes.eq(cmd.args[2u64].view_of(), b"default") {
+            let enabled = !node.acl_is_auth_required()
+            let nopass = !node.acl_is_auth_required()
+            for ri in 3u64..cmd.args.len() {
+                let tok = cmd.args[ri].view_of()
+                if tok.is_empty() {
+                    continue
+                }
+                if cmd_eq_ascii(tok, "ON") {
+                    enabled = true
+                } else if cmd_eq_ascii(tok, "OFF") {
+                    enabled = false
+                } else if cmd_eq_ascii(tok, "NOPASS") {
+                    nopass = true
+                } else if cmd_eq_ascii(tok, "RESETPASS") {
+                    nopass = false
+                } else if cmd_eq_ascii(tok, "RESET") {
+                    enabled = false
+                    nopass = false
+                } else if tok[0u64] == '>' || tok[0u64] == '#' {
+                    nopass = false
+                }
+            }
+            return !enabled || !nopass
+        }
+        return false
+    }
+    false
+}
+
+/// Fail-closed runtime guard refusing to activate client auth on an unauthenticated multi-node cluster bus
+/// (or while `--cluster-secret-transition` is active without required cluster mTLS).
+priv fn rx_cluster_unprotected_bus_blocks_auth(
+    st: RxClusterState,
+    cmd: RespCommand,
+) -> bool needs { std.sys.Fs } {
+    let bus_unprotected = ((st.node.vsr_node.router.num_nodes > 1u8 && st.limits.cluster_secret.is_empty())
+        || st.limits.cluster_secret_transition)
+        && !rx_cluster_has_mtls_inbound(st)
+    if !bus_unprotected {
+        return false
+    }
+    if rx_cmd_would_enable_auth(st.node, cmd) {
+        return true
+    }
+    if rx_is_acl_load_cmd(cmd) && !st.limits.acl_file.is_empty() {
+        let raw_res = try std.sys.Fs.read_regular_bounded(st.limits.acl_file, 1_048_576u64)
+        let raw = match raw_res {
+            .Ok(b) => move b,
+            .Err(_) => return true,
+        }
+        let content = match try std.text.from_utf8_slice(raw.view_of()) {
+            .Ok(s) => s,
+            .Err(_) => return true,
+        }
+        return rx_acl_content_requires_auth(content)
+    }
+    false
+}
+
+priv fn rx_cluster_should_send_hello(st: RxClusterState) -> bool {
+    st.node.config.bus_hello_enabled || st.node.cluster_version >= 2u32
+}
+
+/// Gates `BusFrame.PeerAdd` trailing locality bytes so v1 peers during rolling upgrades receive
+/// strictly v1-identical frames (`""`) until either `cluster_version >= 2` or that peer has
+/// explicitly negotiated bus wire version `>= 2`.
+priv fn rx_peer_add_effective_locality(
+    cluster_version: u32,
+    peer_negotiated_version: u8,
+    locality: str,
+) -> str {
+    if cluster_version >= 2u32 || peer_negotiated_version >= 2u8 {
+        locality.clone()
+    } else {
+        ""
+    }
+}
+
+priv fn rx_u16_slices_equal(a: [u16], b: [u16]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn rx_node_booted_blank(node: SolenNode) -> bool {
+    for g in 0u64..node.vsr_node.groups.len() {
+        if !node.owns_group(g) || node.vsr_node.groups[g].retired {
+            continue
+        }
+        if node.vsr_node.groups[g].commit_op > 0u64 || node.vsr_node.groups[g].view > 0u64 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn rx_node_all_local_groups_zero_commit(node: SolenNode) -> bool {
+    for g in 0u64..node.vsr_node.groups.len() {
+        if !node.owns_group(g) || node.vsr_node.groups[g].retired {
+            continue
+        }
+        if node.vsr_node.groups[g].commit_op > 0u64 {
+            return false
+        }
+    }
+    true
+}
+
+/// Evaluates an epoch-0 voter mismatch detected on `BusFrame.GroupConfig`.
+/// Never taints an already-healthy pod (`reached_quorum_once == true`, non-blank boot, or holding
+/// committed writes against a blank sender): only a blank newly-booted joiner latches
+/// `epoch0_mismatch` and enters non-voting `Recovering`, halting a misconfigured roll safely.
+priv fn rx_cluster_handle_epoch0_mismatch(
+    mut node: SolenNode,
+    self_node_id: u16,
+    booted_blank: bool,
+    reached_quorum_once: bool,
+    gidx: u64,
+    group_id: u16,
+    incoming_commit_op: u64,
+    incoming_view: u64,
+    now_ms: u64,
+) -> bool needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(
+        "solen: FATAL epoch-0 voter table mismatch on group $group_id — do not add or change @locality via rolling restart on a live RAM cluster",
+    )
+    if reached_quorum_once || !booted_blank {
+        return false
+    }
+    let all_zero = rx_node_all_local_groups_zero_commit(node)
+    let incoming_ahead = incoming_commit_op > 0u64 || incoming_view > node.vsr_node.groups[gidx].view
+    if all_zero || incoming_ahead {
+        node.epoch0_mismatch = true
+        let raw_fx: Vec<vsr.Effect> = []
+        let nonce = self_node_id.to_u64() ^ now_ms ^ 0x517c_c1b7_2722_0a95u64
+        node.vsr_node.groups[gidx].enter_recovering(nonce, now_ms, mut raw_fx)
+        return true
+    }
+    false
+}
+
+priv fn rx_peer_prepend_bus_auth(
+    secret: str,
+    self_node_id: u16,
+    nonce: u64,
+    send_hello: bool,
+    mut p: RxPeerConn,
+) {
+    // Always prepend a lightweight `BUS_TAG_AUTH` identity/HMAC header on every outbound peer
+    // connection BEFORE any queued frames so the receiving peer authenticates `inb.peer_node_id`.
+    // Only send `BusFrame.Hello` (tag 19) when explicitly opted in (`--bus-hello` / `SOLEN_BUS_HELLO=1`
+    // or `cluster_version >= 2`) AND the peer has not tripped `legacy_v1` fallback, so v1 peers
+    // during rolling upgrades never disconnect on an unknown tag 19.
+    let rem = if p.write_buf.len() > p.write_off { p.write_buf.len() - p.write_off } else { 0u64 }
+    let auth_buf = std.bytes.Bytes.with_capacity(96u64 + rem)
+    let sec_bytes = std.bytes.of_str(secret)
+    encode_bus_auth(sec_bytes.view_of(), nonce, self_node_id, mut auth_buf)
+    let emit_hello = send_hello && !p.legacy_v1
+    if emit_hello {
+        match try encode_bus_frame(
+            BusFrame.Hello {
+                min_version: BUS_VERSION_MIN,
+                max_version: BUS_VERSION_MAX,
+                node_id: self_node_id,
+            },
+            mut auth_buf,
+        ) {
+            .Ok(_) | .Err(_) => {},
+        }
+    }
+    p.hello_sent = emit_hello
+    p.received_any_frame = false
+    if rem > 0u64 {
+        auth_buf.push_bytes(p.write_buf.view_range(p.write_off, p.write_buf.len()))
+    }
+    p.write_buf = move auth_buf
+    p.write_off = 0u64
+}
+
+priv fn rx_cluster_is_known_peer_node(st: RxClusterState, nid: u16) -> bool {
+    if nid == st.self_node_id || st.peers.contains(nid) {
+        return true
+    }
+    for i in 0u64..st.node.placement.nodes.len() {
+        if st.node.placement.nodes[i].spec.node_id == nid {
+            return true
+        }
+    }
+    false
+}
+
+priv fn rx_cluster_vsr_sender_node_id(st: RxClusterState, msg: vsr.Message) -> Option<u16> {
+    let (gid, from_rep): (u16, u8) = match msg {
+        vsr.Message.Prepare { group_id, from, .. } => (group_id, from),
+        vsr.Message.PrepareOk { group_id, from, .. } => (group_id, from),
+        vsr.Message.Commit { group_id, from, .. } => (group_id, from),
+        vsr.Message.HeartbeatOk { group_id, from, .. } => (group_id, from),
+        vsr.Message.RequestPrepare { group_id, from, .. } => (group_id, from),
+        vsr.Message.StartViewChange { group_id, from, .. } => (group_id, from),
+        vsr.Message.DoViewChange { group_id, from, .. } => (group_id, from),
+        vsr.Message.StartView { group_id, from, .. } => (group_id, from),
+        vsr.Message.GetState { group_id, from, .. } => (group_id, from),
+        vsr.Message.NewState { group_id, from, .. } => (group_id, from),
+        vsr.Message.Recovery { group_id, from, .. } => (group_id, from),
+        vsr.Message.RecoveryResponse { group_id, from, .. } => (group_id, from),
+    }
+    let gidx = gid.to_u64()
+    if gidx >= st.node.vsr_node.groups.len() {
+        return .None
+    }
+    let .Some(nid) = st.node.vsr_node.groups[gidx].node_id_for_replica(from_rep) else {
+        return .None
+    }
+    if rx_cluster_is_known_peer_node(st, nid) { .Some(nid) } else { .None }
+}
+
+priv fn rx_cluster_has_mtls_inbound(st: RxClusterState) -> bool {
+    if st.cluster_tls_srv_ctx.is_none() {
+        return false
+    }
+    match st.cluster_tls_srv_cfg {
+        .Some(tcfg) => tcfg.client_auth == TlsClientAuth.Required,
+        .None => false,
+    }
+}
+
+priv fn rx_cluster_mark_inbound_peer_node(mut st: RxClusterState, inbound_id_opt: Option<u64>, nid: u16) {
+    if st.node.acl_is_auth_required()
+        && st.limits.cluster_secret.is_empty()
+        && !rx_cluster_has_mtls_inbound(st)
+    {
+        return
+    }
+    let .Some(inb_id) = inbound_id_opt else { return }
+    if !rx_cluster_is_known_peer_node(st, nid) {
+        return
+    }
+    if st.inbound_peers.remove(inb_id) is .Some(inb_raw) {
+        let inb = move inb_raw
+        if inb.peer_node_id.is_none() {
+            inb.peer_node_id = .Some(nid)
+        }
+        st.inbound_peers.insert(inb_id, move inb)
+    }
+}
+
+priv fn rx_cluster_inbound_peer_identified(st: RxClusterState, inbound_id: u64) -> bool {
+    match st.inbound_peers.get_view(inbound_id) {
+        .Some(inb) => {
+            if !st.limits.cluster_secret.is_empty() {
+                inb.bus_authed && inb.peer_node_id.is_some()
+            } else if rx_cluster_has_mtls_inbound(st) {
+                inb.tls_ready
+            } else if st.node.acl_is_auth_required() {
+                false
+            } else {
+                match inb.peer_node_id {
+                    .Some(nid) => rx_cluster_is_known_peer_node(st, nid),
+                    .None => false,
+                }
+            }
+        },
+        .None => false,
+    }
+}
+
+/// Gate for every inbound cluster-bus frame (`None` = received on our own outbound socket to a known peer).
+priv fn rx_inbound_frame_allowed(st: RxClusterState, inbound_id_opt: Option<u64>) -> bool {
+    match inbound_id_opt {
+        .None => true,
+        .Some(inb_id) => rx_cluster_inbound_peer_identified(st, inb_id),
+    }
+}
+
+priv fn rx_vsr_msg_group_id(msg: vsr.Message) -> u16 {
+    match msg {
+        vsr.Message.Prepare { group_id, .. } => group_id,
+        vsr.Message.PrepareOk { group_id, .. } => group_id,
+        vsr.Message.Commit { group_id, .. } => group_id,
+        vsr.Message.HeartbeatOk { group_id, .. } => group_id,
+        vsr.Message.RequestPrepare { group_id, .. } => group_id,
+        vsr.Message.StartViewChange { group_id, .. } => group_id,
+        vsr.Message.DoViewChange { group_id, .. } => group_id,
+        vsr.Message.StartView { group_id, .. } => group_id,
+        vsr.Message.GetState { group_id, .. } => group_id,
+        vsr.Message.NewState { group_id, .. } => group_id,
+        vsr.Message.Recovery { group_id, .. } => group_id,
+        vsr.Message.RecoveryResponse { group_id, .. } => group_id,
+    }
+}
+
+priv fn rx_peer_schedule_retry(mut p: RxPeerConn, now_ms: u64) {
+    let delay = if p.retry_backoff_ms < RX_PEER_RETRY_MS {
+        RX_PEER_RETRY_MS
+    } else {
+        p.retry_backoff_ms
+    }
+    p.next_retry_ms = now_ms + delay
+    let next = delay * 2u64
+    p.retry_backoff_ms = if next > RX_PEER_RETRY_MAX_MS { RX_PEER_RETRY_MAX_MS } else { next }
+}
+
+priv fn rx_peer_disconnect(
+    mut poll: std.sys.Poller,
+    mut p: RxPeerConn,
+    now_ms: u64,
+) -> bool needs { std.sys.Poll, std.sys.Net, OpenSslTls } {
+    let was_connected = p.state == RxPeerState.Connected
+    rx_tls_close_opt(mut p.tls)
+    p.tls_ready = true
+    p.tls_want_write = false
+    p.tls_want_read = false
+    if p.fd >= 0i32 {
+        let pfd = p.fd
+        std.sys.Poll.deregister(mut poll, pfd) ?? ()
+        rx_close_fd(pfd)
+        p.fd = -1i32
+    }
+    p.state = RxPeerState.Disconnected
+    p.watched_mask = RX_WATCH_NONE
+    p.negotiated_version = BUS_VERSION
+    if was_connected && p.hello_sent && !p.received_any_frame {
+        // Peer closed before sending any frame after we sent `BusFrame.Hello` (tag 19):
+        // mark it `legacy_v1` so the next reconnect omits `Hello` cleanly.
+        p.legacy_v1 = true
+    }
+    p.hello_sent = false
+    p.received_any_frame = false
+    p.connect_start_ms = 0u64
+    p.connected_at_ms = 0u64
+    p.last_ping_sent_ms = 0u64
+    p.last_pong_ms = 0u64
+    p.synced_admin_epoch = 0u64
+    p.last_admin_sync_ms = 0u64
+    p.read_buf.clear()
+    // Reset stale partial-frame bytes so reconnect begins on a clean frame boundary.
+    p.write_buf.clear()
+    p.write_off = 0u64
+    p.bulk_write_buf.clear()
+    p.bulk_write_off = 0u64
+    p.bulk_frame_lens.clear()
+    p.bulk_frame_rem = 0u64
+    if was_connected {
+        p.retry_backoff_ms = RX_PEER_RETRY_MS
+    }
+    rx_peer_schedule_retry(mut p, now_ms)
+    was_connected
+}
+
+priv fn rx_peer_update_watch(
+    mut poll: std.sys.Poller,
+    mut p: RxPeerConn,
+) -> bool needs { std.sys.Poll } {
+    if p.fd < 0i32 {
+        return false
+    }
+    let pfd = p.fd
+    let cur_wm = p.watched_mask
+    let tok = RX_TOK_PEER_OUT | p.spec.node_id.to_u64()
+    let want: u8 = if p.state == RxPeerState.Connecting {
+        RX_WATCH_WRITE
+    } else if !p.tls_ready {
+        if p.tls_want_write { RX_WATCH_RW } else { RX_WATCH_READ }
+    } else if rx_peer_pending_write(p) > 0u64 || p.tls_want_write {
+        RX_WATCH_RW
+    } else {
+        RX_WATCH_READ
+    }
+    let (ok, wm) = rx_update_watch(mut poll, pfd, tok, cur_wm, want)
+    if ok {
+        p.watched_mask = wm
+    }
+    ok
+}
+
+/// Appends one lightweight 20-byte `BusFrame.Ping` keepalive probe to an outbound peer buffer.
+priv fn rx_peer_enqueue_ping(mut p: RxPeerConn, now_ms: u64) {
+    if rx_peer_enqueue_frame_tiered(mut p, BusFrame.Ping { seq: now_ms }) {
+        p.last_ping_sent_ms = now_ms
+    }
+}
+
+priv fn rx_peer_try_connect(
+    mut poll: std.sys.Poller,
+    opt_tune_ring: Option<std.sys.Uring>,
+    cluster_tls_cli: Option<TlsClientCtx>,
+    mut p: RxPeerConn,
+    core_port_off: u16,
+    now_ms: u64,
+    cluster_secret: str,
+    self_node_id: u16,
+    auth_nonce: u64,
+    send_hello: bool,
+) -> bool needs { std.sys.Poll, std.sys.Net, std.sys.Dns, OpenSslTls } {
+    if p.state != RxPeerState.Disconnected || now_ms < p.next_retry_ms {
+        return false
+    }
+    let .Some(addr) = rx_resolve_addr(p.spec.host, p.spec.cluster_port + core_port_off) else {
+        rx_peer_schedule_retry(mut p, now_ms)
+        return false
+    }
+    let became_connected: bool = false
+    try {
+        let start = std.sys.Net.connect_start(addr)?
+        match move start {
+            .Connected { fd } => {
+                let nb_ok: bool = try {
+                    std.sys.Net.set_nonblocking(fd, true)?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+                let raw = std.os.into_raw(move fd)
+                if !nb_ok {
+                    rx_close_fd(raw)
+                    rx_peer_schedule_retry(mut p, now_ms)
+                } else {
+                    rx_maybe_tune_tcp(opt_tune_ring, raw)
+                    let (tls_ok, tls_opt, tls_ready, tls_wm) = rx_tls_connect_peer(cluster_tls_cli, raw, p.spec.host)
+                    if !tls_ok {
+                        rx_close_fd(raw)
+                        rx_peer_schedule_retry(mut p, now_ms)
+                    } else {
+                        p.fd = raw
+                        p.tls = move tls_opt
+                        p.tls_ready = tls_ready
+                        p.tls_want_write = tls_wm == RX_WATCH_RW
+                        p.tls_want_read = false
+                        p.state = RxPeerState.Connected
+                        p.connect_start_ms = 0u64
+                        p.connected_at_ms = now_ms
+                        p.watched_mask = RX_WATCH_NONE
+                        let ok_io: bool = true
+                        if p.tls_ready {
+                            rx_peer_prepend_bus_auth(cluster_secret, self_node_id, auth_nonce, send_hello, mut p)
+                            rx_peer_enqueue_ping(mut p, now_ms)
+                            if rx_peer_pending_write(p) > 0u64 {
+                                let (ok_w, want_r) = rx_flush_2tier_tls(
+                                    raw,
+                                    mut p.tls,
+                                    mut p.write_buf,
+                                    mut p.write_off,
+                                    mut p.bulk_write_buf,
+                                    mut p.bulk_write_off,
+                                    mut p.bulk_frame_lens,
+                                    mut p.bulk_frame_rem,
+                                )
+                                p.tls_want_read = want_r
+                                if !ok_w {
+                                    ok_io = false
+                                }
+                            }
+                        }
+                        if !ok_io || !rx_peer_update_watch(mut poll, mut p) {
+                            let _ = rx_peer_disconnect(mut poll, mut p, now_ms)
+                        } else {
+                            p.retry_backoff_ms = RX_PEER_RETRY_MS
+                            became_connected = true
+                        }
+                    }
+                }
+            },
+            .InProgress { fd } => {
+                let nb_ok: bool = try {
+                    std.sys.Net.set_nonblocking(fd, true)?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+                let raw = std.os.into_raw(move fd)
+                if !nb_ok {
+                    rx_close_fd(raw)
+                    rx_peer_schedule_retry(mut p, now_ms)
+                } else {
+                    rx_maybe_tune_tcp(opt_tune_ring, raw)
+                    p.fd = raw
+                    p.state = RxPeerState.Connecting
+                    p.connect_start_ms = now_ms
+                    p.watched_mask = RX_WATCH_NONE
+                    if !rx_peer_update_watch(mut poll, mut p) {
+                        let _ = rx_peer_disconnect(mut poll, mut p, now_ms)
+                    }
+                }
+            },
+        }
+    } catch {
+        std.sys.IoError { .. } => {
+            rx_peer_schedule_retry(mut p, now_ms)
+        },
+    }
+    became_connected
+}
+
+/// Returns `true` if this core owns at least one non-retired consensus group.
+priv fn rx_cluster_has_active_group(st: RxClusterState) -> bool {
+    for g in 0u64..st.node.vsr_node.groups.len() {
+        if st.node.owns_group(g) && !st.node.vsr_node.groups[g].retired {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns `true` if `nid` is `self_node_id` or currently holds a voter slot in any consensus group.
+priv fn rx_cluster_node_is_active_voter(st: RxClusterState, nid: u16) -> bool {
+    if nid == st.self_node_id {
+        return true
+    }
+    for g in 0u64..st.node.placement.groups.len() {
+        if rx_vec_contains_u16(st.node.placement.groups[g].voters.view_of(), nid) {
+            return true
+        }
+    }
+    false
+}
+
+/// Applies optimistic `on_pod_crash` placement failover while keeping multi-core ownership strict:
+/// each core only updates `primary_node` for groups it owns and syncs changed groups to siblings.
+priv fn rx_cluster_on_peer_crash(mut st: RxClusterState, pid: u16) {
+    let saved_prim: Vec<u16> = []
+    if st.num_cores > 1u64 {
+        for g in 0u64..st.node.placement.groups.len() {
+            saved_prim.push(st.node.placement.groups[g].primary_node)
+        }
+    }
+    let _ = st.node.placement.on_pod_crash(pid)
+    if st.num_cores > 1u64 {
+        for g in 0u64..st.node.placement.groups.len() {
+            if !st.node.owns_group(g) && g < saved_prim.len() {
+                st.node.placement.groups[g].primary_node = saved_prim[g]
+            } else if g < saved_prim.len() && st.node.placement.groups[g].primary_node != saved_prim[g] {
+                rx_cluster_sync_sibling_placement(mut st, g.to_u16())
+            }
+        }
+    }
+}
+
+/// Re-gossips all active cluster peers (`PeerAdd`) and locally owned group configs
+/// to `target_node_id` after an outbound peer link transitions to `Connected`.
+priv fn rx_cluster_gossip_mesh_to_peer(
+    mut st: RxClusterState,
+    mut poll: std.sys.Poller,
+    opt_tune_ring: Option<std.sys.Uring>,
+    target_node_id: u16,
+    now_ms: u64,
+) needs { std.sys.Poll, std.sys.Net, std.sys.Dns, OpenSslTls } {
+    // A freshly booted `--join` learner (all groups retired) may know from its boot probe that
+    // the cluster holds a newer `admin_epoch` (e.g., finalized `cluster_version`, `CONFIG SET`,
+    // or `ACL SETUSER`) while seed pods do not yet have this joiner in `st.peers` until
+    // `CLUSTER SCALEUP`. Pull `AdminSync` immediately over our authenticated outbound socket so
+    // `CLUSTER READY` converges before the operator issues `CLUSTER SCALEUP`.
+    if st.peer_max_admin_epoch > 0u64 && st.node.admin_epoch < st.peer_max_admin_epoch {
+        let _ = rx_enqueue_peer_vsr_frame(
+            mut st,
+            mut poll,
+            opt_tune_ring,
+            target_node_id,
+            BusFrame.StatusProbe { probe_id: 0u64 },
+            now_ms,
+        )
+    }
+    // Only gossip cluster mesh once this pod actually participates in at least one non-retired
+    // VSR group. A freshly booted `--join` learner (all groups retired) MUST NOT prematurely
+    // gossip `PeerAdd` of itself to seed pods before `CLUSTER SCALEUP` schedules voter swaps!
+    if !rx_cluster_has_active_group(st) {
+        return
+    }
+    let active_specs: Vec<(PeerSpec, str)> = []
+    for ni in 0u64..st.node.placement.nodes.len() {
+        let cn = st.node.placement.nodes[ni]
+        if cn.status == NodeStatus.Active
+            && cn.spec.node_id != target_node_id
+            && rx_cluster_node_is_active_voter(st, cn.spec.node_id)
+        {
+            active_specs.push((cn.spec.clone(), cn.locality.clone()))
+        }
+    }
+    for si in 0u64..active_specs.len() {
+        let _ = rx_enqueue_peer_add_frame(
+            mut st,
+            mut poll,
+            opt_tune_ring,
+            target_node_id,
+            active_specs[si].0.clone(),
+            active_specs[si].1.clone(),
+            now_ms,
+        )
+    }
+    let ng = st.node.vsr_node.groups.len()
+    for g in 0u64..ng {
+        if !st.node.owns_group(g) {
+            continue
+        }
+        let grp = st.node.vsr_node.groups[g]
+        let ok_gossip_cfg = (grp.retired && grp.config_epoch > 0u64)
+            || (!grp.retired && (grp.status is .Normal) && (grp.config_epoch > 0u64 || grp.is_primary()))
+        if ok_gossip_cfg {
+            let frame = BusFrame.GroupConfig {
+                group_id: g.to_u16(),
+                config_epoch: grp.config_epoch,
+                view: grp.view,
+                commit_op: grp.commit_op,
+                cp_checksum: grp.last_committed_checksum,
+                voters: grp.voters.clone(),
+            }
+            let _ = rx_enqueue_peer_vsr_frame(mut st, mut poll, opt_tune_ring, target_node_id, frame, now_ms)
+        }
+    }
+    rx_cluster_maybe_send_admin_sync_to_peer(mut st, mut poll, opt_tune_ring, target_node_id, now_ms)
+    rx_cluster_resume_cp_transfers_for_peer(mut st, mut poll, opt_tune_ring, target_node_id, now_ms)
+}
+
+/// Sends `BusFrame.AdminSync` to `target_node_id` whenever this core holds newer cluster-wide
+/// admin state (`st.node.admin_epoch > peer.synced_admin_epoch`) and at least 1 s elapsed since
+/// the last attempt; `synced_admin_epoch` advances ONLY when `BusFrame.AdminSyncAck` arrives.
+priv fn rx_cluster_maybe_send_admin_sync_to_peer(
+    mut st: RxClusterState,
+    mut poll: std.sys.Poller,
+    opt_tune_ring: Option<std.sys.Uring>,
+    target_node_id: u16,
+    now_ms: u64,
+) needs { std.sys.Poll, std.sys.Net, std.sys.Dns, OpenSslTls } {
+    let ep = st.node.admin_epoch
+    if ep == 0u64 {
+        return
+    }
+    let needs_send = match st.peers.get_view(target_node_id) {
+        .Some(pv) => {
+            pv.state == RxPeerState.Connected
+                && pv.synced_admin_epoch < ep
+                && (pv.last_admin_sync_ms == 0u64 || now_ms >= pv.last_admin_sync_ms + 1_000u64)
+        },
+        .None => false,
+    }
+    if !needs_send {
+        return
+    }
+    let payload = st.node.encode_admin_state()
+    if rx_enqueue_peer_vsr_frame(
+        mut st,
+        mut poll,
+        opt_tune_ring,
+        target_node_id,
+        BusFrame.AdminSync { admin_epoch: ep, payload: move payload },
+        now_ms,
+    ) {
+        if st.peers.index_of_opt(target_node_id) is .Some(pidx) {
+            st.peers.with_value_mut(pidx) { mut pv => pv.last_admin_sync_ms = now_ms }
+        }
+    }
+}
+
+/// Reverse-gossips our active peer mesh and locally owned group configs directly back over an
+/// inbound peer connection so a restarted pod converges immediately on its first RTT.
+priv fn rx_cluster_gossip_mesh_to_inbound(mut st: RxClusterState, inbound_id: u64) {
+    if !rx_cluster_has_active_group(st) {
+        return
+    }
+    let active_specs: Vec<(PeerSpec, str)> = []
+    for ni in 0u64..st.node.placement.nodes.len() {
+        let cn = st.node.placement.nodes[ni]
+        if cn.status == NodeStatus.Active && rx_cluster_node_is_active_voter(st, cn.spec.node_id) {
+            active_specs.push((cn.spec.clone(), cn.locality.clone()))
+        }
+    }
+    let inb_ver: u8 = match st.inbound_peers.get_view(inbound_id) {
+        .Some(iv) => iv.negotiated_version,
+        .None => BUS_VERSION,
+    }
+    for si in 0u64..active_specs.len() {
+        let eff_loc = rx_peer_add_effective_locality(
+            st.node.cluster_version,
+            inb_ver,
+            active_specs[si].1.clone(),
+        )
+        rx_enqueue_inbound_frame(
+            mut st,
+            inbound_id,
+            BusFrame.PeerAdd { spec: active_specs[si].0.clone(), locality: eff_loc },
+        )
+    }
+    let ng = st.node.vsr_node.groups.len()
+    for g in 0u64..ng {
+        if !st.node.owns_group(g) {
+            continue
+        }
+        let grp = st.node.vsr_node.groups[g]
+        let ok_gossip_cfg = (grp.retired && grp.config_epoch > 0u64)
+            || (!grp.retired && (grp.status is .Normal) && (grp.config_epoch > 0u64 || grp.is_primary()))
+        if ok_gossip_cfg {
+            let frame = BusFrame.GroupConfig {
+                group_id: g.to_u16(),
+                config_epoch: grp.config_epoch,
+                view: grp.view,
+                commit_op: grp.commit_op,
+                cp_checksum: grp.last_committed_checksum,
+                voters: grp.voters.clone(),
+            }
+            rx_enqueue_inbound_frame(mut st, inbound_id, frame)
+        }
+    }
+    if st.node.admin_epoch > 0u64 {
+        let payload = st.node.encode_admin_state()
+        rx_enqueue_inbound_frame(
+            mut st,
+            inbound_id,
+            BusFrame.AdminSync { admin_epoch: st.node.admin_epoch, payload: move payload },
+        )
+    }
+}
+
+/// Handles first identification on a newly accepted inbound peer connection:
+/// 1) Immediately reverse-gossips active `PeerAdd`s and owned `GroupConfig`s on that inbound socket.
+/// 2) When `allow_reset` is true and our outbound socket to `nid` is old (`>= 2s`), tears down and
+///    re-resolves DNS to recover instantaneously when a force-deleted Kubernetes pod gets a new IP.
+priv fn rx_cluster_on_inbound_peer_identified(
+    mut st: RxClusterState,
+    mut poll: std.sys.Poller,
+    opt_tune_ring: Option<std.sys.Uring>,
+    inbound_id_opt: Option<u64>,
+    nid: u16,
+    allow_reset: bool,
+    now_ms: u64,
+) needs { std.sys.Poll, std.sys.Net, std.sys.Dns, OpenSslTls } {
+    let .Some(inb_id) = inbound_id_opt else { return }
+    let (already_gossiped, already_reset_checked) = match st.inbound_peers.get_view(inb_id) {
+        .Some(inb) => (inb.inb_gossiped, inb.inb_reset_checked),
+        .None => return,
+    }
+    if already_gossiped && (!allow_reset || already_reset_checked) {
+        return
+    }
+    if !already_gossiped || (allow_reset && !already_reset_checked) {
+        if st.inbound_peers.remove(inb_id) is .Some(inb_raw) {
+            let inb = move inb_raw
+            inb.inb_gossiped = true
+            if allow_reset {
+                inb.inb_reset_checked = true
+            }
+            st.inbound_peers.insert(inb_id, move inb)
+        }
+    }
+    if !already_gossiped {
+        rx_cluster_gossip_mesh_to_inbound(mut st, inb_id)
+    }
+    if !allow_reset || already_reset_checked || nid == st.self_node_id || st.draining {
+        return
+    }
+    let should_reset = match st.peers.get_view(nid) {
+        .Some(pv) => {
+            pv.state == RxPeerState.Connected
+                && pv.connected_at_ms > 0u64
+                && now_ms >= pv.connected_at_ms + 2_000u64
+                && now_ms >= pv.last_inb_reset_ms + 5_000u64
+        },
+        .None => false,
+    }
+    if should_reset {
+        if st.peers.remove(nid) is .Some(p_raw) {
+            let p = move p_raw
+            let _ = rx_peer_disconnect(mut poll, mut p, now_ms)
+            p.next_retry_ms = 0u64
+            p.last_inb_reset_ms = now_ms
+            let became_connected: bool = false
+            let nonce = rx_next_bus_auth_nonce(mut st)
+            if rx_peer_try_connect(
+                mut poll,
+                opt_tune_ring,
+                st.cluster_tls_cli_ctx,
+                mut p,
+                st.core_id.to_u16(),
+                now_ms,
+                st.limits.cluster_secret,
+                st.self_node_id,
+                nonce,
+                rx_cluster_should_send_hello(st),
+            ) {
+                became_connected = true
+            }
+            st.peers.insert(nid, move p)
+            if became_connected {
+                rx_cluster_gossip_mesh_to_peer(mut st, mut poll, opt_tune_ring, nid, now_ms)
+            }
+        }
+    }
+}
+
+/// Periodic outbound peer watchdog (0% hot-path cost): reconnects disconnected peers, times out
+/// hung TCP/TLS handshakes, sends 1s `BusFrame.Ping` probes, and tears down half-open/blackholed
+/// outbound sockets (e.g. Kubernetes force-deleted pods behind stale CoreDNS) after `2.5s` without `Pong`.
+priv fn rx_cluster_peer_watchdog_tick(
+    mut st: RxClusterState,
+    mut poll: std.sys.Poller,
+    opt_tune_ring: Option<std.sys.Uring>,
+    client_listen_raw: i32,
+    core_port_off: u16,
+    now_ms: u64,
+    mut vsr_effects: Vec<vsr.Effect>,
+) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Stdio, OpenSslTls } {
+    let dead_peers: Vec<u16> = []
+    let pids = st.peers.keys()
+    for pi in 0u64..pids.len() {
+        let pid = pids[pi]
+        if st.peers.remove(pid) is .Some(p_raw) {
+            let p = move p_raw
+            let became_connected: bool = false
+            let crashed_now: bool = false
+            if p.state == RxPeerState.Disconnected && !st.draining {
+                let nonce = rx_next_bus_auth_nonce(mut st)
+                if rx_peer_try_connect(
+                    mut poll,
+                    opt_tune_ring,
+                    st.cluster_tls_cli_ctx,
+                    mut p,
+                    core_port_off,
+                    now_ms,
+                    st.limits.cluster_secret,
+                    st.self_node_id,
+                    nonce,
+                    rx_cluster_should_send_hello(st),
+                ) {
+                    became_connected = true
+                }
+            } else if p.state == RxPeerState.Connecting
+                && p.connect_start_ms > 0u64
+                && now_ms >= p.connect_start_ms + RX_PEER_CONNECT_TIMEOUT_MS
+            {
+                let _ = rx_peer_disconnect(mut poll, mut p, now_ms)
+                dead_peers.push(pid)
+            } else if p.state == RxPeerState.Connected {
+                if !p.tls_ready
+                    && p.connected_at_ms > 0u64
+                    && now_ms >= p.connected_at_ms + RX_PEER_PONG_TIMEOUT_MS
+                {
+                    let _ = rx_peer_disconnect(mut poll, mut p, now_ms)
+                    dead_peers.push(pid)
+                    crashed_now = true
+                } else if p.tls_ready {
+                    let alive_ref = if p.last_pong_ms >= p.connected_at_ms {
+                        p.last_pong_ms
+                    } else {
+                        p.connected_at_ms
+                    }
+                    if p.connected_at_ms > 0u64 && now_ms >= alive_ref + RX_PEER_PONG_TIMEOUT_MS {
+                        let _ = rx_peer_disconnect(mut poll, mut p, now_ms)
+                        dead_peers.push(pid)
+                        crashed_now = true
+                    } else if p.last_ping_sent_ms == 0u64
+                        || now_ms >= p.last_ping_sent_ms + RX_PEER_PING_INTERVAL_MS
+                    {
+                        rx_peer_enqueue_ping(mut p, now_ms)
+                    }
+                }
+            }
+            st.peers.insert(pid, move p)
+            if became_connected {
+                rx_cluster_gossip_mesh_to_peer(mut st, mut poll, opt_tune_ring, pid, now_ms)
+            }
+            if crashed_now {
+                rx_cluster_on_peer_crash(mut st, pid)
+            }
+        }
+    }
+    for ti in 0u64..dead_peers.len() {
+        rx_cluster_fail_peer_proxies(
+            mut st,
+            mut poll,
+            opt_tune_ring,
+            client_listen_raw,
+            dead_peers[ti],
+            now_ms,
+            mut vsr_effects,
+        )
+    }
+}
+
+/// Lightweight 2-second cluster anti-entropy gossip & placement self-heal (0% hot-path cost)
+/// ensuring restarted or retired pods always converge to authoritative active peers and primaries.
+priv fn rx_cluster_gossip_tick(
+    mut st: RxClusterState,
+    mut poll: std.sys.Poller,
+    opt_tune_ring: Option<std.sys.Uring>,
+    now_ms: u64,
+) needs { std.sys.Poll, std.sys.Net, std.sys.Dns, OpenSslTls } {
+    if !st.reached_quorum_once && rx_cluster_is_ready(st, now_ms) {
+        st.reached_quorum_once = true
+    }
+    if !st.draining && st.node.admin_epoch > 0u64 {
+        let as_pids = st.peers.keys()
+        for pi in 0u64..as_pids.len() {
+            rx_cluster_maybe_send_admin_sync_to_peer(mut st, mut poll, opt_tune_ring, as_pids[pi], now_ms)
+        }
+    }
+    if !st.draining
+        && st.peer_max_admin_epoch > 0u64
+        && st.node.admin_epoch < st.peer_max_admin_epoch
+        && (st.last_admin_pull_ms == 0u64 || now_ms >= st.last_admin_pull_ms + 250u64)
+    {
+        st.last_admin_pull_ms = if now_ms == 0u64 { 1u64 } else { now_ms }
+        let ap_pids = st.peers.keys()
+        for pi in 0u64..ap_pids.len() {
+            let pid = ap_pids[pi]
+            let is_conn = match st.peers.get_view(pid) {
+                .Some(pv) => pv.state == RxPeerState.Connected,
+                .None => false,
+            }
+            if is_conn {
+                let _ = rx_enqueue_peer_vsr_frame(
+                    mut st,
+                    mut poll,
+                    opt_tune_ring,
+                    pid,
+                    BusFrame.StatusProbe { probe_id: 0u64 },
+                    now_ms,
+                )
+            }
+        }
+    }
+    // Fast 10ms reconciliation of owned `Normal` VSR group primaries against `placement`:
+    // immediately heals silent view rejoins (`maybe_rejoin_live_view`) and optimistic
+    // `on_pod_crash` guesses, propagating truth to sibling cores so `CLUSTER SLOTS` and
+    // `-MOVED` stay strictly consistent across all cores.
+    let ng = st.node.vsr_node.groups.len()
+    for g in 0u64..ng {
+        if !st.node.owns_group(g) || g >= st.node.placement.groups.len() {
+            continue
+        }
+        let is_norm = !st.node.vsr_node.groups[g].retired && (st.node.vsr_node.groups[g].status is .Normal)
+        if is_norm {
+            let true_prim = st.node.vsr_node.groups[g].primary_node_id()
+            if st.node.placement.groups[g].primary_node != true_prim {
+                st.node.placement.groups[g].primary_node = true_prim
+                st.node.placement.epoch += 1u64
+                rx_cluster_sync_sibling_placement(mut st, g.to_u16())
+            }
+        }
+    }
+
+    if st.draining || now_ms < st.last_gossip_ms + 2_000u64 || !rx_cluster_has_active_group(st) {
+        return
+    }
+    st.last_gossip_ms = now_ms
+
+    // 2-second anti-entropy broadcast of owned `Normal` group placement to sibling cores.
+    if st.num_cores > 1u64 {
+        for g in 0u64..ng {
+            if !st.node.owns_group(g) || g >= st.node.placement.groups.len() {
+                continue
+            }
+            if !st.node.vsr_node.groups[g].retired && (st.node.vsr_node.groups[g].status is .Normal) {
+                rx_cluster_sync_sibling_placement(mut st, g.to_u16())
+            }
+        }
+    }
+
+    let active_specs: Vec<(PeerSpec, str)> = []
+    for ni in 0u64..st.node.placement.nodes.len() {
+        let cn = st.node.placement.nodes[ni]
+        if cn.status == NodeStatus.Active && rx_cluster_node_is_active_voter(st, cn.spec.node_id) {
+            active_specs.push((cn.spec.clone(), cn.locality.clone()))
+        }
+    }
+    let pids = st.peers.keys()
+    for pi in 0u64..pids.len() {
+        let pid = pids[pi]
+        if st.node.cluster_version >= 2u32 {
+            if st.peers.index_of_opt(pid) is .Some(pidx) {
+                st.peers.with_value_mut(pidx) { mut pv => pv.legacy_v1 = false }
+            }
+        }
+        let is_conn = match st.peers.get_view(pid) {
+            .Some(pv) => pv.state == RxPeerState.Connected,
+            .None => false,
+        }
+        if !is_conn {
+            continue
+        }
+        if active_specs.len() > 1u64 {
+            for si in 0u64..active_specs.len() {
+                if active_specs[si].0.node_id != pid {
+                    let _ = rx_enqueue_peer_add_frame(
+                        mut st,
+                        mut poll,
+                        opt_tune_ring,
+                        pid,
+                        active_specs[si].0.clone(),
+                        active_specs[si].1.clone(),
+                        now_ms,
+                    )
+                }
+            }
+        }
+        for g in 0u64..ng {
+            if !st.node.owns_group(g) {
+                continue
+            }
+            let grp = st.node.vsr_node.groups[g]
+            if !grp.retired && (grp.status is .Normal) && grp.is_primary() {
+                let frame = BusFrame.GroupConfig {
+                    group_id: g.to_u16(),
+                    config_epoch: grp.config_epoch,
+                    view: grp.view,
+                    commit_op: grp.commit_op,
+                    cp_checksum: grp.last_committed_checksum,
+                    voters: grp.voters.clone(),
+                }
+                let _ = rx_enqueue_peer_vsr_frame(mut st, mut poll, opt_tune_ring, pid, frame, now_ms)
+            }
+        }
+        rx_cluster_maybe_send_admin_sync_to_peer(mut st, mut poll, opt_tune_ring, pid, now_ms)
+    }
+}
+
+/// Enqueues a VSR or checkpoint frame into peer `target_node_id`'s write buffer without flushing
+/// immediately (flushed once per poll batch by `rx_cluster_flush_all_peers`).
+priv fn rx_enqueue_peer_vsr_frame(
+    mut st: RxClusterState,
+    mut poll: std.sys.Poller,
+    opt_tune_ring: Option<std.sys.Uring>,
+    target_node_id: u16,
+    frame: BusFrame,
+    now_ms: u64,
+) -> bool needs { std.sys.Poll, std.sys.Net, std.sys.Dns, OpenSslTls } {
+    let .Some(p) = st.peers.remove(target_node_id) else {
+        return false
+    }
+    let became_connected: bool = false
+    if p.state == RxPeerState.Disconnected && !st.draining {
+        let nonce = rx_next_bus_auth_nonce(mut st)
+        if rx_peer_try_connect(
+            mut poll,
+            opt_tune_ring,
+            st.cluster_tls_cli_ctx,
+            mut p,
+            st.core_id.to_u16(),
+            now_ms,
+            st.limits.cluster_secret,
+            st.self_node_id,
+            nonce,
+            rx_cluster_should_send_hello(st),
+        ) {
+            became_connected = true
+        }
+    }
+    let enqueued: bool = false
+    if p.state != RxPeerState.Disconnected {
+        enqueued = rx_peer_enqueue_frame_tiered(mut p, frame)
+    }
+    st.peers.insert(target_node_id, move p)
+    if became_connected {
+        rx_cluster_gossip_mesh_to_peer(mut st, mut poll, opt_tune_ring, target_node_id, now_ms)
+    }
+    enqueued
+}
+
+/// Enqueues a validated `PeerAdd` frame (with optional locality tail) into peer `target_node_id`'s write buffer.
+priv fn rx_enqueue_peer_add_frame(
+    mut st: RxClusterState,
+    mut poll: std.sys.Poller,
+    opt_tune_ring: Option<std.sys.Uring>,
+    target_node_id: u16,
+    spec: PeerSpec,
+    locality: str,
+    now_ms: u64,
+) -> bool needs { std.sys.Poll, std.sys.Net, std.sys.Dns, OpenSslTls } {
+    let .Some(p) = st.peers.remove(target_node_id) else {
+        return false
+    }
+    let became_connected: bool = false
+    if p.state == RxPeerState.Disconnected && !st.draining {
+        let nonce = rx_next_bus_auth_nonce(mut st)
+        if rx_peer_try_connect(
+            mut poll,
+            opt_tune_ring,
+            st.cluster_tls_cli_ctx,
+            mut p,
+            st.core_id.to_u16(),
+            now_ms,
+            st.limits.cluster_secret,
+            st.self_node_id,
+            nonce,
+            rx_cluster_should_send_hello(st),
+        ) {
+            became_connected = true
+        }
+    }
+    let enqueued: bool = false
+    if p.state != RxPeerState.Disconnected && rx_peer_hi_pending_write(p) < RX_PEER_MAX_WRITE_BUF {
+        let eff_loc = rx_peer_add_effective_locality(
+            st.node.cluster_version,
+            p.negotiated_version,
+            locality,
+        )
+        let enc_res = if eff_loc.is_empty() {
+            try encode_peer_add(spec, mut p.write_buf)
+        } else {
+            try encode_peer_add_with_locality(spec, eff_loc, mut p.write_buf)
+        }
+        if enc_res is .Ok(_) {
+            enqueued = true
+        }
+    }
+    st.peers.insert(target_node_id, move p)
+    if became_connected {
+        rx_cluster_gossip_mesh_to_peer(mut st, mut poll, opt_tune_ring, target_node_id, now_ms)
+    }
+    enqueued
+}
+
+/// Enqueues a `ProxyReq` frame ONLY when peer `target_node_id` is currently `Connected` so clients
+/// never hang waiting for a reply from an unavailable peer.
+priv fn rx_enqueue_peer_proxy_frame(
+    mut st: RxClusterState,
+    mut poll: std.sys.Poller,
+    opt_tune_ring: Option<std.sys.Uring>,
+    target_node_id: u16,
+    frame: BusFrame,
+    now_ms: u64,
+) -> bool needs { std.sys.Poll, std.sys.Net, std.sys.Dns, OpenSslTls } {
+    let .Some(p) = st.peers.remove(target_node_id) else {
+        return false
+    }
+    let became_connected: bool = false
+    if p.state == RxPeerState.Disconnected && !st.draining {
+        let nonce = rx_next_bus_auth_nonce(mut st)
+        if rx_peer_try_connect(
+            mut poll,
+            opt_tune_ring,
+            st.cluster_tls_cli_ctx,
+            mut p,
+            st.core_id.to_u16(),
+            now_ms,
+            st.limits.cluster_secret,
+            st.self_node_id,
+            nonce,
+            rx_cluster_should_send_hello(st),
+        ) {
+            became_connected = true
+        }
+    }
+    let enqueued: bool = false
+    if p.state == RxPeerState.Connected {
+        enqueued = rx_peer_enqueue_frame_tiered(mut p, frame)
+    }
+    st.peers.insert(target_node_id, move p)
+    if became_connected {
+        rx_cluster_gossip_mesh_to_peer(mut st, mut poll, opt_tune_ring, target_node_id, now_ms)
+    }
+    enqueued
+}
+
+/// Enqueues a reply frame on an inbound peer socket without flushing immediately.
+priv fn rx_enqueue_inbound_frame(
+    mut st: RxClusterState,
+    inbound_id: u64,
+    frame: BusFrame,
+) {
+    let .Some(inb) = st.inbound_peers.remove(inbound_id) else {
+        return
+    }
+    let _ = rx_inbound_enqueue_frame_tiered(mut inb, frame)
+    st.inbound_peers.insert(inbound_id, move inb)
+}
+
+/// Flushes all pending outbound and inbound peer TCP buffers once per reactor batch (coalesced send).
+priv fn rx_cluster_flush_all_peers(
+    mut st: RxClusterState,
+    mut poll: std.sys.Poller,
+    opt_tune_ring: Option<std.sys.Uring>,
+    client_listen_raw: i32,
+    now_ms: u64,
+    mut vsr_effects: Vec<vsr.Effect>,
+) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Stdio, OpenSslTls } {
+    let dead_peers: Vec<u16> = []
+    let pids = st.peers.keys()
+    for pi in 0u64..pids.len() {
+        let pid = pids[pi]
+        let .Some(p) = st.peers.remove(pid) else { continue }
+        if p.state == RxPeerState.Connected && p.tls_ready && rx_peer_pending_write(p) > 0u64 {
+            let pfd = p.fd
+            let (ok_w, want_r) = rx_flush_2tier_tls(
+                pfd,
+                mut p.tls,
+                mut p.write_buf,
+                mut p.write_off,
+                mut p.bulk_write_buf,
+                mut p.bulk_write_off,
+                mut p.bulk_frame_lens,
+                mut p.bulk_frame_rem,
+            )
+            p.tls_want_read = want_r
+            if !ok_w || !rx_peer_update_watch(mut poll, mut p) {
+                let _ = rx_peer_disconnect(mut poll, mut p, now_ms)
+                dead_peers.push(pid)
+            }
+        }
+        st.peers.insert(pid, move p)
+    }
+
+    let iids = st.inbound_peers.keys()
+    for ii in 0u64..iids.len() {
+        let iid = iids[ii]
+        let .Some(inb) = st.inbound_peers.remove(iid) else { continue }
+        let ifd = inb.fd
+        let alive: bool = true
+        if inb.tls_ready && rx_inbound_pending_write(inb) > 0u64 {
+            let (ok_w, want_r) = rx_flush_2tier_tls(
+                ifd,
+                mut inb.tls,
+                mut inb.write_buf,
+                mut inb.write_off,
+                mut inb.bulk_write_buf,
+                mut inb.bulk_write_off,
+                mut inb.bulk_frame_lens,
+                mut inb.bulk_frame_rem,
+            )
+            inb.tls_want_read = want_r
+            if !ok_w {
+                alive = false
+            }
+        }
+        if alive && rx_inbound_pending_write(inb) > RX_PEER_MAX_WRITE_BUF {
+            alive = false
+        }
+        if alive {
+            let want: u8 = if !inb.tls_ready {
+                if inb.tls_want_write { RX_WATCH_RW } else { RX_WATCH_READ }
+            } else if rx_inbound_pending_write(inb) > 0u64 || inb.tls_want_write {
+                RX_WATCH_RW
+            } else {
+                RX_WATCH_READ
+            }
+            let cur_wm = inb.watched_mask
+            let (ok, wm) = rx_update_watch(mut poll, ifd, RX_TOK_PEER_IN | iid, cur_wm, want)
+            if ok {
+                inb.watched_mask = wm
+                st.inbound_peers.insert(iid, move inb)
+            } else {
+                rx_tls_close_opt(mut inb.tls)
+                std.sys.Poll.deregister(mut poll, ifd) ?? ()
+                rx_close_fd(ifd)
+            }
+        } else {
+            rx_tls_close_opt(mut inb.tls)
+            std.sys.Poll.deregister(mut poll, ifd) ?? ()
+            rx_close_fd(ifd)
+        }
+    }
+
+    for di in 0u64..dead_peers.len() {
+        let pid = dead_peers[di]
+        let _ = st.node.placement.on_pod_crash(pid)
+        rx_cluster_fail_peer_proxies(
+            mut st,
+            mut poll,
+            opt_tune_ring,
+            client_listen_raw,
+            pid,
+            now_ms,
+            mut vsr_effects,
+        )
+    }
+}
+
+/// Proactively initiates 1-RTT leadership transfers for every locally led non-retired group
+/// to the first alive connected voter `!= self_node_id` during graceful drain / `preStop`.
+priv fn rx_cluster_transfer_primaries_for_drain(
+    mut st: RxClusterState,
+    now_ms: u64,
+    mut vsr_effects: Vec<vsr.Effect>,
+    mut completed: Vec<CompletedReply>,
+) {
+    let ng = st.node.vsr_node.groups.len()
+    for g in 0u64..ng {
+        if !st.node.owns_group(g) {
+            continue
+        }
+        let grp = st.node.vsr_node.groups[g]
+        if grp.retired || !grp.is_primary() {
+            continue
+        }
+        let alive_m = grp.alive_mask(now_ms)
+        let target_opt: Option<u16> = for vi in 0u64..grp.voters.len() {
+            let v = grp.voters[vi]
+            if v == st.self_node_id {
+                continue
+            }
+            let alive = match grp.voter_index(v) {
+                .Some(vidx) => (alive_m & (1u64 << vidx.to_u64())) != 0u64,
+                .None => false,
+            }
+            let conn = match st.peers.get_view(v) {
+                .Some(pv) => pv.state == RxPeerState.Connected,
+                .None => false,
+            }
+            if alive && conn {
+                break .Some(v)
+            }
+        } else {
+            .None
+        }
+        let eff_target: Option<u16> = match target_opt {
+            .Some(t) => .Some(t),
+            .None => for vi in 0u64..grp.voters.len() {
+                let v = grp.voters[vi]
+                if v != st.self_node_id {
+                    if st.peers.get_view(v) is .Some(pv) {
+                        if pv.state == RxPeerState.Connected {
+                            break .Some(v)
+                        }
+                    }
+                }
+            } else {
+                .None
+            },
+        }
+        if eff_target is .Some(tgt) {
+            let raw_fx: Vec<vsr.Effect> = []
+            if st.node.vsr_node.transfer_leadership(g.to_u16(), tgt, now_ms, mut raw_fx) {
+                eng_process_effects(mut st.node, move raw_fx, mut vsr_effects, mut completed)
+            }
+        }
+    }
+}
+
+/// Returns `true` while any owned non-retired group still holds primary leadership (or has an
+/// in-flight leadership-transfer `ViewChange`) and at least one peer voter is connected.
+priv fn rx_cluster_has_transferable_primary(st: RxClusterState) -> bool {
+    if st.node.vsr_node.router.num_nodes <= 1u8 {
+        return false
+    }
+    let any_conn = {
+        let pids = st.peers.keys()
+        for pi in 0u64..pids.len() {
+            if st.peers.get_view(pids[pi]) is .Some(pv) {
+                if pv.state == RxPeerState.Connected {
+                    break true
+                }
+            }
+        } else {
+            false
+        }
+    }
+    if !any_conn {
+        return false
+    }
+    let ng = st.node.vsr_node.groups.len()
+    for g in 0u64..ng {
+        if !st.node.owns_group(g) {
+            continue
+        }
+        let grp = st.node.vsr_node.groups[g]
+        if grp.retired || grp.voters.len() <= 1u64 {
+            continue
+        }
+        if grp.status is .ViewChange {
+            return true
+        }
+        if grp.is_primary() {
+            for vi in 0u64..grp.voters.len() {
+                let v = grp.voters[vi]
+                if v != st.self_node_id {
+                    if st.peers.get_view(v) is .Some(pv) {
+                        if pv.state == RxPeerState.Connected {
+                            return true
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn rx_cluster_start_drain(
+    mut st: RxClusterState,
+    mut poll: std.sys.Poller,
+    client_listen_raw: i32,
+    now_ms: u64,
+    reason: str,
+    mut vsr_effects: Vec<vsr.Effect>,
+    mut completed: Vec<CompletedReply>,
+) needs { std.sys.Poll, std.sys.Stdio } {
+    if !st.draining {
+        std.sys.Stdio.eprintln("solen: $reason")
+        st.draining = true
+        st.drain_start_ms = now_ms
+        st.drain_deadline_ms = now_ms + st.node.config.drain_grace_ms
+        std.sys.Poll.deregister(mut poll, client_listen_raw) ?? ()
+        if st.metrics_listen_raw >= 0i32 {
+            let mfd = st.metrics_listen_raw
+            std.sys.Poll.deregister(mut poll, mfd) ?? ()
+        }
+        rx_cluster_transfer_primaries_for_drain(mut st, now_ms, mut vsr_effects, mut completed)
+    }
+}
+
+/// Synchronizes `st.wal_io_failed` with `st.wal` and, on a `false -> true` transition, proactively
+/// steps down primary leadership on all owned groups so a healthy peer with free disk takes writes.
+/// Enqueues ONLY `StartViewChange` hints (NEVER `Prepare`/`PrepareOk`/`StartView`/`DoViewChange`).
+priv fn rx_cluster_sync_wal_io_failed(
+    mut st: RxClusterState,
+    mut poll: std.sys.Poller,
+    opt_tune_ring: Option<std.sys.Uring>,
+    client_listen_raw: i32,
+    now_ms: u64,
+    mut vsr_effects: Vec<vsr.Effect>,
+) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Stdio, OpenSslTls } {
+    let was_failed = st.wal_io_failed
+    let now_failed = rx_wal_check_io_err(mut st.wal, mut st.wal_io_failed)
+    if !was_failed && now_failed {
+        std.sys.Stdio.eprintln("solen: WAL I/O failure detected — abdicating primary leadership and gating writes with MISCONF")
+        let abd_fx: Vec<vsr.Effect> = []
+        let abd_comp: Vec<CompletedReply> = []
+        rx_cluster_transfer_primaries_for_drain(mut st, now_ms, mut abd_fx, mut abd_comp)
+        let dirty: Vec<u64> = []
+        let ng = st.node.vsr_node.groups.len()
+        for g in 0u64..ng {
+            if st.node.owns_group(g) {
+                rx_cluster_fail_demoted_group_waiters(mut st, g.to_u16(), mut dirty)
+            }
+        }
+        for eff in move abd_fx {
+            match move eff {
+                vsr.Effect.Send { to, msg } => {
+                    if msg is vsr.Message.StartViewChange { .. } {
+                        let gid = rx_vsr_msg_group_id(msg)
+                        let gidx = gid.to_u64()
+                        let (target, ep) = if gidx < st.node.vsr_node.groups.len() {
+                            let nid = st.node.vsr_node.groups[gidx].node_id_for_replica(to) ?? to.to_u16()
+                            (nid, st.node.vsr_node.groups[gidx].config_epoch)
+                        } else {
+                            (to.to_u16(), 0u64)
+                        }
+                        if target != st.self_node_id {
+                            let env = vsr.Envelope { config_epoch: ep, msg: move msg }
+                            let _ = rx_enqueue_peer_vsr_frame(
+                                mut st,
+                                mut poll,
+                                opt_tune_ring,
+                                target,
+                                BusFrame.VsrEnv { env: move env },
+                                now_ms,
+                            )
+                        }
+                    }
+                },
+                _ => {},
+            }
+        }
+        if !dirty.is_empty() {
+            rx_cluster_flush_dirty_clients(
+                mut st,
+                mut poll,
+                opt_tune_ring,
+                client_listen_raw,
+                dirty,
+                now_ms,
+                mut vsr_effects,
+            )
+        }
+        rx_cluster_flush_all_peers(mut st, mut poll, opt_tune_ring, client_listen_raw, now_ms, mut vsr_effects)
+    }
+}
+
+/// Ground-truth Kubernetes readiness check for cluster pods (`CLUSTER READY`).
+/// Refuses Ready during drain, WAL I/O failure (`ENOSPC`/MISCONF), boot grace (<350ms), pending
+/// checkpoints, view misalignment, disconnected quorum, missing per-group peer contact, or lag.
+priv fn rx_cluster_is_ready(st: RxClusterState, now_ms: u64) -> bool {
+    if st.draining || st.wal_io_failed {
+        return false
+    }
+    if st.peer_max_admin_epoch > 0u64 && st.node.admin_epoch < st.peer_max_admin_epoch {
+        return false
+    }
+    if !st.pending_cp.is_empty() {
+        return false
+    }
+    if !st.node.is_ready(now_ms) {
+        return false
+    }
+    let n_nodes = st.node.vsr_node.router.num_nodes.to_u64()
+    if n_nodes <= 1u64 {
+        return true
+    }
+    if now_ms < st.boot_ms + 350u64 {
+        return false
+    }
+    let need_peers = n_nodes / 2u64
+    let conn_peers: u64 = 0u64
+    let pids = st.peers.keys()
+    for i in 0u64..pids.len() {
+        if st.peers.get_view(pids[i]) is .Some(pv) {
+            if pv.state == RxPeerState.Connected {
+                conn_peers += 1u64
+            }
+        }
+    }
+    if conn_peers < need_peers {
+        return false
+    }
+    let hosted_count: u64 = 0u64
+    for g in 0u64..st.node.vsr_node.groups.len() {
+        if !st.node.owns_group(g) {
+            continue
+        }
+        let grp = st.node.vsr_node.groups[g]
+        if grp.retired {
+            continue
+        }
+        hosted_count += 1u64
+        if grp.view < grp.checkpoint_view {
+            return false
+        }
+        if grp.voters.len() > 1u64 {
+            let peer_seen = g < st.group_peer_seen.len() && st.group_peer_seen[g]
+            let primary_quorum = grp.is_primary()
+                && std.u64.popcount(grp.alive_mask(now_ms)) >= grp.quorum()
+            if !peer_seen && !primary_quorum {
+                return false
+            }
+        }
+        if g < st.peer_known_commit.len() {
+            let known = st.peer_known_commit[g]
+            if known > grp.commit_op + 64u64 {
+                return false
+            }
+        }
+    }
+    if hosted_count > 0u64 && st.vsr_msgs_rx == 0u64 {
+        return false
+    }
+    true
+}
+
+/// Registers a dynamically discovered peer in `st.peers` and `st.node.placement.nodes` and initiates TCP connect.
+/// Strictly validates `spec.host` and ports to prevent CRLF injection into `MOVED` replies.
+priv fn rx_cluster_register_peer(
+    mut st: RxClusterState,
+    mut poll: std.sys.Poller,
+    opt_tune_ring: Option<std.sys.Uring>,
+    spec: PeerSpec,
+    locality: str,
+    now_ms: u64,
+) needs { std.sys.Poll, std.sys.Net, std.sys.Dns, OpenSslTls } {
+    rx_cluster_register_peer_inner(mut st, mut poll, opt_tune_ring, spec, locality, now_ms, true, true)
+}
+
+priv fn rx_cluster_register_peer_inner(
+    mut st: RxClusterState,
+    mut poll: std.sys.Poller,
+    opt_tune_ring: Option<std.sys.Uring>,
+    spec: PeerSpec,
+    locality: str,
+    now_ms: u64,
+    propagate_siblings: bool,
+    allow_reactivate_draining: bool,
+) needs { std.sys.Poll, std.sys.Net, std.sys.Dns, OpenSslTls } {
+    if !rx_is_valid_peer_host(spec.host) || spec.client_port == 0u16 || spec.cluster_port == 0u16 {
+        return
+    }
+    let nid = spec.node_id
+    let in_pt = false
+    let reactivated = false
+    let loc_updated = false
+    for i in 0u64..st.node.placement.nodes.len() {
+        if st.node.placement.nodes[i].spec.node_id == nid {
+            in_pt = true
+            let cur_st = st.node.placement.nodes[i].status
+            if cur_st == NodeStatus.Draining || cur_st == NodeStatus.Left {
+                if !allow_reactivate_draining {
+                    return
+                }
+            }
+            if cur_st != NodeStatus.Active {
+                st.node.placement.nodes[i].spec = spec.clone()
+                st.node.placement.nodes[i].status = NodeStatus.Active
+                st.node.placement.epoch += 1u64
+                reactivated = true
+            }
+            if !locality.is_empty() && st.node.placement.nodes[i].locality != locality {
+                st.node.placement.nodes[i].locality = locality.clone()
+                loc_updated = true
+            }
+            break
+        }
+    }
+    if !in_pt {
+        st.node.placement.nodes.push(ClusterNode {
+            spec: spec.clone(),
+            status: NodeStatus.Active,
+            locality: locality.clone(),
+        })
+        st.node.placement.epoch += 1u64
+    }
+    if propagate_siblings && st.num_cores > 1u64 && (!in_pt || reactivated || loc_updated) {
+        for c in 0u64..st.num_cores {
+            if c != st.core_id {
+                st.extra_core_msgs.push((c, RxCoreMsg.PeerAdd { spec: spec.clone(), locality: locality.clone() }))
+            }
+        }
+    }
+    if nid != st.self_node_id && !st.peers.contains(nid) {
+        let p = rx_peer_conn_new(spec)
+        let became_connected: bool = false
+        if !st.draining {
+            let nonce = rx_next_bus_auth_nonce(mut st)
+            if rx_peer_try_connect(
+                mut poll,
+                opt_tune_ring,
+                st.cluster_tls_cli_ctx,
+                mut p,
+                st.core_id.to_u16(),
+                now_ms,
+                st.limits.cluster_secret,
+                st.self_node_id,
+                nonce,
+                rx_cluster_should_send_hello(st),
+            ) {
+                became_connected = true
+            }
+        }
+        st.peers.insert(nid, move p)
+        if became_connected {
+            rx_cluster_gossip_mesh_to_peer(mut st, mut poll, opt_tune_ring, nid, now_ms)
+        }
+        // Sync current group configs for groups we lead so the newly registered peer has fresh routing.
+        let ng = st.node.vsr_node.groups.len()
+        for g in 0u64..ng {
+            if !st.node.owns_group(g) {
+                continue
+            }
+            let grp = st.node.vsr_node.groups[g]
+            if !grp.retired && (grp.status is .Normal) && grp.is_primary() {
+                let frame = BusFrame.GroupConfig {
+                    group_id: g.to_u16(),
+                    config_epoch: grp.config_epoch,
+                    view: grp.view,
+                    commit_op: grp.commit_op,
+                    cp_checksum: grp.last_committed_checksum,
+                    voters: grp.voters.clone(),
+                }
+                let _ = rx_enqueue_peer_vsr_frame(mut st, mut poll, opt_tune_ring, nid, frame, now_ms)
+            }
+        }
+    }
+}
+
+/// Propagates updated `(primary_node, voters)` for an owned group to sibling cores so `CLUSTER NODES`
+/// and `CLUSTER SLOTS` stay consistent regardless of which core serves an admin query.
+priv fn rx_cluster_sync_sibling_placement(mut st: RxClusterState, group_id: u16) {
+    if st.num_cores <= 1u64 {
+        return
+    }
+    let gidx = group_id.to_u64()
+    if gidx >= st.node.placement.groups.len() || !st.node.owns_group(gidx) {
+        return
+    }
+    let prim = st.node.placement.groups[gidx].primary_node
+    let vs = st.node.placement.groups[gidx].voters.clone()
+    for c in 0u64..st.num_cores {
+        if c != st.core_id {
+            st.extra_core_msgs.push((c, RxCoreMsg.GroupPlacement {
+                group_id,
+                primary_node: prim,
+                voters: vs.clone(),
+            }))
+        }
+    }
+}
+
+/// Broadcasts `BusFrame.GroupConfig` for `group_id` to every known cluster peer.
+priv fn rx_cluster_broadcast_group_config(
+    mut st: RxClusterState,
+    mut poll: std.sys.Poller,
+    opt_tune_ring: Option<std.sys.Uring>,
+    group_id: u16,
+    now_ms: u64,
+) needs { std.sys.Poll, std.sys.Net, std.sys.Dns, OpenSslTls } {
+    let gidx = group_id.to_u64()
+    if gidx >= st.node.vsr_node.groups.len() {
+        return
+    }
+    let grp = st.node.vsr_node.groups[gidx]
+    if grp.retired || !(grp.status is .Normal) {
+        return
+    }
+    let ep = grp.config_epoch
+    let vw = grp.view
+    let cop = grp.commit_op
+    let cck = grp.last_committed_checksum
+    let vs = grp.voters.clone()
+    let pids = st.peers.keys()
+    for i in 0u64..pids.len() {
+        let pid = pids[i]
+        let frame = BusFrame.GroupConfig {
+            group_id,
+            config_epoch: ep,
+            view: vw,
+            commit_op: cop,
+            cp_checksum: cck,
+            voters: vs.clone(),
+        }
+        let _ = rx_enqueue_peer_vsr_frame(mut st, mut poll, opt_tune_ring, pid, frame, now_ms)
+    }
+}
+
+/// Effective checkpoint sliding-window size: capped to 2 MiB under a cgroup memory limit
+/// (8 MiB otherwise) so outbound checkpoint bursts stay well inside tight container limits.
+priv fn rx_cp_effective_window(cgroup_limit: u64) -> u32 {
+    if cgroup_limit > 0u64 { 2u32 } else { RX_CP_WINDOW_CHUNKS }
+}
+
+/// Effective per-peer low-priority bulk socket cap: 2 MiB under a cgroup memory limit.
+priv fn rx_cp_effective_bulk_cap(cgroup_limit: u64) -> u64 {
+    if cgroup_limit > 0u64 { 2u64 * 1024u64 * 1024u64 } else { RX_PEER_BULK_SOFT_CAP }
+}

@@ -1,0 +1,1759 @@
+namespace solen
+
+/// Returns `true` when the entry at `loc` is a `SetVal` whose members are all expired at `now_ms`.
+priv fn eng_is_set_effectively_empty(store: GroupStore, loc: (u64, u64, u64), now_ms: u64) -> bool {
+    match store.table.get_at_val(loc.0, loc.1, loc.2) {
+        .Some(v) => match v {
+            .Set { val } => set_val_is_effectively_empty(val, now_ms),
+            _ => false,
+        },
+        .None => true,
+    }
+}
+
+/// Returns `true` when the entry at `loc` is a `ZSetVal` whose members are all expired at `now_ms`.
+priv fn eng_is_zset_effectively_empty(store: GroupStore, loc: (u64, u64, u64), now_ms: u64) -> bool {
+    match store.table.get_at_val(loc.0, loc.1, loc.2) {
+        .Some(v) => match v {
+            .ZSet { val } => zset_val_is_effectively_empty(val, now_ms),
+            _ => false,
+        },
+        .None => true,
+    }
+}
+
+/// Returns `true` when `loc` is expired at `now_ms` OR is a hash/set/zset with zero live fields.
+@inline(never)
+priv fn eng_is_collection_dead_cold(
+    store: GroupStore,
+    loc: (u64, u64, u64),
+    vt: ValueType,
+    now_ms: u64,
+) -> bool {
+    if vt == ValueType.Hash {
+        return eng_is_hash_effectively_empty(store, loc, now_ms)
+    }
+    if vt == ValueType.Set {
+        return eng_is_set_effectively_empty(store, loc, now_ms)
+    }
+    if vt == ValueType.ZSet {
+        return eng_is_zset_effectively_empty(store, loc, now_ms)
+    }
+    false
+}
+
+@inline
+priv fn eng_is_entry_dead(store: GroupStore, loc: (u64, u64, u64), now_ms: u64) -> bool {
+    let meta = store.table.get_at_meta(loc.0, loc.1, loc.2)
+    if eng_is_expired(meta, now_ms) {
+        return true
+    }
+    if meta.val_type == ValueType.String {
+        return false
+    }
+    eng_is_collection_dead_cold(store, loc, meta.val_type, now_ms)
+}
+
+/// Locates `key` in `store`, lazily purging it if expired or an effectively-empty hash at `now_ms`.
+/// Returns `.Some(loc)` only if live.
+priv fn eng_store_locate_live_mut(
+    mut store: GroupStore,
+    key: [u8],
+    hash: u64,
+    now_ms: u64,
+) -> Option<(u64, u64, u64)> {
+    let .Some(loc) = store.table.locate(key, hash) else { return .None }
+    if eng_is_entry_dead(store, loc, now_ms) {
+        if store.ttl.tracked > 0u64 {
+            let _ = store.ttl.cancel(key)
+        }
+        if store.table.remove_at(loc.0, loc.1, loc.2, 0u64) is .Some(rm) {
+            store.table.sub_bytes(rm.2.approx_bytes())
+        }
+        return .None
+    }
+    .Some(loc)
+}
+
+/// Removes `key` from `store` if present and live at `now_ms`. Returns `true` if a live key was deleted.
+priv fn eng_store_delete_live(
+    mut store: GroupStore,
+    key: [u8],
+    hash: u64,
+    now_ms: u64,
+) -> bool {
+    let .Some(loc) = store.table.locate(key, hash) else { return false }
+    let was_live = !eng_is_entry_dead(store, loc, now_ms)
+    if store.ttl.tracked > 0u64 {
+        let _ = store.ttl.cancel(key)
+    }
+    if store.table.remove_at(loc.0, loc.1, loc.2, 0u64) is .Some(rm) {
+        store.table.sub_bytes(rm.2.approx_bytes())
+    }
+    was_live
+}
+
+// ---------------------------------------------------------------------------
+// Server / Cluster Info & Formatting Helpers
+// ---------------------------------------------------------------------------
+
+priv fn eng_write_hello_map(
+    node: SolenNode,
+    conn_id: u64,
+    resp3: bool,
+    mut out: std.bytes.Bytes,
+) {
+    let mode_str = match node.config.role {
+        .Standalone => "standalone",
+        .Cluster => "cluster",
+    }
+    let proto_num: i64 = if resp3 { 3i64 } else { 2i64 }
+    resp_write_map_header(mut out, 7u64, resp3)
+    resp_write_bulk_str(mut out, "server")
+    resp_write_bulk_str(mut out, "solen")
+    resp_write_bulk_str(mut out, "version")
+    resp_write_bulk_str(mut out, "0.1.0")
+    resp_write_bulk_str(mut out, "proto")
+    resp_write_int(mut out, proto_num)
+    resp_write_bulk_str(mut out, "id")
+    resp_write_int(mut out, conn_id.to_i64())
+    resp_write_bulk_str(mut out, "mode")
+    resp_write_bulk_str(mut out, mode_str)
+    resp_write_bulk_str(mut out, "role")
+    resp_write_bulk_str(mut out, "master")
+    resp_write_bulk_str(mut out, "modules")
+    resp_write_array_header(mut out, 0u64)
+}
+
+priv fn eng_write_cluster_slots(node: SolenNode, mut out: std.bytes.Bytes) {
+    let ng = node.placement.groups.len()
+    resp_write_array_header(mut out, ng)
+    for gi in 0u64..ng {
+        let slot_start = node.placement.groups[gi].slot_start
+        let slot_end = node.placement.groups[gi].slot_end
+        let end_incl = if slot_end > 0u16 { slot_end - 1u16 } else { 0u16 }
+        let primary_id = node.placement.groups[gi].primary_node
+        let n_voters = node.placement.groups[gi].voters.len()
+        let elem_count = 2u64 + (if n_voters > 0u64 { n_voters } else { 1u64 })
+        resp_write_array_header(mut out, elem_count)
+        resp_write_int(mut out, slot_start.to_i64())
+        resp_write_int(mut out, end_incl.to_i64())
+
+        // Primary first
+        match node.placement.find_peer(primary_id) {
+            .Some(peer) => {
+                resp_write_array_header(mut out, 3u64)
+                resp_write_bulk_str(mut out, peer.host)
+                resp_write_int(mut out, peer.client_port.to_i64())
+                resp_write_bulk_str(mut out, eng_node_hex_id(primary_id))
+            },
+            .None => {
+                resp_write_array_header(mut out, 3u64)
+                resp_write_bulk_str(mut out, node.config.host)
+                resp_write_int(mut out, node.config.client_port.to_i64())
+                resp_write_bulk_str(mut out, eng_node_hex_id(primary_id))
+            },
+        }
+        // Remaining voters as replicas
+        for vi in 0u64..n_voters {
+            let vid = node.placement.groups[gi].voters[vi]
+            if vid == primary_id {
+                continue
+            }
+            match node.placement.find_peer(vid) {
+                .Some(peer) => {
+                    resp_write_array_header(mut out, 3u64)
+                    resp_write_bulk_str(mut out, peer.host)
+                    resp_write_int(mut out, peer.client_port.to_i64())
+                    resp_write_bulk_str(mut out, eng_node_hex_id(vid))
+                },
+                .None => {
+                    resp_write_array_header(mut out, 3u64)
+                    resp_write_bulk_str(mut out, node.config.host)
+                    resp_write_int(mut out, node.config.client_port.to_i64())
+                    resp_write_bulk_str(mut out, eng_node_hex_id(vid))
+                },
+            }
+        }
+    }
+}
+
+priv fn eng_write_cluster_shards(node: SolenNode, resp3: bool, mut out: std.bytes.Bytes) {
+    let ng = node.placement.groups.len()
+    resp_write_array_header(mut out, ng)
+    for gi in 0u64..ng {
+        let slot_start = node.placement.groups[gi].slot_start
+        let slot_end = node.placement.groups[gi].slot_end
+        let end_incl = if slot_end > 0u16 { slot_end - 1u16 } else { 0u16 }
+        let primary_id = node.placement.groups[gi].primary_node
+        let n_voters = node.placement.groups[gi].voters.len()
+
+        resp_write_map_header(mut out, 2u64, resp3)
+        resp_write_bulk_str(mut out, "slots")
+        resp_write_array_header(mut out, 2u64)
+        resp_write_int(mut out, slot_start.to_i64())
+        resp_write_int(mut out, end_incl.to_i64())
+
+        resp_write_bulk_str(mut out, "nodes")
+        resp_write_array_header(mut out, n_voters)
+        for vi in 0u64..n_voters {
+            let vid = node.placement.groups[gi].voters[vi]
+            let role_str = if vid == primary_id { "master" } else { "replica" }
+            let health_str = "online"
+            let host_str = node.config.host.clone()
+            let port_val = node.config.client_port
+            if node.placement.find_peer(vid) is .Some(peer) {
+                host_str = peer.host.clone()
+                port_val = peer.client_port
+            }
+            for ni in 0u64..node.placement.nodes.len() {
+                if node.placement.nodes[ni].spec.node_id == vid {
+                    if node.placement.nodes[ni].status == NodeStatus.Failed {
+                        health_str = "failed"
+                    }
+                    break
+                }
+            }
+            resp_write_map_header(mut out, 6u64, resp3)
+            resp_write_bulk_str(mut out, "id")
+            resp_write_bulk_str(mut out, eng_node_hex_id(vid))
+            resp_write_bulk_str(mut out, "port")
+            resp_write_int(mut out, port_val.to_i64())
+            resp_write_bulk_str(mut out, "ip")
+            resp_write_bulk_str(mut out, host_str)
+            resp_write_bulk_str(mut out, "endpoint")
+            resp_write_bulk_str(mut out, host_str)
+            resp_write_bulk_str(mut out, "role")
+            resp_write_bulk_str(mut out, role_str)
+            resp_write_bulk_str(mut out, "health")
+            resp_write_bulk_str(mut out, health_str)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic State Machine Apply (identical across primary, backup, recovery)
+// ---------------------------------------------------------------------------
+
+priv fn eng_apply_set(
+    mut store: GroupStore,
+    mut r: std.bytes.Reader,
+    ts_ms: u64,
+    resp3: bool,
+    want_reply: bool,
+    mut out: std.bytes.Bytes,
+) -> bool {
+    let .Some(flags) = r.u8() else { return false }
+    let .Some(ttl_mode) = r.u8() else { return false }
+    let .Some(abs_exp) = r.u64_le() else { return false }
+    let .Some(key) = eng_read_len_vec(mut r) else { return false }
+    let .Some(val_bytes) = eng_read_len_vec(mut r) else { return false }
+
+    let nx = (flags & ENG_SET_NX) != 0u8
+    let xx = (flags & ENG_SET_XX) != 0u8
+    let want_get = (flags & ENG_SET_GET) != 0u8
+    let int_reply = (flags & ENG_SET_INT_REPLY) != 0u8
+
+    let hash = hash_key(key.view_of())
+    let slot = vsr.redis_hash_slot(key.view_of())
+    let existing = eng_store_locate_live_mut(mut store, key.view_of(), hash, ts_ms)
+
+    let old_exp = NO_EXPIRE
+    let old_str_opt: Option<Vec<u8>> = .None
+    let existed = false
+    if existing is .Some(loc) {
+        existed = true
+        old_exp = store.table.get_at_meta(loc.0, loc.1, loc.2).expire_at_ms
+        if want_get {
+            let old_b = try {
+                eng_read_string_at(store, loc)?
+            } catch {
+                e => {
+                    if want_reply {
+                        eng_write_kv_err(mut out, e)
+                    }
+                    return false
+                }
+            }
+            old_str_opt = .Some(move old_b)
+        }
+    }
+
+    if (nx && existed) || (xx && !existed) {
+        if want_reply {
+            if int_reply {
+                resp_write_int(mut out, 0i64)
+            } else if want_get {
+                match old_str_opt {
+                    .Some(b) => resp_write_bulk(mut out, b.view_of()),
+                    .None => resp_write_null(mut out, resp3),
+                }
+            } else {
+                resp_write_null(mut out, resp3)
+            }
+        }
+        return false
+    }
+
+    let final_exp: u64 = if ttl_mode == ENG_TTL_KEEP {
+        old_exp
+    } else if ttl_mode == ENG_TTL_ABS {
+        abs_exp
+    } else {
+        NO_EXPIRE
+    }
+
+    if ttl_mode == ENG_TTL_IMMEDIATE || (ttl_mode == ENG_TTL_ABS && abs_exp > NO_EXPIRE && abs_exp <= ts_ms) {
+        // Already expired timestamp: remove existing entry and do not store dead value.
+        let _ = eng_store_delete_live(mut store, key.view_of(), hash, ts_ms)
+    } else {
+        let cv = CompactVal.from_string_bytes(move val_bytes)
+        let meta = EntryMeta {
+            expire_at_ms: final_exp,
+            slot,
+            val_type: ValueType.String,
+        }
+        eng_store_put_val(mut store, move key, hash, meta, move cv, ts_ms)
+    }
+
+    if want_reply {
+        if int_reply {
+            resp_write_int(mut out, 1i64)
+        } else if want_get {
+            match old_str_opt {
+                .Some(b) => resp_write_bulk(mut out, b.view_of()),
+                .None => resp_write_null(mut out, resp3),
+            }
+        } else {
+            resp_write_ok(mut out)
+        }
+    }
+    true
+}
+
+priv fn eng_apply_del(
+    mut store: GroupStore,
+    mut r: std.bytes.Reader,
+    ts_ms: u64,
+    want_reply: bool,
+    mut out: std.bytes.Bytes,
+) -> bool {
+    let .Some(cnt_u32) = r.u32_le() else { return false }
+    let deleted: i64 = 0i64
+    for _ in 0u64..cnt_u32.to_u64() {
+        let .Some(key) = eng_read_len_vec(mut r) else { break }
+        let hash = hash_key(key.view_of())
+        if eng_store_delete_live(mut store, key.view_of(), hash, ts_ms) {
+            deleted += 1i64
+        }
+    }
+    if want_reply {
+        resp_write_int(mut out, deleted)
+    }
+    deleted > 0i64
+}
+
+priv fn eng_apply_incrby(
+    mut store: GroupStore,
+    mut r: std.bytes.Reader,
+    ts_ms: u64,
+    want_reply: bool,
+    mut out: std.bytes.Bytes,
+) -> bool {
+    let .Some(delta_bits) = r.u64_le() else { return false }
+    let delta = delta_bits.to_i64()
+    let .Some(key) = eng_read_len_vec(mut r) else { return false }
+
+    let hash = hash_key(key.view_of())
+    let slot = vsr.redis_hash_slot(key.view_of())
+    let existing = eng_store_locate_live_mut(mut store, key.view_of(), hash, ts_ms)
+    if existing is .Some(loc) {
+        let meta = store.table.get_at_meta(loc.0, loc.1, loc.2)
+        if meta.val_type != ValueType.String {
+            if want_reply {
+                eng_write_kv_err(mut out, KvError.WrongType)
+            }
+            return false
+        }
+        let .Some(val) = store.table.take_at_val(loc.0, loc.1, loc.2) else { return false }
+        let old_bytes = val.approx_bytes()
+        let res = try val.incr_by(delta)
+        let new_bytes = val.approx_bytes()
+        store.table.put_at_val(loc.0, loc.1, loc.2, move val, old_bytes, new_bytes)
+        let ok = res is .Ok(_)
+        if want_reply {
+            match res {
+                .Ok(next_val) => resp_write_int(mut out, next_val),
+                .Err(e) => eng_write_kv_err(mut out, e),
+            }
+        }
+        return ok
+    }
+
+    let cv = CompactVal.Int { value: delta }
+    let meta = EntryMeta {
+        expire_at_ms: NO_EXPIRE,
+        slot,
+        val_type: ValueType.String,
+    }
+    eng_store_put_val(mut store, move key, hash, meta, move cv, ts_ms)
+    if want_reply {
+        resp_write_int(mut out, delta)
+    }
+    true
+}
+
+priv fn eng_apply_append(
+    mut store: GroupStore,
+    mut r: std.bytes.Reader,
+    ts_ms: u64,
+    want_reply: bool,
+    mut out: std.bytes.Bytes,
+) -> bool {
+    let .Some(key) = eng_read_len_vec(mut r) else { return false }
+    let .Some(extra) = eng_read_len_vec(mut r) else { return false }
+
+    let hash = hash_key(key.view_of())
+    let slot = vsr.redis_hash_slot(key.view_of())
+    let existing = eng_store_locate_live_mut(mut store, key.view_of(), hash, ts_ms)
+    if existing is .Some(loc) {
+        let meta = store.table.get_at_meta(loc.0, loc.1, loc.2)
+        if meta.val_type != ValueType.String {
+            if want_reply {
+                eng_write_kv_err(mut out, KvError.WrongType)
+            }
+            return false
+        }
+        let .Some(val) = store.table.take_at_val(loc.0, loc.1, loc.2) else { return false }
+        let old_bytes = val.approx_bytes()
+        let res = try val.append_bytes(extra.view_of())
+        let new_bytes = val.approx_bytes()
+        store.table.put_at_val(loc.0, loc.1, loc.2, move val, old_bytes, new_bytes)
+        let ok = res is .Ok(_)
+        if want_reply {
+            match res {
+                .Ok(nlen) => resp_write_int(mut out, nlen.to_i64()),
+                .Err(e) => eng_write_kv_err(mut out, e),
+            }
+        }
+        return ok
+    }
+
+    let elen = extra.len()
+    let cv = CompactVal.from_string_bytes(move extra)
+    let meta = EntryMeta {
+        expire_at_ms: NO_EXPIRE,
+        slot,
+        val_type: ValueType.String,
+    }
+    eng_store_put_val(mut store, move key, hash, meta, move cv, ts_ms)
+    if want_reply {
+        resp_write_int(mut out, elen.to_i64())
+    }
+    true
+}
+
+priv fn eng_apply_setrange_direct(
+    mut store: GroupStore,
+    key: [u8],
+    offset: u64,
+    val_b: [u8],
+    ts_ms: u64,
+    want_reply: bool,
+    mut out: std.bytes.Bytes,
+) -> bool {
+    if offset > MAX_BITMAP_BYTES || val_b.len() > MAX_BITMAP_BYTES - offset {
+        if want_reply {
+            resp_write_error(mut out, "ERR string exceeds maximum allowed size")
+        }
+        return false
+    }
+    let hash = hash_key(key)
+    let slot = vsr.redis_hash_slot(key)
+    if eng_store_locate_live_mut(mut store, key, hash, ts_ms) is .Some(loc) {
+        let meta = store.table.get_at_meta(loc.0, loc.1, loc.2)
+        if meta.val_type != ValueType.String {
+            if want_reply {
+                eng_write_kv_err(mut out, KvError.WrongType)
+            }
+            return false
+        }
+        if val_b.is_empty() {
+            let cur_len: u64 = match store.table.get_at_val(loc.0, loc.1, loc.2) {
+                .Some(v) => match try v.strlen() {
+                    .Ok(n) => n,
+                    .Err(_) => 0u64,
+                },
+                .None => 0u64,
+            }
+            if want_reply {
+                resp_write_int(mut out, cur_len.to_i64())
+            }
+            return false
+        }
+        let .Some(old_val) = store.table.take_at_val(loc.0, loc.1, loc.2) else { return false }
+        let old_bytes = old_val.approx_bytes()
+        let buf: Vec<u8> = match move old_val {
+            .Str { bytes } => move bytes,
+            .Int { value } => cv_i64_to_vec(value),
+            other => {
+                store.table.put_at_val(loc.0, loc.1, loc.2, move other, old_bytes, old_bytes)
+                if want_reply {
+                    eng_write_kv_err(mut out, KvError.WrongType)
+                }
+                return false
+            },
+        }
+        let end_pos = offset + val_b.len()
+        if end_pos > buf.len() {
+            buf.resize_u8(end_pos, 0u8)
+        }
+        for i in 0u64..val_b.len() {
+            std.bytes.set_byte(mut buf, offset + i, val_b[i])
+        }
+        let final_len = buf.len()
+        let updated = CompactVal.Str { bytes: move buf }
+        let new_bytes = updated.approx_bytes()
+        store.table.put_at_val(loc.0, loc.1, loc.2, move updated, old_bytes, new_bytes)
+        if want_reply {
+            resp_write_int(mut out, final_len.to_i64())
+        }
+        return true
+    }
+
+    if val_b.is_empty() {
+        if want_reply {
+            resp_write_int(mut out, 0i64)
+        }
+        return false
+    }
+    let end_pos = offset + val_b.len()
+    let buf = Vec.zeroed_u8(end_pos)
+    for i in 0u64..val_b.len() {
+        std.bytes.set_byte(mut buf, offset + i, val_b[i])
+    }
+    let cv = CompactVal.Str { bytes: move buf }
+    let meta = EntryMeta { expire_at_ms: NO_EXPIRE, slot, val_type: ValueType.String }
+    eng_store_put_val(mut store, std.slice.to_vec(key), hash, meta, move cv, ts_ms)
+    if want_reply {
+        resp_write_int(mut out, end_pos.to_i64())
+    }
+    true
+}
+
+priv fn eng_apply_setrange(
+    mut store: GroupStore,
+    mut r: std.bytes.Reader,
+    ts_ms: u64,
+    want_reply: bool,
+    mut out: std.bytes.Bytes,
+) -> bool {
+    let .Some(offset) = r.u64_le() else { return false }
+    let .Some(key) = eng_read_len_vec(mut r) else { return false }
+    let .Some(val_b) = eng_read_len_vec(mut r) else { return false }
+    eng_apply_setrange_direct(mut store, key.view_of(), offset, val_b.view_of(), ts_ms, want_reply, mut out)
+}
+
+priv fn eng_apply_getdel(
+    mut store: GroupStore,
+    mut r: std.bytes.Reader,
+    ts_ms: u64,
+    resp3: bool,
+    want_reply: bool,
+    mut out: std.bytes.Bytes,
+) -> bool {
+    let .Some(key) = eng_read_len_vec(mut r) else { return false }
+    let hash = hash_key(key.view_of())
+    let existing = eng_store_locate_live_mut(mut store, key.view_of(), hash, ts_ms)
+    let .Some(loc) = existing else {
+        if want_reply {
+            resp_write_null(mut out, resp3)
+        }
+        return false
+    }
+    let meta = store.table.get_at_meta(loc.0, loc.1, loc.2)
+    if meta.val_type != ValueType.String {
+        if want_reply {
+            eng_write_kv_err(mut out, KvError.WrongType)
+        }
+        return false
+    }
+    if store.ttl.tracked > 0u64 {
+        let _ = store.ttl.cancel(key.view_of())
+    }
+    let removed = store.table.remove_at(loc.0, loc.1, loc.2, 0u64)
+    let .Some(rm_entry) = removed else {
+        if want_reply {
+            resp_write_null(mut out, resp3)
+        }
+        return false
+    }
+    let (_, _, old_val) = rm_entry
+    store.table.sub_bytes(old_val.approx_bytes())
+    if want_reply {
+        let b = try {
+            old_val.as_string_bytes()?
+        } catch {
+            e => {
+                eng_write_kv_err(mut out, e)
+                return true
+            }
+        }
+        resp_write_bulk(mut out, b.view_of())
+    }
+    true
+}
+
+priv fn eng_apply_getex(
+    mut store: GroupStore,
+    mut r: std.bytes.Reader,
+    ts_ms: u64,
+    resp3: bool,
+    want_reply: bool,
+    mut out: std.bytes.Bytes,
+) -> bool {
+    let .Some(ttl_mode) = r.u8() else { return false }
+    let .Some(abs_exp) = r.u64_le() else { return false }
+    let .Some(key) = eng_read_len_vec(mut r) else { return false }
+
+    let hash = hash_key(key.view_of())
+    let existing = eng_store_locate_live_mut(mut store, key.view_of(), hash, ts_ms)
+    let .Some(loc) = existing else {
+        if want_reply {
+            resp_write_null(mut out, resp3)
+        }
+        return false
+    }
+    let meta = store.table.get_at_meta(loc.0, loc.1, loc.2)
+    if meta.val_type != ValueType.String {
+        if want_reply {
+            eng_write_kv_err(mut out, KvError.WrongType)
+        }
+        return false
+    }
+
+    let val_bytes_opt: Option<Vec<u8>> = if want_reply {
+        try {
+            .Some(eng_read_string_at(store, loc)?)
+        } catch {
+            KvError.WrongType
+            | KvError.NotInteger
+            | KvError.NotFloat
+            | KvError.SyntaxError
+            | KvError.OutOfRange
+            | KvError.OutOfMemory
+            | KvError.InvalidArgs
+            | KvError.InternalError => .None,
+        }
+    } else {
+        .None
+    }
+
+    let mutated = false
+    if ttl_mode == ENG_TTL_CLEAR {
+        if meta.expire_at_ms != NO_EXPIRE {
+            store.table.set_at_meta(
+                loc.0,
+                loc.1,
+                loc.2,
+                EntryMeta { expire_at_ms: NO_EXPIRE, slot: meta.slot, val_type: meta.val_type },
+            )
+            let _ = store.ttl.cancel(key.view_of())
+            mutated = true
+        }
+    } else if ttl_mode == ENG_TTL_IMMEDIATE || (ttl_mode == ENG_TTL_ABS && abs_exp > NO_EXPIRE && abs_exp <= ts_ms) {
+        if store.ttl.tracked > 0u64 {
+            let _ = store.ttl.cancel(key.view_of())
+        }
+        if store.table.remove_at(loc.0, loc.1, loc.2, 0u64) is .Some(rm) {
+            store.table.sub_bytes(rm.2.approx_bytes())
+        }
+        mutated = true
+    } else if ttl_mode == ENG_TTL_ABS {
+        store.table.set_at_meta(
+            loc.0,
+            loc.1,
+            loc.2,
+            EntryMeta { expire_at_ms: abs_exp, slot: meta.slot, val_type: meta.val_type },
+        )
+        store.ttl.schedule(move key, hash, abs_exp, ts_ms)
+        mutated = true
+    }
+
+    if want_reply {
+        match val_bytes_opt {
+            .Some(b) => resp_write_bulk(mut out, b.view_of()),
+            .None => resp_write_null(mut out, resp3),
+        }
+    }
+    mutated
+}
+
+priv fn eng_apply_mset(
+    mut store: GroupStore,
+    mut r: std.bytes.Reader,
+    ts_ms: u64,
+    want_reply: bool,
+    mut out: std.bytes.Bytes,
+) -> bool {
+    let .Some(pair_cnt_u32) = r.u32_le() else { return false }
+    for _ in 0u64..pair_cnt_u32.to_u64() {
+        let .Some(key) = eng_read_len_vec(mut r) else { break }
+        let .Some(val_bytes) = eng_read_len_vec(mut r) else { break }
+        let hash = hash_key(key.view_of())
+        let slot = vsr.redis_hash_slot(key.view_of())
+        let cv = CompactVal.from_string_bytes(move val_bytes)
+        let meta = EntryMeta {
+            expire_at_ms: NO_EXPIRE,
+            slot,
+            val_type: ValueType.String,
+        }
+        eng_store_put_val(mut store, move key, hash, meta, move cv, ts_ms)
+    }
+    if want_reply {
+        resp_write_ok(mut out)
+    }
+    pair_cnt_u32 > 0u32
+}
+
+priv fn eng_apply_expire(
+    mut store: GroupStore,
+    mut r: std.bytes.Reader,
+    ts_ms: u64,
+    want_reply: bool,
+    mut out: std.bytes.Bytes,
+) -> bool {
+    let .Some(cond) = r.u8() else { return false }
+    let .Some(immediate) = r.u8() else { return false }
+    let .Some(abs_exp) = r.u64_le() else { return false }
+    let .Some(key) = eng_read_len_vec(mut r) else { return false }
+
+    let hash = hash_key(key.view_of())
+    let existing = eng_store_locate_live_mut(mut store, key.view_of(), hash, ts_ms)
+    let .Some(loc) = existing else {
+        if want_reply {
+            resp_write_int(mut out, 0i64)
+        }
+        return false
+    }
+    let meta = store.table.get_at_meta(loc.0, loc.1, loc.2)
+    let effective_exp = if immediate == 1u8 { 0u64 } else { abs_exp }
+    if !eng_expire_cond_allows(cond, meta.expire_at_ms, effective_exp) {
+        if want_reply {
+            resp_write_int(mut out, 0i64)
+        }
+        return false
+    }
+    if immediate == 1u8 || (abs_exp > NO_EXPIRE && abs_exp <= ts_ms) {
+        if store.ttl.tracked > 0u64 {
+            let _ = store.ttl.cancel(key.view_of())
+        }
+        if store.table.remove_at(loc.0, loc.1, loc.2, 0u64) is .Some(rm) {
+            store.table.sub_bytes(rm.2.approx_bytes())
+        }
+    } else {
+        store.table.set_at_meta(
+            loc.0,
+            loc.1,
+            loc.2,
+            EntryMeta { expire_at_ms: abs_exp, slot: meta.slot, val_type: meta.val_type },
+        )
+        store.ttl.schedule(move key, hash, abs_exp, ts_ms)
+    }
+    if want_reply {
+        resp_write_int(mut out, 1i64)
+    }
+    true
+}
+
+priv fn eng_apply_persist(
+    mut store: GroupStore,
+    mut r: std.bytes.Reader,
+    ts_ms: u64,
+    want_reply: bool,
+    mut out: std.bytes.Bytes,
+) -> bool {
+    let .Some(key) = eng_read_len_vec(mut r) else { return false }
+    let hash = hash_key(key.view_of())
+    let existing = eng_store_locate_live_mut(mut store, key.view_of(), hash, ts_ms)
+    let .Some(loc) = existing else {
+        if want_reply {
+            resp_write_int(mut out, 0i64)
+        }
+        return false
+    }
+    let meta = store.table.get_at_meta(loc.0, loc.1, loc.2)
+    if meta.expire_at_ms == NO_EXPIRE {
+        if want_reply {
+            resp_write_int(mut out, 0i64)
+        }
+        return false
+    }
+    store.table.set_at_meta(
+        loc.0,
+        loc.1,
+        loc.2,
+        EntryMeta { expire_at_ms: NO_EXPIRE, slot: meta.slot, val_type: meta.val_type },
+    )
+    let _ = store.ttl.cancel(key.view_of())
+    if want_reply {
+        resp_write_int(mut out, 1i64)
+    }
+    true
+}
+
+priv fn eng_apply_rename(
+    mut store: GroupStore,
+    mut r: std.bytes.Reader,
+    ts_ms: u64,
+    want_reply: bool,
+    mut out: std.bytes.Bytes,
+) -> bool {
+    let .Some(src_key) = eng_read_len_vec(mut r) else { return false }
+    let .Some(dst_key) = eng_read_len_vec(mut r) else { return false }
+
+    let src_hash = hash_key(src_key.view_of())
+    let existing = eng_store_locate_live_mut(mut store, src_key.view_of(), src_hash, ts_ms)
+    let .Some(loc) = existing else {
+        if want_reply {
+            resp_write_error(mut out, "ERR no such key")
+        }
+        return false
+    }
+    if std.bytes.eq(src_key.view_of(), dst_key.view_of()) {
+        if want_reply {
+            resp_write_ok(mut out)
+        }
+        return false
+    }
+    if store.ttl.tracked > 0u64 {
+        let _ = store.ttl.cancel(src_key.view_of())
+    }
+    let removed = store.table.remove_at(loc.0, loc.1, loc.2, 0u64)
+    let .Some(rm_entry) = removed else {
+        if want_reply {
+            resp_write_error(mut out, "ERR no such key")
+        }
+        return false
+    }
+    let (_, src_meta, src_val) = rm_entry
+    store.table.sub_bytes(src_val.approx_bytes())
+    let dst_hash = hash_key(dst_key.view_of())
+    let dst_slot = vsr.redis_hash_slot(dst_key.view_of())
+    let dst_meta = EntryMeta {
+        expire_at_ms: src_meta.expire_at_ms,
+        slot: dst_slot,
+        val_type: src_meta.val_type,
+    }
+    eng_store_put_val(mut store, move dst_key, dst_hash, dst_meta, move src_val, ts_ms)
+    if want_reply {
+        resp_write_ok(mut out)
+    }
+    true
+}
+
+priv fn eng_apply_hset(
+    mut store: GroupStore,
+    mut r: std.bytes.Reader,
+    ts_ms: u64,
+    want_reply: bool,
+    mut out: std.bytes.Bytes,
+) -> bool {
+    let .Some(key) = eng_read_len_vec(mut r) else { return false }
+    let .Some(pair_cnt_u32) = r.u32_le() else { return false }
+    let pair_cnt = pair_cnt_u32.to_u64()
+
+    let hash = hash_key(key.view_of())
+    let slot = vsr.redis_hash_slot(key.view_of())
+    let existing = eng_store_locate_live_mut(mut store, key.view_of(), hash, ts_ms)
+    if existing is .Some(loc) {
+        let meta = store.table.get_at_meta(loc.0, loc.1, loc.2)
+        if meta.val_type != ValueType.Hash {
+            if want_reply {
+                eng_write_kv_err(mut out, KvError.WrongType)
+            }
+            return false
+        }
+        let .Some(val) = store.table.take_at_val(loc.0, loc.1, loc.2) else { return false }
+        let old_bytes = val.approx_bytes()
+        let added: i64 = 0i64
+        match move val {
+            .Hash { val: h } => {
+                let mh = move h
+                for _ in 0u64..pair_cnt {
+                    let .Some(f) = eng_read_len_vec(mut r) else { break }
+                    let .Some(v) = eng_read_len_vec(mut r) else { break }
+                    if mh.set_at(move f, move v, ts_ms) {
+                        added += 1i64
+                    }
+                }
+                let updated = CompactVal.Hash { val: move mh }
+                let new_bytes = updated.approx_bytes()
+                store.table.put_at_val(loc.0, loc.1, loc.2, move updated, old_bytes, new_bytes)
+                if want_reply {
+                    resp_write_int(mut out, added)
+                }
+                return true
+            },
+            other => {
+                store.table.put_at_val(loc.0, loc.1, loc.2, move other, old_bytes, old_bytes)
+                if want_reply {
+                    eng_write_kv_err(mut out, KvError.WrongType)
+                }
+                return false
+            },
+        }
+    }
+
+    let h = HashVal.new()
+    let added: i64 = 0i64
+    for _ in 0u64..pair_cnt {
+        let .Some(f) = eng_read_len_vec(mut r) else { break }
+        let .Some(v) = eng_read_len_vec(mut r) else { break }
+        if h.set_at(move f, move v, ts_ms) {
+            added += 1i64
+        }
+    }
+    let cv = CompactVal.Hash { val: move h }
+    let meta = EntryMeta {
+        expire_at_ms: NO_EXPIRE,
+        slot,
+        val_type: ValueType.Hash,
+    }
+    eng_store_put_val(mut store, move key, hash, meta, move cv, ts_ms)
+    if want_reply {
+        resp_write_int(mut out, added)
+    }
+    true
+}
+
+priv fn eng_apply_hdel(
+    mut store: GroupStore,
+    mut r: std.bytes.Reader,
+    ts_ms: u64,
+    want_reply: bool,
+    mut out: std.bytes.Bytes,
+) -> bool {
+    let .Some(key) = eng_read_len_vec(mut r) else { return false }
+    let .Some(cnt_u32) = r.u32_le() else { return false }
+    let cnt = cnt_u32.to_u64()
+    if cnt > MAX_RESP_ARRAY_LEN {
+        return false
+    }
+
+    let hash = hash_key(key.view_of())
+    let existing = eng_store_locate_live_mut(mut store, key.view_of(), hash, ts_ms)
+    let .Some(loc) = existing else {
+        if want_reply {
+            resp_write_int(mut out, 0i64)
+        }
+        return false
+    }
+    let meta = store.table.get_at_meta(loc.0, loc.1, loc.2)
+    if meta.val_type != ValueType.Hash {
+        if want_reply {
+            eng_write_kv_err(mut out, KvError.WrongType)
+        }
+        return false
+    }
+    if cnt == 1u64 {
+        let .Some(f0) = eng_read_len_vec(mut r) else { return false }
+        let present: bool = match store.table.get_at_val(loc.0, loc.1, loc.2) {
+            .Some(v) => match v {
+                .Hash { val } => hash_val_contains_raw(val, f0.view_of()),
+                _ => false,
+            },
+            .None => false,
+        }
+        if !present {
+            if want_reply {
+                resp_write_int(mut out, 0i64)
+            }
+            return false
+        }
+        let .Some(val) = store.table.take_at_val(loc.0, loc.1, loc.2) else { return false }
+        let old_bytes = val.approx_bytes()
+        return match move val {
+            .Hash { val: h } => {
+                let mh = move h
+                let removed: i64 = if mh.del(f0.view_of(), ts_ms) { 1i64 } else { 0i64 }
+                if mh.is_effectively_empty(ts_ms) {
+                    let _ = store.table.remove_at(loc.0, loc.1, loc.2, 0u64)
+                    store.table.sub_bytes(old_bytes)
+                } else {
+                    let updated = CompactVal.Hash { val: move mh }
+                    let new_bytes = updated.approx_bytes()
+                    store.table.put_at_val(loc.0, loc.1, loc.2, move updated, old_bytes, new_bytes)
+                }
+                if want_reply {
+                    resp_write_int(mut out, removed)
+                }
+                removed > 0i64
+            },
+            other => {
+                store.table.put_at_val(loc.0, loc.1, loc.2, move other, old_bytes, old_bytes)
+                if want_reply {
+                    eng_write_kv_err(mut out, KvError.WrongType)
+                }
+                false
+            },
+        }
+    }
+    let .Some(val) = store.table.take_at_val(loc.0, loc.1, loc.2) else { return false }
+    let old_bytes = val.approx_bytes()
+    match move val {
+        .Hash { val: h } => {
+            let mh = move h
+            let removed: i64 = 0i64
+            for _ in 0u64..cnt {
+                let .Some(f) = eng_read_len_vec(mut r) else { break }
+                if mh.del(f.view_of(), ts_ms) {
+                    removed += 1i64
+                }
+            }
+            if mh.is_effectively_empty(ts_ms) {
+                let _ = store.table.remove_at(loc.0, loc.1, loc.2, 0u64)
+                store.table.sub_bytes(old_bytes)
+            } else {
+                let updated = CompactVal.Hash { val: move mh }
+                let new_bytes = updated.approx_bytes()
+                store.table.put_at_val(loc.0, loc.1, loc.2, move updated, old_bytes, new_bytes)
+            }
+            if want_reply {
+                resp_write_int(mut out, removed)
+            }
+            removed > 0i64
+        },
+        other => {
+            store.table.put_at_val(loc.0, loc.1, loc.2, move other, old_bytes, old_bytes)
+            if want_reply {
+                eng_write_kv_err(mut out, KvError.WrongType)
+            }
+            false
+        },
+    }
+}
+
+priv fn eng_apply_hexpire(
+    mut store: GroupStore,
+    mut r: std.bytes.Reader,
+    ts_ms: u64,
+    want_reply: bool,
+    mut out: std.bytes.Bytes,
+) -> bool {
+    let .Some(cond) = r.u8() else { return false }
+    let .Some(immediate) = r.u8() else { return false }
+    let .Some(abs_exp) = r.u64_le() else { return false }
+    let .Some(key) = eng_read_len_vec(mut r) else { return false }
+    let .Some(cnt_u32) = r.u32_le() else { return false }
+    let cnt = cnt_u32.to_u64()
+    if cnt > MAX_RESP_ARRAY_LEN {
+        return false
+    }
+
+    let hash = hash_key(key.view_of())
+    let existing = eng_store_locate_live_mut(mut store, key.view_of(), hash, ts_ms)
+    let .Some(loc) = existing else {
+        if want_reply {
+            resp_write_array_header(mut out, cnt)
+            for _ in 0u64..cnt {
+                resp_write_int(mut out, -2i64)
+            }
+        }
+        return false
+    }
+    let meta = store.table.get_at_meta(loc.0, loc.1, loc.2)
+    if meta.val_type != ValueType.Hash {
+        if want_reply {
+            eng_write_kv_err(mut out, KvError.WrongType)
+        }
+        return false
+    }
+    let .Some(val) = store.table.take_at_val(loc.0, loc.1, loc.2) else { return false }
+    let old_bytes = val.approx_bytes()
+    let hcond = eng_cond_to_hexpire(cond)
+    let eff_exp = if immediate == 1u8 { 0u64 } else { abs_exp }
+    match move val {
+        .Hash { val: h } => {
+            let mh = move h
+            let codes: Vec<i64> = Vec.with_capacity<i64>(cnt)
+            let mutated = false
+            for _ in 0u64..cnt {
+                let .Some(f) = eng_read_len_vec(mut r) else { break }
+                let rc = mh.hexpire_field(f.view_of(), eff_exp, hcond, ts_ms)
+                if rc == 1i64 || rc == 2i64 {
+                    mutated = true
+                }
+                codes.push(rc)
+            }
+            let _ = mh.prune_expired(ts_ms)
+            if mh.is_effectively_empty(ts_ms) {
+                if store.ttl.tracked > 0u64 {
+                    let _ = store.ttl.cancel(key.view_of())
+                }
+                let _ = store.table.remove_at(loc.0, loc.1, loc.2, 0u64)
+                store.table.sub_bytes(old_bytes)
+                mutated = true
+            } else {
+                let updated = CompactVal.Hash { val: move mh }
+                let new_bytes = updated.approx_bytes()
+                store.table.put_at_val(loc.0, loc.1, loc.2, move updated, old_bytes, new_bytes)
+            }
+            if want_reply {
+                resp_write_array_header(mut out, codes.len())
+                for i in 0u64..codes.len() {
+                    resp_write_int(mut out, codes[i])
+                }
+            }
+            mutated
+        },
+        other => {
+            store.table.put_at_val(loc.0, loc.1, loc.2, move other, old_bytes, old_bytes)
+            if want_reply {
+                eng_write_kv_err(mut out, KvError.WrongType)
+            }
+            false
+        },
+    }
+}
+
+priv fn eng_apply_sadd(
+    mut store: GroupStore,
+    mut r: std.bytes.Reader,
+    ts_ms: u64,
+    want_reply: bool,
+    mut out: std.bytes.Bytes,
+) -> bool {
+    let .Some(key) = eng_read_len_vec(mut r) else { return false }
+    let .Some(cnt_u32) = r.u32_le() else { return false }
+    let cnt = cnt_u32.to_u64()
+    if cnt > MAX_RESP_ARRAY_LEN {
+        return false
+    }
+
+    let hash = hash_key(key.view_of())
+    let slot = vsr.redis_hash_slot(key.view_of())
+    let existing = eng_store_locate_live_mut(mut store, key.view_of(), hash, ts_ms)
+    if existing is .Some(loc) {
+        let meta = store.table.get_at_meta(loc.0, loc.1, loc.2)
+        if meta.val_type != ValueType.Set {
+            if want_reply {
+                eng_write_kv_err(mut out, KvError.WrongType)
+            }
+            return false
+        }
+        let .Some(val) = store.table.take_at_val(loc.0, loc.1, loc.2) else { return false }
+        let old_bytes = val.approx_bytes()
+        match move val {
+            .Set { val: s } => {
+                let ms = move s
+                let added: i64 = 0i64
+                for _ in 0u64..cnt {
+                    let .Some(m) = eng_read_len_vec(mut r) else { break }
+                    if set_val_add_at(mut ms, move m, ts_ms) {
+                        added += 1i64
+                    }
+                }
+                let updated = CompactVal.Set { val: move ms }
+                let new_bytes = updated.approx_bytes()
+                store.table.put_at_val(loc.0, loc.1, loc.2, move updated, old_bytes, new_bytes)
+                if want_reply {
+                    resp_write_int(mut out, added)
+                }
+                return added > 0i64
+            },
+            other => {
+                store.table.put_at_val(loc.0, loc.1, loc.2, move other, old_bytes, old_bytes)
+                if want_reply {
+                    eng_write_kv_err(mut out, KvError.WrongType)
+                }
+                return false
+            },
+        }
+    }
+
+    let s = SetVal.new()
+    let added: i64 = 0i64
+    for _ in 0u64..cnt {
+        let .Some(m) = eng_read_len_vec(mut r) else { break }
+        if s.add(move m) {
+            added += 1i64
+        }
+    }
+    let cv = CompactVal.Set { val: move s }
+    let meta = EntryMeta {
+        expire_at_ms: NO_EXPIRE,
+        slot,
+        val_type: ValueType.Set,
+    }
+    eng_store_put_val(mut store, move key, hash, meta, move cv, ts_ms)
+    if want_reply {
+        resp_write_int(mut out, added)
+    }
+    added > 0i64
+}
+
+priv fn eng_apply_srem(
+    mut store: GroupStore,
+    mut r: std.bytes.Reader,
+    ts_ms: u64,
+    want_reply: bool,
+    mut out: std.bytes.Bytes,
+) -> bool {
+    let .Some(key) = eng_read_len_vec(mut r) else { return false }
+    let .Some(cnt_u32) = r.u32_le() else { return false }
+    let cnt = cnt_u32.to_u64()
+    if cnt > MAX_RESP_ARRAY_LEN {
+        return false
+    }
+
+    let hash = hash_key(key.view_of())
+    let existing = eng_store_locate_live_mut(mut store, key.view_of(), hash, ts_ms)
+    let .Some(loc) = existing else {
+        if want_reply {
+            resp_write_int(mut out, 0i64)
+        }
+        return false
+    }
+    let meta = store.table.get_at_meta(loc.0, loc.1, loc.2)
+    if meta.val_type != ValueType.Set {
+        if want_reply {
+            eng_write_kv_err(mut out, KvError.WrongType)
+        }
+        return false
+    }
+    let .Some(val) = store.table.take_at_val(loc.0, loc.1, loc.2) else { return false }
+    let old_bytes = val.approx_bytes()
+    match move val {
+        .Set { val: s } => {
+            let ms = move s
+            let removed: i64 = 0i64
+            for _ in 0u64..cnt {
+                let .Some(m) = eng_read_len_vec(mut r) else { break }
+                if set_val_remove_at(mut ms, m.view_of(), ts_ms) {
+                    removed += 1i64
+                }
+            }
+            if set_val_is_effectively_empty(ms, ts_ms) {
+                let _ = store.table.remove_at(loc.0, loc.1, loc.2, 0u64)
+                store.table.sub_bytes(old_bytes)
+            } else {
+                let updated = CompactVal.Set { val: move ms }
+                let new_bytes = updated.approx_bytes()
+                store.table.put_at_val(loc.0, loc.1, loc.2, move updated, old_bytes, new_bytes)
+            }
+            if want_reply {
+                resp_write_int(mut out, removed)
+            }
+            removed > 0i64
+        },
+        other => {
+            store.table.put_at_val(loc.0, loc.1, loc.2, move other, old_bytes, old_bytes)
+            if want_reply {
+                eng_write_kv_err(mut out, KvError.WrongType)
+            }
+            false
+        },
+    }
+}
+
+priv fn eng_apply_lpush_rpush(
+    mut store: GroupStore,
+    mut r: std.bytes.Reader,
+    is_left: bool,
+    ts_ms: u64,
+    want_reply: bool,
+    mut out: std.bytes.Bytes,
+) -> bool {
+    let .Some(key) = eng_read_len_vec(mut r) else { return false }
+    let .Some(cnt_u32) = r.u32_le() else { return false }
+    let cnt = cnt_u32.to_u64()
+    if cnt > MAX_RESP_ARRAY_LEN {
+        return false
+    }
+
+    let hash = hash_key(key.view_of())
+    let slot = vsr.redis_hash_slot(key.view_of())
+    let existing = eng_store_locate_live_mut(mut store, key.view_of(), hash, ts_ms)
+    if existing is .Some(loc) {
+        let meta = store.table.get_at_meta(loc.0, loc.1, loc.2)
+        if meta.val_type != ValueType.List {
+            if want_reply {
+                eng_write_kv_err(mut out, KvError.WrongType)
+            }
+            return false
+        }
+        let .Some(val) = store.table.take_at_val(loc.0, loc.1, loc.2) else { return false }
+        let old_bytes = val.approx_bytes()
+        match move val {
+            .List { val: l } => {
+                let ml = move l
+                for _ in 0u64..cnt {
+                    let .Some(elem) = eng_read_len_vec(mut r) else { break }
+                    if is_left {
+                        let _ = ml.lpush(move elem)
+                    } else {
+                        let _ = ml.rpush(move elem)
+                    }
+                }
+                let final_len = ml.len()
+                let updated = CompactVal.List { val: move ml }
+                let new_bytes = updated.approx_bytes()
+                store.table.put_at_val(loc.0, loc.1, loc.2, move updated, old_bytes, new_bytes)
+                if want_reply {
+                    resp_write_int(mut out, final_len.to_i64())
+                }
+                return cnt > 0u64
+            },
+            other => {
+                store.table.put_at_val(loc.0, loc.1, loc.2, move other, old_bytes, old_bytes)
+                if want_reply {
+                    eng_write_kv_err(mut out, KvError.WrongType)
+                }
+                return false
+            },
+        }
+    }
+
+    let l = ListVal.new()
+    for _ in 0u64..cnt {
+        let .Some(elem) = eng_read_len_vec(mut r) else { break }
+        if is_left {
+            let _ = l.lpush(move elem)
+        } else {
+            let _ = l.rpush(move elem)
+        }
+    }
+    let final_len = l.len()
+    let cv = CompactVal.List { val: move l }
+    let meta = EntryMeta {
+        expire_at_ms: NO_EXPIRE,
+        slot,
+        val_type: ValueType.List,
+    }
+    eng_store_put_val(mut store, move key, hash, meta, move cv, ts_ms)
+    if want_reply {
+        resp_write_int(mut out, final_len.to_i64())
+    }
+    cnt > 0u64
+}
+
+priv fn eng_apply_lpop_rpop(
+    mut store: GroupStore,
+    mut r: std.bytes.Reader,
+    is_left: bool,
+    ts_ms: u64,
+    resp3: bool,
+    want_reply: bool,
+    mut out: std.bytes.Bytes,
+) -> bool {
+    let .Some(has_count) = r.u8() else { return false }
+    let .Some(count) = r.u64_le() else { return false }
+    let .Some(key) = eng_read_len_vec(mut r) else { return false }
+
+    let hash = hash_key(key.view_of())
+    let existing = eng_store_locate_live_mut(mut store, key.view_of(), hash, ts_ms)
+    let .Some(loc) = existing else {
+        if want_reply {
+            if has_count == 1u8 {
+                resp_write_null_array(mut out, resp3)
+            } else {
+                resp_write_null(mut out, resp3)
+            }
+        }
+        return false
+    }
+    let meta = store.table.get_at_meta(loc.0, loc.1, loc.2)
+    if meta.val_type != ValueType.List {
+        if want_reply {
+            eng_write_kv_err(mut out, KvError.WrongType)
+        }
+        return false
+    }
+    let .Some(val) = store.table.take_at_val(loc.0, loc.1, loc.2) else { return false }
+    let old_bytes = val.approx_bytes()
+    match move val {
+        .List { val: l } => {
+            let ml = move l
+            if has_count == 0u8 {
+                let popped = if is_left { ml.lpop() } else { ml.rpop() }
+                let did = popped.is_some()
+                if ml.len() == 0u64 {
+                    let _ = store.table.remove_at(loc.0, loc.1, loc.2, 0u64)
+                    store.table.sub_bytes(old_bytes)
+                } else {
+                    let updated = CompactVal.List { val: move ml }
+                    let new_bytes = updated.approx_bytes()
+                    store.table.put_at_val(loc.0, loc.1, loc.2, move updated, old_bytes, new_bytes)
+                }
+                if want_reply {
+                    match popped {
+                        .Some(elem) => resp_write_bulk(mut out, elem.view_of()),
+                        .None => resp_write_null(mut out, resp3),
+                    }
+                }
+                did
+            } else {
+                let cap = if count < ml.len() { count } else { ml.len() }
+                let popped_all: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(cap)
+                for _ in 0u64..count {
+                    let item = if is_left { ml.lpop() } else { ml.rpop() }
+                    let .Some(elem) = item else { break }
+                    popped_all.push(move elem)
+                }
+                let did = !popped_all.is_empty()
+                if ml.len() == 0u64 {
+                    let _ = store.table.remove_at(loc.0, loc.1, loc.2, 0u64)
+                    store.table.sub_bytes(old_bytes)
+                } else {
+                    let updated = CompactVal.List { val: move ml }
+                    let new_bytes = updated.approx_bytes()
+                    store.table.put_at_val(loc.0, loc.1, loc.2, move updated, old_bytes, new_bytes)
+                }
+                if want_reply {
+                    resp_write_array_header(mut out, popped_all.len())
+                    for i in 0u64..popped_all.len() {
+                        resp_write_bulk(mut out, popped_all[i].view_of())
+                    }
+                }
+                did
+            }
+        },
+        other => {
+            store.table.put_at_val(loc.0, loc.1, loc.2, move other, old_bytes, old_bytes)
+            if want_reply {
+                eng_write_kv_err(mut out, KvError.WrongType)
+            }
+            false
+        },
+    }
+}
+
+priv fn eng_zadd_apply_one(mut z: ZSetVal, flags: u8, score: f64, move member: Vec<u8>, now_ms: u64) -> i64 {
+    let nx = (flags & ENG_ZADD_NX) != 0u8
+    let xx = (flags & ENG_ZADD_XX) != 0u8
+    let gt = (flags & ENG_ZADD_GT) != 0u8
+    let lt = (flags & ENG_ZADD_LT) != 0u8
+    let ch = (flags & ENG_ZADD_CH) != 0u8
+
+    match zset_val_score_at(z, member.view_of(), now_ms) {
+        .Some(old_s) => {
+            if nx {
+                return 0i64
+            }
+            if gt && !(score > old_s) {
+                return 0i64
+            }
+            if lt && !(score < old_s) {
+                return 0i64
+            }
+            let _ = zset_val_add_at(mut z, score, move member, now_ms)
+            if ch && old_s != score { 1i64 } else { 0i64 }
+        },
+        .None => {
+            if xx {
+                return 0i64
+            }
+            let added = zset_val_add_at(mut z, score, move member, now_ms)
+            if added { 1i64 } else { 0i64 }
+        },
+    }
+}
+
+priv fn eng_apply_zadd(
+    mut store: GroupStore,
+    mut r: std.bytes.Reader,
+    ts_ms: u64,
+    want_reply: bool,
+    mut out: std.bytes.Bytes,
+) -> bool {
+    let .Some(flags) = r.u8() else { return false }
+    let .Some(key) = eng_read_len_vec(mut r) else { return false }
+    let .Some(pair_cnt_u32) = r.u32_le() else { return false }
+    let pair_cnt = pair_cnt_u32.to_u64()
+
+    let hash = hash_key(key.view_of())
+    let slot = vsr.redis_hash_slot(key.view_of())
+    let existing = eng_store_locate_live_mut(mut store, key.view_of(), hash, ts_ms)
+    if existing is .Some(loc) {
+        let meta = store.table.get_at_meta(loc.0, loc.1, loc.2)
+        if meta.val_type != ValueType.ZSet {
+            if want_reply {
+                eng_write_kv_err(mut out, KvError.WrongType)
+            }
+            return false
+        }
+        let .Some(val) = store.table.take_at_val(loc.0, loc.1, loc.2) else { return false }
+        let old_bytes = val.approx_bytes()
+        match move val {
+            .ZSet { val: z } => {
+                let mz = move z
+                let changed: i64 = 0i64
+                for _ in 0u64..pair_cnt {
+                    let .Some(sc_bits) = r.u64_le() else { break }
+                    let .Some(mem) = eng_read_len_vec(mut r) else { break }
+                    changed += eng_zadd_apply_one(mut mz, flags, std.f64.from_bits(sc_bits), move mem, ts_ms)
+                }
+                let updated = CompactVal.ZSet { val: move mz }
+                let new_bytes = updated.approx_bytes()
+                store.table.put_at_val(loc.0, loc.1, loc.2, move updated, old_bytes, new_bytes)
+                if want_reply {
+                    resp_write_int(mut out, changed)
+                }
+                return true
+            },
+            other => {
+                store.table.put_at_val(loc.0, loc.1, loc.2, move other, old_bytes, old_bytes)
+                if want_reply {
+                    eng_write_kv_err(mut out, KvError.WrongType)
+                }
+                return false
+            },
+        }
+    }
+
+    let z = ZSetVal.new()
+    let changed: i64 = 0i64
+    for _ in 0u64..pair_cnt {
+        let .Some(sc_bits) = r.u64_le() else { break }
+        let .Some(mem) = eng_read_len_vec(mut r) else { break }
+        changed += eng_zadd_apply_one(mut z, flags, std.f64.from_bits(sc_bits), move mem, ts_ms)
+    }
+    let mutated = z.len() > 0u64
+    if mutated {
+        let cv = CompactVal.ZSet { val: move z }
+        let meta = EntryMeta {
+            expire_at_ms: NO_EXPIRE,
+            slot,
+            val_type: ValueType.ZSet,
+        }
+        eng_store_put_val(mut store, move key, hash, meta, move cv, ts_ms)
+    }
+    if want_reply {
+        resp_write_int(mut out, changed)
+    }
+    mutated
+}
+
+priv fn eng_apply_zrem(
+    mut store: GroupStore,
+    mut r: std.bytes.Reader,
+    ts_ms: u64,
+    want_reply: bool,
+    mut out: std.bytes.Bytes,
+) -> bool {
+    let .Some(key) = eng_read_len_vec(mut r) else { return false }
+    let .Some(cnt_u32) = r.u32_le() else { return false }
+    let cnt = cnt_u32.to_u64()
+    if cnt > MAX_RESP_ARRAY_LEN {
+        return false
+    }
+
+    let hash = hash_key(key.view_of())
+    let existing = eng_store_locate_live_mut(mut store, key.view_of(), hash, ts_ms)
+    let .Some(loc) = existing else {
+        if want_reply {
+            resp_write_int(mut out, 0i64)
+        }
+        return false
+    }
+    let meta = store.table.get_at_meta(loc.0, loc.1, loc.2)
+    if meta.val_type != ValueType.ZSet {
+        if want_reply {
+            eng_write_kv_err(mut out, KvError.WrongType)
+        }
+        return false
+    }
+    let .Some(val) = store.table.take_at_val(loc.0, loc.1, loc.2) else { return false }
+    let old_bytes = val.approx_bytes()
+    match move val {
+        .ZSet { val: z } => {
+            let mz = move z
+            let removed: i64 = 0i64
+            for _ in 0u64..cnt {
+                let .Some(mem) = eng_read_len_vec(mut r) else { break }
+                if zset_val_remove_at(mut mz, mem.view_of(), ts_ms) {
+                    removed += 1i64
+                }
+            }
+            if zset_val_is_effectively_empty(mz, ts_ms) {
+                let _ = store.table.remove_at(loc.0, loc.1, loc.2, 0u64)
+                store.table.sub_bytes(old_bytes)
+            } else {
+                let updated = CompactVal.ZSet { val: move mz }
+                let new_bytes = updated.approx_bytes()
+                store.table.put_at_val(loc.0, loc.1, loc.2, move updated, old_bytes, new_bytes)
+            }
+            if want_reply {
+                resp_write_int(mut out, removed)
+            }
+            removed > 0i64
+        },
+        other => {
+            store.table.put_at_val(loc.0, loc.1, loc.2, move other, old_bytes, old_bytes)
+            if want_reply {
+                eng_write_kv_err(mut out, KvError.WrongType)
+            }
+            false
+        },
+    }
+}
+
+priv fn eng_apply_zincrby(
+    mut store: GroupStore,
+    mut r: std.bytes.Reader,
+    ts_ms: u64,
+    resp3: bool,
+    want_reply: bool,
+    mut out: std.bytes.Bytes,
+) -> bool {
+    let .Some(delta_bits) = r.u64_le() else { return false }
+    let delta = std.f64.from_bits(delta_bits)
+    let .Some(key) = eng_read_len_vec(mut r) else { return false }
+    let .Some(member) = eng_read_len_vec(mut r) else { return false }
+
+    let hash = hash_key(key.view_of())
+    let slot = vsr.redis_hash_slot(key.view_of())
+    let existing = eng_store_locate_live_mut(mut store, key.view_of(), hash, ts_ms)
+    if existing is .Some(loc) {
+        let meta = store.table.get_at_meta(loc.0, loc.1, loc.2)
+        if meta.val_type != ValueType.ZSet {
+            if want_reply {
+                eng_write_kv_err(mut out, KvError.WrongType)
+            }
+            return false
+        }
+        let .Some(val) = store.table.take_at_val(loc.0, loc.1, loc.2) else { return false }
+        let old_bytes = val.approx_bytes()
+        match move val {
+            .ZSet { val: z } => {
+                let mz = move z
+                let old_s = zset_val_score_at(mz, member.view_of(), ts_ms) ?? 0.0f64
+                if std.f64.is_nan(old_s + delta) {
+                    let restored = CompactVal.ZSet { val: move mz }
+                    store.table.put_at_val(loc.0, loc.1, loc.2, move restored, old_bytes, old_bytes)
+                    if want_reply {
+                        resp_write_error(mut out, "ERR resulting score is not a number (NaN)")
+                    }
+                    return false
+                }
+                let next_s = old_s + delta
+                let _ = zset_val_add_at(mut mz, next_s, move member, ts_ms)
+                let updated = CompactVal.ZSet { val: move mz }
+                let new_bytes = updated.approx_bytes()
+                store.table.put_at_val(loc.0, loc.1, loc.2, move updated, old_bytes, new_bytes)
+                if want_reply {
+                    resp_write_double(mut out, next_s, resp3)
+                }
+                return true
+            },
+            other => {
+                store.table.put_at_val(loc.0, loc.1, loc.2, move other, old_bytes, old_bytes)
+                if want_reply {
+                    eng_write_kv_err(mut out, KvError.WrongType)
+                }
+                return false
+            },
+        }
+    }
+
+    if std.f64.is_nan(delta) {
+        if want_reply {
+            resp_write_error(mut out, "ERR resulting score is not a number (NaN)")
+        }
+        return false
+    }
+    let z = ZSetVal.new()
+    let next_s = z.incr_by(delta, move member)
+    let cv = CompactVal.ZSet { val: move z }
+    let meta = EntryMeta {
+        expire_at_ms: NO_EXPIRE,
+        slot,
+        val_type: ValueType.ZSet,
+    }
+    eng_store_put_val(mut store, move key, hash, meta, move cv, ts_ms)
+    if want_reply {
+        resp_write_double(mut out, next_s, resp3)
+    }
+    true
+}
+
+/// Applies one non-batch `ReplicatedOp` payload deterministically against `store` at `ts_ms`.
+/// Returns `true` if the operation mutated state (used to avoid spurious `WATCH` aborts on no-ops).
+priv fn eng_apply_non_tx_op(
+    mut store: GroupStore,
+    payload: [u8],
+    ts_ms: u64,
+    resp3: bool,
+    want_reply: bool,
+    mut out: std.bytes.Bytes,
+) -> bool {
+    let r = std.bytes.Reader.new(payload)
+    let .Some(magic) = r.u8() else { return false }
+    if magic != ENG_OP_MAGIC {
+        return false
+    }
+    let .Some(_) = r.u16_le() else { return false }
+    let .Some(opcode) = r.u8() else { return false }
+
+    if opcode == ENG_OP_SET {
+        eng_apply_set(mut store, mut r, ts_ms, resp3, want_reply, mut out)
+    } else if opcode == ENG_OP_DEL {
+        eng_apply_del(mut store, mut r, ts_ms, want_reply, mut out)
+    } else if opcode == ENG_OP_INCRBY {
+        eng_apply_incrby(mut store, mut r, ts_ms, want_reply, mut out)
+    } else if opcode == ENG_OP_APPEND {
+        eng_apply_append(mut store, mut r, ts_ms, want_reply, mut out)
+    } else if opcode == ENG_OP_GETDEL {
+        eng_apply_getdel(mut store, mut r, ts_ms, resp3, want_reply, mut out)
+    } else if opcode == ENG_OP_GETEX {
+        eng_apply_getex(mut store, mut r, ts_ms, resp3, want_reply, mut out)
+    } else if opcode == ENG_OP_MSET {
+        eng_apply_mset(mut store, mut r, ts_ms, want_reply, mut out)
+    } else if opcode == ENG_OP_EXPIRE {
+        eng_apply_expire(mut store, mut r, ts_ms, want_reply, mut out)
+    } else if opcode == ENG_OP_PERSIST {
+        eng_apply_persist(mut store, mut r, ts_ms, want_reply, mut out)
+    } else if opcode == ENG_OP_RENAME {
+        eng_apply_rename(mut store, mut r, ts_ms, want_reply, mut out)
+    } else if opcode == ENG_OP_HSET {
+        eng_apply_hset(mut store, mut r, ts_ms, want_reply, mut out)
+    } else if opcode == ENG_OP_HDEL {
+        eng_apply_hdel(mut store, mut r, ts_ms, want_reply, mut out)
+    } else if opcode == ENG_OP_HEXPIRE {
+        eng_apply_hexpire(mut store, mut r, ts_ms, want_reply, mut out)
+    } else if opcode == ENG_OP_SADD {
+        eng_apply_sadd(mut store, mut r, ts_ms, want_reply, mut out)
+    } else if opcode == ENG_OP_SREM {
+        eng_apply_srem(mut store, mut r, ts_ms, want_reply, mut out)
+    } else if opcode == ENG_OP_LPUSH {
+        eng_apply_lpush_rpush(mut store, mut r, true, ts_ms, want_reply, mut out)
+    } else if opcode == ENG_OP_RPUSH {
+        eng_apply_lpush_rpush(mut store, mut r, false, ts_ms, want_reply, mut out)
+    } else if opcode == ENG_OP_LPOP {
+        eng_apply_lpop_rpop(mut store, mut r, true, ts_ms, resp3, want_reply, mut out)
+    } else if opcode == ENG_OP_RPOP {
+        eng_apply_lpop_rpop(mut store, mut r, false, ts_ms, resp3, want_reply, mut out)
+    } else if opcode == ENG_OP_ZADD {
+        eng_apply_zadd(mut store, mut r, ts_ms, want_reply, mut out)
+    } else if opcode == ENG_OP_ZREM {
+        eng_apply_zrem(mut store, mut r, ts_ms, want_reply, mut out)
+    } else if opcode == ENG_OP_ZINCRBY {
+        eng_apply_zincrby(mut store, mut r, ts_ms, resp3, want_reply, mut out)
+    } else if opcode == ENG_OP_FLUSHDB {
+        store.table.clear()
+        store.ttl.clear()
+        if want_reply {
+            resp_write_ok(mut out)
+        }
+        true
+    } else if opcode == ENG_OP_SETRANGE {
+        eng_apply_setrange(mut store, mut r, ts_ms, want_reply, mut out)
+    } else {
+        eng_ext_apply_op(mut store, opcode, mut r, ts_ms, resp3, want_reply, mut out)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Local Read Execution on a Verified Group Store (0 RTT)
+// ---------------------------------------------------------------------------

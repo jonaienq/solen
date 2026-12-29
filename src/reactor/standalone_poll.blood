@@ -1,0 +1,1552 @@
+namespace solen
+
+priv fn rx_run_standalone_poll(
+    cfg: ServerConfig,
+    limits: ReactorLimits,
+    listen_raw: i32,
+) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Signals, std.tasks.Tasks, std.sys.Process, std.sys.Stdio, std.sys.Random, OpenSslTls } {
+    let node = try {
+        SolenNode.new(cfg)?
+    } catch {
+        err => {
+            std.sys.Stdio.eprintln("solen: failed to initialize node: $err")
+            rx_close_fd(listen_raw)
+            return 1u8
+        },
+    }
+    node.reseed_tables(rx_random_seed())
+    if !rx_load_acl_file_if_set(mut node, limits.acl_file) {
+        rx_close_fd(listen_raw)
+        return 1u8
+    }
+
+    let client_tls_cfg = limits.client_tls_config()
+    let client_tls_ctx: Option<TlsServerCtx> = match client_tls_cfg {
+        .Some(tcfg) => match TlsServerCtx.new(tcfg) {
+            .Ok(ctx) => .Some(move ctx),
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("solen: failed to initialize TLS context: $msg")
+                rx_close_fd(listen_raw)
+                return 1u8
+            },
+        },
+        .None => .None,
+    }
+
+    let wal = try {
+        WalStore.open_with_ballast(
+            cfg.data_dir,
+            cfg.node_id,
+            cfg.durability,
+            cfg.num_groups,
+            limits.wal_ballast_bytes,
+        )?
+    } catch {
+        err => {
+            std.sys.Stdio.eprintln("solen: failed to open WAL: $err")
+            rx_tls_server_ctx_close_opt(mut client_tls_ctx)
+            rx_close_fd(listen_raw)
+            return 1u8
+        },
+    }
+    if wal.enabled && limits.cluster_id != 0u64 {
+        wal.set_cluster_id(limits.cluster_id)
+    }
+    let clk = rx_clock_new()
+    let init_ms = rx_clock_now_ms(clk)
+    let idle_timeout_ms: u64 = limits.idle_timeout_sec * 1_000u64
+    let wal_io_failed: bool = false
+    let tls_reload_ticks: u64 = 0u64
+    let acl_file_fp = rx_file_sha256_or_zero(limits.acl_file)
+    let requirepass_file_fp = rx_file_sha256_or_zero(limits.requirepass_file)
+    let init_report = WalRecoverReport {
+        total_records: 0u64,
+        groups: [],
+        needs_recovery_groups: [],
+        corrupted_groups: [],
+        quarantined_files: [],
+    }
+    if wal.enabled {
+        match try wal.recover_into_node_detailed(mut node, init_ms) {
+            .Ok(rep) => {
+                init_report = move rep
+            },
+            .Err(err) => {
+                std.sys.Stdio.eprintln("solen: failed to recover WAL: $err")
+                wal.close()
+                rx_tls_server_ctx_close_opt(mut client_tls_ctx)
+                rx_close_fd(listen_raw)
+                return 1u8
+            },
+        }
+    }
+    let (final_report, _) = match rx_try_s3_cold_start_restore(
+        cfg,
+        limits,
+        0u16,
+        Option<TlsClientCtx>.None,
+        rx_random_seed(),
+        mut wal,
+        mut node,
+        init_ms,
+        move init_report,
+    ) {
+        .Ok(r) => move r,
+        .Err(err) => {
+            std.sys.Stdio.eprintln("solen: failed to reload restored S3 snapshot: $err")
+            wal.close()
+            rx_tls_server_ctx_close_opt(mut client_tls_ctx)
+            rx_close_fd(listen_raw)
+            return 1u8
+        },
+    }
+    for qi in 0u64..final_report.quarantined_files.len() {
+        std.sys.Stdio.eprintln("solen: WARNING quarantined corrupt storage file '${final_report.quarantined_files[qi]}'")
+    }
+    if !final_report.needs_recovery_groups.is_empty() {
+        let glist = rx_format_u16_csv(final_report.needs_recovery_groups.view_of())
+        std.sys.Stdio.eprintln(
+            "solen: FATAL single-replica corrupt storage for groups $glist; refusing to serve without S3 recovery",
+        )
+        wal.close()
+        rx_tls_server_ctx_close_opt(mut client_tls_ctx)
+        rx_close_fd(listen_raw)
+        return 1u8
+    }
+
+    let poll = try {
+        std.sys.Poll.open()?
+    } catch {
+        err => {
+            std.sys.Stdio.eprintln("solen: failed to open poller: $err")
+            wal.close()
+            rx_tls_server_ctx_close_opt(mut client_tls_ctx)
+            rx_close_fd(listen_raw)
+            return 1u8
+        },
+    }
+
+    let sig_watcher = rx_open_signals()
+    defer rx_close_signal_opt(move sig_watcher)
+    rx_register_signal_fd(mut poll, sig_watcher)
+
+    if !rx_watch_fd(mut poll, listen_raw, RX_TOK_CLIENT_LISTEN, std.sys.Interest.of(.Readable)) {
+        std.sys.Stdio.eprintln("solen: failed to register listener")
+        std.sys.Poll.close(mut poll) ?? ()
+        wal.close()
+        rx_tls_server_ctx_close_opt(mut client_tls_ctx)
+        rx_close_fd(listen_raw)
+        return 1u8
+    }
+
+    let metrics_listen_raw: i32 = rx_try_bind_metrics(cfg.host, cfg.metrics_port) ?? -1i32
+    if metrics_listen_raw >= 0i32 {
+        if !rx_watch_fd(mut poll, metrics_listen_raw, RX_TOK_METRICS_LISTEN, std.sys.Interest.of(.Readable)) {
+            rx_close_fd(metrics_listen_raw)
+            metrics_listen_raw = -1i32
+        }
+    }
+
+    let last_tick_ms = init_ms
+    let last_cgroup_ms: u64 = init_ms
+    let cg_tracker = RxCgroupTrimTracker { limit: limits.cgroup_memory_limit_bytes }
+    let n_groups = node.vsr_node.groups.len()
+    let last_snap_op: Vec<u64> = Vec.with_capacity<u64>(n_groups)
+    let last_s3_snap_op: Vec<u64> = Vec.with_capacity<u64>(n_groups)
+    for g in 0u64..n_groups {
+        let cop = node.vsr_node.groups[g].commit_op
+        last_snap_op.push(cop)
+        last_s3_snap_op.push(cop)
+    }
+    let s3_last_backup_ts: u64 = 0u64
+    let s3_backup_errors: u64 = 0u64
+    let last_periodic_snap_ms: u64 = init_ms
+    let last_s3_backup_ms: u64 = init_ms
+    let last_wal_recovery_ms: u64 = init_ms
+    let next_conn_id: u64 = 1u64
+    let next_metrics_id: u64 = 1u64
+    let clients: Map<u64, RxClientConn> = Map.new()
+    let metrics_conns: Map<u64, RxMetricsConn> = Map.new()
+    let ready: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(std.sys.POLL_BATCH)
+    let cmd_batch: Vec<RespCommand> = Vec.with_capacity<RespCommand>(64u64)
+    let span_cmds: Vec<RespSliceCmd> = Vec.with_capacity<RespSliceCmd>(64u64)
+    let span_args: Vec<RespSpan> = Vec.with_capacity<RespSpan>(256u64)
+    let vsr_effects: Vec<vsr.Effect> = []
+    let completed: Vec<CompletedReply> = []
+    let other_replies: Vec<CompletedReply> = []
+    let ps_deliveries: Vec<PubSubDelivery> = []
+    let async_reps: Vec<CompletedReply> = []
+    let tmp_auth = std.bytes.Bytes.with_capacity(64u64)
+
+    let draining: bool = false
+    let drain_start_ms: u64 = 0u64
+    let drain_deadline_ms: u64 = 0u64
+    let exit_code: u8 = 0u8
+    let sync_watch = wal_sync_watch_new()
+    let stall_state = Shared.new_atomic(0u64)
+    let wd_stop_flag = Shared.new_atomic(0u32)
+    let trim_ch = std.sync.Channel.new<u64>(2u64)
+    let trim_done = Shared.new_atomic(0u64)
+    let trim_stop = Shared.new_atomic(0u32)
+
+    scope {
+        let wd_task: Option<std.tasks.Task<(), std.tasks.NoError>> = if wal.enabled {
+            let warn_ms = cfg.disk_stall_warn_ms
+            let fatal_ms = cfg.disk_stall_fatal_ms
+            .Some(fork {
+                rx_disk_stall_watchdog_loop(sync_watch, stall_state, wd_stop_flag, warn_ms, fatal_ms)
+            })
+        } else {
+            .None
+        }
+        let trim_task: Option<std.tasks.Task<(), std.tasks.NoError>> = if limits.cgroup_memory_limit_bytes > 0u64 {
+            .Some(fork {
+                rx_malloc_trim_worker_loop(trim_ch, trim_done, trim_stop)
+            })
+        } else {
+            .None
+        }
+        loop {
+        ready.clear()
+        let wait_res = try std.sys.Poll.wait(mut poll, mut ready, .Some(RX_TICK_NS))
+        match wait_res {
+            .Err(err) => {
+                if !err.is_interrupted() {
+                    std.sys.Stdio.eprintln("solen: poll wait failed: $err")
+                    exit_code = 1u8
+                    break
+                }
+            },
+            .Ok(_) => {},
+        }
+
+        let now_ms = rx_clock_now_ms(clk)
+        for ei in 0u64..ready.len() {
+            let ev = ready[ei]
+            let tok = ev.token.raw
+            if tok == std.sys.WAKE_TOKEN.raw {
+                continue
+            } else if tok == RX_TOK_SIGNAL {
+                if !draining && rx_poll_signal(sig_watcher) {
+                    std.sys.Stdio.eprintln("solen: shutdown signal received, draining")
+                    draining = true
+                    drain_start_ms = now_ms
+                    drain_deadline_ms = now_ms + node.config.drain_grace_ms
+                    std.sys.Poll.deregister(mut poll, listen_raw) ?? ()
+                    if metrics_listen_raw >= 0i32 {
+                        std.sys.Poll.deregister(mut poll, metrics_listen_raw) ?? ()
+                    }
+                }
+            } else if tok == RX_TOK_METRICS_LISTEN {
+                rx_metrics_poll_accept(
+                    mut poll,
+                    metrics_listen_raw,
+                    mut metrics_conns,
+                    mut next_metrics_id,
+                    node,
+                    init_ms,
+                    clients.len(),
+                    wal_io_failed,
+                    wal.probe_free_bytes(),
+                    s3_last_backup_ts,
+                    s3_backup_errors,
+                    RxCoreMetrics {},
+                    cg_tracker.working_set,
+                    limits.cgroup_memory_limit_bytes,
+                    now_ms,
+                )
+            } else if (tok & RX_TOK_MASK) == RX_TOK_METRICS_CONN {
+                let mid = tok & RX_TOK_ID_MASK
+                rx_metrics_poll_event(
+                    mut poll,
+                    mut metrics_conns,
+                    mid,
+                    ev,
+                    node,
+                    init_ms,
+                    clients.len(),
+                    wal_io_failed,
+                    wal.probe_free_bytes(),
+                    s3_last_backup_ts,
+                    s3_backup_errors,
+                    RxCoreMetrics {},
+                    cg_tracker.working_set,
+                    limits.cgroup_memory_limit_bytes,
+                    now_ms,
+                )
+            } else if tok == RX_TOK_CLIENT_LISTEN {
+                if !draining {
+                    loop {
+                        let .Some(cfd) = rx_accept_one(listen_raw) else { break }
+                        if clients.len() >= limits.maxclients {
+                            rx_reject_maxclients_fd(cfd)
+                            continue
+                        }
+                        let cid = next_conn_id
+                        next_conn_id += 1u64
+                        let c = rx_client_conn_new(cfd, cid, now_ms)
+                        let (tls_ok, tls_conn, tls_rdy, init_wm) = rx_tls_accept_client(client_tls_ctx, cfd)
+                        if !tls_ok {
+                            rx_close_fd(cfd)
+                            continue
+                        }
+                        c.tls = move tls_conn
+                        c.tls_ready = tls_rdy
+                        let (ok, wm) = rx_update_watch(
+                            mut poll,
+                            cfd,
+                            RX_TOK_CLIENT | cid,
+                            RX_WATCH_NONE,
+                            init_wm,
+                        )
+                        if ok {
+                            c.watched_mask = wm
+                            clients.insert(cid, move c)
+                        } else {
+                            rx_tls_close_opt(mut c.tls)
+                            rx_close_fd(cfd)
+                        }
+                    }
+                }
+            } else if (tok & RX_TOK_MASK) == RX_TOK_CLIENT {
+                let cid = tok & RX_TOK_ID_MASK
+                let .Some(c) = clients.remove(cid) else { continue }
+                let alive: bool = true
+                let cfd = c.fd
+
+                if ev.error || (ev.hangup && !ev.readable) {
+                    alive = false
+                }
+
+                if alive && !c.tls_ready {
+                    let (hs_ok, hs_wm) = rx_tls_step_handshake(mut c.tls, mut c.tls_ready)
+                    if !hs_ok {
+                        alive = false
+                    } else if !c.tls_ready {
+                        let cur_wm = c.watched_mask
+                        let (ok_w, new_wm) = rx_update_watch(mut poll, cfd, RX_TOK_CLIENT | cid, cur_wm, hs_wm)
+                        if ok_w {
+                            c.watched_mask = new_wm
+                            clients.insert(cid, move c)
+                        } else {
+                            std.sys.Poll.deregister(mut poll, cfd) ?? ()
+                            rx_tls_close_opt(mut c.tls)
+                            rx_close_fd(cfd)
+                            node.on_client_disconnect(cid)
+                            node.on_client_disconnect_state(cid)
+                        }
+                        continue
+                    }
+                }
+
+                if alive && (ev.readable || c.tls_want_write) && !c.closing {
+                    c.tls_want_write = false
+                    let read_cap_pre = rx_effective_read_cap(node.acl_is_auth_required(), c.authed)
+                    let iters: u64 = 0u64
+                    while iters < RX_MAX_READ_ITERS && alive && !c.closing {
+                        iters += 1u64
+                        if c.read_buf.len() >= read_cap_pre {
+                            break
+                        }
+                        let space = read_cap_pre - c.read_buf.len()
+                        let chunk = if space > RX_READ_CHUNK { RX_READ_CHUNK } else { space }
+                        let (rstep, want_w) = rx_tls_read_some(cfd, mut c.tls, mut c.read_buf, chunk)
+                        if want_w {
+                            c.tls_want_write = true
+                        }
+                        match rstep {
+                            .Moved { n } => {
+                                c.last_active_ms = now_ms
+                                if n < chunk {
+                                    break
+                                }
+                            },
+                            .Blocked => break,
+                            .Ended | .Failed => {
+                                alive = false
+                                break
+                            },
+                        }
+                    }
+
+                    if alive && !c.read_buf.is_empty() {
+                        let rbuf = std.mem.take(mut c.read_buf)
+                        span_cmds.clear()
+                        span_args.clear()
+                        let parsed = try parse_command_spans_detailed(rbuf.view_of(), mut span_cmds, mut span_args)
+                        match parsed {
+                            .Ok(pair) => {
+                                let (consumed, needs_fallback) = pair
+                                let rview = rbuf.view_of()
+                                let sview = span_args.view_of()
+                                let pending_wal_writes: u64 = 0u64
+                                let n_spans = span_cmds.len()
+                                let time_per_cmd = n_spans == 1u64 || node.metrics.slowlog_threshold_us == 0u64
+                                let batch_t0 = if n_spans > 1u64 && !time_per_cmd { std.sys.Clock.now() } else { 0u64 }
+                                let fast_conn_ok: bool = (!node.acl_is_auth_required() || c.authed)
+                                    && node.acl_epoch() <= 1u64
+                                    && c.authed_user == "default"
+                                for ci in 0u64..n_spans {
+                                    let sc = span_cmds[ci]
+                                    if c.is_blocked {
+                                        if c.queued_cmds.len() < RX_CLUSTER_MAX_PENDING_CMDS {
+                                            c.queued_cmds.push_back(resp_span_cmd_materialize(rview, sview, sc))
+                                        }
+                                        continue
+                                    }
+                                    let op_slice = if sc.arg_count >= 1u64 {
+                                        rview[sview[sc.arg_offset].start..sview[sc.arg_offset].end]
+                                    } else {
+                                        b""
+                                    }
+                                    let op_len = op_slice.len()
+                                    let needs_auth_check = !fast_conn_ok
+                                        || (op_len == 4u64 && (op_slice[0u64] | 32u8) == 'a' && cmd_eq_ascii(op_slice, "AUTH"))
+                                        || (op_len == 5u64
+                                            && (((op_slice[0u64] | 32u8) == 'r' && cmd_eq_ascii(op_slice, "RESET"))
+                                                || ((op_slice[0u64] | 32u8) == 'h' && cmd_eq_ascii(op_slice, "HELLO"))))
+                                    if needs_auth_check {
+                                        tmp_auth.clear()
+                                        let auth_act = rx_check_auth_slice(mut node, mut c.authed, mut c.authed_user, mut c.acl_epoch, mut c.resp3, rview, sview, sc, mut tmp_auth)
+                                        fast_conn_ok = (!node.acl_is_auth_required() || c.authed)
+                                            && node.acl_epoch() <= 1u64
+                                            && c.authed_user == "default"
+                                        if auth_act == RxAuthAction.Handled {
+                                            if pending_wal_writes > 0u64 {
+                                                rx_standalone_flush_wal(mut wal, mut node, mut c, mut vsr_effects, mut completed, mut other_replies, now_ms, sync_watch)
+                                                let _ = rx_wal_check_io_err(mut wal, mut wal_io_failed)
+                                                pending_wal_writes = 0u64
+                                            }
+                                            c.write_buf.push_bytes(tmp_auth.view_of())
+                                            if rx_client_pending_write(c) > MAX_CONN_WRITE_BUF {
+                                                alive = false
+                                                break
+                                            }
+                                            continue
+                                        }
+                                    }
+                                    if wal.enabled && rx_wal_check_io_err(mut wal, mut wal_io_failed) {
+                                        let mat_check = resp_span_cmd_materialize(rview, sview, sc)
+                                        if node.is_write_command(mat_check) {
+                                            c.write_buf.push_str(RX_MISCONF_WIRE)
+                                            continue
+                                        }
+                                    }
+                                    if wal_io_failed && sc.arg_count >= 2u64 && op_slice.len() == 7u64 && cmd_eq_ascii(op_slice, "CLUSTER") {
+                                        let s1 = sview[sc.arg_offset + 1u64]
+                                        if cmd_eq_ascii(rview[s1.start..s1.end], "READY") {
+                                            resp_write_error(mut c.write_buf, "ERR NOTREADY")
+                                            continue
+                                        }
+                                    }
+                                    let is_bgsave_ext = (sc.arg_count >= 2u64
+                                        && op_slice.len() == 6u64
+                                        && cmd_eq_ascii(op_slice, "BGSAVE")
+                                        && {
+                                            let s1 = sview[sc.arg_offset + 1u64]
+                                            let sub1 = rview[s1.start..s1.end]
+                                            cmd_eq_ascii(sub1, "S3") || cmd_eq_ascii(sub1, "RDB")
+                                        })
+                                        || (sc.arg_count == 2u64 && op_slice.len() == 7u64 && cmd_eq_ascii(op_slice, "RDBLOAD"))
+                                    if is_bgsave_ext {
+                                        if pending_wal_writes > 0u64 {
+                                            rx_standalone_flush_wal(mut wal, mut node, mut c, mut vsr_effects, mut completed, mut other_replies, now_ms, sync_watch)
+                                            let _ = rx_wal_check_io_err(mut wal, mut wal_io_failed)
+                                            pending_wal_writes = 0u64
+                                        }
+                                        let bcmd = resp_span_cmd_materialize(rview, sview, sc)
+                                        if rx_try_handle_bgsave_s3(
+                                            bcmd,
+                                            mut wal,
+                                            mut node,
+                                            limits.s3,
+                                            limits.cluster_id,
+                                            mut last_snap_op,
+                                            mut last_s3_snap_op,
+                                            mut s3_last_backup_ts,
+                                            mut s3_backup_errors,
+                                            mut wal_io_failed,
+                                            now_ms,
+                                            mut vsr_effects,
+                                        ) is .Some(rep) {
+                                            if wal.enabled && !vsr_effects.is_empty() {
+                                                rx_standalone_flush_wal(mut wal, mut node, mut c, mut vsr_effects, mut completed, mut other_replies, now_ms, sync_watch)
+                                                let _ = rx_wal_check_io_err(mut wal, mut wal_io_failed)
+                                            }
+                                            c.write_buf.push_bytes(rep.view_of())
+                                            if rx_client_pending_write(c) > MAX_CONN_WRITE_BUF {
+                                                alive = false
+                                                break
+                                            }
+                                            continue
+                                        }
+                                    }
+                                    if sc.arg_count >= 1u64 && op_slice.len() == 11u64 && cmd_eq_ascii(op_slice, "CLUSTERSCAN") {
+                                        if pending_wal_writes > 0u64 {
+                                            rx_standalone_flush_wal(mut wal, mut node, mut c, mut vsr_effects, mut completed, mut other_replies, now_ms, sync_watch)
+                                            let _ = rx_wal_check_io_err(mut wal, mut wal_io_failed)
+                                            pending_wal_writes = 0u64
+                                        }
+                                        let scmd = resp_span_cmd_materialize(rview, sview, sc)
+                                        match rx_parse_clusterscan_opts(scmd) {
+                                            .Ok(opts) => {
+                                                let rep = rx_exec_clusterscan_local_group(node, scmd, opts, now_ms, false)
+                                                c.write_buf.push_bytes(rep.view_of())
+                                            },
+                                            .Err(msg) => resp_write_error(mut c.write_buf, msg),
+                                        }
+                                        if rx_client_pending_write(c) > MAX_CONN_WRITE_BUF {
+                                            alive = false
+                                            break
+                                        }
+                                        continue
+                                    }
+                                    if sc.arg_count == 1u64 && op_slice.len() == 5u64 && cmd_eq_ascii(op_slice, "RESET") {
+                                        node.on_client_disconnect_state(cid)
+                                    }
+                                    if op_len == 4u64 && (op_slice[0u64] | 32u8) == 'p' && cmd_eq_ascii(op_slice, "PING") {
+                                        let arg1_opt: Option<[u8]> = if sc.arg_count >= 2u64 {
+                                            let s1 = sview[sc.arg_offset + 1u64]
+                                            .Some(rview[s1.start..s1.end])
+                                        } else {
+                                            .None
+                                        }
+                                        if rx_try_subscribed_ping(mut node, cid, c.resp3, sc.arg_count, arg1_opt, mut c.write_buf) {
+                                            continue
+                                        }
+                                        if sc.arg_count == 1u64
+                                            && pending_wal_writes == 0u64
+                                            && node.metrics.slowlog_threshold_us > 0u64
+                                            && node.multi_queues.is_empty()
+                                        {
+                                            node.total_commands += 1u64
+                                            node.metrics.record_hot_idx(MET_HOT_PING)
+                                            c.write_buf.push_bytes(b"+PONG\r\n")
+                                            if node.tracking.enabled && cid != 0u64 {
+                                                node.tracking.on_command_end(cid)
+                                            }
+                                            if rx_client_pending_write(c) > MAX_CONN_WRITE_BUF {
+                                                alive = false
+                                                break
+                                            }
+                                            continue
+                                        }
+                                    }
+                                    if pending_wal_writes > 0u64 && !rx_is_batchable_write_op(op_slice) {
+                                        rx_standalone_flush_wal(mut wal, mut node, mut c, mut vsr_effects, mut completed, mut other_replies, now_ms, sync_watch)
+                                        pending_wal_writes = 0u64
+                                    }
+                                    if sc.arg_count >= 2u64 && op_slice.len() == 3u64 && cmd_eq_ascii(op_slice, "ACL") {
+                                        let s1 = sview[sc.arg_offset + 1u64]
+                                        if cmd_eq_ascii(rview[s1.start..s1.end], "LOAD") {
+                                            let rep = rx_exec_acl_load(mut node, sc.arg_count)
+                                            fast_conn_ok = (!node.acl_is_auth_required() || c.authed)
+                                                && node.acl_epoch() <= 1u64
+                                                && c.authed_user == "default"
+                                            c.write_buf.push_bytes(rep.view_of())
+                                            if rx_client_pending_write(c) > MAX_CONN_WRITE_BUF {
+                                                alive = false
+                                                break
+                                            }
+                                            continue
+                                        }
+                                    }
+                                    let is_quit = sc.arg_count >= 1u64 && cmd_eq_ascii(op_slice, "QUIT")
+                                    let r3 = c.resp3
+                                    if !wal.enabled && !vsr_effects.is_empty() {
+                                        vsr_effects.clear()
+                                    }
+                                    let t0 = if time_per_cmd { std.sys.Clock.now() } else { 0u64 }
+                                    let outc = node.exec_slice(
+                                        cid,
+                                        r3,
+                                        rview,
+                                        sview,
+                                        sc,
+                                        now_ms,
+                                        mut c.write_buf,
+                                        mut vsr_effects,
+                                    )
+                                    if fast_conn_ok && node.acl_epoch() > 1u64 {
+                                        fast_conn_ok = false
+                                    }
+                                    if time_per_cmd {
+                                        let t1 = std.sys.Clock.now()
+                                        let dur_us: u64 = if t1 > t0 { (t1 - t0) / 1_000u64 } else { 0u64 }
+                                        node.metrics.record_duration_spans(rview, sview, sc, dur_us, now_ms)
+                                    }
+                                    match outc {
+                                        .Replied => {
+                                            if pending_wal_writes > 0u64 {
+                                                // A write errored synchronously after prior pending writes — flush in order.
+                                                rx_standalone_flush_wal(mut wal, mut node, mut c, mut vsr_effects, mut completed, mut other_replies, now_ms, sync_watch)
+                                                pending_wal_writes = 0u64
+                                            }
+                                        },
+                                        .SwitchProtocol { resp3 } => {
+                                            c.resp3 = resp3
+                                        },
+                                        .StartDrain => {
+                                            if !draining {
+                                                std.sys.Stdio.eprintln("solen: drain initiated via CLUSTER DRAIN")
+                                                draining = true
+                                                drain_start_ms = now_ms
+                                                drain_deadline_ms = now_ms + node.config.drain_grace_ms
+                                                std.sys.Poll.deregister(mut poll, listen_raw) ?? ()
+                                                if metrics_listen_raw >= 0i32 {
+                                                    std.sys.Poll.deregister(mut poll, metrics_listen_raw) ?? ()
+                                                }
+                                            }
+                                        },
+                                        .PendingReplication { .. } => {
+                                            pending_wal_writes += 1u64
+                                        },
+                                        .Blocked => {
+                                            if pending_wal_writes > 0u64 {
+                                                rx_standalone_flush_wal(mut wal, mut node, mut c, mut vsr_effects, mut completed, mut other_replies, now_ms, sync_watch)
+                                                pending_wal_writes = 0u64
+                                            }
+                                            c.is_blocked = true
+                                        },
+                                        .ProxyTo { .. } => {},
+                                    }
+                                    if is_quit {
+                                        c.closing = true
+                                        break
+                                    }
+                                    if rx_client_pending_write(c) > MAX_CONN_WRITE_BUF {
+                                        alive = false
+                                        break
+                                    }
+                                }
+                                if n_spans > 1u64 && !time_per_cmd {
+                                    let batch_t1 = std.sys.Clock.now()
+                                    if batch_t1 > batch_t0 {
+                                        let avg_us = ((batch_t1 - batch_t0) / 1_000u64) / n_spans
+                                        if avg_us > 0u64 {
+                                            for ci in 0u64..n_spans {
+                                                node.metrics.record_duration_spans(rview, sview, span_cmds[ci], avg_us, now_ms)
+                                            }
+                                        }
+                                    }
+                                }
+                                if wal.enabled && (!vsr_effects.is_empty() || pending_wal_writes > 0u64) {
+                                    rx_standalone_flush_wal(mut wal, mut node, mut c, mut vsr_effects, mut completed, mut other_replies, now_ms, sync_watch)
+                                    let _ = rx_wal_check_io_err(mut wal, mut wal_io_failed)
+                                    pending_wal_writes = 0u64
+                                }
+                                rx_wal_flush_save_and_gc(mut wal, mut node, now_ms)
+                                if consumed >= rbuf.len() {
+                                    rbuf.clear()
+                                } else if consumed > 0u64 {
+                                    rbuf.consume(consumed)
+                                }
+                                if alive && !c.closing && needs_fallback && !rbuf.is_empty() {
+                                    cmd_batch.clear()
+                                    let fb = try parse_commands_detailed(rbuf.view_of(), mut cmd_batch)
+                                    match fb {
+                                        .Ok(fb_consumed) => {
+                                            if fb_consumed >= rbuf.len() {
+                                                rbuf.clear()
+                                            } else if fb_consumed > 0u64 {
+                                                rbuf.consume(fb_consumed)
+                                            }
+                                            for ci in 0u64..cmd_batch.len() {
+                                                if c.is_blocked {
+                                                    if c.queued_cmds.len() < RX_CLUSTER_MAX_PENDING_CMDS {
+                                                        c.queued_cmds.push_back(cmd_batch[ci].clone())
+                                                    }
+                                                    continue
+                                                }
+                                                let op_slice = if !cmd_batch[ci].args.is_empty() {
+                                                    cmd_batch[ci].args[0u64].view_of()
+                                                } else {
+                                                    b""
+                                                }
+                                                tmp_auth.clear()
+                                                if rx_check_auth_cmd(mut node, mut c.authed, mut c.authed_user, mut c.acl_epoch, mut c.resp3, cmd_batch[ci], mut tmp_auth) == RxAuthAction.Handled {
+                                                    if pending_wal_writes > 0u64 {
+                                                        rx_standalone_flush_wal(mut wal, mut node, mut c, mut vsr_effects, mut completed, mut other_replies, now_ms, sync_watch)
+                                                        let _ = rx_wal_check_io_err(mut wal, mut wal_io_failed)
+                                                        pending_wal_writes = 0u64
+                                                    }
+                                                    c.write_buf.push_bytes(tmp_auth.view_of())
+                                                    if rx_client_pending_write(c) > MAX_CONN_WRITE_BUF {
+                                                        alive = false
+                                                        break
+                                                    }
+                                                    continue
+                                                }
+                                                if rx_wal_check_io_err(mut wal, mut wal_io_failed) && node.is_write_command(cmd_batch[ci]) {
+                                                    c.write_buf.push_str(RX_MISCONF_WIRE)
+                                                    continue
+                                                }
+                                                if wal_io_failed
+                                                    && cmd_batch[ci].args.len() >= 2u64
+                                                    && cmd_eq_ascii(op_slice, "CLUSTER")
+                                                    && cmd_eq_ascii(cmd_batch[ci].args[1u64].view_of(), "READY")
+                                                {
+                                                    resp_write_error(mut c.write_buf, "ERR NOTREADY")
+                                                    continue
+                                                }
+                                                if (cmd_batch[ci].args.len() >= 2u64
+                                                    && cmd_eq_ascii(op_slice, "BGSAVE")
+                                                    && (cmd_eq_ascii(cmd_batch[ci].args[1u64].view_of(), "S3")
+                                                        || cmd_eq_ascii(cmd_batch[ci].args[1u64].view_of(), "RDB")))
+                                                    || (cmd_batch[ci].args.len() == 2u64 && cmd_eq_ascii(op_slice, "RDBLOAD"))
+                                                {
+                                                    if pending_wal_writes > 0u64 {
+                                                        rx_standalone_flush_wal(mut wal, mut node, mut c, mut vsr_effects, mut completed, mut other_replies, now_ms, sync_watch)
+                                                        let _ = rx_wal_check_io_err(mut wal, mut wal_io_failed)
+                                                        pending_wal_writes = 0u64
+                                                    }
+                                                    if rx_try_handle_bgsave_s3(
+                                                        cmd_batch[ci],
+                                                        mut wal,
+                                                        mut node,
+                                                        limits.s3,
+                                                        limits.cluster_id,
+                                                        mut last_snap_op,
+                                                        mut last_s3_snap_op,
+                                                        mut s3_last_backup_ts,
+                                                        mut s3_backup_errors,
+                                                        mut wal_io_failed,
+                                                        now_ms,
+                                                        mut vsr_effects,
+                                                    ) is .Some(rep) {
+                                                        if wal.enabled && !vsr_effects.is_empty() {
+                                                            rx_standalone_flush_wal(mut wal, mut node, mut c, mut vsr_effects, mut completed, mut other_replies, now_ms, sync_watch)
+                                                            let _ = rx_wal_check_io_err(mut wal, mut wal_io_failed)
+                                                        }
+                                                        c.write_buf.push_bytes(rep.view_of())
+                                                        if rx_client_pending_write(c) > MAX_CONN_WRITE_BUF {
+                                                            alive = false
+                                                            break
+                                                        }
+                                                        continue
+                                                    }
+                                                }
+                                                if !op_slice.is_empty() && cmd_eq_ascii(op_slice, "CLUSTERSCAN") {
+                                                    if pending_wal_writes > 0u64 {
+                                                        rx_standalone_flush_wal(mut wal, mut node, mut c, mut vsr_effects, mut completed, mut other_replies, now_ms, sync_watch)
+                                                        let _ = rx_wal_check_io_err(mut wal, mut wal_io_failed)
+                                                        pending_wal_writes = 0u64
+                                                    }
+                                                    match rx_parse_clusterscan_opts(cmd_batch[ci]) {
+                                                        .Ok(opts) => {
+                                                            let rep = rx_exec_clusterscan_local_group(node, cmd_batch[ci], opts, now_ms, false)
+                                                            c.write_buf.push_bytes(rep.view_of())
+                                                        },
+                                                        .Err(msg) => resp_write_error(mut c.write_buf, msg),
+                                                    }
+                                                    if rx_client_pending_write(c) > MAX_CONN_WRITE_BUF {
+                                                        alive = false
+                                                        break
+                                                    }
+                                                    continue
+                                                }
+                                                if cmd_batch[ci].args.len() == 1u64 && cmd_eq_ascii(op_slice, "RESET") {
+                                                    node.on_client_disconnect_state(cid)
+                                                }
+                                                if !op_slice.is_empty() && cmd_eq_ascii(op_slice, "PING") {
+                                                    let arg1_opt: Option<[u8]> = if cmd_batch[ci].args.len() >= 2u64 {
+                                                        .Some(cmd_batch[ci].args[1u64].view_of())
+                                                    } else {
+                                                        .None
+                                                    }
+                                                    if rx_try_subscribed_ping(mut node, cid, c.resp3, cmd_batch[ci].args.len(), arg1_opt, mut c.write_buf) {
+                                                        continue
+                                                    }
+                                                }
+                                                if pending_wal_writes > 0u64 && !rx_is_batchable_write_op(op_slice) {
+                                                    rx_standalone_flush_wal(mut wal, mut node, mut c, mut vsr_effects, mut completed, mut other_replies, now_ms, sync_watch)
+                                                    pending_wal_writes = 0u64
+                                                }
+                                                if rx_is_acl_load_cmd(cmd_batch[ci]) {
+                                                    let rep = rx_exec_acl_load(mut node, cmd_batch[ci].args.len())
+                                                    c.write_buf.push_bytes(rep.view_of())
+                                                    if rx_client_pending_write(c) > MAX_CONN_WRITE_BUF {
+                                                        alive = false
+                                                        break
+                                                    }
+                                                    continue
+                                                }
+                                                let is_quit = rx_is_quit_cmd(cmd_batch[ci])
+                                                let r3 = c.resp3
+                                                if !wal.enabled {
+                                                    vsr_effects.clear()
+                                                }
+                                                let t0 = std.sys.Clock.now()
+                                                let outc = node.exec_command(
+                                                    cid,
+                                                    r3,
+                                                    cmd_batch[ci],
+                                                    now_ms,
+                                                    mut c.write_buf,
+                                                    mut vsr_effects,
+                                                )
+                                                let t1 = std.sys.Clock.now()
+                                                let dur_us: u64 = if t1 > t0 { (t1 - t0) / 1_000u64 } else { 0u64 }
+                                                node.metrics.record_duration_us(op_slice, dur_us, now_ms, cmd_batch[ci].args.view_of())
+                                                match outc {
+                                                    .Replied => {},
+                                                    .SwitchProtocol { resp3 } => {
+                                                        c.resp3 = resp3
+                                                    },
+                                                    .StartDrain => {
+                                                        if !draining {
+                                                            std.sys.Stdio.eprintln("solen: drain initiated via CLUSTER DRAIN")
+                                                            draining = true
+                                                            drain_start_ms = now_ms
+                                                            drain_deadline_ms = now_ms + node.config.drain_grace_ms
+                                                            std.sys.Poll.deregister(mut poll, listen_raw) ?? ()
+                                                            if metrics_listen_raw >= 0i32 {
+                                                                std.sys.Poll.deregister(mut poll, metrics_listen_raw) ?? ()
+                                                            }
+                                                        }
+                                                    },
+                                                    .PendingReplication { .. } => {
+                                                        pending_wal_writes += 1u64
+                                                    },
+                                                    .Blocked => {
+                                                        if pending_wal_writes > 0u64 {
+                                                            rx_standalone_flush_wal(mut wal, mut node, mut c, mut vsr_effects, mut completed, mut other_replies, now_ms, sync_watch)
+                                                            pending_wal_writes = 0u64
+                                                        }
+                                                        c.is_blocked = true
+                                                    },
+                                                    .ProxyTo { .. } => {},
+                                                }
+                                                if is_quit {
+                                                    c.closing = true
+                                                    break
+                                                }
+                                                if rx_client_pending_write(c) > MAX_CONN_WRITE_BUF {
+                                                    alive = false
+                                                    break
+                                                }
+                                            }
+                                            if wal.enabled && (!vsr_effects.is_empty() || pending_wal_writes > 0u64) {
+                                                rx_standalone_flush_wal(mut wal, mut node, mut c, mut vsr_effects, mut completed, mut other_replies, now_ms, sync_watch)
+                                                let _ = rx_wal_check_io_err(mut wal, mut wal_io_failed)
+                                            }
+                                            rx_wal_flush_save_and_gc(mut wal, mut node, now_ms)
+                                            cmd_batch.clear()
+                                        },
+                                        .Err(perr) => {
+                                            resp_write_parse_error(perr, mut c.write_buf)
+                                            c.closing = true
+                                        },
+                                    }
+                                }
+                                let read_cap_post = rx_effective_read_cap(node.acl_is_auth_required(), c.authed)
+                                if alive && !c.closing && rbuf.len() >= read_cap_post {
+                                    if rx_client_pending_write(c) < MAX_CONN_WRITE_BUF {
+                                        resp_write_error(mut c.write_buf, "ERR max query buffer exceeded")
+                                    }
+                                    rbuf.clear()
+                                    c.closing = true
+                                }
+                            },
+                            .Err(perr) => {
+                                resp_write_parse_error(perr, mut c.write_buf)
+                                rbuf.clear()
+                                c.closing = true
+                            },
+                        }
+                        c.read_buf = move rbuf
+                    }
+                }
+
+                if alive && rx_client_pending_write(c) > 0u64 {
+                    let off = c.write_off
+                    let (ok_w, new_off, want_r) = rx_flush_buf_tls(cfd, mut c.tls, mut c.write_buf, off)
+                    c.write_off = new_off
+                    c.tls_want_read = want_r
+                    if !ok_w {
+                        alive = false
+                    }
+                }
+
+                if alive && rx_client_pending_write(c) > MAX_CONN_WRITE_BUF {
+                    alive = false
+                }
+                if alive && c.closing && rx_client_pending_write(c) == 0u64 {
+                    alive = false
+                }
+
+                if alive {
+                    let has_w = rx_client_pending_write(c) > 0u64 || c.tls_want_write
+                    let read_cap = rx_effective_read_cap(node.acl_is_auth_required(), c.authed)
+                    let can_r = (!c.closing && c.read_buf.len() < read_cap && c.queued_cmds.len() < RX_CLUSTER_MAX_PENDING_CMDS) || c.tls_want_read
+                    let cur_wm = c.watched_mask
+                    let (ok, wm) = rx_sync_poll_watch(mut poll, cfd, RX_TOK_CLIENT | cid, cur_wm, can_r, has_w)
+                    if ok {
+                        c.watched_mask = wm
+                        clients.insert(cid, move c)
+                    } else {
+                        std.sys.Poll.deregister(mut poll, cfd) ?? ()
+                        rx_tls_close_opt(mut c.tls)
+                        rx_close_fd(cfd)
+                        node.on_client_disconnect(cid)
+                        node.on_client_disconnect_state(cid)
+                    }
+                } else {
+                    std.sys.Poll.deregister(mut poll, cfd) ?? ()
+                    rx_tls_close_opt(mut c.tls)
+                    rx_close_fd(cfd)
+                    node.on_client_disconnect(cid)
+                    node.on_client_disconnect_state(cid)
+                }
+
+                if !other_replies.is_empty() {
+                    let extras = std.mem.take(mut other_replies)
+                    for rep in move extras {
+                        rx_standalone_poll_deliver_bytes(
+                            mut poll,
+                            mut node,
+                            mut clients,
+                            rep.conn_id,
+                            rep.bytes.view_of(),
+                            false,
+                            mut wal,
+                            mut wal_io_failed,
+                            mut vsr_effects,
+                            mut completed,
+                            mut other_replies,
+                            mut tmp_auth,
+                            mut draining,
+                            mut drain_start_ms,
+                            mut drain_deadline_ms,
+                            listen_raw,
+                            metrics_listen_raw,
+                            now_ms,
+                            sync_watch,
+                        )
+                    }
+                }
+                rx_standalone_poll_drain_push_and_async(
+                    mut poll,
+                    mut node,
+                    mut clients,
+                    mut ps_deliveries,
+                    mut async_reps,
+                    mut wal,
+                    mut wal_io_failed,
+                    mut vsr_effects,
+                    mut completed,
+                    mut other_replies,
+                    mut tmp_auth,
+                    mut draining,
+                    mut drain_start_ms,
+                    mut drain_deadline_ms,
+                    listen_raw,
+                    metrics_listen_raw,
+                    now_ms,
+                    sync_watch,
+                )
+            }
+        }
+
+        if now_ms >= last_tick_ms + RX_TICK_MS {
+            let tick_lag_ms: u64 = if now_ms > last_tick_ms + RX_TICK_MS {
+                now_ms - (last_tick_ms + RX_TICK_MS)
+            } else {
+                0u64
+            }
+            node.reactor_tick_lag_ms = tick_lag_ms
+            let shed_elastic: bool = cfg.tick_lag_shed_ms > 0u64 && tick_lag_ms >= cfg.tick_lag_shed_ms
+            last_tick_ms = now_ms
+            rx_sync_disk_stall_latch(mut wal, mut node, stall_state, sync_watch)
+            vsr_effects.clear()
+            completed.clear()
+            if shed_elastic {
+                node.on_tick_opts(now_ms, true, mut vsr_effects, mut completed)
+            } else {
+                node.on_tick(now_ms, mut vsr_effects, mut completed)
+            }
+            if !completed.is_empty() {
+                let tick_reps = std.mem.take(mut completed)
+                for rep in move tick_reps {
+                    rx_standalone_poll_deliver_bytes(
+                        mut poll,
+                        mut node,
+                        mut clients,
+                        rep.conn_id,
+                        rep.bytes.view_of(),
+                        true,
+                        mut wal,
+                        mut wal_io_failed,
+                        mut vsr_effects,
+                        mut completed,
+                        mut other_replies,
+                        mut tmp_auth,
+                        mut draining,
+                        mut drain_start_ms,
+                        mut drain_deadline_ms,
+                        listen_raw,
+                        metrics_listen_raw,
+                        now_ms,
+                        sync_watch,
+                    )
+                }
+            }
+            rx_standalone_poll_drain_push_and_async(
+                mut poll,
+                mut node,
+                mut clients,
+                mut ps_deliveries,
+                mut async_reps,
+                mut wal,
+                mut wal_io_failed,
+                mut vsr_effects,
+                mut completed,
+                mut other_replies,
+                mut tmp_auth,
+                mut draining,
+                mut drain_start_ms,
+                mut drain_deadline_ms,
+                listen_raw,
+                metrics_listen_raw,
+                now_ms,
+                sync_watch,
+            )
+            rx_metrics_poll_sweep(mut poll, mut metrics_conns, now_ms)
+            if limits.cgroup_memory_limit_bytes > 0u64 && now_ms >= last_cgroup_ms + RX_TELEMETRY_INTERVAL_MS {
+                last_cgroup_ms = now_ms
+                rx_single_cgroup_guard(
+                    mut node,
+                    mut cg_tracker,
+                    false,
+                    false,
+                    now_ms,
+                    trim_ch,
+                    trim_done,
+                )
+            }
+            if idle_timeout_ms > 0u64 && !clients.is_empty() {
+                let cids = clients.keys()
+                for ci in 0u64..cids.len() {
+                    let cid = cids[ci]
+                    let timed_out = match clients.get_view(cid) {
+                        .Some(cv) => {
+                            !cv.is_blocked
+                                && !node.pubsub.is_subscribed(cid)
+                                && now_ms >= cv.last_active_ms + idle_timeout_ms
+                        },
+                        .None => false,
+                    }
+                    if timed_out {
+                        if clients.remove(cid) is .Some(c_raw) {
+                            let c = move c_raw
+                            std.sys.Poll.deregister(mut poll, c.fd) ?? ()
+                            rx_tls_close_opt(mut c.tls)
+                            rx_close_fd(c.fd)
+                            node.on_client_disconnect(cid)
+                            node.on_client_disconnect_state(cid)
+                        }
+                    }
+                }
+            }
+            rx_wal_flush_save_and_gc(mut wal, mut node, now_ms)
+            if wal.enabled && wal.durability == DurabilityMode.QuorumRamWalAsync && wal.has_pending() {
+                match try wal.flush_sync_tracked(sync_watch) {
+                    .Ok(_) => {},
+                    .Err(e) => std.sys.Stdio.eprintln("solen: async WAL tick sync failed: $e"),
+                }
+            }
+            if wal.enabled {
+                if node.take_admin_sync_payload() is .Some(apair) {
+                    let _ = wal_persist_admin_state(wal.wal_dir, apair.1.view_of())
+                }
+            }
+            let _ = rx_wal_check_io_err(mut wal, mut wal_io_failed)
+            if (wal_io_failed || wal.is_disk_stalled()) && now_ms >= last_wal_recovery_ms + RX_WAL_RECOVERY_INTERVAL_MS {
+                last_wal_recovery_ms = now_ms
+                vsr_effects.clear()
+                completed.clear()
+                let _ = rx_wal_try_auto_recover(
+                    mut wal,
+                    mut node,
+                    mut wal_io_failed,
+                    limits.wal_ballast_bytes,
+                    sync_watch,
+                    stall_state,
+                    now_ms,
+                    mut vsr_effects,
+                    mut completed,
+                )
+                if !completed.is_empty() {
+                    let rec_reps = std.mem.take(mut completed)
+                    for rep in move rec_reps {
+                        rx_standalone_poll_deliver_bytes(
+                            mut poll,
+                            mut node,
+                            mut clients,
+                            rep.conn_id,
+                            rep.bytes.view_of(),
+                            true,
+                            mut wal,
+                            mut wal_io_failed,
+                            mut vsr_effects,
+                            mut completed,
+                            mut other_replies,
+                            mut tmp_auth,
+                            mut draining,
+                            mut drain_start_ms,
+                            mut drain_deadline_ms,
+                            listen_raw,
+                            metrics_listen_raw,
+                            now_ms,
+                            sync_watch,
+                        )
+                    }
+                    rx_standalone_poll_drain_push_and_async(
+                        mut poll,
+                        mut node,
+                        mut clients,
+                        mut ps_deliveries,
+                        mut async_reps,
+                        mut wal,
+                        mut wal_io_failed,
+                        mut vsr_effects,
+                        mut completed,
+                        mut other_replies,
+                        mut tmp_auth,
+                        mut draining,
+                        mut drain_start_ms,
+                        mut drain_deadline_ms,
+                        listen_raw,
+                        metrics_listen_raw,
+                        now_ms,
+                        sync_watch,
+                    )
+                }
+            }
+            if wal.enabled
+                && !wal_io_failed
+                && rx_periodic_due(now_ms, last_periodic_snap_ms, limits.snapshot_interval_secs, shed_elastic)
+            {
+                last_periodic_snap_ms = now_ms
+                let any_snapped: bool = false
+                for g in 0u64..node.vsr_node.groups.len() {
+                    if !node.owns_group(g) || node.vsr_node.groups[g].retired {
+                        continue
+                    }
+                    let cop = node.vsr_node.groups[g].commit_op
+                    let prev = if g < last_snap_op.len() { last_snap_op[g] } else { 0u64 }
+                    if cop > prev {
+                        match try rx_wal_persist_group_snapshot_v3_no_meta(mut wal, mut node, g.to_u16(), now_ms) {
+                            .Ok(_) => {
+                                if g < last_snap_op.len() {
+                                    last_snap_op[g] = cop
+                                }
+                                any_snapped = true
+                            },
+                            .Err(e) => {
+                                std.sys.Stdio.eprintln("solen: periodic v3 snapshot failed for group $g: $e")
+                                let _ = rx_wal_check_io_err(mut wal, mut wal_io_failed)
+                                break
+                            },
+                        }
+                    }
+                }
+                if any_snapped {
+                    match try wal.persist_meta(node) {
+                        .Ok(_) => rx_wal_gc_for_node(mut wal, node),
+                        .Err(e) => {
+                            std.sys.Stdio.eprintln("solen: periodic v3 superblock persist failed: $e")
+                            let _ = rx_wal_check_io_err(mut wal, mut wal_io_failed)
+                        },
+                    }
+                }
+            }
+            if limits.s3.enabled
+                && !wal_io_failed
+                && rx_periodic_due(now_ms, last_s3_backup_ms, limits.s3.interval_secs, shed_elastic)
+            {
+                last_s3_backup_ms = now_ms
+                let _ = rx_s3_backup_owned_groups(
+                    mut wal,
+                    mut node,
+                    limits.s3,
+                    limits.cluster_id,
+                    mut last_snap_op,
+                    mut last_s3_snap_op,
+                    mut s3_last_backup_ts,
+                    mut s3_backup_errors,
+                    mut wal_io_failed,
+                    false,
+                    true,
+                    now_ms,
+                )
+            }
+            if client_tls_ctx.is_some() || !limits.acl_file.is_empty() || !limits.requirepass_file.is_empty() {
+                tls_reload_ticks += 1u64
+                if tls_reload_ticks >= RX_TLS_RELOAD_TICKS {
+                    tls_reload_ticks = 0u64
+                    rx_tls_try_reload_opt(mut client_tls_ctx, client_tls_cfg)
+                    rx_try_hot_reload_auth_files(mut node, limits, false, mut acl_file_fp, mut requirepass_file_fp)
+                }
+            }
+            if !draining && rx_poll_signal(sig_watcher) {
+                std.sys.Stdio.eprintln("solen: shutdown signal received, draining")
+                draining = true
+                drain_start_ms = now_ms
+                drain_deadline_ms = now_ms + node.config.drain_grace_ms
+                std.sys.Poll.deregister(mut poll, listen_raw) ?? ()
+                if metrics_listen_raw >= 0i32 {
+                    std.sys.Poll.deregister(mut poll, metrics_listen_raw) ?? ()
+                }
+            }
+        }
+
+        if draining {
+            let _ = drain_start_ms
+            let pending_writes: u64 = 0u64
+            let cids = clients.keys()
+            for ci in 0u64..cids.len() {
+                if clients.get_view(cids[ci]) is .Some(cv) {
+                    pending_writes += rx_client_pending_write(cv)
+                }
+            }
+            if pending_writes == 0u64 && wal.enabled && wal.has_pending() {
+                match try wal.flush_sync_tracked(sync_watch) {
+                    .Ok(_) => {},
+                    .Err(e) => std.sys.Stdio.eprintln("solen: drain WAL flush failed: $e"),
+                }
+            }
+            if now_ms >= drain_deadline_ms
+                || (pending_writes == 0u64 && (!wal.enabled || !wal.has_pending()))
+            {
+                break
+            }
+        }
+        }
+
+        if wal.enabled {
+            match try wal.flush_sync_tracked(sync_watch) {
+                .Ok(_) => {},
+                .Err(_) => {},
+            }
+            match try wal.persist_meta(node) {
+                .Ok(_) => {},
+                .Err(_) => {},
+            }
+            wal.close()
+        }
+        rx_flag_set(wd_stop_flag)
+        if move wd_task is .Some(wt) {
+            std.tasks.Task.join_ok(move wt)
+        }
+        rx_flag_set(trim_stop)
+        std.sync.Channel.close(trim_ch)
+        if move trim_task is .Some(tt) {
+            std.tasks.Task.join_ok(move tt)
+        }
+    }
+    Shared.release_atomic(move trim_stop)
+    Shared.release_atomic(move trim_done)
+    std.sync.Channel.release(move trim_ch)
+    Shared.release_atomic(move wd_stop_flag)
+    Shared.release_atomic(move stall_state)
+    wal_sync_watch_release(move sync_watch)
+    for (_, mc) in move metrics_conns.into_entries() {
+        std.sys.Poll.deregister(mut poll, mc.fd) ?? ()
+        rx_close_fd(mc.fd)
+    }
+    for (_, c_raw) in move clients.into_entries() {
+        let c = move c_raw
+        std.sys.Poll.deregister(mut poll, c.fd) ?? ()
+        rx_tls_close_opt(mut c.tls)
+        rx_close_fd(c.fd)
+    }
+    rx_tls_server_ctx_close_opt(mut client_tls_ctx)
+    if metrics_listen_raw >= 0i32 {
+        std.sys.Poll.deregister(mut poll, metrics_listen_raw) ?? ()
+        rx_close_fd(metrics_listen_raw)
+    }
+    std.sys.Poll.deregister(mut poll, listen_raw) ?? ()
+    std.sys.Poll.close(mut poll) ?? ()
+    rx_close_fd(listen_raw)
+    exit_code
+}
+
+// ---------------------------------------------------------------------------
+// Standalone Single-Core Linux `std.sys.Uring` Fast Path
+// ---------------------------------------------------------------------------
+
+priv struct RxUringConn {
+    fd: i32
+    conn_id: u64
+    resp3: bool
+    authed: bool
+    authed_user: str
+    acl_epoch: u64
+    read_buf: std.bytes.Bytes
+    write_buf: std.bytes.Bytes
+    send_inflight: bool
+    send_off: u64
+    recv_armed: bool
+    closing: bool
+    is_blocked: bool
+    last_active_ms: u64
+    queued_cmds: std.VecDeque<RespCommand>
+}
+
+priv fn rx_uring_conn_new(fd: i32, conn_id: u64, now_ms: u64) -> RxUringConn {
+    RxUringConn {
+        fd,
+        conn_id,
+        resp3: false,
+        authed: false,
+        authed_user: "default",
+        acl_epoch: 0u64,
+        read_buf: std.bytes.Bytes.with_capacity(4096u64),
+        write_buf: std.bytes.Bytes.with_capacity(4096u64),
+        send_inflight: false,
+        send_off: 0u64,
+        recv_armed: false,
+        closing: false,
+        is_blocked: false,
+        last_active_ms: now_ms,
+        queued_cmds: std.VecDeque.new<RespCommand>(),
+    }
+}
+
+priv fn rx_uring_kick_send(
+    mut ring: std.sys.Uring,
+    mut c: RxUringConn,
+) -> bool needs { std.sys.Net } {
+    if c.send_inflight || c.write_buf.is_empty() {
+        return true
+    }
+    let fd = c.fd
+    let cid = c.conn_id
+    let tx = std.mem.take(mut c.write_buf)
+    let pushed = rx_uring_push_send(mut ring, fd, move tx, 0u64, RX_UD_SEND | cid)
+    match move pushed {
+        .Queued => {
+            c.send_inflight = true
+            c.send_off = 0u64
+            true
+        },
+        .Empty { buf } => {
+            c.write_buf = move buf
+            true
+        },
+        .Full { buf } => {
+            c.write_buf = move buf
+            false
+        },
+    }
+}
+
+priv fn rx_standalone_uring_deliver_bytes(
+    mut ring: std.sys.Uring,
+    mut node: SolenNode,
+    mut clients: Map<u64, RxUringConn>,
+    target_cid: u64,
+    bytes: [u8],
+    unblock: bool,
+    mut vsr_effects: Vec<vsr.Effect>,
+    mut draining: bool,
+    mut drain_start_ms: u64,
+    mut drain_deadline_ms: u64,
+    metrics_listen_raw: i32,
+    now_ms: u64,
+) needs { std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let .Some(c) = clients.remove(target_cid) else { return }
+    let cfd = c.fd
+    c.write_buf.push_bytes(bytes)
+    c.last_active_ms = now_ms
+    if unblock {
+        c.is_blocked = false
+    }
+    if !c.closing && !c.is_blocked && !c.queued_cmds.is_empty() {
+        while !c.closing && !c.is_blocked && !c.queued_cmds.is_empty() {
+            let .Some(qcmd) = c.queued_cmds.pop_front() else { break }
+            let op_slice = if !qcmd.args.is_empty() { qcmd.args[0u64].view_of() } else { b"" }
+            if rx_check_auth_cmd(mut node, mut c.authed, mut c.authed_user, mut c.acl_epoch, mut c.resp3, qcmd, mut c.write_buf) == RxAuthAction.Handled {
+                if c.write_buf.len() > MAX_CONN_WRITE_BUF {
+                    c.closing = true
+                    break
+                }
+                continue
+            }
+            if !op_slice.is_empty() && cmd_eq_ascii(op_slice, "PING") {
+                let arg1_opt: Option<[u8]> = if qcmd.args.len() >= 2u64 { .Some(qcmd.args[1u64].view_of()) } else { .None }
+                if rx_try_subscribed_ping(mut node, target_cid, c.resp3, qcmd.args.len(), arg1_opt, mut c.write_buf) {
+                    continue
+                }
+            }
+            if rx_is_acl_load_cmd(qcmd) {
+                let rep = rx_exec_acl_load(mut node, qcmd.args.len())
+                c.write_buf.push_bytes(rep.view_of())
+                if c.write_buf.len() > MAX_CONN_WRITE_BUF {
+                    c.closing = true
+                    break
+                }
+                continue
+            }
+            if !op_slice.is_empty() && cmd_eq_ascii(op_slice, "CLUSTERSCAN") {
+                match rx_parse_clusterscan_opts(qcmd) {
+                    .Ok(opts) => {
+                        let rep = rx_exec_clusterscan_local_group(node, qcmd, opts, now_ms, false)
+                        c.write_buf.push_bytes(rep.view_of())
+                    },
+                    .Err(msg) => resp_write_error(mut c.write_buf, msg),
+                }
+                if c.write_buf.len() > MAX_CONN_WRITE_BUF {
+                    c.closing = true
+                    break
+                }
+                continue
+            }
+            if qcmd.args.len() == 1u64 && cmd_eq_ascii(op_slice, "RESET") {
+                node.on_client_disconnect_state(target_cid)
+            }
+            let is_quit = rx_is_quit_cmd(qcmd)
+            let r3 = c.resp3
+            vsr_effects.clear()
+            let t0 = std.sys.Clock.now()
+            let outc = node.exec_command(target_cid, r3, qcmd, now_ms, mut c.write_buf, mut vsr_effects)
+            let t1 = std.sys.Clock.now()
+            let dur_us: u64 = if t1 > t0 { (t1 - t0) / 1_000u64 } else { 0u64 }
+            node.metrics.record_duration_us(op_slice, dur_us, now_ms, qcmd.args.view_of())
+            match outc {
+                .Replied => {},
+                .SwitchProtocol { resp3 } => { c.resp3 = resp3 },
+                .StartDrain => {
+                    if !draining {
+                        std.sys.Stdio.eprintln("solen: drain initiated via CLUSTER DRAIN")
+                        draining = true
+                        drain_start_ms = now_ms
+                        drain_deadline_ms = now_ms + node.config.drain_grace_ms
+                        let _ = ring.push_cancel_accept(RX_UD_ACCEPT, RX_UD_CANCEL)
+                        if metrics_listen_raw >= 0i32 {
+                            let _ = ring.push_cancel_accept(RX_UD_METRICS_ACCEPT, RX_UD_CANCEL)
+                        }
+                    }
+                },
+                .Blocked => { c.is_blocked = true },
+                .PendingReplication { .. } | .ProxyTo { .. } => {},
+            }
+            if is_quit || c.write_buf.len() > MAX_CONN_WRITE_BUF {
+                c.closing = true
+                break
+            }
+        }
+    }
+    if c.write_buf.len() > MAX_CONN_WRITE_BUF {
+        c.closing = true
+    }
+    let _ = rx_uring_kick_send(mut ring, mut c)
+    if c.closing && !c.send_inflight && c.write_buf.is_empty() {
+        if c.recv_armed {
+            let _ = ring.push_cancel_recv(RX_UD_RECV | target_cid, RX_UD_CANCEL)
+        }
+        rx_close_fd(cfd)
+        node.on_client_disconnect(target_cid)
+        node.on_client_disconnect_state(target_cid)
+    } else {
+        clients.insert(target_cid, move c)
+    }
+}
+
+priv fn rx_standalone_uring_drain_push_and_async(
+    mut ring: std.sys.Uring,
+    mut node: SolenNode,
+    mut clients: Map<u64, RxUringConn>,
+    mut ps_deliveries: Vec<PubSubDelivery>,
+    mut async_reps: Vec<CompletedReply>,
+    mut extra_reps: Vec<CompletedReply>,
+    mut vsr_effects: Vec<vsr.Effect>,
+    mut draining: bool,
+    mut drain_start_ms: u64,
+    mut drain_deadline_ms: u64,
+    metrics_listen_raw: i32,
+    now_ms: u64,
+) needs { std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    ps_deliveries.clear()
+    node.drain_pubsub(mut ps_deliveries)
+    if !ps_deliveries.is_empty() {
+        let items = std.mem.take(mut ps_deliveries)
+        for d in move items {
+            rx_standalone_uring_deliver_bytes(
+                mut ring,
+                mut node,
+                mut clients,
+                d.conn_id,
+                d.payload.view_of(),
+                false,
+                mut vsr_effects,
+                mut draining,
+                mut drain_start_ms,
+                mut drain_deadline_ms,
+                metrics_listen_raw,
+                now_ms,
+            )
+        }
+    }
+    let pushes = node.drain_pushes()
+    if !pushes.is_empty() {
+        for pair in move pushes {
+            let (p_cid, pbytes) = move pair
+            rx_standalone_uring_deliver_bytes(
+                mut ring,
+                mut node,
+                mut clients,
+                p_cid,
+                pbytes.view_of(),
+                false,
+                mut vsr_effects,
+                mut draining,
+                mut drain_start_ms,
+                mut drain_deadline_ms,
+                metrics_listen_raw,
+                now_ms,
+            )
+        }
+    }
+    if !extra_reps.is_empty() {
+        let extras = std.mem.take(mut extra_reps)
+        for rep in move extras {
+            rx_standalone_uring_deliver_bytes(
+                mut ring,
+                mut node,
+                mut clients,
+                rep.conn_id,
+                rep.bytes.view_of(),
+                true,
+                mut vsr_effects,
+                mut draining,
+                mut drain_start_ms,
+                mut drain_deadline_ms,
+                metrics_listen_raw,
+                now_ms,
+            )
+        }
+    }
+    async_reps.clear()
+    node.drain_async_replies(mut async_reps)
+    if !async_reps.is_empty() {
+        let reps = std.mem.take(mut async_reps)
+        for rep in move reps {
+            rx_standalone_uring_deliver_bytes(
+                mut ring,
+                mut node,
+                mut clients,
+                rep.conn_id,
+                rep.bytes.view_of(),
+                true,
+                mut vsr_effects,
+                mut draining,
+                mut drain_start_ms,
+                mut drain_deadline_ms,
+                metrics_listen_raw,
+                now_ms,
+            )
+        }
+    }
+}

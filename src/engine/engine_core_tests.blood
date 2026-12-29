@@ -1,0 +1,1585 @@
+namespace solen
+
+/// Builds a `RespCommand` from a slice of string tokens.
+priv fn et_cmd(parts: [str]) -> RespCommand {
+    let args: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(parts.len())
+    for i in 0u64..parts.len() {
+        args.push(std.bytes.of_str(parts[i]))
+    }
+    RespCommand { args }
+}
+
+/// Executes one command on `node` and returns `(ExecOutcome, reply_str, vsr_effects)`.
+priv fn et_exec(
+    mut node: SolenNode,
+    conn_id: u64,
+    resp3: bool,
+    parts: [str],
+    now_ms: u64,
+) -> (ExecOutcome, str, Vec<vsr.Effect>) {
+    let reply = std.bytes.Bytes.new()
+    let fx: Vec<vsr.Effect> = []
+    let outcome = node.exec_command(conn_id, resp3, et_cmd(parts), now_ms, mut reply, mut fx)
+    let txt = try {
+        reply.to_str()?
+    } catch {
+        std.Malformed { .. } => "<non-utf8>",
+    }
+    (outcome, txt, move fx)
+}
+
+/// Builds `"<prefix><n>"` as a `str`.
+priv fn et_key_str(prefix: str, n: u64) -> str {
+    let s: str = ""
+    s.push(prefix)
+    std.text.push_u64(mut s, n)
+    s
+}
+
+/// Builds a deterministic cluster `PeerSpec` for `node_id`.
+priv fn et_make_peer(node_id: u16) -> PeerSpec {
+    let host: str = "10.0.0."
+    std.text.push_u64(mut host, node_id.to_u64() + 1u64)
+    PeerSpec {
+        node_id,
+        host,
+        client_port: DEFAULT_CLIENT_PORT,
+        cluster_port: DEFAULT_CLUSTER_PORT,
+    }
+}
+
+/// Builds `count` cluster `PeerSpec`s starting at `start_id`.
+priv fn et_make_peers(start_id: u16, count: u16) -> Vec<PeerSpec> {
+    let out: Vec<PeerSpec> = Vec.with_capacity<PeerSpec>(count.to_u64())
+    for i in 0u16..count {
+        out.push(et_make_peer(start_id + i))
+    }
+    out
+}
+
+/// One wire-encoded VSR packet traveling on the in-memory test cluster bus.
+priv struct EtPacket {
+    from: u8
+    to: u8
+    wire: Vec<u8>
+}
+
+/// Deferred checkpoint transfer requested by `vsr.Effect.NeedCheckpoint`.
+@derive(Copy, Eq, Show)
+priv struct EtNeedCp {
+    dst: u8
+    group_id: u16
+    src: u8
+    cp_op: u64
+    cp_view: u64
+    cp_checksum: u64
+}
+
+/// Encodes outbound `vsr.Effect`s through `vsr.encode_message` onto the test cluster bus.
+priv fn et_enqueue_effects(
+    from_pod: u8,
+    move fx: Vec<vsr.Effect>,
+    mut disk_views: Vec<Vec<u64>>,
+    mut bus: Vec<EtPacket>,
+    mut need_cps: Vec<EtNeedCp>,
+) {
+    let fidx = from_pod.to_u64()
+    for eff in move fx {
+        match move eff {
+            vsr.Effect.Send { to, msg } => {
+                let wire_buf = std.bytes.Bytes.new()
+                if (try vsr.encode_message(msg, mut wire_buf)) is .Ok(_) {
+                    bus.push(EtPacket {
+                        from: from_pod,
+                        to,
+                        wire: std.bytes.Bytes.into_vec(move wire_buf),
+                    })
+                }
+            },
+            vsr.Effect.PersistView { group_id, view } => {
+                let gidx = group_id.to_u64()
+                if fidx < disk_views.len() && gidx < disk_views[fidx].len() {
+                    if view > disk_views[fidx][gidx] {
+                        disk_views[fidx][gidx] = view
+                    }
+                }
+            },
+            vsr.Effect.NeedCheckpoint {
+                group_id,
+                from,
+                checkpoint_op,
+                checkpoint_view,
+                checkpoint_checksum,
+            } => {
+                need_cps.push(EtNeedCp {
+                    dst: from_pod,
+                    group_id,
+                    src: from,
+                    cp_op: checkpoint_op,
+                    cp_view: checkpoint_view,
+                    cp_checksum: checkpoint_checksum,
+                })
+            },
+            vsr.Effect.Persist { .. } => {},
+            vsr.Effect.Commit { .. } => {},
+            vsr.Effect.RepairPersist { .. } => {},
+            vsr.Effect.LeaderChanged { .. }
+            | vsr.Effect.ConfigChanged { .. }
+            | vsr.Effect.NeedConfig { .. } => {},
+        }
+    }
+}
+
+/// Delivers all wire-encoded VSR messages and forkless DashTable checkpoints until quiescent.
+priv fn et_drain_bus(
+    mut pods: Vec<SolenNode>,
+    alive: [bool],
+    now_ms: u64,
+    mut disk_views: Vec<Vec<u64>>,
+    mut bus: Vec<EtPacket>,
+    mut need_cps: Vec<EtNeedCp>,
+    mut completed: Vec<(u8, CompletedReply)>,
+) {
+    let rounds: u64 = 0u64
+    while (!bus.is_empty() || !need_cps.is_empty()) && rounds < 256u64 {
+        rounds += 1u64
+
+        let batch = std.mem.take(mut bus)
+        for pkt in move batch {
+            let tidx = pkt.to.to_u64()
+            if tidx >= pods.len() || tidx >= alive.len() || !alive[tidx] {
+                continue
+            }
+            let decoded_opt: Option<vsr.Message> = try {
+                let (m, _) = vsr.decode_message(pkt.wire.view_of())?
+                .Some(move m)
+            } catch {
+                vsr.WireError.Truncated
+                | vsr.WireError.BadMagic
+                | vsr.WireError.UnsupportedVersion { .. }
+                | vsr.WireError.UnknownTag { .. }
+                | vsr.WireError.FrameTooLarge { .. }
+                | vsr.WireError.TooManyEntries { .. }
+                | vsr.WireError.MalformedEntry
+                | vsr.WireError.TrailingBytes => .None,
+            }
+            let .Some(msg) = decoded_opt else { continue }
+            let fx: Vec<vsr.Effect> = []
+            let comp: Vec<CompletedReply> = []
+            pods[tidx].on_vsr_message(move msg, now_ms, mut fx, mut comp)
+            for cr in move comp {
+                completed.push((pkt.to, move cr))
+            }
+            et_enqueue_effects(pkt.to, move fx, mut disk_views, mut bus, mut need_cps)
+        }
+
+        let cp_batch = std.mem.take(mut need_cps)
+        for req in move cp_batch {
+            let didx = req.dst.to_u64()
+            let sidx = req.src.to_u64()
+            if didx >= pods.len() || sidx >= pods.len() || !alive[didx] || !alive[sidx] {
+                continue
+            }
+            let snap = pods[sidx].encode_group_checkpoint(req.group_id, now_ms)
+            let fx: Vec<vsr.Effect> = []
+            let installed = pods[didx].install_group_checkpoint(
+                req.group_id,
+                snap.view_of(),
+                req.cp_op,
+                req.cp_view,
+                req.cp_checksum,
+                now_ms,
+                mut fx,
+            )
+            assert installed
+            et_enqueue_effects(req.dst, move fx, mut disk_views, mut bus, mut need_cps)
+        }
+    }
+}
+
+/// Ticks all alive pods in `pods` at `now_ms` and drains resulting cluster messages.
+priv fn et_tick_cluster(
+    mut pods: Vec<SolenNode>,
+    alive: [bool],
+    now_ms: u64,
+    mut disk_views: Vec<Vec<u64>>,
+    mut bus: Vec<EtPacket>,
+    mut need_cps: Vec<EtNeedCp>,
+    mut completed: Vec<(u8, CompletedReply)>,
+) {
+    for p in 0u64..pods.len() {
+        if p >= alive.len() || !alive[p] {
+            continue
+        }
+        let fx: Vec<vsr.Effect> = []
+        let comp: Vec<CompletedReply> = []
+        pods[p].on_tick(now_ms, mut fx, mut comp)
+        for cr in move comp {
+            completed.push((p.to_u8(), move cr))
+        }
+        et_enqueue_effects(p.to_u8(), move fx, mut disk_views, mut bus, mut need_cps)
+    }
+    et_drain_bus(mut pods, alive, now_ms, mut disk_views, mut bus, mut need_cps, mut completed)
+}
+
+/// Finds the active alive VSR primary pod index for `group_id` among `0..limit`.
+priv fn et_find_vsr_primary(pods: Vec<SolenNode>, alive: [bool], limit: u64, group_id: u16) -> Option<u64> {
+    let gidx = group_id.to_u64()
+    for p in 0u64..limit {
+        if p < pods.len() && p < alive.len() && alive[p] && pods[p].vsr_node.groups[gidx].is_primary() {
+            return .Some(p)
+        }
+    }
+    .None
+}
+
+/// Collects `per_group` distinct keys for every group `0..num_groups` (total `per_group * num_groups` keys).
+priv fn et_generate_keys_per_group(
+    pt: PlacementTable,
+    prefix: str,
+    per_group: u64,
+) -> Vec<(u16, str)> {
+    let ng = pt.num_groups.to_u64()
+    let counts: Vec<u64> = Vec.with_capacity<u64>(ng)
+    for _ in 0u64..ng {
+        counts.push(0u64)
+    }
+    let out: Vec<(u16, str)> = Vec.with_capacity<(u16, str)>(ng * per_group)
+    let want = ng * per_group
+    let seq: u64 = 0u64
+    while out.len() < want && seq < 100_000u64 {
+        let k = et_key_str(prefix, seq)
+        seq += 1u64
+        let kbytes = std.bytes.of_str(k)
+        let gid = pt.group_for_slot(vsr.redis_hash_slot(kbytes.view_of()))
+        let gidx = gid.to_u64()
+        if counts[gidx] < per_group {
+            counts[gidx] += 1u64
+            out.push((gid, move k))
+        }
+    }
+    out
+}
+
+/// Checks directly whether `node.stores[gid]` holds `key` with exact string bytes `want_val` at `now_ms`.
+priv fn et_store_has_str(node: SolenNode, gid: u16, key: str, want_val: str, now_ms: u64) -> bool {
+    let gidx = gid.to_u64()
+    if gidx >= node.stores.len() {
+        return false
+    }
+    let kbytes = std.bytes.of_str(key)
+    let wbytes = std.bytes.of_str(want_val)
+    let h = hash_key(kbytes.view_of())
+    let .Some(loc) = node.stores[gidx].table.locate(kbytes.view_of(), h) else {
+        return false
+    }
+    let meta = node.stores[gidx].table.get_at_meta(loc.0, loc.1, loc.2)
+    if meta.expire_at_ms > NO_EXPIRE && meta.expire_at_ms <= now_ms {
+        return false
+    }
+    match node.stores[gidx].table.get_at_val(loc.0, loc.1, loc.2) {
+        .Some(v) => {
+            let got: Option<Vec<u8>> = try {
+                .Some(v.as_string_bytes()?)
+            } catch {
+                KvError.WrongType
+                | KvError.NotInteger
+                | KvError.NotFloat
+                | KvError.SyntaxError
+                | KvError.OutOfRange
+                | KvError.OutOfMemory
+                | KvError.InvalidArgs
+                | KvError.InternalError => .None,
+            }
+            match got {
+                .Some(b) => std.bytes.eq(b.view_of(), wbytes.view_of()),
+                .None => false,
+            }
+        },
+        .None => false,
+    }
+}
+
+/// Formats an expected RESP bulk string `"$<len>\r\n<val>\r\n"`.
+priv fn et_bulk(val: str) -> str {
+    let b = std.bytes.Bytes.new()
+    resp_write_bulk_str(mut b, val)
+    try {
+        b.to_str()?
+    } catch {
+        std.Malformed { .. } => "<non-utf8>",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test 1: Full RF=1 Data Types, TTL, Valkey 9 HEXPIRE/HPTTL, RESP3, MULTI/EXEC
+// ---------------------------------------------------------------------------
+
+test "engine_rf1_all_data_types_ttl_hexpire_and_multi_exec" {
+    let cfg = ServerConfig {
+        node_id: 0u16,
+        host: "127.0.0.1",
+        client_port: DEFAULT_CLIENT_PORT,
+        cluster_port: DEFAULT_CLUSTER_PORT,
+        role: NodeRole.Standalone,
+        num_groups: DEFAULT_NUM_GROUPS,
+        replication_factor: 1u8,
+        num_cores: 2u16,
+    }
+    let node = SolenNode.new(cfg)?
+    let t0: u64 = 10_000u64
+
+    // Server & protocol commands (RESP2 + HELLO 3 switch).
+    let (o1, r1, _) = et_exec(mut node, 1u64, false, ["PING"], t0)
+    assert o1 == ExecOutcome.Replied && r1 == "+PONG\r\n"
+    let (_, r2, _) = et_exec(mut node, 1u64, false, ["PING", "hi"], t0)
+    assert r2 == "$2\r\nhi\r\n"
+    let (_, r3, _) = et_exec(mut node, 1u64, false, ["ECHO", "solen"], t0)
+    assert r3 == "$5\r\nsolen\r\n"
+    let spec_cnt = eng_ext_cmd_specs().len()
+    let (_, r_cmd, _) = et_exec(mut node, 1u64, false, ["COMMAND"], t0)
+    assert r_cmd.starts_with("*$spec_cnt\r\n") && r_cmd.contains("$3\r\nset\r\n")
+    let (_, r_cmd_cnt, _) = et_exec(mut node, 1u64, false, ["COMMAND", "COUNT"], t0)
+    assert r_cmd_cnt == ":$spec_cnt\r\n"
+    let (_, r_cmd_info, _) = et_exec(mut node, 1u64, false, ["COMMAND", "INFO", "SET", "NOPE"], t0)
+    assert r_cmd_info.starts_with("*2\r\n*6\r\n$3\r\nset\r\n") && r_cmd_info.ends_with("$-1\r\n")
+    let (_, r_cmd_gk, _) = et_exec(mut node, 1u64, false, ["COMMAND", "GETKEYS", "XREAD", "COUNT", "1", "STREAMS", "s1", "0-0"], t0)
+    assert r_cmd_gk == "*1\r\n$2\r\ns1\r\n"
+    let (_, r_cid, _) = et_exec(mut node, 7u64, false, ["CLIENT", "ID"], t0)
+    assert r_cid == ":7\r\n"
+    let (_, r_cname, _) = et_exec(mut node, 7u64, false, ["CLIENT", "SETNAME", "bench"], t0)
+    assert r_cname == "+OK\r\n"
+    let (o_h3, r_h3, _) = et_exec(mut node, 1u64, false, ["HELLO", "3"], t0)
+    assert o_h3 == ExecOutcome.SwitchProtocol { resp3: true }
+    assert r_h3.starts_with("%7\r\n") && r_h3.contains("$5\r\nsolen\r\n") && r_h3.contains(":3\r\n")
+    let (o_dr, r_dr, _) = et_exec(mut node, 1u64, true, ["CLUSTER", "DRAIN"], t0)
+    assert o_dr == ExecOutcome.StartDrain && r_dr == "+OK\r\n"
+
+    // Strings: SET flags (NX, XX, GET, EX, KEEPTTL), SETNX, SETEX, MSET/MGET, INCRBY, APPEND, STRLEN, GETDEL, GETEX.
+    let (_, s1, _) = et_exec(mut node, 1u64, false, ["SET", "k1", "v1"], t0)
+    assert s1 == "+OK\r\n"
+    let (_, s_nx_fail, _) = et_exec(mut node, 1u64, false, ["SET", "k1", "v2", "NX"], t0)
+    assert s_nx_fail == "$-1\r\n"
+    let (_, s_xx_get, _) = et_exec(mut node, 1u64, false, ["SET", "k1", "v2", "XX", "GET", "EX", "10"], t0)
+    assert s_xx_get == "$2\r\nv1\r\n"
+    let (_, s_keep, _) = et_exec(mut node, 1u64, false, ["SET", "k1", "v3", "KEEPTTL"], t0)
+    assert s_keep == "+OK\r\n"
+    let (_, r_pttl, _) = et_exec(mut node, 1u64, false, ["PTTL", "k1"], t0)
+    assert r_pttl == ":10000\r\n"
+    let (_, r_ttl, _) = et_exec(mut node, 1u64, false, ["TTL", "k1"], t0)
+    assert r_ttl == ":10\r\n"
+    let (_, r_get_k1, _) = et_exec(mut node, 1u64, false, ["GET", "k1"], t0)
+    assert r_get_k1 == "$2\r\nv3\r\n"
+
+    // Counter arithmetic, APPEND, STRLEN, GETEX, GETDEL, MSET/MGET.
+    let (_, c1, _) = et_exec(mut node, 1u64, false, ["INCR", "cnt"], t0)
+    assert c1 == ":1\r\n"
+    let (_, c2, _) = et_exec(mut node, 1u64, false, ["INCRBY", "cnt", "41"], t0)
+    assert c2 == ":42\r\n"
+    let (_, c3, _) = et_exec(mut node, 1u64, false, ["DECRBY", "cnt", "2"], t0)
+    assert c3 == ":40\r\n"
+    let (_, app, _) = et_exec(mut node, 1u64, false, ["APPEND", "cnt", "0"], t0)
+    assert app == ":3\r\n"
+    let (_, slen, _) = et_exec(mut node, 1u64, false, ["STRLEN", "cnt"], t0)
+    assert slen == ":3\r\n"
+    let (_, gex, _) = et_exec(mut node, 1u64, false, ["GETEX", "cnt", "PX", "5000"], t0)
+    assert gex == "$3\r\n400\r\n"
+    let (_, gex_ttl, _) = et_exec(mut node, 1u64, false, ["PTTL", "cnt"], t0)
+    assert gex_ttl == ":5000\r\n"
+    let (_, gdel, _) = et_exec(mut node, 1u64, false, ["GETDEL", "cnt"], t0)
+    assert gdel == "$3\r\n400\r\n"
+    let (_, gdel_gone, _) = et_exec(mut node, 1u64, true, ["GET", "cnt"], t0)
+    assert gdel_gone == "_\r\n"
+
+    let (_, mset_r, _) = et_exec(mut node, 1u64, false, ["MSET", "m1", "a", "m2", "b"], t0)
+    assert mset_r == "+OK\r\n"
+    let (_, mget_r, _) = et_exec(mut node, 1u64, true, ["MGET", "m1", "missing", "m2"], t0)
+    assert mget_r == "*3\r\n$1\r\na\r\n_\r\n$1\r\nb\r\n"
+
+    // Generic: TYPE, EXISTS, EXPIRE, PERSIST, RENAME, DEL, SCAN, and proactive on_tick expiration.
+    let (_, ty_s, _) = et_exec(mut node, 1u64, false, ["TYPE", "m1"], t0)
+    assert ty_s == "+string\r\n"
+    let (_, ex_r, _) = et_exec(mut node, 1u64, false, ["EXISTS", "m1", "m2", "nope"], t0)
+    assert ex_r == ":2\r\n"
+    let (_, ren_r, _) = et_exec(mut node, 1u64, false, ["RENAME", "m2", "m2_renamed"], t0)
+    assert ren_r == "+OK\r\n"
+    let (_, exp_r, _) = et_exec(mut node, 1u64, false, ["EXPIRE", "m1", "2"], t0)
+    assert exp_r == ":1\r\n"
+    let (_, per_r, _) = et_exec(mut node, 1u64, false, ["PERSIST", "m1"], t0)
+    assert per_r == ":1\r\n"
+    let (_, ttl_m1, _) = et_exec(mut node, 1u64, false, ["TTL", "m1"], t0)
+    assert ttl_m1 == ":-1\r\n"
+    let (_, del_r, _) = et_exec(mut node, 1u64, false, ["DEL", "m2_renamed", "nope"], t0)
+    assert del_r == ":1\r\n"
+
+    // Hash + Valkey 9 HEXPIRE / HPTTL + RESP3 map encoding.
+    let (_, hs1, _) = et_exec(mut node, 1u64, true, ["HSET", "h1", "f1", "val1", "f2", "val2"], t0)
+    assert hs1 == ":2\r\n"
+    let (_, ty_h, _) = et_exec(mut node, 1u64, true, ["TYPE", "h1"], t0)
+    assert ty_h == "+hash\r\n"
+    let (_, hexp, _) = et_exec(mut node, 1u64, true, ["HEXPIRE", "h1", "5", "FIELDS", "1", "f1"], t0)
+    assert hexp == "*1\r\n:1\r\n"
+    let (_, hpttl1, _) = et_exec(mut node, 1u64, true, ["HPTTL", "h1", "FIELDS", "2", "f1", "f2"], t0)
+    assert hpttl1 == "*2\r\n:5000\r\n:-1\r\n"
+    let (_, hga_r3, _) = et_exec(mut node, 1u64, true, ["HGETALL", "h1"], t0)
+    assert hga_r3.starts_with("%2\r\n") && hga_r3.contains("$4\r\nval1\r\n") && hga_r3.contains("$4\r\nval2\r\n")
+    // Advance clock +5,000ms -> f1 expires while f2 survives!
+    let (_, hg_exp, _) = et_exec(mut node, 1u64, true, ["HGET", "h1", "f1"], t0 + 5_000u64)
+    assert hg_exp == "_\r\n"
+    let (_, hg_live, _) = et_exec(mut node, 1u64, true, ["HGET", "h1", "f2"], t0 + 5_000u64)
+    assert hg_live == "$4\r\nval2\r\n"
+    let (_, hlen_after, _) = et_exec(mut node, 1u64, true, ["HLEN", "h1"], t0 + 5_000u64)
+    assert hlen_after == ":1\r\n"
+
+    // Set commands.
+    let (_, sa1, _) = et_exec(mut node, 1u64, false, ["SADD", "s1", "10", "20", "alpha", "10"], t0)
+    assert sa1 == ":3\r\n"
+    let (_, si1, _) = et_exec(mut node, 1u64, false, ["SISMEMBER", "s1", "alpha"], t0)
+    assert si1 == ":1\r\n"
+    let (_, sc1, _) = et_exec(mut node, 1u64, false, ["SCARD", "s1"], t0)
+    assert sc1 == ":3\r\n"
+    let (_, sr1, _) = et_exec(mut node, 1u64, false, ["SREM", "s1", "20", "missing"], t0)
+    assert sr1 == ":1\r\n"
+    let (_, sm1, _) = et_exec(mut node, 1u64, false, ["SMEMBERS", "s1"], t0)
+    assert sm1.starts_with("*2\r\n") && sm1.contains("$2\r\n10\r\n") && sm1.contains("$5\r\nalpha\r\n")
+
+    // List commands.
+    let (_, lp1, _) = et_exec(mut node, 1u64, false, ["LPUSH", "l1", "b", "a"], t0)
+    assert lp1 == ":2\r\n"
+    let (_, rp1, _) = et_exec(mut node, 1u64, false, ["RPUSH", "l1", "c", "d"], t0)
+    assert rp1 == ":4\r\n"
+    let (_, ll1, _) = et_exec(mut node, 1u64, false, ["LLEN", "l1"], t0)
+    assert ll1 == ":4\r\n"
+    let (_, lr1, _) = et_exec(mut node, 1u64, false, ["LRANGE", "l1", "0", "-1"], t0)
+    assert lr1 == "*4\r\n$1\r\na\r\n$1\r\nb\r\n$1\r\nc\r\n$1\r\nd\r\n"
+    let (_, li1, _) = et_exec(mut node, 1u64, false, ["LINDEX", "l1", "-2"], t0)
+    assert li1 == "$1\r\nc\r\n"
+    let (_, lpop1, _) = et_exec(mut node, 1u64, false, ["LPOP", "l1"], t0)
+    assert lpop1 == "$1\r\na\r\n"
+    let (_, rpop1, _) = et_exec(mut node, 1u64, false, ["RPOP", "l1"], t0)
+    assert rpop1 == "$1\r\nd\r\n"
+
+    // ZSet (B+Tree) commands + RESP3 double formatting.
+    let (_, za1, _) = et_exec(mut node, 1u64, true, ["ZADD", "z1", "10.5", "alice", "20", "bob", "15", "carol"], t0)
+    assert za1 == ":3\r\n"
+    let (_, zsc, _) = et_exec(mut node, 1u64, true, ["ZSCORE", "z1", "alice"], t0)
+    assert zsc == ",10.5\r\n"
+    let (_, zrk, _) = et_exec(mut node, 1u64, true, ["ZRANK", "z1", "carol"], t0)
+    assert zrk == ":1\r\n"
+    let (_, zcd, _) = et_exec(mut node, 1u64, true, ["ZCARD", "z1"], t0)
+    assert zcd == ":3\r\n"
+    let (_, zrng, _) = et_exec(mut node, 1u64, true, ["ZRANGE", "z1", "0", "-1"], t0)
+    assert zrng == "*3\r\n$5\r\nalice\r\n$5\r\ncarol\r\n$3\r\nbob\r\n"
+    let (_, zrev, _) = et_exec(mut node, 1u64, true, ["ZREVRANGE", "z1", "0", "1"], t0)
+    assert zrev == "*2\r\n$3\r\nbob\r\n$5\r\ncarol\r\n"
+    let (_, zbs, _) = et_exec(mut node, 1u64, true, ["ZRANGEBYSCORE", "z1", "(10.5", "20"], t0)
+    assert zbs == "*2\r\n$5\r\ncarol\r\n$3\r\nbob\r\n"
+    let (_, zinc, _) = et_exec(mut node, 1u64, true, ["ZINCRBY", "z1", "10", "alice"], t0)
+    assert zinc == ",20.5\r\n"
+    let (_, zrm, _) = et_exec(mut node, 1u64, true, ["ZREM", "z1", "bob"], t0)
+    assert zrm == ":1\r\n"
+
+    // MULTI / EXEC & MULTI / DISCARD.
+    let (_, mq0, _) = et_exec(mut node, 99u64, false, ["MULTI"], t0)
+    assert mq0 == "+OK\r\n"
+    let (_, mq1, _) = et_exec(mut node, 99u64, false, ["SET", "tx_k", "10"], t0)
+    assert mq1 == "+QUEUED\r\n"
+    let (_, mq2, _) = et_exec(mut node, 99u64, false, ["INCRBY", "tx_k", "5"], t0)
+    assert mq2 == "+QUEUED\r\n"
+    let (_, mq3, _) = et_exec(mut node, 99u64, false, ["GET", "tx_k"], t0)
+    assert mq3 == "+QUEUED\r\n"
+    let (_, mexec, _) = et_exec(mut node, 99u64, false, ["EXEC"], t0)
+    assert mexec == "*3\r\n+OK\r\n:15\r\n$2\r\n15\r\n"
+
+    let (_, md0, _) = et_exec(mut node, 99u64, false, ["MULTI"], t0)
+    assert md0 == "+OK\r\n"
+    let (_, md1, _) = et_exec(mut node, 99u64, false, ["SET", "tx_discard", "nope"], t0)
+    assert md1 == "+QUEUED\r\n"
+    let (_, md2, _) = et_exec(mut node, 99u64, false, ["DISCARD"], t0)
+    assert md2 == "+OK\r\n"
+    let (_, md3, _) = et_exec(mut node, 99u64, false, ["GET", "tx_discard"], t0)
+    assert md3 == "$-1\r\n"
+
+    // Proactive TTL expiration via on_tick sweeps `k1` after +10,000ms.
+    let tick_fx: Vec<vsr.Effect> = []
+    let tick_comp: Vec<CompletedReply> = []
+    node.on_tick(t0 + 10_500u64, mut tick_fx, mut tick_comp)
+    assert node.total_expired >= 1u64
+    let (_, k1_gone, _) = et_exec(mut node, 1u64, false, ["GET", "k1"], t0 + 10_500u64)
+    assert k1_gone == "$-1\r\n"
+
+    // SCAN with MATCH finds `tx_k` cleanly and skips expired `k1`.
+    let (_, scan_r, _) = et_exec(mut node, 1u64, false, ["SCAN", "0", "MATCH", "tx_*", "COUNT", "100"], t0 + 10_500u64)
+    assert scan_r.contains("$4\r\ntx_k\r\n") && !scan_r.contains("k1")
+
+    // Disconnect cleanup + FLUSHDB.
+    let (_, _, _) = et_exec(mut node, 55u64, false, ["MULTI"], t0)
+    node.on_client_disconnect(55u64)
+    let (_, exec_after_dc, _) = et_exec(mut node, 55u64, false, ["EXEC"], t0)
+    assert exec_after_dc.starts_with("-ERR EXEC without MULTI")
+
+    let (_, fl, _) = et_exec(mut node, 1u64, false, ["FLUSHDB"], t0 + 10_500u64)
+    assert fl == "+OK\r\n"
+    assert node.total_keys(t0 + 10_500u64) == 0u64
+}
+
+// ---------------------------------------------------------------------------
+// Test 2: SIEVE Eviction Under maxmemory_bytes (Hot Keys Resident, Cold Evicted)
+// ---------------------------------------------------------------------------
+
+test "engine_rf1_sieve_eviction_under_maxmemory" {
+    // 4 KiB budget with SIEVE policy; all keys share hash-tag `{sieve}` so they exercise one DashTable hand.
+    let cfg = ServerConfig {
+        node_id: 0u16,
+        host: "127.0.0.1",
+        role: NodeRole.Standalone,
+        num_groups: DEFAULT_NUM_GROUPS,
+        replication_factor: 1u8,
+        maxmemory_bytes: 4096u64,
+        eviction: EvictionPolicy.Sieve,
+    }
+    let node = SolenNode.new(cfg)?
+    let payload: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let t0: u64 = 1_000u64
+
+    // Insert 6 hot keys and read each one to set its 1-bit SIEVE visited flag.
+    for i in 0u64..6u64 {
+        let hk = et_key_str("{sieve}:hot:", i)
+        let (_, r, _) = et_exec(mut node, 1u64, false, ["SET", hk, payload.clone()], t0)
+        assert r == "+OK\r\n"
+    }
+    for i in 0u64..6u64 {
+        let hk = et_key_str("{sieve}:hot:", i)
+        let (_, g, _) = et_exec(mut node, 1u64, false, ["GET", hk], t0)
+        assert g == et_bulk(payload)
+    }
+
+    // Stream 30 cold one-hit keys (~7 KiB total >> 4 KiB budget), re-touching hot keys periodically
+    // to model a skewed Zipfian workload while forcing repeated SIEVE sweeps.
+    for i in 0u64..30u64 {
+        let ck = et_key_str("{sieve}:cold:", i)
+        let (_, r, _) = et_exec(mut node, 1u64, false, ["SET", ck, payload.clone()], t0)
+        assert r == "+OK\r\n"
+        if i % 4u64 == 3u64 {
+            for hi in 0u64..6u64 {
+                let hk = et_key_str("{sieve}:hot:", hi)
+                let _ = et_exec(mut node, 1u64, false, ["GET", hk], t0)
+            }
+        }
+    }
+
+    assert node.total_evictions > 0u64
+    assert node.total_memory_bytes() <= 4096u64
+
+    // All 6 hot keys must remain resident!
+    for i in 0u64..6u64 {
+        let hk = et_key_str("{sieve}:hot:", i)
+        let (_, g, _) = et_exec(mut node, 1u64, false, ["GET", hk], t0)
+        assert g == et_bulk(payload)
+    }
+
+    // Many early cold keys must have been evicted to stay within maxmemory_bytes.
+    let cold_missing: u64 = 0u64
+    for i in 0u64..30u64 {
+        let ck = et_key_str("{sieve}:cold:", i)
+        let (_, g, _) = et_exec(mut node, 1u64, false, ["GET", ck], t0)
+        if g == "$-1\r\n" {
+            cold_missing += 1u64
+        }
+    }
+    assert cold_missing >= 10u64
+
+    // Switching to NoEviction fails closed with OOM once over budget.
+    let (_, pol_ok, _) = et_exec(mut node, 1u64, false, ["CONFIG", "SET", "maxmemory-policy", "noeviction"], t0)
+    assert pol_ok == "+OK\r\n"
+    let (_, oom_r, _) = et_exec(mut node, 1u64, false, ["SET", "{sieve}:oom", payload.clone()], t0)
+    assert oom_r.starts_with("-OOM ")
+}
+
+// ---------------------------------------------------------------------------
+// Test 3: 3-Pod HA Active-Active, Kill Pod 0 (Zero Loss), Volatile Reboot Recovery
+// ---------------------------------------------------------------------------
+
+test "engine_3pod_ha_active_active_kill_pod_zero_loss_and_volatile_recovery" {
+    let peers = et_make_peers(0u16, 3u16)
+    let pods: Vec<SolenNode> = Vec.with_capacity<SolenNode>(3u64)
+    let disk_views: Vec<Vec<u64>> = Vec.with_capacity<Vec<u64>>(3u64)
+    for nid in 0u16..3u16 {
+        let cfg = ServerConfig {
+            node_id: nid,
+            host: peers[nid.to_u64()].host.clone(),
+            client_port: DEFAULT_CLIENT_PORT,
+            cluster_port: DEFAULT_CLUSTER_PORT,
+            role: NodeRole.Cluster,
+            num_groups: DEFAULT_NUM_GROUPS,
+            replication_factor: 3u8,
+            num_cores: 2u16,
+            durability: DurabilityMode.QuorumRam,
+            routing: ClusterRoutingMode.MovedRedirect,
+            peers: peers.clone(),
+        }
+        pods.push(SolenNode.new(cfg)?)
+        let dv: Vec<u64> = Vec.with_capacity<u64>(DEFAULT_NUM_GROUPS.to_u64())
+        for _ in 0u64..DEFAULT_NUM_GROUPS.to_u64() {
+            dv.push(0u64)
+        }
+        disk_views.push(move dv)
+    }
+
+    let alive: [bool; 3] = [true, true, true]
+    let bus: Vec<EtPacket> = []
+    let need_cps: Vec<EtNeedCp> = []
+    let completed: Vec<(u8, CompletedReply)> = []
+
+    // Establish initial leader leases on all 12 groups across all 3 pods.
+    et_tick_cluster(mut pods, alive, 100u64, mut disk_views, mut bus, mut need_cps, mut completed)
+
+    // Verify all 3 pods lead 4 groups each (active-active).
+    for p in 0u64..3u64 {
+        let prims: u64 = 0u64
+        for g in 0u64..12u64 {
+            if pods[p].vsr_node.groups[g].is_primary() {
+                prims += 1u64
+            }
+        }
+        assert prims == 4u64
+    }
+
+    // Generate 36 keys (3 keys per each of the 12 groups).
+    let keys36 = et_generate_keys_per_group(pods[0u64].placement, "ha:", 3u64)
+    assert keys36.len() == 36u64
+
+    // Verify `-MOVED` redirect when sending a group-0 key to non-owner Pod 1.
+    let g0_key: str = ""
+    for i in 0u64..keys36.len() {
+        if keys36[i].0 == 0u16 {
+            g0_key = keys36[i].1.clone()
+            break
+        }
+    }
+    let (red_out, red_reply, red_fx) = et_exec(mut pods[1u64], 500u64, false, ["GET", g0_key.clone()], 120u64)
+    assert red_out == ExecOutcome.Replied
+    assert red_fx.is_empty()
+    assert red_reply.starts_with("-MOVED ") && red_reply.contains("10.0.0.1:6379")
+
+    // Write all 36 keys active-active to their owning group primaries (all 3 pods serving writes!).
+    let expected: Vec<(u16, str, str)> = Vec.with_capacity<(u16, str, str)>(49u64)
+    for i in 0u64..keys36.len() {
+        let gid = keys36[i].0
+        let k = keys36[i].1.clone()
+        let v = et_key_str("val_", i)
+        let prim = (gid % 3u16).to_u64()
+        let (out, rep, fx) = et_exec(mut pods[prim], 1000u64 + i, false, ["SET", k.clone(), v.clone()], 120u64)
+        assert out is .PendingReplication { .. }
+        assert rep == ""
+        et_enqueue_effects(prim.to_u8(), move fx, mut disk_views, mut bus, mut need_cps)
+        expected.push((gid, move k, move v))
+    }
+
+    // Drain VSR messages -> quorum commits all 36 writes with +OK replies.
+    et_drain_bus(mut pods, alive, 120u64, mut disk_views, mut bus, mut need_cps, mut completed)
+    assert completed.len() == 36u64
+    for i in 0u64..completed.len() {
+        let rtxt = try {
+            std.bytes.to_str(completed[i].1.bytes.view_of())?
+        } catch {
+            std.Malformed { .. } => "<non-utf8>",
+        }
+        assert rtxt == "+OK\r\n"
+    }
+    completed.clear()
+
+    // Heartbeat tick so all backups receive Commit notices and converge byte-for-byte.
+    et_tick_cluster(mut pods, alive, 180u64, mut disk_views, mut bus, mut need_cps, mut completed)
+    for p in 0u64..3u64 {
+        assert pods[p].total_keys(180u64) == 36u64
+    }
+
+    // Verify 0-RTT reads on each owning primary and full 3-pod convergence.
+    for i in 0u64..expected.len() {
+        let gid = expected[i].0
+        let k = expected[i].1.clone()
+        let v = expected[i].2.clone()
+        let prim = (gid % 3u16).to_u64()
+        let (out, rep, fx) = et_exec(mut pods[prim], 2000u64 + i, false, ["GET", k.clone()], 180u64)
+        assert out == ExecOutcome.Replied
+        assert fx.is_empty()
+        assert rep == et_bulk(v)
+        for p in 0u64..3u64 {
+            assert et_store_has_str(pods[p], gid, k, v, 180u64)
+        }
+    }
+
+    // ---- KILL POD 0! ----
+    alive[0u64] = false
+
+    // Advance time in 50ms ticks across Pods 1 & 2 to trigger VSR view change on Pod 0's 4 groups
+    // and wait past post-failover `lease_not_before_ms` (+150ms) so 0-RTT read leases refresh.
+    let now: u64 = 250u64
+    while now <= 750u64 {
+        et_tick_cluster(mut pods, alive, now, mut disk_views, mut bus, mut need_cps, mut completed)
+        now += 50u64
+    }
+
+    // Every single one of all 12 groups (100% of 16,384 slots) must have an active primary on Pod 1 or Pod 2!
+    for g in 0u16..12u16 {
+        let p_opt = et_find_vsr_primary(pods, alive, 3u64, g)
+        assert p_opt is .Some(_)
+        let .Some(pid) = p_opt else { return }
+        assert pid == 1u64 || pid == 2u64
+    }
+
+    // Zero lost acked keys: all 36 keys are readable via 0-RTT GET on the surviving primaries!
+    for i in 0u64..expected.len() {
+        let gid = expected[i].0
+        let k = expected[i].1.clone()
+        let v = expected[i].2.clone()
+        let .Some(prim) = et_find_vsr_primary(pods, alive, 3u64, gid) else {
+            assert false
+            return
+        }
+        let (out, rep, fx) = et_exec(mut pods[prim], 3000u64 + i, false, ["GET", k], 750u64)
+        assert out == ExecOutcome.Replied
+        assert fx.is_empty()
+        assert rep == et_bulk(v)
+    }
+
+    // Continue serving writes across all 12 groups (12 more keys) while Pod 0 is dead!
+    let extra12 = et_generate_keys_per_group(pods[1u64].placement, "post_crash:", 1u64)
+    assert extra12.len() == 12u64
+    for i in 0u64..extra12.len() {
+        let gid = extra12[i].0
+        let k = extra12[i].1.clone()
+        let v = et_key_str("pc_val_", i)
+        let .Some(prim) = et_find_vsr_primary(pods, alive, 3u64, gid) else {
+            assert false
+            return
+        }
+        let (out, _, fx) = et_exec(mut pods[prim], 4000u64 + i, false, ["SET", k.clone(), v.clone()], 760u64)
+        assert out is .PendingReplication { .. }
+        et_enqueue_effects(prim.to_u8(), move fx, mut disk_views, mut bus, mut need_cps)
+        expected.push((gid, move k, move v))
+    }
+    et_drain_bus(mut pods, alive, 760u64, mut disk_views, mut bus, mut need_cps, mut completed)
+    assert completed.len() == 12u64
+    completed.clear()
+
+    // Compact VSR checkpoints on groups 0..6 on their active primaries so Pod 0 recovery tests
+    // BOTH forkless DashTable checkpoint transfer (groups 0..6) AND VSR log replay (groups 6..12).
+    for g in 0u16..6u16 {
+        let .Some(prim) = et_find_vsr_primary(pods, alive, 3u64, g) else {
+            assert false
+            return
+        }
+        let cop = pods[prim].vsr_node.groups[g.to_u64()].commit_op
+        assert cop > 0u64
+        assert pods[prim].vsr_node.groups[g.to_u64()].take_checkpoint(cop)
+    }
+
+    // Write 1 post-checkpoint delta key into group 0 (in checkpointed range 0..6) so Pod 0 must apply
+    // BOTH the forkless DashTable checkpoint AND the post-checkpoint VSR log tail!
+    let post_cp_pool = et_generate_keys_per_group(pods[1u64].placement, "post_cp:", 1u64)
+    let delta_key: str = ""
+    for i in 0u64..post_cp_pool.len() {
+        if post_cp_pool[i].0 == 0u16 {
+            delta_key = post_cp_pool[i].1.clone()
+            break
+        }
+    }
+    assert !delta_key.is_empty()
+    let delta_gid: u16 = 0u16
+    let .Some(delta_prim) = et_find_vsr_primary(pods, alive, 3u64, delta_gid) else {
+        assert false
+        return
+    }
+    let (dout, _, dfx) = et_exec(mut pods[delta_prim], 4999u64, false, ["SET", delta_key.clone(), "after_cp"], 780u64)
+    assert dout is .PendingReplication { .. }
+    et_enqueue_effects(delta_prim.to_u8(), move dfx, mut disk_views, mut bus, mut need_cps)
+    expected.push((delta_gid, move delta_key, "after_cp"))
+    et_drain_bus(mut pods, alive, 780u64, mut disk_views, mut bus, mut need_cps, mut completed)
+    assert completed.len() == 1u64
+    completed.clear()
+
+    et_tick_cluster(mut pods, alive, 840u64, mut disk_views, mut bus, mut need_cps, mut completed)
+    assert expected.len() == 49u64
+    assert pods[1u64].total_keys(840u64) == 49u64
+    assert pods[2u64].total_keys(840u64) == 49u64
+
+    // ---- RESTART POD 0 WITH BLANK EPHEMERAL RAM (VSR §4.3 volatile reboot) ----
+    alive[0u64] = true
+    let rec_fx: Vec<vsr.Effect> = []
+    let p0_views = disk_views[0u64].clone()
+    pods[0u64].reboot_volatile(p0_views.view_of(), 42u64, 870u64, mut rec_fx)
+    assert pods[0u64].total_keys(870u64) == 0u64
+    et_enqueue_effects(0u8, move rec_fx, mut disk_views, mut bus, mut need_cps)
+    et_drain_bus(mut pods, alive, 870u64, mut disk_views, mut bus, mut need_cps, mut completed)
+
+    // Tick cluster to finish any remaining recovery / commit tail sync.
+    et_tick_cluster(mut pods, alive, 920u64, mut disk_views, mut bus, mut need_cps, mut completed)
+    et_tick_cluster(mut pods, alive, 970u64, mut disk_views, mut bus, mut need_cps, mut completed)
+
+    // Verify Pod 0 returned to Normal on all 12 groups and recovered 100% of all 49 keys!
+    for g in 0u64..12u64 {
+        assert pods[0u64].vsr_node.groups[g].status is .Normal
+    }
+    assert pods[0u64].total_keys(970u64) == 49u64
+    for i in 0u64..expected.len() {
+        assert et_store_has_str(pods[0u64], expected[i].0, expected[i].1, expected[i].2, 970u64)
+        assert et_store_has_str(pods[1u64], expected[i].0, expected[i].1, expected[i].2, 970u64)
+        assert et_store_has_str(pods[2u64], expected[i].0, expected[i].1, expected[i].2, 970u64)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test 4: Elastic 3 <-> 6 Pod Scaling With Real Forkless Snapshots & Zero Data Loss
+// ---------------------------------------------------------------------------
+
+/// Drives all `PlacementAction`s while streaming real `encode_group_checkpoint` -> `install_group_checkpoint`
+/// snapshots across `pods` and evacuating old stores only after `CommitSwap`.
+priv fn et_install_snap_sync(
+    mut dst: SolenNode,
+    group_id: u16,
+    snap: [u8],
+    now_ms: u64,
+) -> bool {
+    let gidx = group_id.to_u64()
+    let (cp_op, cp_view, cp_ck) = if dst.vsr_node.router.num_nodes > 1u8 && gidx < dst.vsr_node.groups.len() {
+        (
+            dst.vsr_node.groups[gidx].commit_op + 1u64,
+            dst.vsr_node.groups[gidx].view,
+            dst.vsr_node.groups[gidx].last_committed_checksum,
+        )
+    } else {
+        (0u64, 0u64, 0u64)
+    }
+    let fx: Vec<vsr.Effect> = []
+    dst.install_group_checkpoint(group_id, snap, cp_op, cp_view, cp_ck, now_ms, mut fx)
+}
+
+priv fn et_drive_elastic_actions(
+    mut pt: PlacementTable,
+    mut pods: Vec<SolenNode>,
+    mut actions: Vec<PlacementAction>,
+    now_ms: u64,
+) -> (u64, Vec<u16>) {
+    let cursor: u64 = 0u64
+    let swaps: u64 = 0u64
+    let exited: Vec<u16> = []
+    let steps: u64 = 0u64
+
+    while cursor < actions.len() {
+        assert steps < 256u64
+        steps += 1u64
+        let act = actions[cursor]
+        cursor += 1u64
+
+        match act {
+            .StartLearnerSync { group_id, from_primary, learner_node } => {
+                let sidx = from_primary.to_u64()
+                let lidx = learner_node.to_u64()
+                let snap = pods[sidx].encode_group_checkpoint(group_id, now_ms)
+                assert et_install_snap_sync(mut pods[lidx], group_id, snap.view_of(), now_ms)
+                assert pt.on_learner_synced(group_id, 100u64, 100u64, mut actions)
+                assert pt.all_slots_covered()
+            },
+            .TransferLeader { group_id, from_node: _, to_node } => {
+                assert pt.on_leader_transferred(group_id, to_node, mut actions)
+                assert pt.all_slots_covered()
+            },
+            .CommitSwap { group_id, add_node: _, remove_node, new_primary: _ } => {
+                swaps += 1u64
+                assert pt.all_slots_covered()
+                // Only after the swap commits (preserving RF=3 on new voters) does the old pod drop RAM.
+                let ridx = remove_node.to_u64()
+                let gidx = group_id.to_u64()
+                pods[ridx].stores[gidx].table.clear()
+                pods[ridx].stores[gidx].ttl.clear()
+            },
+            .NodeSafeToExit { node_id } => {
+                assert pt.is_node_safe_to_exit(node_id)
+                exited.push(node_id)
+            },
+        }
+    }
+    (swaps, move exited)
+}
+
+test "engine_elastic_3_to_6_to_3_zero_data_loss" {
+    // Phase 1: Boot 3-pod RF=3 cluster (G=12) and seed 36 keys across all 12 groups.
+    let peers3 = et_make_peers(0u16, 3u16)
+    let pods: Vec<SolenNode> = Vec.with_capacity<SolenNode>(6u64)
+    let disk_views: Vec<Vec<u64>> = Vec.with_capacity<Vec<u64>>(3u64)
+    for nid in 0u16..3u16 {
+        let cfg = ServerConfig {
+            node_id: nid,
+            host: peers3[nid.to_u64()].host.clone(),
+            role: NodeRole.Cluster,
+            num_groups: DEFAULT_NUM_GROUPS,
+            replication_factor: 3u8,
+            peers: peers3.clone(),
+        }
+        pods.push(SolenNode.new(cfg)?)
+        let dv: Vec<u64> = Vec.with_capacity<u64>(DEFAULT_NUM_GROUPS.to_u64())
+        for _ in 0u64..DEFAULT_NUM_GROUPS.to_u64() {
+            dv.push(0u64)
+        }
+        disk_views.push(move dv)
+    }
+
+    let alive3: [bool; 3] = [true, true, true]
+    let bus: Vec<EtPacket> = []
+    let need_cps: Vec<EtNeedCp> = []
+    let completed: Vec<(u8, CompletedReply)> = []
+
+    et_tick_cluster(mut pods, alive3, 100u64, mut disk_views, mut bus, mut need_cps, mut completed)
+
+    let seed36 = et_generate_keys_per_group(pods[0u64].placement, "el3:", 3u64)
+    assert seed36.len() == 36u64
+    let all_expected: Vec<(u16, str, str)> = Vec.with_capacity<(u16, str, str)>(48u64)
+
+    for i in 0u64..seed36.len() {
+        let gid = seed36[i].0
+        let k = seed36[i].1.clone()
+        let v = et_key_str("seed_", i)
+        let prim = (gid % 3u16).to_u64()
+        let (out, _, fx) = et_exec(mut pods[prim], 100u64 + i, false, ["SET", k.clone(), v.clone()], 120u64)
+        assert out is .PendingReplication { .. }
+        et_enqueue_effects(prim.to_u8(), move fx, mut disk_views, mut bus, mut need_cps)
+        all_expected.push((gid, move k, move v))
+    }
+    et_drain_bus(mut pods, alive3, 120u64, mut disk_views, mut bus, mut need_cps, mut completed)
+    assert completed.len() == 36u64
+    completed.clear()
+    et_tick_cluster(mut pods, alive3, 180u64, mut disk_views, mut bus, mut need_cps, mut completed)
+    for p in 0u64..3u64 {
+        assert pods[p].total_keys(180u64) == 36u64
+    }
+
+    // Phase 2: Elastic scale-up 3 -> 6 by spinning up blank pods 3, 4, 5 and transferring real snapshots!
+    let extra_peers = et_make_peers(3u16, 3u16)
+    for idx in 0u64..3u64 {
+        let nid = 3u16 + idx.to_u16()
+        let cfg = ServerConfig {
+            node_id: nid,
+            host: extra_peers[idx].host.clone(),
+            role: NodeRole.Standalone,
+            num_groups: DEFAULT_NUM_GROUPS,
+            replication_factor: 1u8,
+        }
+        pods.push(SolenNode.new(cfg)?)
+    }
+    for p in 3u64..6u64 {
+        assert pods[p].total_keys(200u64) == 0u64
+    }
+
+    let pt = pods[0u64].placement.clone()
+    let up_actions: Vec<PlacementAction> = []
+    let scheduled_up = pt.scale_up_add_nodes(move extra_peers, mut up_actions)?
+    assert scheduled_up == 12u64
+
+    let (up_swaps, up_exited) = et_drive_elastic_actions(mut pt, mut pods, mut up_actions, 200u64)
+    assert up_swaps == 18u64
+    assert up_exited.is_empty()
+    assert pt.all_slots_covered()
+    for nid in 0u16..6u16 {
+        assert pt.node_primary_count(nid) == 2u64
+        assert pt.node_group_count(nid) == 6u64
+        // Each pod now holds 6 groups * 3 keys = 18 live keys!
+        assert pods[nid.to_u64()].total_keys(200u64) == 18u64
+    }
+
+    // Phase 3: Write 12 MORE keys (1 per group 0..12) on the balanced 6-pod cluster!
+    let extra12 = et_generate_keys_per_group(pt, "el6:", 1u64)
+    assert extra12.len() == 12u64
+    for i in 0u64..extra12.len() {
+        let gid = extra12[i].0
+        let gidx = gid.to_u64()
+        let k = extra12[i].1.clone()
+        let v = et_key_str("sixpod_", i)
+        let prim_id = pt.groups[gidx].primary_node.to_u64()
+
+        if prim_id >= 3u64 {
+            // New pods (3, 4, 5) execute directly in 0 RTT as their group's primary.
+            let (out, rep, _) = et_exec(mut pods[prim_id], 500u64 + i, false, ["SET", k.clone(), v.clone()], 220u64)
+            assert out == ExecOutcome.Replied && rep == "+OK\r\n"
+        } else {
+            // Original pods (0, 1, 2) replicate through VSR and commit on their group primary.
+            let .Some(vsr_p) = et_find_vsr_primary(pods, alive3, 3u64, gid) else {
+                assert false
+                return
+            }
+            if vsr_p != prim_id {
+                let pre_snap = pods[prim_id].encode_group_checkpoint(gid, 220u64)
+                assert et_install_snap_sync(mut pods[vsr_p], gid, pre_snap.view_of(), 220u64)
+            }
+            let (out, _, fx) = et_exec(mut pods[vsr_p], 500u64 + i, false, ["SET", k.clone(), v.clone()], 220u64)
+            assert out is .PendingReplication { .. }
+            et_enqueue_effects(vsr_p.to_u8(), move fx, mut disk_views, mut bus, mut need_cps)
+            et_drain_bus(mut pods, alive3, 220u64, mut disk_views, mut bus, mut need_cps, mut completed)
+            completed.clear()
+            if vsr_p != prim_id {
+                let post_snap = pods[vsr_p].encode_group_checkpoint(gid, 220u64)
+                assert et_install_snap_sync(mut pods[prim_id], gid, post_snap.view_of(), 220u64)
+            }
+        }
+
+        // Propagate group snapshot from `prim_id` to all other voters of `gid` in the 6-pod placement.
+        let snap = pods[prim_id].encode_group_checkpoint(gid, 220u64)
+        for vi in 0u64..pt.groups[gidx].voters.len() {
+            let vid = pt.groups[gidx].voters[vi].to_u64()
+            if vid != prim_id {
+                assert et_install_snap_sync(mut pods[vid], gid, snap.view_of(), 220u64)
+            }
+        }
+        all_expected.push((gid, move k, move v))
+    }
+    assert all_expected.len() == 48u64
+
+    // Verify every single key exists on ALL 3 voters of its group in the 6-pod topology.
+    for i in 0u64..all_expected.len() {
+        let gid = all_expected[i].0
+        let gidx = gid.to_u64()
+        for vi in 0u64..pt.groups[gidx].voters.len() {
+            let vid = pt.groups[gidx].voters[vi].to_u64()
+            assert et_store_has_str(pods[vid], gid, all_expected[i].1, all_expected[i].2, 220u64)
+        }
+    }
+
+    // Phase 4: Elastic scale-down 6 -> 3 (`plan_drain_nodes([5, 4, 3])`) streaming real snapshots back!
+    let departing: [u16; 3] = [5u16, 4u16, 3u16]
+    let down_actions: Vec<PlacementAction> = []
+    let scheduled_down = pt.plan_drain_nodes(departing, mut down_actions)?
+    assert scheduled_down == 12u64
+    for di in 0u64..3u64 {
+        assert !pt.is_node_safe_to_exit(departing[di])
+    }
+
+    let (down_swaps, down_exited) = et_drive_elastic_actions(mut pt, mut pods, mut down_actions, 260u64)
+    assert down_swaps == 18u64
+    assert down_exited.len() == 3u64
+    assert pt.all_slots_covered()
+
+    // Retiring pods 3, 4, 5 are all safe to exit with 0 groups, 0 primaries, and 0 keys!
+    for nid in 3u16..6u16 {
+        assert pt.is_node_safe_to_exit(nid)
+        assert pt.node_group_count(nid) == 0u64
+        assert pt.node_primary_count(nid) == 0u64
+        assert pods[nid.to_u64()].total_keys(260u64) == 0u64
+    }
+
+    // Surviving pods {0, 1, 2} hold ALL 12 groups and ALL 48 keys with ZERO data loss!
+    et_tick_cluster(mut pods, alive3, 300u64, mut disk_views, mut bus, mut need_cps, mut completed)
+    for nid in 0u16..3u16 {
+        assert pt.node_group_count(nid) == 12u64
+        assert pt.node_primary_count(nid) == 4u64
+        assert !pt.is_node_safe_to_exit(nid)
+        assert pods[nid.to_u64()].total_keys(300u64) == 48u64
+    }
+
+    // Verify every single one of the 48 keys is readable via 0-RTT GET on its owning primary in {0, 1, 2}
+    // AND present identically on all 3 surviving pods!
+    for i in 0u64..all_expected.len() {
+        let gid = all_expected[i].0
+        let k = all_expected[i].1.clone()
+        let v = all_expected[i].2.clone()
+        let .Some(prim) = et_find_vsr_primary(pods, alive3, 3u64, gid) else {
+            assert false
+            return
+        }
+        let (out, rep, fx) = et_exec(mut pods[prim], 900u64 + i, false, ["GET", k.clone()], 300u64)
+        assert out == ExecOutcome.Replied
+        assert fx.is_empty()
+        assert rep == et_bulk(v)
+        for p in 0u64..3u64 {
+            assert et_store_has_str(pods[p], gid, k, v, 300u64)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test 5: Extended Strings, Hashes, Lists, Blocking, Sets, ZSets (RF=1)
+// ---------------------------------------------------------------------------
+
+test "engine_ext_strings_hashes_lists_sets_zsets_and_blocking" {
+    let cfg = ServerConfig {
+        node_id: 0u16,
+        host: "127.0.0.1",
+        role: NodeRole.Standalone,
+        num_groups: DEFAULT_NUM_GROUPS,
+        replication_factor: 1u8,
+    }
+    let node = SolenNode.new(cfg)?
+    let t0: u64 = 20_000u64
+
+    // INCRBYFLOAT
+    let (_, f1, _) = et_exec(mut node, 1u64, false, ["INCRBYFLOAT", "flt", "10.5"], t0)
+    assert f1 == "$4\r\n10.5\r\n"
+    let (_, f2, _) = et_exec(mut node, 1u64, false, ["INCRBYFLOAT", "flt", "-2.25"], t0)
+    assert f2 == "$4\r\n8.25\r\n"
+    let (_, f3, _) = et_exec(mut node, 1u64, false, ["INCRBYFLOAT", "flt", "0.75"], t0)
+    assert f3 == "$1\r\n9\r\n"
+
+    // HINCRBY, HINCRBYFLOAT, HSCAN
+    let (_, hi1, _) = et_exec(mut node, 1u64, false, ["HINCRBY", "eh", "cnt", "5"], t0)
+    assert hi1 == ":5\r\n"
+    let (_, hi2, _) = et_exec(mut node, 1u64, false, ["HINCRBY", "eh", "cnt", "-2"], t0)
+    assert hi2 == ":3\r\n"
+    let (_, hf1, _) = et_exec(mut node, 1u64, false, ["HINCRBYFLOAT", "eh", "flt", "1.25"], t0)
+    assert hf1 == "$4\r\n1.25\r\n"
+    let (_, hf2, _) = et_exec(mut node, 1u64, false, ["HINCRBYFLOAT", "eh", "flt", "2.5"], t0)
+    assert hf2 == "$4\r\n3.75\r\n"
+    let (_, _, _) = et_exec(mut node, 1u64, false, ["HSET", "eh", "item:0", "v0", "item:1", "v1"], t0)
+    let (_, hsc, _) = et_exec(mut node, 1u64, false, ["HSCAN", "eh", "0", "MATCH", "item:*", "COUNT", "20"], t0)
+    assert hsc.contains("$6\r\nitem:0\r\n") && hsc.contains("$6\r\nitem:1\r\n") && !hsc.contains("$3\r\ncnt\r\n")
+
+    // Lists: LSET, LREM, LTRIM, LMOVE, BLPOP, BRPOP + blocking wakeup + timeout
+    let (_, _, _) = et_exec(mut node, 1u64, false, ["RPUSH", "el", "a", "b", "a", "c", "a", "d"], t0)
+    let (_, lset_r, _) = et_exec(mut node, 1u64, false, ["LSET", "el", "1", "B"], t0)
+    assert lset_r == "+OK\r\n"
+    let (_, lrem_r, _) = et_exec(mut node, 1u64, false, ["LREM", "el", "2", "a"], t0)
+    assert lrem_r == ":2\r\n"
+    let (_, ltrim_r, _) = et_exec(mut node, 1u64, false, ["LTRIM", "el", "1", "2"], t0)
+    assert ltrim_r == "+OK\r\n"
+    let (_, lm_r, _) = et_exec(mut node, 1u64, false, ["LMOVE", "el", "el_dst", "LEFT", "RIGHT"], t0)
+    assert lm_r == "$1\r\nc\r\n"
+    let (_, bl_imm, _) = et_exec(mut node, 1u64, false, ["BLPOP", "el", "1"], t0)
+    assert bl_imm == "*2\r\n$2\r\nel\r\n$1\r\na\r\n"
+
+    // Blocking BLPOP woken by RPUSH
+    let (blk_out, blk_rep, _) = et_exec(mut node, 10u64, false, ["BLPOP", "blk_q", "3"], t0)
+    assert blk_out == ExecOutcome.Blocked && blk_rep == ""
+    let (_, rp_r, _) = et_exec(mut node, 11u64, false, ["RPUSH", "blk_q", "woken"], t0)
+    assert rp_r == ":1\r\n"
+    let async_reps: Vec<CompletedReply> = []
+    node.drain_async_replies(mut async_reps)
+    assert async_reps.len() == 1u64
+    assert async_reps[0u64].conn_id == 10u64
+    let woken_txt = try { std.bytes.to_str(async_reps[0u64].bytes.view_of())? } catch { std.Malformed { .. } => "<invalid-utf8>" }
+    assert woken_txt == "*2\r\n$5\r\nblk_q\r\n$5\r\nwoken\r\n"
+
+    // Blocking BRPOP timeout via on_tick
+    let (to_out, _, _) = et_exec(mut node, 12u64, false, ["BRPOP", "blk_empty", "1"], t0)
+    assert to_out == ExecOutcome.Blocked
+    let tfx: Vec<vsr.Effect> = []
+    let tcomp: Vec<CompletedReply> = []
+    node.on_tick(t0 + 1_500u64, mut tfx, mut tcomp)
+    assert tcomp.len() == 1u64 && tcomp[0u64].conn_id == 12u64
+    let to_txt = try { std.bytes.to_str(tcomp[0u64].bytes.view_of())? } catch { std.Malformed { .. } => "<invalid-utf8>" }
+    assert to_txt == "*-1\r\n"
+
+    // Sets: SUNION, SINTER, SDIFF, SRANDMEMBER, SPOP, SSCAN
+    let (_, _, _) = et_exec(mut node, 1u64, false, ["SADD", "es1", "a", "b", "c"], t0)
+    let (_, _, _) = et_exec(mut node, 1u64, false, ["SADD", "es2", "b", "c", "d"], t0)
+    let (_, su, _) = et_exec(mut node, 1u64, false, ["SUNION", "es1", "es2"], t0)
+    assert su.starts_with("*4\r\n") && su.contains("$1\r\na\r\n") && su.contains("$1\r\nd\r\n")
+    let (_, si, _) = et_exec(mut node, 1u64, false, ["SINTER", "es1", "es2"], t0)
+    assert si.starts_with("*2\r\n") && si.contains("$1\r\nb\r\n") && si.contains("$1\r\nc\r\n")
+    let (_, sd, _) = et_exec(mut node, 1u64, false, ["SDIFF", "es1", "es2"], t0)
+    assert sd == "*1\r\n$1\r\na\r\n"
+    let (_, srm, _) = et_exec(mut node, 1u64, false, ["SRANDMEMBER", "es1", "2"], t0)
+    assert srm.starts_with("*2\r\n")
+    let (_, sp, _) = et_exec(mut node, 1u64, false, ["SPOP", "es1"], t0)
+    assert sp.starts_with("$1\r\n")
+    let (_, sc_rem, _) = et_exec(mut node, 1u64, false, ["SCARD", "es1"], t0)
+    assert sc_rem == ":2\r\n"
+    let (_, ssc, _) = et_exec(mut node, 1u64, false, ["SSCAN", "es2", "0", "MATCH", "d", "COUNT", "10"], t0)
+    assert ssc.contains("$1\r\nd\r\n")
+
+    // ZSets: ZCOUNT, ZPOPMIN, ZPOPMAX, ZREMRANGEBYSCORE, ZREMRANGEBYRANK, ZSCAN, BZPOPMIN
+    let (_, _, _) = et_exec(mut node, 1u64, false, ["ZADD", "ez", "1", "a", "2", "b", "3", "c", "4", "d", "5", "e"], t0)
+    let (_, zc, _) = et_exec(mut node, 1u64, false, ["ZCOUNT", "ez", "(1", "4"], t0)
+    assert zc == ":3\r\n"
+    let (_, zpm, _) = et_exec(mut node, 1u64, false, ["ZPOPMIN", "ez", "1"], t0)
+    assert zpm == "*2\r\n$1\r\na\r\n$1\r\n1\r\n"
+    let (_, zpx, _) = et_exec(mut node, 1u64, false, ["ZPOPMAX", "ez", "1"], t0)
+    assert zpx == "*2\r\n$1\r\ne\r\n$1\r\n5\r\n"
+    let (_, zrs, _) = et_exec(mut node, 1u64, false, ["ZREMRANGEBYSCORE", "ez", "2", "3"], t0)
+    assert zrs == ":2\r\n"
+    let (_, zrr, _) = et_exec(mut node, 1u64, false, ["ZREMRANGEBYRANK", "ez", "0", "0"], t0)
+    assert zrr == ":1\r\n"
+    let (bz_out, _, _) = et_exec(mut node, 20u64, false, ["BZPOPMIN", "ez", "5"], t0)
+    assert bz_out == ExecOutcome.Blocked
+    let (_, _, _) = et_exec(mut node, 1u64, false, ["ZADD", "ez", "42", "winner"], t0)
+    let z_wakes: Vec<CompletedReply> = []
+    node.drain_async_replies(mut z_wakes)
+    assert z_wakes.len() == 1u64 && z_wakes[0u64].conn_id == 20u64
+    let zw_txt = try { std.bytes.to_str(z_wakes[0u64].bytes.view_of())? } catch { std.Malformed { .. } => "<invalid-utf8>" }
+    assert zw_txt == "*3\r\n$2\r\nez\r\n$6\r\nwinner\r\n$2\r\n42\r\n"
+}
+
+// ---------------------------------------------------------------------------
+// Test 6: Streams, Bitmaps, HLL, Pub/Sub, Auth/ACL, Slowlog, Metrics (RF=1)
+// ---------------------------------------------------------------------------
+
+test "engine_ext_streams_bitmaps_hll_pubsub_auth_acl_slowlog_info" {
+    let cfg = ServerConfig {
+        node_id: 0u16,
+        host: "127.0.0.1",
+        role: NodeRole.Standalone,
+        num_groups: DEFAULT_NUM_GROUPS,
+        replication_factor: 1u8,
+        requirepass: "init-secret",
+    }
+    let node = SolenNode.new(cfg)?
+    let t0: u64 = 30_000u64
+
+    // Auth, ACL, CONFIG SET requirepass, HELLO AUTH
+    assert node.auth.is_required()
+    let (_, a_bad, _) = et_exec(mut node, 1u64, false, ["AUTH", "wrong"], t0)
+    assert a_bad.starts_with("-WRONGPASS")
+    let (_, a_ok1, _) = et_exec(mut node, 1u64, false, ["AUTH", "init-secret"], t0)
+    assert a_ok1 == "+OK\r\n"
+    let (_, a_ok2, _) = et_exec(mut node, 2u64, false, ["AUTH", "default", "init-secret"], t0)
+    assert a_ok2 == "+OK\r\n"
+    let (_, h_auth, _) = et_exec(mut node, 3u64, false, ["HELLO", "3", "AUTH", "default", "init-secret"], t0)
+    assert h_auth.starts_with("%7\r\n")
+    let (_, acl_w, _) = et_exec(mut node, 1u64, false, ["ACL", "WHOAMI"], t0)
+    assert acl_w == "$7\r\ndefault\r\n"
+    let (_, acl_l, _) = et_exec(mut node, 1u64, false, ["ACL", "LIST"], t0)
+    assert acl_l.contains("user default on #") && !acl_l.contains("init-secret")
+    let (_, cfg_rp, _) = et_exec(mut node, 1u64, false, ["CONFIG", "SET", "requirepass", "new-pass"], t0)
+    assert cfg_rp == "+OK\r\n"
+    let (_, a_new, _) = et_exec(mut node, 1u64, false, ["AUTH", "new-pass"], t0)
+    assert a_new == "+OK\r\n"
+
+    // Slowlog + INFO commandstats + metrics_snapshot
+    let (_, _, _) = et_exec(mut node, 1u64, false, ["CONFIG", "SET", "slowlog-log-slower-than", "0"], t0)
+    let (_, _, _) = et_exec(mut node, 1u64, false, ["SET", "sl_k", "sl_v"], t0)
+    let (_, sl_len, _) = et_exec(mut node, 1u64, false, ["SLOWLOG", "LEN"], t0)
+    assert sl_len != ":0\r\n"
+    let (_, sl_get, _) = et_exec(mut node, 1u64, false, ["SLOWLOG", "GET", "5"], t0)
+    assert sl_get.contains("$4\r\nsl_k\r\n")
+    let (_, sl_rst, _) = et_exec(mut node, 1u64, false, ["SLOWLOG", "RESET"], t0)
+    assert sl_rst == "+OK\r\n"
+    let (_, info_cs, _) = et_exec(mut node, 1u64, false, ["INFO", "commandstats"], t0)
+    assert info_cs.contains("# Commandstats") && info_cs.contains("cmdstat_set:calls=")
+    let snap = node.metrics_snapshot(12u64, 3u64, t0)
+    assert snap.uptime_s == 12u64 && snap.connected_clients == 3u64 && snap.total_commands > 0u64
+
+    // Streams: XADD, TYPE, XLEN, XRANGE, XREVRANGE, XREAD, XGROUP CREATE, XREADGROUP, XPENDING, XACK, XDEL, XTRIM
+    let (_, x1, _) = et_exec(mut node, 1u64, false, ["XADD", "st1", "1000-1", "k", "v1"], t0)
+    assert x1 == "$6\r\n1000-1\r\n"
+    let (_, x2, _) = et_exec(mut node, 1u64, false, ["XADD", "st1", "1000-2", "k", "v2"], t0)
+    assert x2 == "$6\r\n1000-2\r\n"
+    let (_, x3, _) = et_exec(mut node, 1u64, false, ["XADD", "st1", "*", "k", "v3"], t0)
+    assert x3.contains("-")
+    let (_, xty, _) = et_exec(mut node, 1u64, false, ["TYPE", "st1"], t0)
+    assert xty == "+stream\r\n"
+    let (_, xln, _) = et_exec(mut node, 1u64, false, ["XLEN", "st1"], t0)
+    assert xln == ":3\r\n"
+    let (_, xr, _) = et_exec(mut node, 1u64, false, ["XRANGE", "st1", "-", "+"], t0)
+    assert xr.starts_with("*3\r\n") && xr.contains("$6\r\n1000-1\r\n")
+    let (_, xrr, _) = et_exec(mut node, 1u64, false, ["XREVRANGE", "st1", "+", "-", "COUNT", "2"], t0)
+    assert xrr.starts_with("*2\r\n")
+    let (_, xrd, _) = et_exec(mut node, 1u64, false, ["XREAD", "COUNT", "2", "STREAMS", "st1", "0-0"], t0)
+    assert xrd.starts_with("*1\r\n*2\r\n$3\r\nst1\r\n*2\r\n")
+    let (_, xgc, _) = et_exec(mut node, 1u64, false, ["XGROUP", "CREATE", "st1", "grp", "0"], t0)
+    assert xgc == "+OK\r\n"
+    let (_, xrg, _) = et_exec(mut node, 1u64, false, ["XREADGROUP", "GROUP", "grp", "c1", "COUNT", "2", "STREAMS", "st1", ">"], t0)
+    assert xrg.starts_with("*1\r\n*2\r\n$3\r\nst1\r\n*2\r\n")
+    let (_, xp, _) = et_exec(mut node, 1u64, false, ["XPENDING", "st1", "grp"], t0)
+    assert xp.starts_with("*4\r\n:2\r\n")
+    let (_, xa, _) = et_exec(mut node, 1u64, false, ["XACK", "st1", "grp", "1000-1", "1000-2"], t0)
+    assert xa == ":2\r\n"
+    let (_, xd, _) = et_exec(mut node, 1u64, false, ["XDEL", "st1", "1000-1"], t0)
+    assert xd == ":1\r\n"
+    let (_, xt, _) = et_exec(mut node, 1u64, false, ["XTRIM", "st1", "MAXLEN", "1"], t0)
+    assert xt == ":1\r\n"
+
+    // Bitmaps: SETBIT, GETBIT, BITCOUNT, BITPOS, BITOP
+    let (_, sb1, _) = et_exec(mut node, 1u64, false, ["SETBIT", "bm1", "1", "1"], t0)
+    assert sb1 == ":0\r\n"
+    let (_, sb2, _) = et_exec(mut node, 1u64, false, ["SETBIT", "bm1", "7", "1"], t0)
+    assert sb2 == ":0\r\n"
+    let (_, gb1, _) = et_exec(mut node, 1u64, false, ["GETBIT", "bm1", "1"], t0)
+    assert gb1 == ":1\r\n"
+    let (_, bc1, _) = et_exec(mut node, 1u64, false, ["BITCOUNT", "bm1"], t0)
+    assert bc1 == ":2\r\n"
+    let (_, bp1, _) = et_exec(mut node, 1u64, false, ["BITPOS", "bm1", "1"], t0)
+    assert bp1 == ":1\r\n"
+    let (_, _, _) = et_exec(mut node, 1u64, false, ["SETBIT", "bm2", "7", "1"], t0)
+    let (_, _, _) = et_exec(mut node, 1u64, false, ["SETBIT", "bm2", "3", "1"], t0)
+    let (_, bop, _) = et_exec(mut node, 1u64, false, ["BITOP", "AND", "bmd", "bm1", "bm2"], t0)
+    assert bop == ":1\r\n"
+    let (_, bcd, _) = et_exec(mut node, 1u64, false, ["BITCOUNT", "bmd"], t0)
+    assert bcd == ":1\r\n"
+
+    // HyperLogLog: PFADD, PFCOUNT, PFMERGE
+    let (_, pf1, _) = et_exec(mut node, 1u64, false, ["PFADD", "hll1", "a", "b", "c", "d", "e"], t0)
+    assert pf1 == ":1\r\n"
+    let (_, pf2, _) = et_exec(mut node, 1u64, false, ["PFADD", "hll2", "d", "e", "f", "g", "h"], t0)
+    assert pf2 == ":1\r\n"
+    let (_, pfc1, _) = et_exec(mut node, 1u64, false, ["PFCOUNT", "hll1"], t0)
+    assert pfc1 == ":5\r\n"
+    let (_, pfm, _) = et_exec(mut node, 1u64, false, ["PFMERGE", "hllm", "hll1", "hll2"], t0)
+    assert pfm == "+OK\r\n"
+    let (_, pfcm, _) = et_exec(mut node, 1u64, false, ["PFCOUNT", "hllm"], t0)
+    assert pfcm == ":8\r\n"
+
+    // Pub/Sub: SUBSCRIBE, PSUBSCRIBE, SSUBSCRIBE, PUBLISH, SPUBLISH, cross-core publish, disconnect
+    let (_, sub_r, _) = et_exec(mut node, 50u64, false, ["SUBSCRIBE", "news"], t0)
+    assert sub_r == "*3\r\n$9\r\nsubscribe\r\n$4\r\nnews\r\n:1\r\n"
+    let (_, psub_r, _) = et_exec(mut node, 51u64, false, ["PSUBSCRIBE", "ev:*"], t0)
+    assert psub_r == "*3\r\n$10\r\npsubscribe\r\n$4\r\nev:*\r\n:1\r\n"
+    let (_, ssub_r, _) = et_exec(mut node, 52u64, true, ["SSUBSCRIBE", "sh:alerts"], t0)
+    assert ssub_r == ">3\r\n$10\r\nssubscribe\r\n$9\r\nsh:alerts\r\n:1\r\n"
+    let (_, pub_r, _) = et_exec(mut node, 1u64, false, ["PUBLISH", "news", "hi"], t0)
+    assert pub_r == ":1\r\n"
+    let (_, spub_r, _) = et_exec(mut node, 1u64, false, ["SPUBLISH", "sh:alerts", "boom"], t0)
+    assert spub_r == ":1\r\n"
+    let xc_n = node.publish_cross_core(false, std.bytes.of_str("ev:login").view_of(), std.bytes.of_str("u42").view_of())
+    assert xc_n == 1u64
+    let ps_out: Vec<PubSubDelivery> = []
+    node.drain_pubsub(mut ps_out)
+    assert ps_out.len() == 3u64
+    assert ps_out[0u64].conn_id == 50u64 && ps_out[1u64].conn_id == 52u64 && ps_out[2u64].conn_id == 51u64
+    node.on_client_disconnect(50u64)
+    let (_, pub_after, _) = et_exec(mut node, 1u64, false, ["PUBLISH", "news", "nobody"], t0)
+    assert pub_after == ":0\r\n"
+}
+
+// ---------------------------------------------------------------------------
+// Test 7: WATCH Abort/UNWATCH & Lua Redlock / Rate-Limiter (RF=1)
+// ---------------------------------------------------------------------------
+
+test "engine_ext_watch_abort_and_lua_redlock_ratelimiter_rf1" {
+    let cfg = ServerConfig {
+        node_id: 0u16,
+        host: "127.0.0.1",
+        role: NodeRole.Standalone,
+        num_groups: DEFAULT_NUM_GROUPS,
+        replication_factor: 1u8,
+    }
+    let node = SolenNode.new(cfg)?
+    let t0: u64 = 40_000u64
+
+    // 1. WATCH clean -> EXEC commits
+    let (_, _, _) = et_exec(mut node, 1u64, false, ["SET", "wk", "v0"], t0)
+    let (_, w1, _) = et_exec(mut node, 1u64, false, ["WATCH", "wk"], t0)
+    assert w1 == "+OK\r\n"
+    let (_, _, _) = et_exec(mut node, 1u64, false, ["MULTI"], t0)
+    let (_, _, _) = et_exec(mut node, 1u64, false, ["SET", "wk", "v1"], t0)
+    let (_, ex1, _) = et_exec(mut node, 1u64, false, ["EXEC"], t0)
+    assert ex1 == "*1\r\n+OK\r\n"
+
+    // 2. WATCH with concurrent SET -> EXEC aborts (returns *-1\r\n in RESP2)
+    let (_, _, _) = et_exec(mut node, 1u64, false, ["WATCH", "wk"], t0)
+    let (_, _, _) = et_exec(mut node, 2u64, false, ["SET", "wk", "concurrent"], t0)
+    let (_, _, _) = et_exec(mut node, 1u64, false, ["MULTI"], t0)
+    let (_, _, _) = et_exec(mut node, 1u64, false, ["SET", "wk", "should_abort"], t0)
+    let (_, ex2, _) = et_exec(mut node, 1u64, false, ["EXEC"], t0)
+    assert ex2 == "*-1\r\n"
+    let (_, g_wk, _) = et_exec(mut node, 1u64, false, ["GET", "wk"], t0)
+    assert g_wk == "$10\r\nconcurrent\r\n"
+
+    // 3. UNWATCH clears dirty watch so EXEC succeeds
+    let (_, _, _) = et_exec(mut node, 1u64, false, ["WATCH", "wk"], t0)
+    let (_, _, _) = et_exec(mut node, 2u64, false, ["SET", "wk", "before_unwatch"], t0)
+    let (_, uw, _) = et_exec(mut node, 1u64, false, ["UNWATCH"], t0)
+    assert uw == "+OK\r\n"
+    let (_, _, _) = et_exec(mut node, 1u64, false, ["MULTI"], t0)
+    let (_, _, _) = et_exec(mut node, 1u64, false, ["SET", "wk", "after_unwatch"], t0)
+    let (_, ex3, _) = et_exec(mut node, 1u64, false, ["EXEC"], t0)
+    assert ex3 == "*1\r\n+OK\r\n"
+    let (_, g_wk2, _) = et_exec(mut node, 1u64, false, ["GET", "wk"], t0)
+    assert g_wk2 == "$13\r\nafter_unwatch\r\n"
+
+    // 4. Lua EVAL + SCRIPT LOAD + EVALSHA (Redlock & Fixed-Window Rate Limiter) + SCRIPT FLUSH
+    let (_, ev_math, _) = et_exec(mut node, 1u64, false, ["EVAL", "return tonumber(ARGV[1]) + tonumber(ARGV[2])", "0", "20", "22"], t0)
+    assert ev_math == ":42\r\n"
+
+    let redlock = "if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) else return 0 end"
+    let expected_sha = lua_sha1_hex(std.bytes.of_str(redlock).view_of())
+    let (_, sl_r, _) = et_exec(mut node, 1u64, false, ["SCRIPT", "LOAD", redlock], t0)
+    assert sl_r == et_bulk(expected_sha)
+    let (_, se_r, _) = et_exec(mut node, 1u64, false, ["SCRIPT", "EXISTS", expected_sha.clone(), "0000000000000000000000000000000000000000"], t0)
+    assert se_r == "*2\r\n:1\r\n:0\r\n"
+
+    let (_, _, _) = et_exec(mut node, 1u64, false, ["SET", "lock1", "owner1", "NX", "PX", "30000"], t0)
+    let (_, rl_bad, _) = et_exec(mut node, 1u64, false, ["EVALSHA", expected_sha.clone(), "1", "lock1", "wrong"], t0)
+    assert rl_bad == ":0\r\n"
+    let (_, rl_ok, _) = et_exec(mut node, 1u64, false, ["EVALSHA", expected_sha.clone(), "1", "lock1", "owner1"], t0)
+    assert rl_ok == ":1\r\n"
+    let (_, rl_gone, _) = et_exec(mut node, 1u64, false, ["GET", "lock1"], t0)
+    assert rl_gone == "$-1\r\n"
+
+    let limiter = "local c = redis.call('INCR', KEYS[1]) if c == 1 then redis.call('PEXPIRE', KEYS[1], ARGV[2]) end if c <= tonumber(ARGV[1]) then return 1 else return 0 end"
+    let (_, l1, _) = et_exec(mut node, 1u64, false, ["EVAL", limiter.clone(), "1", "rate1", "3", "10000"], t0)
+    let (_, l2, _) = et_exec(mut node, 1u64, false, ["EVAL", limiter.clone(), "1", "rate1", "3", "10000"], t0)
+    let (_, l3, _) = et_exec(mut node, 1u64, false, ["EVAL", limiter.clone(), "1", "rate1", "3", "10000"], t0)
+    let (_, l4, _) = et_exec(mut node, 1u64, false, ["EVAL", limiter.clone(), "1", "rate1", "3", "10000"], t0)
+    assert l1 == ":1\r\n" && l2 == ":1\r\n" && l3 == ":1\r\n" && l4 == ":0\r\n"
+    let (_, pttl_r, _) = et_exec(mut node, 1u64, false, ["PTTL", "rate1"], t0)
+    assert pttl_r == ":10000\r\n"
+
+    let (_, sf_r, _) = et_exec(mut node, 1u64, false, ["SCRIPT", "FLUSH"], t0)
+    assert sf_r == "+OK\r\n"
+    let (_, noscr, _) = et_exec(mut node, 1u64, false, ["EVALSHA", expected_sha.clone(), "1", "lock1", "owner1"], t0)
+    assert noscr.starts_with("-NOSCRIPT")
+}
+
+// ---------------------------------------------------------------------------
+// Test 8: 3-Pod RF=3 Cluster ENG_OP_BATCH, Lua, WATCH, Blocking, Streams, HLL
+// ---------------------------------------------------------------------------
+
+test "engine_ext_3pod_cluster_batch_lua_watch_blocking_streams_hll" {
+    let peers = et_make_peers(0u16, 3u16)
+    let pods: Vec<SolenNode> = Vec.with_capacity<SolenNode>(3u64)
+    let disk_views: Vec<Vec<u64>> = Vec.with_capacity<Vec<u64>>(3u64)
+    for nid in 0u16..3u16 {
+        let cfg = ServerConfig {
+            node_id: nid,
+            host: peers[nid.to_u64()].host.clone(),
+            role: NodeRole.Cluster,
+            num_groups: DEFAULT_NUM_GROUPS,
+            replication_factor: 3u8,
+            peers: peers.clone(),
+        }
+        pods.push(SolenNode.new(cfg)?)
+        let dv: Vec<u64> = Vec.with_capacity<u64>(DEFAULT_NUM_GROUPS.to_u64())
+        for _ in 0u64..DEFAULT_NUM_GROUPS.to_u64() {
+            dv.push(0u64)
+        }
+        disk_views.push(move dv)
+    }
+
+    let alive: [bool; 3] = [true, true, true]
+    let bus: Vec<EtPacket> = []
+    let need_cps: Vec<EtNeedCp> = []
+    let completed: Vec<(u8, CompletedReply)> = []
+    et_tick_cluster(mut pods, alive, 100u64, mut disk_views, mut bus, mut need_cps, mut completed)
+
+    // Pick group 0 primary (Pod 0) and a hash-tag `{g0}` landing on a known group.
+    let tag_key = std.bytes.of_str("{cl}:k1")
+    let gid = pods[0u64].placement.group_for_slot(vsr.redis_hash_slot(tag_key.view_of()))
+    let .Some(prim) = et_find_vsr_primary(pods, alive, 3u64, gid) else {
+        assert false
+        return
+    }
+
+    // 1. ENG_OP_BATCH: coalesce 4 writes across 4 client connections into ONE VSR proposal!
+    let batch_cmds: Vec<RespCommand> = [
+        et_cmd(["SET", "{cl}:k1", "v1"]),
+        et_cmd(["INCR", "{cl}:cnt"]),
+        et_cmd(["INCR", "{cl}:cnt"]),
+        et_cmd(["SET", "{cl}:k2", "v2"]),
+    ]
+    let bops: Vec<BatchedWriteOp> = []
+    for i in 0u64..batch_cmds.len() {
+        let enc_opt = pods[prim].try_encode_batchable_write(batch_cmds[i], 120u64)
+        assert enc_opt is .Some(_)
+        let .Some(enc) = enc_opt else { return }
+        assert enc.0 == gid
+        bops.push(BatchedWriteOp {
+            sub_op_payload: move enc.1,
+            key_hashes: move enc.2,
+            conn_id: 100u64 + i,
+        })
+    }
+    let batch_fx: Vec<vsr.Effect> = []
+    let op_opt = pods[prim].propose_batched_group(gid, bops, false, 120u64, mut batch_fx)
+    assert op_opt is .Some(_)
+    et_enqueue_effects(prim.to_u8(), move batch_fx, mut disk_views, mut bus, mut need_cps)
+    et_drain_bus(mut pods, alive, 120u64, mut disk_views, mut bus, mut need_cps, mut completed)
+    assert completed.len() == 4u64
+    let r0 = try { std.bytes.to_str(completed[0u64].1.bytes.view_of())? } catch { std.Malformed { .. } => "<invalid-utf8>" }
+    let r1 = try { std.bytes.to_str(completed[1u64].1.bytes.view_of())? } catch { std.Malformed { .. } => "<invalid-utf8>" }
+    let r2 = try { std.bytes.to_str(completed[2u64].1.bytes.view_of())? } catch { std.Malformed { .. } => "<invalid-utf8>" }
+    let r3 = try { std.bytes.to_str(completed[3u64].1.bytes.view_of())? } catch { std.Malformed { .. } => "<invalid-utf8>" }
+    assert completed[0u64].1.conn_id == 100u64 && r0 == "+OK\r\n"
+    assert completed[1u64].1.conn_id == 101u64 && r1 == ":1\r\n"
+    assert completed[2u64].1.conn_id == 102u64 && r2 == ":2\r\n"
+    assert completed[3u64].1.conn_id == 103u64 && r3 == "+OK\r\n"
+    completed.clear()
+
+    // Heartbeat so backups commit and verify ALL 3 pods converged identically!
+    et_tick_cluster(mut pods, alive, 180u64, mut disk_views, mut bus, mut need_cps, mut completed)
+    for p in 0u64..3u64 {
+        assert et_store_has_str(pods[p], gid, "{cl}:k1", "v1", 180u64)
+        assert et_store_has_str(pods[p], gid, "{cl}:cnt", "2", 180u64)
+        assert et_store_has_str(pods[p], gid, "{cl}:k2", "v2", 180u64)
+    }
+
+    // 2. Cluster Lua Rate-Limiter (must replicate atomically with ZERO double-INCR on primary!)
+    let limiter = "local c = redis.call('INCR', KEYS[1]) if c == 1 then redis.call('PEXPIRE', KEYS[1], ARGV[2]) end if c <= tonumber(ARGV[1]) then return 1 else return 0 end"
+    let want_replies: [str; 4] = [":1\r\n", ":1\r\n", ":1\r\n", ":0\r\n"]
+    for i in 0u64..4u64 {
+        let (out, _, fx) = et_exec(mut pods[prim], 200u64 + i, false, ["EVAL", limiter.clone(), "1", "{cl}:rate", "3", "10000"], 200u64)
+        assert out is .PendingReplication { .. }
+        et_enqueue_effects(prim.to_u8(), move fx, mut disk_views, mut bus, mut need_cps)
+        et_drain_bus(mut pods, alive, 200u64, mut disk_views, mut bus, mut need_cps, mut completed)
+        assert completed.len() == 1u64 && completed[0u64].1.conn_id == 200u64 + i
+        let rt = try { std.bytes.to_str(completed[0u64].1.bytes.view_of())? } catch { std.Malformed { .. } => "<invalid-utf8>" }
+        assert rt == want_replies[i]
+        completed.clear()
+    }
+    et_tick_cluster(mut pods, alive, 260u64, mut disk_views, mut bus, mut need_cps, mut completed)
+    // Primary AND both backups MUST all hold exact counter value "4" (zero double-INCR)!
+    for p in 0u64..3u64 {
+        assert et_store_has_str(pods[p], gid, "{cl}:rate", "4", 260u64)
+    }
+
+    // 3. Cluster WATCH abort on concurrent replicated SET
+    let (_, w_ok, _) = et_exec(mut pods[prim], 300u64, false, ["WATCH", "{cl}:k1"], 260u64)
+    assert w_ok == "+OK\r\n"
+    let (_, _, cfx) = et_exec(mut pods[prim], 301u64, false, ["SET", "{cl}:k1", "modified"], 260u64)
+    et_enqueue_effects(prim.to_u8(), move cfx, mut disk_views, mut bus, mut need_cps)
+    et_drain_bus(mut pods, alive, 260u64, mut disk_views, mut bus, mut need_cps, mut completed)
+    completed.clear()
+    let (_, _, _) = et_exec(mut pods[prim], 300u64, false, ["MULTI"], 260u64)
+    let (_, _, _) = et_exec(mut pods[prim], 300u64, false, ["SET", "{cl}:k1", "aborted"], 260u64)
+    let (ex_out, ex_rep, _) = et_exec(mut pods[prim], 300u64, false, ["EXEC"], 260u64)
+    assert ex_out == ExecOutcome.Replied && ex_rep == "*-1\r\n"
+
+    // 4. Cluster BLPOP parked -> woken by replicated RPUSH -> all 3 pods converge empty!
+    let (b_out, _, _) = et_exec(mut pods[prim], 400u64, false, ["BLPOP", "{cl}:q", "5"], 260u64)
+    assert b_out == ExecOutcome.Blocked
+    let (p_out, _, pfx) = et_exec(mut pods[prim], 401u64, false, ["RPUSH", "{cl}:q", "hello-cluster"], 260u64)
+    assert p_out is .PendingReplication { .. }
+    et_enqueue_effects(prim.to_u8(), move pfx, mut disk_views, mut bus, mut need_cps)
+    et_drain_bus(mut pods, alive, 260u64, mut disk_views, mut bus, mut need_cps, mut completed)
+    // Expect 2 replies: `:1\r\n` for pusher (conn 401) and `[key, val]` for woken waiter (conn 400)!
+    assert completed.len() == 2u64
+    let saw_pusher = false
+    let saw_waiter = false
+    for i in 0u64..completed.len() {
+        let rt = try { std.bytes.to_str(completed[i].1.bytes.view_of())? } catch { std.Malformed { .. } => "<invalid-utf8>" }
+        if completed[i].1.conn_id == 401u64 && rt == ":1\r\n" {
+            saw_pusher = true
+        }
+        if completed[i].1.conn_id == 400u64 && rt == "*2\r\n$6\r\n{cl}:q\r\n$13\r\nhello-cluster\r\n" {
+            saw_waiter = true
+        }
+    }
+    assert saw_pusher && saw_waiter
+    completed.clear()
+
+    // 5. Cluster replicated Stream + HLL convergence across all 3 pods
+    let (_, _, xfx1) = et_exec(mut pods[prim], 500u64, false, ["XADD", "{cl}:st", "5000-1", "a", "1"], 260u64)
+    et_enqueue_effects(prim.to_u8(), move xfx1, mut disk_views, mut bus, mut need_cps)
+    et_drain_bus(mut pods, alive, 260u64, mut disk_views, mut bus, mut need_cps, mut completed)
+    completed.clear()
+    let (_, _, hfx1) = et_exec(mut pods[prim], 501u64, false, ["PFADD", "{cl}:hll", "u1", "u2", "u3"], 260u64)
+    et_enqueue_effects(prim.to_u8(), move hfx1, mut disk_views, mut bus, mut need_cps)
+    et_drain_bus(mut pods, alive, 260u64, mut disk_views, mut bus, mut need_cps, mut completed)
+    completed.clear()
+    et_tick_cluster(mut pods, alive, 320u64, mut disk_views, mut bus, mut need_cps, mut completed)
+    let (_, xlen_r, _) = et_exec(mut pods[prim], 502u64, false, ["XLEN", "{cl}:st"], 320u64)
+    assert xlen_r == ":1\r\n"
+    let (_, pfc_r, _) = et_exec(mut pods[prim], 503u64, false, ["PFCOUNT", "{cl}:hll"], 320u64)
+    assert pfc_r == ":3\r\n"
+    // Verify all 3 pods have the exact same key count after all replicated ops!
+    let k0 = pods[0u64].total_keys(320u64)
+    assert k0 == pods[1u64].total_keys(320u64) && k0 == pods[2u64].total_keys(320u64)
+
+    // 6. Cluster replicated SETRANGE + GETRANGE convergence across all 3 pods
+    let (_, _, srfx) = et_exec(mut pods[prim], 504u64, false, ["SETRANGE", "{cl}:rng", "5", "world"], 320u64)
+    et_enqueue_effects(prim.to_u8(), move srfx, mut disk_views, mut bus, mut need_cps)
+    et_drain_bus(mut pods, alive, 320u64, mut disk_views, mut bus, mut need_cps, mut completed)
+    assert completed.len() == 1u64
+    let sr_rep = try { std.bytes.to_str(completed[0u64].1.bytes.view_of())? } catch { std.Malformed { .. } => "<invalid-utf8>" }
+    assert sr_rep == ":10\r\n"
+    completed.clear()
+    let (_, gr_rep, _) = et_exec(mut pods[prim], 505u64, false, ["GETRANGE", "{cl}:rng", "5", "-1"], 320u64)
+    assert gr_rep == "$5\r\nworld\r\n"
+}

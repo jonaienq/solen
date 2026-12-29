@@ -1,0 +1,1583 @@
+namespace solen
+
+/// Drives up to `RX_CLUSTER_MAX_INFLIGHT` pipelined commands on cluster client `c` while maintaining
+/// strict FIFO RESP reply order through `c.pending_slots` and coalescing pipelined writes per group.
+priv fn rx_cluster_drive_client(
+    mut st: RxClusterState,
+    mut poll: std.sys.Poller,
+    opt_tune_ring: Option<std.sys.Uring>,
+    client_listen_raw: i32,
+    mut c: RxClusterClientConn,
+    now_ms: u64,
+    mut vsr_effects: Vec<vsr.Effect>,
+) -> bool needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Stdio, OpenSslTls } {
+    let cid = c.conn_id
+    let tmp_reply = std.bytes.Bytes.with_capacity(256u64)
+    let auth_reply = std.bytes.Bytes.with_capacity(64u64)
+    let first_op_cmds: Map<u16, (u64, RespCommand)> = Map.new()
+    let batch_seen_groups: Set<u16> = Set.new()
+
+    while !c.closing && c.pending_slots.len() < RX_CLUSTER_MAX_INFLIGHT {
+        let .Some(cmd) = c.pending_cmds.pop_front() else { break }
+        if cmd.args.is_empty() {
+            continue
+        }
+        let op = cmd.args[0u64].view_of()
+
+        // ---- RESET always clears auth, RESP3, MULTI, blocking, and Pub/Sub state ----
+        if cmd_eq_ascii(op, "RESET") {
+            rx_cluster_flush_write_batcher(
+                mut st,
+                mut poll,
+                opt_tune_ring,
+                client_listen_raw,
+                mut c,
+                mut first_op_cmds,
+                mut batch_seen_groups,
+                now_ms,
+                mut tmp_reply,
+                mut vsr_effects,
+            )
+            c.authed = false
+            c.authed_user = "default"
+            c.acl_epoch = 0u64
+            c.resp3 = false
+            c.in_multi = false
+            c.is_blocked = false
+            st.node.on_client_disconnect(cid)
+            st.node.on_client_disconnect_state(cid)
+            if st.num_cores > 1u64 {
+                for k in 0u64..st.num_cores {
+                    if k != st.core_id {
+                        st.extra_core_msgs.push((k, RxCoreMsg.ClientDisconnect { conn_id: cid }))
+                    }
+                }
+            }
+            rx_cluster_emit_local_reply(mut c, b"+RESET\r\n")
+            if rx_cluster_client_pending_write(c) > MAX_CONN_WRITE_BUF {
+                return false
+            }
+            continue
+        }
+
+        if !c.in_multi {
+            auth_reply.clear()
+            if rx_check_auth_cmd(mut st.node, mut c.authed, mut c.authed_user, mut c.acl_epoch, mut c.resp3, cmd, mut auth_reply) == RxAuthAction.Handled {
+                rx_cluster_flush_write_batcher(
+                    mut st,
+                    mut poll,
+                    opt_tune_ring,
+                    client_listen_raw,
+                    mut c,
+                    mut first_op_cmds,
+                    mut batch_seen_groups,
+                    now_ms,
+                    mut tmp_reply,
+                    mut vsr_effects,
+                )
+                rx_cluster_emit_local_reply(mut c, auth_reply.view_of())
+                if rx_cluster_client_pending_write(c) > MAX_CONN_WRITE_BUF {
+                    return false
+                }
+                continue
+            }
+            if rx_cluster_unprotected_bus_blocks_auth(st, cmd) {
+                rx_cluster_flush_write_batcher(
+                    mut st,
+                    mut poll,
+                    opt_tune_ring,
+                    client_listen_raw,
+                    mut c,
+                    mut first_op_cmds,
+                    mut batch_seen_groups,
+                    now_ms,
+                    mut tmp_reply,
+                    mut vsr_effects,
+                )
+                rx_cluster_emit_local_reply(
+                    mut c,
+                    b"-ERR refusing to enable authentication on cluster without --cluster-secret or --cluster-tls-require-client-cert\r\n",
+                )
+                if rx_cluster_client_pending_write(c) > MAX_CONN_WRITE_BUF {
+                    return false
+                }
+                continue
+            }
+            if rx_wal_check_io_err(mut st.wal, mut st.wal_io_failed) {
+                rx_cluster_sync_wal_io_failed(mut st, mut poll, opt_tune_ring, client_listen_raw, now_ms, mut vsr_effects)
+                if st.node.is_write_command(cmd) {
+                    rx_cluster_flush_write_batcher(
+                        mut st,
+                        mut poll,
+                        opt_tune_ring,
+                        client_listen_raw,
+                        mut c,
+                        mut first_op_cmds,
+                        mut batch_seen_groups,
+                        now_ms,
+                        mut tmp_reply,
+                        mut vsr_effects,
+                    )
+                    rx_cluster_emit_local_reply(mut c, b"-MISCONF Solen is configured to persist WAL but disk writes failed\r\n")
+                    if rx_cluster_client_pending_write(c) > MAX_CONN_WRITE_BUF {
+                        return false
+                    }
+                    continue
+                }
+            }
+            if !c.resp3
+                && cmd_eq_ascii(op, "PING")
+                && (cmd.args.len() == 1u64 || cmd.args.len() == 2u64)
+                && st.node.pubsub.has_subscribers()
+                && st.node.pubsub.is_subscribed(cid)
+            {
+                let arg1_opt: Option<[u8]> = if cmd.args.len() == 2u64 {
+                    .Some(cmd.args[1u64].view_of())
+                } else {
+                    .None
+                }
+                tmp_reply.clear()
+                if rx_try_subscribed_ping(mut st.node, cid, c.resp3, cmd.args.len(), arg1_opt, mut tmp_reply) {
+                    rx_cluster_flush_write_batcher(
+                        mut st,
+                        mut poll,
+                        opt_tune_ring,
+                        client_listen_raw,
+                        mut c,
+                        mut first_op_cmds,
+                        mut batch_seen_groups,
+                        now_ms,
+                        mut tmp_reply,
+                        mut vsr_effects,
+                    )
+                    rx_cluster_emit_local_reply(mut c, tmp_reply.view_of())
+                    if rx_cluster_client_pending_write(c) > MAX_CONN_WRITE_BUF {
+                        return false
+                    }
+                    continue
+                }
+            }
+        }
+
+        if c.in_multi && rx_cluster_unprotected_bus_blocks_auth(st, cmd) {
+            rx_cluster_flush_write_batcher(
+                mut st,
+                mut poll,
+                opt_tune_ring,
+                client_listen_raw,
+                mut c,
+                mut first_op_cmds,
+                mut batch_seen_groups,
+                now_ms,
+                mut tmp_reply,
+                mut vsr_effects,
+            )
+            rx_cluster_emit_local_reply(
+                mut c,
+                b"-ERR refusing to enable authentication on cluster without --cluster-secret or --cluster-tls-require-client-cert\r\n",
+            )
+            if rx_cluster_client_pending_write(c) > MAX_CONN_WRITE_BUF {
+                return false
+            }
+            continue
+        }
+
+        let is_exec = cmd_eq_ascii(op, "EXEC")
+        let is_discard = cmd_eq_ascii(op, "DISCARD")
+        let is_multi = cmd_eq_ascii(op, "MULTI")
+        let is_blocking = !c.in_multi && rx_is_blocking_cmd(op)
+
+        // Serialize EXEC/DISCARD and blocking commands behind any prior in-flight pipelined operations.
+        if (is_exec || is_discard || is_blocking) && !c.pending_slots.is_empty() {
+            rx_cluster_flush_write_batcher(
+                mut st,
+                mut poll,
+                opt_tune_ring,
+                client_listen_raw,
+                mut c,
+                mut first_op_cmds,
+                mut batch_seen_groups,
+                now_ms,
+                mut tmp_reply,
+                mut vsr_effects,
+            )
+            c.pending_cmds.push_front(move cmd)
+            break
+        }
+
+        // Track C4: Seamless cluster-wide `CLUSTERSCAN <cursor> [MATCH pat] [COUNT n] [TYPE t]`
+        // (and transparent `SCAN` across all primaries when running in `routing=proxy` mode so
+        // non-cluster clients connected to a single pod visit every key in the cluster).
+        let is_proxy_scan = !c.in_multi
+            && op.len() == 4u64
+            && cmd_eq_ascii(op, "SCAN")
+            && (st.node.config.routing is .TransparentProxy)
+            && st.node.vsr_node.router.num_nodes > 1u8
+        if (!c.in_multi && op.len() == 11u64 && cmd_eq_ascii(op, "CLUSTERSCAN")) || is_proxy_scan {
+            rx_cluster_flush_write_batcher(
+                mut st,
+                mut poll,
+                opt_tune_ring,
+                client_listen_raw,
+                mut c,
+                mut first_op_cmds,
+                mut batch_seen_groups,
+                now_ms,
+                mut tmp_reply,
+                mut vsr_effects,
+            )
+            match rx_parse_clusterscan_opts(cmd) {
+                .Ok(opts) => {
+                    let gidx = opts.cursor >> 48u64
+                    let ng = st.node.stores.len()
+                    if gidx >= ng {
+                        rx_cluster_emit_local_reply(mut c, b"*2\r\n$1\r\n0\r\n*0\r\n")
+                    } else {
+                        let owner_core = if st.num_cores > 1u64 { gidx % st.num_cores } else { st.core_id }
+                        if owner_core != st.core_id && owner_core < st.out_reqs.len() {
+                            if is_proxy_scan {
+                                cmd.args[0u64] = std.bytes.of_str("CLUSTERSCAN")
+                            }
+                            let seq = c.next_seq
+                            c.next_seq += 1u64
+                            c.pending_slots.push(RxReplySlot.Pending { seq })
+                            st.out_reqs[owner_core].push(RxCrossReq {
+                                conn_id: cid,
+                                seq,
+                                part_idx: 0u64,
+                                resp3: c.resp3,
+                                force_proxy: false,
+                                cmd: move cmd,
+                            })
+                        } else {
+                            let is_local_prim = st.node.vsr_node.router.num_nodes <= 1u8
+                                || (gidx < st.node.vsr_node.groups.len()
+                                    && !st.node.vsr_node.groups[gidx].retired
+                                    && st.node.vsr_node.groups[gidx].is_primary())
+                            if is_local_prim {
+                                let rep = rx_exec_clusterscan_local_group(st.node, cmd, opts, now_ms, true)
+                                rx_cluster_emit_local_reply(mut c, rep.view_of())
+                            } else {
+                                let prim_nid = rx_cluster_primary_for_group(st, gidx.to_u16())
+                                if prim_nid != st.self_node_id {
+                                    if is_proxy_scan {
+                                        cmd.args[0u64] = std.bytes.of_str("CLUSTERSCAN")
+                                    }
+                                    let raw_buf = std.bytes.Bytes.new()
+                                    encode_resp_command_raw(cmd, mut raw_buf)
+                                    let req_id = st.next_proxy_req_id
+                                    st.next_proxy_req_id += 1u64
+                                    let frame = BusFrame.ProxyReq {
+                                        req_id,
+                                        resp3: c.resp3,
+                                        raw_cmd: std.bytes.Bytes.into_vec(move raw_buf),
+                                    }
+                                    if rx_enqueue_peer_proxy_frame(mut st, mut poll, opt_tune_ring, prim_nid, frame, now_ms) {
+                                        let seq = c.next_seq
+                                        c.next_seq += 1u64
+                                        c.pending_slots.push(RxReplySlot.Pending { seq })
+                                        st.local_proxy_waiters.insert(req_id, RxLocalProxyWaiter {
+                                            reply_core: st.core_id,
+                                            conn_id: cid,
+                                            seq,
+                                            part_idx: 0u64,
+                                            peer_node_id: prim_nid,
+                                        })
+                                    } else {
+                                        rx_cluster_emit_local_reply(mut c, b"-TRYAGAIN CLUSTERSCAN primary unavailable\r\n")
+                                    }
+                                } else {
+                                    rx_cluster_emit_local_reply(mut c, b"-TRYAGAIN CLUSTERSCAN primary unavailable\r\n")
+                                }
+                            }
+                        }
+                    }
+                },
+                .Err(msg) => {
+                    tmp_reply.clear()
+                    resp_write_error(mut tmp_reply, msg)
+                    rx_cluster_emit_local_reply(mut c, tmp_reply.view_of())
+                },
+            }
+            if rx_cluster_client_pending_write(c) > MAX_CONN_WRITE_BUF {
+                return false
+            }
+            continue
+        }
+
+        // Track C4: Cross-group MGET/MSET/DEL/UNLINK/EXISTS (single-group fast path untouched!).
+        if !c.in_multi
+            && rx_cluster_try_cross_group_multikey(
+                mut st,
+                mut poll,
+                opt_tune_ring,
+                client_listen_raw,
+                mut c,
+                cmd,
+                mut first_op_cmds,
+                mut batch_seen_groups,
+                now_ms,
+                mut tmp_reply,
+                mut vsr_effects,
+            )
+        {
+            if rx_cluster_client_pending_write(c) > MAX_CONN_WRITE_BUF {
+                return false
+            }
+            continue
+        }
+
+        // Track C4: Transparent multi-shard EVAL/EVALSHA fallback (single-group Lua fast path untouched!).
+        if !c.in_multi && rx_cluster_is_multigroup_lua(st.node, cmd) {
+            rx_cluster_flush_write_batcher(
+                mut st,
+                mut poll,
+                opt_tune_ring,
+                client_listen_raw,
+                mut c,
+                mut first_op_cmds,
+                mut batch_seen_groups,
+                now_ms,
+                mut tmp_reply,
+                mut vsr_effects,
+            )
+            // If every key's primary lives on the same remote pod, proxy the whole script in 1 hop.
+            let .Ok(nk_i) = try parse_i64_bytes(cmd.args[2u64].view_of()) else { continue }
+            let nk = nk_i.to_u64()
+            let g0 = st.node.placement.group_for_slot(vsr.redis_hash_slot(cmd.args[3u64].view_of()))
+            let p0 = rx_cluster_primary_for_group(st, g0)
+            let all_same_remote = p0 != st.self_node_id && (for ki in 1u64..nk {
+                let gk = st.node.placement.group_for_slot(vsr.redis_hash_slot(cmd.args[3u64 + ki].view_of()))
+                if rx_cluster_primary_for_group(st, gk) != p0 {
+                    break false
+                }
+            } else {
+                true
+            })
+            if all_same_remote {
+                let raw_buf = std.bytes.Bytes.new()
+                encode_resp_command_raw(cmd, mut raw_buf)
+                let req_id = st.next_proxy_req_id
+                st.next_proxy_req_id += 1u64
+                let frame = BusFrame.ProxyReq {
+                    req_id,
+                    resp3: c.resp3,
+                    raw_cmd: std.bytes.Bytes.into_vec(move raw_buf),
+                }
+                if rx_enqueue_peer_proxy_frame(mut st, mut poll, opt_tune_ring, p0, frame, now_ms) {
+                    let seq = c.next_seq
+                    c.next_seq += 1u64
+                    c.pending_slots.push(RxReplySlot.Pending { seq })
+                    st.local_proxy_waiters.insert(req_id, RxLocalProxyWaiter {
+                        reply_core: st.core_id,
+                        conn_id: cid,
+                        seq,
+                        part_idx: 0u64,
+                        peer_node_id: p0,
+                    })
+                } else {
+                    rx_cluster_emit_local_reply(mut c, b"-TRYAGAIN proxy target node unavailable\r\n")
+                }
+            } else if st.num_cores > 1u64 && st.core_id != 0u64 && 0u64 < st.out_reqs.len() {
+                let seq = c.next_seq
+                c.next_seq += 1u64
+                c.pending_slots.push(RxReplySlot.Pending { seq })
+                st.out_reqs[0u64].push(RxCrossReq {
+                    conn_id: cid,
+                    seq,
+                    part_idx: 0u64,
+                    resp3: c.resp3,
+                    cmd: move cmd,
+                })
+            } else if st.num_cores > 1u64 && st.core_id == 0u64 {
+                let seq = c.next_seq
+                c.next_seq += 1u64
+                c.pending_slots.push(RxReplySlot.Pending { seq })
+                st.pending_multislot_lua.push((st.core_id, cid, seq, 0u64, c.resp3, move cmd))
+                break
+            } else {
+                let seq = c.next_seq
+                c.next_seq += 1u64
+                c.pending_slots.push(RxReplySlot.Pending { seq })
+                let r3 = c.resp3
+                let imm_opt = rx_cluster_exec_multislot_lua_routed(
+                    mut st,
+                    st.core_id,
+                    cid,
+                    seq,
+                    0u64,
+                    r3,
+                    cmd,
+                    now_ms,
+                    mut vsr_effects,
+                ) { _, _ => rx_vec_copy(b"-ERR internal single-core lua remote core\r\n") }
+                if move imm_opt is .Some(lua_rep) {
+                    rx_apply_reply_slot(mut c.pending_slots, mut c.pending_raw, mut c.write_buf, seq, 0u64, move lua_rep)
+                }
+            }
+            if rx_cluster_client_pending_write(c) > MAX_CONN_WRITE_BUF {
+                return false
+            }
+            continue
+        }
+
+        // Multi-core shared-nothing cluster routing (when `num_cores > 1` and outside MULTI).
+        if st.num_cores > 1u64 && !c.in_multi {
+            // Multi-core `BGSAVE RDB <path>`: gather raw entries from ALL cores into ONE atomic RDB file.
+            if cmd_eq_ascii(op, "BGSAVE") && cmd.args.len() == 3u64 && cmd_eq_ascii(cmd.args[1u64].view_of(), "RDB") {
+                rx_cluster_flush_write_batcher(
+                    mut st,
+                    mut poll,
+                    opt_tune_ring,
+                    client_listen_raw,
+                    mut c,
+                    mut first_op_cmds,
+                    mut batch_seen_groups,
+                    now_ms,
+                    mut tmp_reply,
+                    mut vsr_effects,
+                )
+                let rdb_path = try {
+                    std.text.from_utf8_slice(cmd.args[2u64].view_of())?
+                } catch {
+                    std.Malformed { .. } => {
+                        rx_cluster_emit_local_reply(mut c, b"-ERR invalid UTF-8 in RDB path\r\n")
+                        continue
+                    },
+                }
+                let seq = c.next_seq
+                c.next_seq += 1u64
+                c.pending_slots.push(RxReplySlot.RdbGather {
+                    seq,
+                    path: move rdb_path,
+                    expected: st.num_cores,
+                    received: 0u64,
+                    total_entries: 0u64,
+                    parts: Vec.filled<Option<Vec<u8>>>(st.num_cores, .None),
+                })
+                let (loc_cnt, loc_raw) = rx_encode_node_rdb_entries(st.node, now_ms)
+                rx_apply_rdb_dump_resp(
+                    mut c.pending_slots,
+                    mut c.pending_raw,
+                    mut c.write_buf,
+                    seq,
+                    st.core_id,
+                    loc_cnt,
+                    move loc_raw,
+                )
+                for tc in 0u64..st.num_cores {
+                    if tc != st.core_id {
+                        st.extra_core_msgs.push((tc, RxCoreMsg.RdbDumpReq {
+                            from_core: st.core_id,
+                            conn_id: cid,
+                            seq,
+                            part_idx: tc,
+                        }))
+                    }
+                }
+                if rx_cluster_client_pending_write(c) > MAX_CONN_WRITE_BUF {
+                    return false
+                }
+                continue
+            }
+
+            // Multi-core typed `HOTKEYS TOP` / `MEMORY PREFIXES` / `MEMORY BIGKEYS` cross-core merge.
+            if rx_mc_parse_stats_cmd(cmd) is .Some(parsed_stats) {
+                rx_cluster_flush_write_batcher(
+                    mut st,
+                    mut poll,
+                    opt_tune_ring,
+                    client_listen_raw,
+                    mut c,
+                    mut first_op_cmds,
+                    mut batch_seen_groups,
+                    now_ms,
+                    mut tmp_reply,
+                    mut vsr_effects,
+                )
+                match move parsed_stats {
+                    .Err(err_wire) => rx_cluster_emit_local_reply(mut c, err_wire.view_of()),
+                    .Ok((skind, slimit)) => {
+                        let seq = c.next_seq
+                        c.next_seq += 1u64
+                        let hk_slots: Vec<Vec<(Vec<u8>, u64)>> = if skind == RX_STATS_KIND_HOTKEYS {
+                            Vec.filled<Vec<(Vec<u8>, u64)>>(st.num_cores, [])
+                        } else {
+                            []
+                        }
+                        let pf_slots: Vec<Vec<PrefixStats>> = if skind == RX_STATS_KIND_PREFIXES {
+                            Vec.filled<Vec<PrefixStats>>(st.num_cores, [])
+                        } else {
+                            []
+                        }
+                        let bk_slots: Vec<Vec<BigKeyEntry>> = if skind == RX_STATS_KIND_BIGKEYS {
+                            Vec.filled<Vec<BigKeyEntry>>(st.num_cores, [])
+                        } else {
+                            []
+                        }
+                        c.pending_slots.push(RxReplySlot.StatsGather {
+                            seq,
+                            kind: skind,
+                            limit: slimit,
+                            expected: st.num_cores,
+                            received: 0u64,
+                            hotkeys: move hk_slots,
+                            prefixes: move pf_slots,
+                            bigkeys: move bk_slots,
+                        })
+                        let loc_hk: Vec<(Vec<u8>, u64)> = if skind == RX_STATS_KIND_HOTKEYS { st.node.collect_hotkey_stats(slimit) } else { [] }
+                        let loc_pf: Vec<PrefixStats> = if skind == RX_STATS_KIND_PREFIXES { st.node.collect_prefix_stats(slimit) } else { [] }
+                        let loc_bk: Vec<BigKeyEntry> = if skind == RX_STATS_KIND_BIGKEYS { st.node.collect_bigkey_stats(slimit) } else { [] }
+                        rx_apply_stats_gather_resp(
+                            mut c.pending_slots,
+                            mut c.pending_raw,
+                            mut c.write_buf,
+                            seq,
+                            st.core_id,
+                            move loc_hk,
+                            move loc_pf,
+                            move loc_bk,
+                        )
+                        for tc in 0u64..st.num_cores {
+                            if tc != st.core_id {
+                                st.extra_core_msgs.push((tc, RxCoreMsg.StatsCollectReq {
+                                    from_core: st.core_id,
+                                    conn_id: cid,
+                                    seq,
+                                    part_idx: tc,
+                                    kind: skind,
+                                    limit: slimit,
+                                }))
+                            }
+                        }
+                    },
+                }
+                if rx_cluster_client_pending_write(c) > MAX_CONN_WRITE_BUF {
+                    return false
+                }
+                continue
+            }
+
+            if cmd_eq_ascii(op, "CONFIG") && cmd.args.len() >= 4u64 && cmd_eq_ascii(cmd.args[1u64].view_of(), "SET") {
+                rx_cluster_flush_write_batcher(
+                    mut st,
+                    mut poll,
+                    opt_tune_ring,
+                    client_listen_raw,
+                    mut c,
+                    mut first_op_cmds,
+                    mut batch_seen_groups,
+                    now_ms,
+                    mut tmp_reply,
+                    mut vsr_effects,
+                )
+                let bc_cmd = match rx_rewrite_mc_config_set(cmd, st.num_cores) {
+                    .Ok(rc) => move rc,
+                    .Err(msg) => {
+                        tmp_reply.clear()
+                        resp_write_error(mut tmp_reply, msg)
+                        rx_cluster_emit_local_reply(mut c, tmp_reply.view_of())
+                        continue
+                    },
+                }
+                let r3 = c.resp3
+                if st.node.vsr_node.router.num_nodes > 1u8 {
+                    // Multi-pod VSR cluster: replicate CONFIG SET through Group 0 on Core 0
+                    // (which then fans out AdminOp + AdminSync to all sibling cores & all pods).
+                    if st.core_id != 0u64 && 0u64 < st.out_reqs.len() {
+                        let seq = c.next_seq
+                        c.next_seq += 1u64
+                        c.pending_slots.push(RxReplySlot.Pending { seq })
+                        st.out_reqs[0u64].push(RxCrossReq {
+                            conn_id: cid,
+                            seq,
+                            part_idx: 0u64,
+                            resp3: r3,
+                            cmd: move bc_cmd,
+                        })
+                    } else {
+                        let wid = RX_WAIT_ID_BIT | st.next_wait_id
+                        st.next_wait_id += 1u64
+                        tmp_reply.clear()
+                        let out_cfg = st.node.exec_command(wid, r3, bc_cmd, now_ms, mut tmp_reply, mut vsr_effects)
+                        match out_cfg {
+                            .PendingReplication { group_id, .. } => {
+                                let seq = c.next_seq
+                                c.next_seq += 1u64
+                                c.pending_slots.push(RxReplySlot.Pending { seq })
+                                st.local_vsr_waiters.insert(wid, RxClusterWaiter {
+                                    reply_core: st.core_id,
+                                    conn_id: cid,
+                                    seq,
+                                    part_idx: 0u64,
+                                    group_id: .Some(group_id),
+                                })
+                            },
+                            .ProxyTo { node_id, .. } => {
+                                let raw_buf = std.bytes.Bytes.new()
+                                encode_resp_command_raw(bc_cmd, mut raw_buf)
+                                let req_id = st.next_proxy_req_id
+                                st.next_proxy_req_id += 1u64
+                                let frame = BusFrame.ProxyReq {
+                                    req_id,
+                                    resp3: r3,
+                                    raw_cmd: std.bytes.Bytes.into_vec(move raw_buf),
+                                }
+                                if rx_enqueue_peer_proxy_frame(mut st, mut poll, opt_tune_ring, node_id, frame, now_ms) {
+                                    let seq = c.next_seq
+                                    c.next_seq += 1u64
+                                    c.pending_slots.push(RxReplySlot.Pending { seq })
+                                    st.local_proxy_waiters.insert(req_id, RxLocalProxyWaiter {
+                                        reply_core: st.core_id,
+                                        conn_id: cid,
+                                        seq,
+                                        part_idx: 0u64,
+                                        peer_node_id: node_id,
+                                    })
+                                } else {
+                                    rx_cluster_emit_local_reply(mut c, b"-TRYAGAIN proxy target node unavailable\r\n")
+                                }
+                            },
+                            _ => rx_cluster_emit_local_reply(mut c, tmp_reply.view_of()),
+                        }
+                    }
+                    if rx_cluster_client_pending_write(c) > MAX_CONN_WRITE_BUF {
+                        return false
+                    }
+                    continue
+                }
+                let seq = c.next_seq
+                c.next_seq += 1u64
+                c.pending_slots.push(RxReplySlot.FanOut {
+                    seq,
+                    kind: RxFanOutKind.OkAll,
+                    expected: st.num_cores,
+                    received: 0u64,
+                    int_sum: 0i64,
+                    first_err: .None,
+                    parts: [],
+                })
+                for tc in 0u64..st.num_cores {
+                    if tc == st.core_id {
+                        tmp_reply.clear()
+                        let _ = st.node.exec_command(cid, r3, bc_cmd, now_ms, mut tmp_reply, mut vsr_effects)
+                        rx_apply_reply_slot(mut c.pending_slots, mut c.pending_raw, mut c.write_buf, seq, tc, rx_vec_copy(tmp_reply.view_of()))
+                    } else if tc < st.out_reqs.len() {
+                        st.out_reqs[tc].push(RxCrossReq {
+                            conn_id: cid,
+                            seq,
+                            part_idx: tc,
+                            resp3: r3,
+                            cmd: bc_cmd.clone(),
+                        })
+                    }
+                }
+                if rx_cluster_client_pending_write(c) > MAX_CONN_WRITE_BUF {
+                    return false
+                }
+                continue
+            }
+
+            let mut_broadcast_kind: Option<RxFanOutKind> = .None
+            if cmd_eq_ascii(op, "DBSIZE")
+                || ((cmd_eq_ascii(op, "PUBLISH") || cmd_eq_ascii(op, "SPUBLISH")) && cmd.args.len() == 3u64)
+                || (cmd_eq_ascii(op, "RDBLOAD") && cmd.args.len() == 2u64)
+            {
+                mut_broadcast_kind = .Some(RxFanOutKind.IntSum)
+            } else if cmd_eq_ascii(op, "KEYS") && cmd.args.len() == 2u64 {
+                mut_broadcast_kind = .Some(RxFanOutKind.ConcatBulkArray)
+            } else if cmd_eq_ascii(op, "INFO") {
+                mut_broadcast_kind = .Some(RxFanOutKind.InfoMerge)
+            } else if cmd_eq_ascii(op, "PUBSUB") && cmd.args.len() >= 2u64 {
+                let psub = cmd.args[1u64].view_of()
+                if cmd_eq_ascii(psub, "CHANNELS") || cmd_eq_ascii(psub, "SHARDCHANNELS") {
+                    mut_broadcast_kind = .Some(RxFanOutKind.UniqueBulkArray)
+                } else if cmd_eq_ascii(psub, "NUMSUB") || cmd_eq_ascii(psub, "SHARDNUMSUB") {
+                    mut_broadcast_kind = .Some(RxFanOutKind.PubSubNumSub)
+                } else if cmd_eq_ascii(psub, "NUMPAT") {
+                    mut_broadcast_kind = .Some(RxFanOutKind.IntSum)
+                }
+            } else if cmd_eq_ascii(op, "BGSAVE")
+                && cmd.args.len() >= 2u64
+                && cmd_eq_ascii(cmd.args[1u64].view_of(), "S3")
+            {
+                mut_broadcast_kind = .Some(RxFanOutKind.BgSaveS3Sum)
+            } else if cmd_eq_ascii(op, "CLIENT")
+                && cmd.args.len() >= 2u64
+                && (cmd_eq_ascii(cmd.args[1u64].view_of(), "TRACKING")
+                    || cmd_eq_ascii(cmd.args[1u64].view_of(), "CACHING"))
+            {
+                mut_broadcast_kind = .Some(RxFanOutKind.OkAll)
+            } else if cmd_eq_ascii(op, "OBSERVE") || cmd_eq_ascii(op, "UNOBSERVE") {
+                mut_broadcast_kind = .Some(RxFanOutKind.FirstReply)
+            } else if cmd_eq_ascii(op, "HOTKEYS")
+                && cmd.args.len() >= 2u64
+                && (cmd_eq_ascii(cmd.args[1u64].view_of(), "RESET")
+                    || cmd_eq_ascii(cmd.args[1u64].view_of(), "SAMPLE"))
+            {
+                mut_broadcast_kind = .Some(RxFanOutKind.OkAll)
+            } else if cmd_eq_ascii(op, "FUNCTION")
+                && cmd.args.len() >= 2u64
+                && st.node.vsr_node.router.num_nodes <= 1u8
+            {
+                let fsub = cmd.args[1u64].view_of()
+                if cmd_eq_ascii(fsub, "LOAD") {
+                    mut_broadcast_kind = .Some(RxFanOutKind.FirstReply)
+                } else if cmd_eq_ascii(fsub, "DELETE") || cmd_eq_ascii(fsub, "FLUSH") {
+                    mut_broadcast_kind = .Some(RxFanOutKind.OkAll)
+                }
+            } else if cmd_eq_ascii(op, "FLUSHDB") || cmd_eq_ascii(op, "FLUSHALL") || cmd_eq_ascii(op, "SAVE") || cmd_eq_ascii(op, "BGSAVE") {
+                mut_broadcast_kind = .Some(RxFanOutKind.OkAll)
+            } else if cmd_eq_ascii(op, "SCRIPT") && cmd.args.len() >= 2u64 {
+                let sub = cmd.args[1u64].view_of()
+                if cmd_eq_ascii(sub, "LOAD") && cmd.args.len() == 3u64 {
+                    mut_broadcast_kind = .Some(RxFanOutKind.FirstReply)
+                } else if cmd_eq_ascii(sub, "FLUSH") {
+                    mut_broadcast_kind = .Some(RxFanOutKind.OkAll)
+                }
+            } else if cmd_eq_ascii(op, "ACL") && cmd.args.len() >= 2u64 {
+                let asub = cmd.args[1u64].view_of()
+                if cmd_eq_ascii(asub, "LOAD") {
+                    mut_broadcast_kind = .Some(RxFanOutKind.OkAll)
+                } else if (cmd_eq_ascii(asub, "SETUSER") || cmd_eq_ascii(asub, "DELUSER"))
+                    && st.node.vsr_node.router.num_nodes <= 1u8
+                {
+                    mut_broadcast_kind = .Some(RxFanOutKind.OkAll)
+                }
+            } else if cmd_eq_ascii(op, "CLUSTER") && cmd.args.len() >= 2u64 {
+                let sub = cmd.args[1u64].view_of()
+                if cmd_eq_ascii(sub, "READY") {
+                    mut_broadcast_kind = .Some(RxFanOutKind.OkAll)
+                } else if cmd_eq_ascii(sub, "SAFETOEXIT") && cmd.args.len() == 3u64 {
+                    mut_broadcast_kind = .Some(RxFanOutKind.AllOne)
+                } else if (cmd_eq_ascii(sub, "SCALEUP") || cmd_eq_ascii(sub, "DRAINNODE")) && cmd.args.len() == 3u64 {
+                    mut_broadcast_kind = .Some(RxFanOutKind.IntSum)
+                }
+            }
+            if mut_broadcast_kind is .Some(bkind) {
+                rx_cluster_flush_write_batcher(
+                    mut st,
+                    mut poll,
+                    opt_tune_ring,
+                    client_listen_raw,
+                    mut c,
+                    mut first_op_cmds,
+                    mut batch_seen_groups,
+                    now_ms,
+                    mut tmp_reply,
+                    mut vsr_effects,
+                )
+                let r3 = c.resp3
+                let seq = c.next_seq
+                c.next_seq += 1u64
+                let bc_parts: Vec<Option<Vec<u8>>> = if rx_fanout_stores_parts(bkind) {
+                    Vec.filled<Option<Vec<u8>>>(st.num_cores, .None)
+                } else {
+                    []
+                }
+                c.pending_slots.push(RxReplySlot.FanOut {
+                    seq,
+                    kind: bkind,
+                    expected: st.num_cores,
+                    received: 0u64,
+                    int_sum: 0i64,
+                    first_err: .None,
+                    parts: move bc_parts,
+                })
+                for tc in 0u64..st.num_cores {
+                    if tc == st.core_id {
+                        if cmd_eq_ascii(op, "FLUSHDB") || cmd_eq_ascii(op, "FLUSHALL") {
+                            let cf_id = RX_CROSS_FANOUT_CONN_BIT | st.next_cross_fanout_id
+                            st.next_cross_fanout_id += 1u64
+                            let conn_pids: Vec<u16> = []
+                            let all_pids = st.peers.keys()
+                            for pi in 0u64..all_pids.len() {
+                                let pid = all_pids[pi]
+                                if st.peers.get_view(pid) is .Some(pv) {
+                                    if pv.state == RxPeerState.Connected {
+                                        conn_pids.push(pid)
+                                    }
+                                }
+                            }
+                            let cf_expected = 1u64 + conn_pids.len()
+                            let cf_done: u64 = 0u64
+                            let cf_err: Option<Vec<u8>> = .None
+                            let wid = RX_WAIT_ID_BIT | st.next_wait_id
+                            st.next_wait_id += 1u64
+                            tmp_reply.clear()
+                            let local_out = st.node.exec_command(wid, r3, cmd, now_ms, mut tmp_reply, mut vsr_effects)
+                            match local_out {
+                                .PendingReplication { group_id, .. } => {
+                                    st.local_vsr_waiters.insert(wid, RxClusterWaiter {
+                                        reply_core: st.core_id,
+                                        conn_id: cf_id,
+                                        seq: 0u64,
+                                        part_idx: 0u64,
+                                        group_id: .Some(group_id),
+                                    })
+                                },
+                                _ => {
+                                    cf_done += 1u64
+                                    if !tmp_reply.is_empty() && tmp_reply.view_of()[0u64] == '-' && cf_err.is_none() {
+                                        cf_err = .Some(rx_vec_copy(tmp_reply.view_of()))
+                                    }
+                                },
+                            }
+                            for pi in 0u64..conn_pids.len() {
+                                let pid = conn_pids[pi]
+                                let raw_buf = std.bytes.Bytes.new()
+                                encode_resp_command_raw(cmd, mut raw_buf)
+                                let req_id = st.next_proxy_req_id
+                                st.next_proxy_req_id += 1u64
+                                let frame = BusFrame.ProxyReq {
+                                    req_id,
+                                    resp3: r3,
+                                    raw_cmd: std.bytes.Bytes.into_vec(move raw_buf),
+                                }
+                                if rx_enqueue_peer_proxy_frame(mut st, mut poll, opt_tune_ring, pid, frame, now_ms) {
+                                    st.local_proxy_waiters.insert(req_id, RxLocalProxyWaiter {
+                                        reply_core: st.core_id,
+                                        conn_id: cf_id,
+                                        seq: 0u64,
+                                        part_idx: pi + 1u64,
+                                        peer_node_id: pid,
+                                    })
+                                } else {
+                                    cf_done += 1u64
+                                    if cf_err.is_none() {
+                                        cf_err = .Some(rx_vec_copy(b"-TRYAGAIN peer unavailable during FLUSHALL\r\n"))
+                                    }
+                                }
+                            }
+                            if cf_done >= cf_expected {
+                                let done_bs = match move cf_err {
+                                    .Some(eb) => eb,
+                                    .None => rx_vec_copy(b"+OK\r\n"),
+                                }
+                                rx_apply_reply_slot(mut c.pending_slots, mut c.pending_raw, mut c.write_buf, seq, tc, move done_bs)
+                            } else {
+                                st.cross_fanouts.insert(cf_id, RxClusterCrossFanOut {
+                                    reply_core: st.core_id,
+                                    conn_id: cid,
+                                    seq,
+                                    part_idx: tc,
+                                    expected: cf_expected,
+                                    received: cf_done,
+                                    first_err: move cf_err,
+                                })
+                            }
+                        } else if rx_is_bgsave_s3_cmd(cmd) {
+                            let waiter = RxS3ExplicitWaiter {
+                                is_proxy_req: false,
+                                inbound_id_or_reply_core: st.core_id,
+                                req_id_or_conn_id: cid,
+                                seq,
+                                part_idx: tc,
+                            }
+                            if rx_cluster_start_bgsave_s3_for_waiter(mut st, cmd, waiter, now_ms) is .Some(imm_rep) {
+                                rx_apply_reply_slot(mut c.pending_slots, mut c.pending_raw, mut c.write_buf, seq, tc, move imm_rep)
+                            }
+                            rx_cluster_sync_wal_io_failed(mut st, mut poll, opt_tune_ring, client_listen_raw, now_ms, mut vsr_effects)
+                        } else if rx_cluster_try_handle_admin(mut st, mut poll, opt_tune_ring, cmd, now_ms, mut vsr_effects) is .Some(admin_rep) {
+                            rx_apply_reply_slot(mut c.pending_slots, mut c.pending_raw, mut c.write_buf, seq, tc, move admin_rep)
+                        } else {
+                            tmp_reply.clear()
+                            let _ = st.node.exec_command(cid, r3, cmd, now_ms, mut tmp_reply, mut vsr_effects)
+                            rx_apply_reply_slot(mut c.pending_slots, mut c.pending_raw, mut c.write_buf, seq, tc, rx_vec_copy(tmp_reply.view_of()))
+                        }
+                    } else if tc < st.out_reqs.len() {
+                        st.out_reqs[tc].push(RxCrossReq {
+                            conn_id: cid,
+                            seq,
+                            part_idx: tc,
+                            resp3: r3,
+                            cmd: cmd.clone(),
+                        })
+                    }
+                }
+                if rx_cluster_client_pending_write(c) > MAX_CONN_WRITE_BUF {
+                    return false
+                }
+                continue
+            }
+
+            let is_replicated_admin_g0 = st.node.vsr_node.router.num_nodes > 1u8
+                && cmd.args.len() >= 2u64
+                && ((cmd_eq_ascii(op, "CONFIG") && cmd_eq_ascii(cmd.args[1u64].view_of(), "SET"))
+                    || (cmd_eq_ascii(op, "ACL")
+                        && (cmd_eq_ascii(cmd.args[1u64].view_of(), "SETUSER")
+                            || cmd_eq_ascii(cmd.args[1u64].view_of(), "DELUSER")))
+                    || (cmd_eq_ascii(op, "FUNCTION")
+                        && (cmd_eq_ascii(cmd.args[1u64].view_of(), "LOAD")
+                            || cmd_eq_ascii(cmd.args[1u64].view_of(), "DELETE")
+                            || cmd_eq_ascii(cmd.args[1u64].view_of(), "FLUSH"))))
+            let mc_route = if is_replicated_admin_g0 {
+                RxMcRoute.Single { core: 0u64 }
+            } else {
+                rx_route_mc_cmd(cmd, st.node.config.num_groups, st.num_cores.to_u16())
+            }
+            match mc_route {
+                .Single { core } => {
+                    if core != st.core_id && core < st.out_reqs.len() {
+                        // Target core owns a strictly disjoint set of groups (`g % num_cores == core`),
+                        // and `c.pending_slots` preserves FIFO RESP order across mixed local/remote ops,
+                        // so do not shatter local pipelined VSR write batches here.
+                        let seq = c.next_seq
+                        c.next_seq += 1u64
+                        c.pending_slots.push(RxReplySlot.Pending { seq })
+                        st.out_reqs[core].push(RxCrossReq {
+                            conn_id: cid,
+                            seq,
+                            part_idx: 0u64,
+                            resp3: c.resp3,
+                            cmd: move cmd,
+                        })
+                        continue
+                    }
+                },
+                .SplitKeys { kind } => {
+                    rx_cluster_flush_write_batcher(
+                        mut st,
+                        mut poll,
+                        opt_tune_ring,
+                        client_listen_raw,
+                        mut c,
+                        mut first_op_cmds,
+                        mut batch_seen_groups,
+                        now_ms,
+                        mut tmp_reply,
+                        mut vsr_effects,
+                    )
+                    let n_keys = cmd.args.len() - 1u64
+                    let seq = c.next_seq
+                    c.next_seq += 1u64
+                    let parts: Vec<Option<Vec<u8>>> = if kind == RxFanOutKind.MGet {
+                        Vec.filled<Option<Vec<u8>>>(n_keys, .None)
+                    } else {
+                        []
+                    }
+                    c.pending_slots.push(RxReplySlot.FanOut {
+                        seq,
+                        kind,
+                        expected: n_keys,
+                        received: 0u64,
+                        int_sum: 0i64,
+                        first_err: .None,
+                        parts: move parts,
+                    })
+                    let sub_op: Vec<u8> = if kind == RxFanOutKind.MGet {
+                        rx_vec_copy(b"GET")
+                    } else {
+                        rx_vec_copy(op)
+                    }
+                    for ki in 0u64..n_keys {
+                        let k_bytes = cmd.args[ki + 1u64].clone()
+                        let owner = rx_key_owner(k_bytes.view_of(), st.node.config.num_groups, st.num_cores.to_u16())
+                        let sub_cmd = RespCommand { args: [sub_op.clone(), move k_bytes] }
+                        if owner == st.core_id {
+                            let exec_cid_k: u64 = if kind == RxFanOutKind.MGet {
+                                cid
+                            } else {
+                                let wid = RX_WAIT_ID_BIT | st.next_wait_id
+                                st.next_wait_id += 1u64
+                                wid
+                            }
+                            tmp_reply.clear()
+                            let out_k = st.node.exec_command(exec_cid_k, c.resp3, sub_cmd, now_ms, mut tmp_reply, mut vsr_effects)
+                            match out_k {
+                                .PendingReplication { group_id, .. } => {
+                                    st.local_vsr_waiters.insert(exec_cid_k, RxClusterWaiter {
+                                        reply_core: st.core_id,
+                                        conn_id: cid,
+                                        seq,
+                                        part_idx: ki,
+                                        group_id: .Some(group_id),
+                                    })
+                                },
+                                .Blocked => {
+                                    st.local_vsr_waiters.insert(exec_cid_k, RxClusterWaiter {
+                                        reply_core: st.core_id,
+                                        conn_id: cid,
+                                        seq,
+                                        part_idx: ki,
+                                        group_id: .None,
+                                    })
+                                },
+                                .ProxyTo { node_id, slot: _ } => {
+                                    if kind == RxFanOutKind.MGet && st.node.tracking.enabled && sub_cmd.args.len() >= 2u64 {
+                                        st.node.tracking.on_key_read(sub_cmd.args[1u64].view_of(), cid, mut st.node.out_pushes)
+                                    }
+                                    let raw_buf = std.bytes.Bytes.new()
+                                    encode_resp_command_raw(sub_cmd, mut raw_buf)
+                                    let req_id = st.next_proxy_req_id
+                                    st.next_proxy_req_id += 1u64
+                                    let frame = BusFrame.ProxyReq {
+                                        req_id,
+                                        resp3: c.resp3,
+                                        raw_cmd: std.bytes.Bytes.into_vec(move raw_buf),
+                                    }
+                                    if rx_enqueue_peer_proxy_frame(mut st, mut poll, opt_tune_ring, node_id, frame, now_ms) {
+                                        st.local_proxy_waiters.insert(req_id, RxLocalProxyWaiter {
+                                            reply_core: st.core_id,
+                                            conn_id: cid,
+                                            seq,
+                                            part_idx: ki,
+                                            peer_node_id: node_id,
+                                        })
+                                    } else {
+                                        rx_apply_reply_slot(
+                                            mut c.pending_slots,
+                                            mut c.pending_raw,
+                                            mut c.write_buf,
+                                            seq,
+                                            ki,
+                                            rx_vec_copy(b"-TRYAGAIN proxy target node unavailable\r\n"),
+                                        )
+                                    }
+                                },
+                                _ => {
+                                    rx_apply_reply_slot(mut c.pending_slots, mut c.pending_raw, mut c.write_buf, seq, ki, rx_vec_copy(tmp_reply.view_of()))
+                                },
+                            }
+                        } else if owner < st.out_reqs.len() {
+                            st.out_reqs[owner].push(RxCrossReq {
+                                conn_id: cid,
+                                seq,
+                                part_idx: ki,
+                                resp3: c.resp3,
+                                cmd: move sub_cmd,
+                            })
+                        }
+                    }
+                    if rx_cluster_client_pending_write(c) > MAX_CONN_WRITE_BUF {
+                        return false
+                    }
+                    continue
+                },
+                .SplitPairs { kind } => {
+                    rx_cluster_flush_write_batcher(
+                        mut st,
+                        mut poll,
+                        opt_tune_ring,
+                        client_listen_raw,
+                        mut c,
+                        mut first_op_cmds,
+                        mut batch_seen_groups,
+                        now_ms,
+                        mut tmp_reply,
+                        mut vsr_effects,
+                    )
+                    let n_pairs = (cmd.args.len() - 1u64) / 2u64
+                    let seq = c.next_seq
+                    c.next_seq += 1u64
+                    c.pending_slots.push(RxReplySlot.FanOut {
+                        seq,
+                        kind,
+                        expected: n_pairs,
+                        received: 0u64,
+                        int_sum: 0i64,
+                        first_err: .None,
+                        parts: [],
+                    })
+                    for pi in 0u64..n_pairs {
+                        let k_bytes = cmd.args[1u64 + pi * 2u64].clone()
+                        let v_bytes = cmd.args[2u64 + pi * 2u64].clone()
+                        let owner = rx_key_owner(k_bytes.view_of(), st.node.config.num_groups, st.num_cores.to_u16())
+                        let sub_cmd = RespCommand { args: [rx_vec_copy(b"SET"), move k_bytes, move v_bytes] }
+                        if owner == st.core_id {
+                            let wid = RX_WAIT_ID_BIT | st.next_wait_id
+                            st.next_wait_id += 1u64
+                            tmp_reply.clear()
+                            let out_k = st.node.exec_command(wid, c.resp3, sub_cmd, now_ms, mut tmp_reply, mut vsr_effects)
+                            match out_k {
+                                .PendingReplication { group_id, .. } => {
+                                    st.local_vsr_waiters.insert(wid, RxClusterWaiter {
+                                        reply_core: st.core_id,
+                                        conn_id: cid,
+                                        seq,
+                                        part_idx: pi,
+                                        group_id: .Some(group_id),
+                                    })
+                                },
+                                .Blocked => {
+                                    st.local_vsr_waiters.insert(wid, RxClusterWaiter {
+                                        reply_core: st.core_id,
+                                        conn_id: cid,
+                                        seq,
+                                        part_idx: pi,
+                                        group_id: .None,
+                                    })
+                                },
+                                .ProxyTo { node_id, slot: _ } => {
+                                    let raw_buf = std.bytes.Bytes.new()
+                                    encode_resp_command_raw(sub_cmd, mut raw_buf)
+                                    let req_id = st.next_proxy_req_id
+                                    st.next_proxy_req_id += 1u64
+                                    let frame = BusFrame.ProxyReq {
+                                        req_id,
+                                        resp3: c.resp3,
+                                        raw_cmd: std.bytes.Bytes.into_vec(move raw_buf),
+                                    }
+                                    if rx_enqueue_peer_proxy_frame(mut st, mut poll, opt_tune_ring, node_id, frame, now_ms) {
+                                        st.local_proxy_waiters.insert(req_id, RxLocalProxyWaiter {
+                                            reply_core: st.core_id,
+                                            conn_id: cid,
+                                            seq,
+                                            part_idx: pi,
+                                            peer_node_id: node_id,
+                                        })
+                                    } else {
+                                        rx_apply_reply_slot(
+                                            mut c.pending_slots,
+                                            mut c.pending_raw,
+                                            mut c.write_buf,
+                                            seq,
+                                            pi,
+                                            rx_vec_copy(b"-TRYAGAIN proxy target node unavailable\r\n"),
+                                        )
+                                    }
+                                },
+                                _ => {
+                                    rx_apply_reply_slot(mut c.pending_slots, mut c.pending_raw, mut c.write_buf, seq, pi, rx_vec_copy(tmp_reply.view_of()))
+                                },
+                            }
+                        } else if owner < st.out_reqs.len() {
+                            st.out_reqs[owner].push(RxCrossReq {
+                                conn_id: cid,
+                                seq,
+                                part_idx: pi,
+                                resp3: c.resp3,
+                                cmd: move sub_cmd,
+                            })
+                        }
+                    }
+                    if rx_cluster_client_pending_write(c) > MAX_CONN_WRITE_BUF {
+                        return false
+                    }
+                    continue
+                },
+                .Local | .Broadcast { .. } => {},
+            }
+        }
+
+        // Ground-truth cluster admin verbs (`CLUSTER ...`, `ACL LOAD`, `SAVE`/`BGSAVE`/`RDBLOAD`).
+        if !c.in_multi && (cmd_eq_ascii(op, "CLUSTER") || cmd_eq_ascii(op, "ACL") || cmd_eq_ascii(op, "SAVE") || cmd_eq_ascii(op, "BGSAVE") || cmd_eq_ascii(op, "RDBLOAD")) {
+            rx_cluster_flush_write_batcher(
+                mut st,
+                mut poll,
+                opt_tune_ring,
+                client_listen_raw,
+                mut c,
+                mut first_op_cmds,
+                mut batch_seen_groups,
+                now_ms,
+                mut tmp_reply,
+                mut vsr_effects,
+            )
+            if rx_is_bgsave_s3_cmd(cmd) {
+                let seq = c.next_seq
+                c.next_seq += 1u64
+                c.pending_slots.push(RxReplySlot.Pending { seq })
+                let waiter = RxS3ExplicitWaiter {
+                    is_proxy_req: false,
+                    inbound_id_or_reply_core: st.core_id,
+                    req_id_or_conn_id: cid,
+                    seq,
+                    part_idx: 0u64,
+                }
+                if rx_cluster_start_bgsave_s3_for_waiter(mut st, cmd, waiter, now_ms) is .Some(imm_rep) {
+                    rx_apply_reply_slot(mut c.pending_slots, mut c.pending_raw, mut c.write_buf, seq, 0u64, move imm_rep)
+                }
+                rx_cluster_sync_wal_io_failed(mut st, mut poll, opt_tune_ring, client_listen_raw, now_ms, mut vsr_effects)
+                if rx_cluster_client_pending_write(c) > MAX_CONN_WRITE_BUF {
+                    return false
+                }
+                continue
+            }
+            if rx_cluster_try_handle_admin(mut st, mut poll, opt_tune_ring, cmd, now_ms, mut vsr_effects) is .Some(admin_rep) {
+                rx_cluster_emit_local_reply(mut c, admin_rep.view_of())
+                continue
+            }
+        }
+
+        // Cluster-wide replicated FLUSHDB / FLUSHALL across local primary groups + all connected peers.
+        if !c.in_multi && (cmd_eq_ascii(op, "FLUSHDB") || cmd_eq_ascii(op, "FLUSHALL")) {
+            rx_cluster_flush_write_batcher(
+                mut st,
+                mut poll,
+                opt_tune_ring,
+                client_listen_raw,
+                mut c,
+                mut first_op_cmds,
+                mut batch_seen_groups,
+                now_ms,
+                mut tmp_reply,
+                mut vsr_effects,
+            )
+            let conn_pids: Vec<u16> = []
+            let all_pids = st.peers.keys()
+            for pi in 0u64..all_pids.len() {
+                let pid = all_pids[pi]
+                if st.peers.get_view(pid) is .Some(pv) {
+                    if pv.state == RxPeerState.Connected {
+                        conn_pids.push(pid)
+                    }
+                }
+            }
+            let r3 = c.resp3
+            let seq = c.next_seq
+            c.next_seq += 1u64
+            c.pending_slots.push(RxReplySlot.FanOut {
+                seq,
+                kind: RxFanOutKind.OkAll,
+                expected: 1u64 + conn_pids.len(),
+                received: 0u64,
+                int_sum: 0i64,
+                first_err: .None,
+                parts: [],
+            })
+
+            let wid = RX_WAIT_ID_BIT | st.next_wait_id
+            st.next_wait_id += 1u64
+            tmp_reply.clear()
+            let local_out = st.node.exec_command(wid, r3, cmd, now_ms, mut tmp_reply, mut vsr_effects)
+            match local_out {
+                .PendingReplication { group_id, .. } => {
+                    st.local_vsr_waiters.insert(wid, RxClusterWaiter {
+                        reply_core: st.core_id,
+                        conn_id: cid,
+                        seq,
+                        part_idx: 0u64,
+                        group_id: .Some(group_id),
+                    })
+                },
+                _ => {
+                    let rep_bs = if tmp_reply.is_empty() {
+                        rx_vec_copy(b"+OK\r\n")
+                    } else {
+                        rx_vec_copy(tmp_reply.view_of())
+                    }
+                    rx_apply_reply_slot(mut c.pending_slots, mut c.pending_raw, mut c.write_buf, seq, 0u64, move rep_bs)
+                },
+            }
+
+            for pi in 0u64..conn_pids.len() {
+                let pid = conn_pids[pi]
+                let raw_buf = std.bytes.Bytes.new()
+                encode_resp_command_raw(cmd, mut raw_buf)
+                let req_id = st.next_proxy_req_id
+                st.next_proxy_req_id += 1u64
+                let frame = BusFrame.ProxyReq {
+                    req_id,
+                    resp3: r3,
+                    raw_cmd: std.bytes.Bytes.into_vec(move raw_buf),
+                }
+                if rx_enqueue_peer_proxy_frame(mut st, mut poll, opt_tune_ring, pid, frame, now_ms) {
+                    st.local_proxy_waiters.insert(req_id, RxLocalProxyWaiter {
+                        reply_core: st.core_id,
+                        conn_id: cid,
+                        seq,
+                        part_idx: pi + 1u64,
+                        peer_node_id: pid,
+                    })
+                } else {
+                    rx_apply_reply_slot(
+                        mut c.pending_slots,
+                        mut c.pending_raw,
+                        mut c.write_buf,
+                        seq,
+                        pi + 1u64,
+                        rx_vec_copy(b"-TRYAGAIN peer unavailable during FLUSHALL\r\n"),
+                    )
+                }
+            }
+            if rx_cluster_client_pending_write(c) > MAX_CONN_WRITE_BUF {
+                return false
+            }
+            continue
+        }
+
+        let is_quit = !c.in_multi && rx_is_quit_cmd(cmd)
+        let is_pub = !c.in_multi && cmd.args.len() == 3u64 && cmd_eq_ascii(op, "PUBLISH")
+        let is_spub = !c.in_multi && cmd.args.len() == 3u64 && cmd_eq_ascii(op, "SPUBLISH")
+
+        // Pipelined VSR write-batch coalescing for consecutive local-primary writes (pipeline depth >= 2).
+        if !c.in_multi
+            && st.node.vsr_node.router.num_nodes > 1u8
+            && (st.write_batcher.has_pending() || !c.pending_cmds.is_empty())
+            && !is_quit
+            && !is_pub
+            && !is_spub
+            && !rx_needs_real_cid(op)
+        {
+            if st.node.try_encode_batchable_write(cmd, now_ms) is .Some(triple) {
+                let (gid, payload, khs) = triple
+                if st.node.owns_group(gid.to_u64()) {
+                    let wid = RX_WAIT_ID_BIT | st.next_wait_id
+                    st.next_wait_id += 1u64
+                    let seq = c.next_seq
+                    c.next_seq += 1u64
+                    c.pending_slots.push(RxReplySlot.Pending { seq })
+                    st.local_vsr_waiters.insert(wid, RxClusterWaiter {
+                        reply_core: st.core_id,
+                        conn_id: cid,
+                        seq,
+                        part_idx: 0u64,
+                        group_id: .Some(gid),
+                    })
+                    if batch_seen_groups.insert(gid) {
+                        first_op_cmds.insert(gid, (wid, move cmd))
+                    } else {
+                        let _ = first_op_cmds.remove(gid)
+                    }
+                    let should_flush = st.write_batcher.push(gid, BatchedWriteOp {
+                        sub_op_payload: move payload,
+                        key_hashes: move khs,
+                        conn_id: wid,
+                    })
+                    if should_flush {
+                        rx_cluster_flush_batch_group(
+                            mut st,
+                            mut poll,
+                            opt_tune_ring,
+                            client_listen_raw,
+                            mut c,
+                            gid,
+                            mut first_op_cmds,
+                            mut batch_seen_groups,
+                            now_ms,
+                            mut tmp_reply,
+                            mut vsr_effects,
+                        )
+                        if rx_cluster_client_pending_write(c) > MAX_CONN_WRITE_BUF {
+                            rx_cluster_flush_write_batcher(
+                                mut st,
+                                mut poll,
+                                opt_tune_ring,
+                                client_listen_raw,
+                                mut c,
+                                mut first_op_cmds,
+                                mut batch_seen_groups,
+                                now_ms,
+                                mut tmp_reply,
+                                mut vsr_effects,
+                            )
+                            return false
+                        }
+                    }
+                    continue
+                }
+            }
+        }
+
+        // Hit a non-batchable command: flush accumulated writes first to preserve strict pipeline order.
+        rx_cluster_flush_write_batcher(
+            mut st,
+            mut poll,
+            opt_tune_ring,
+            client_listen_raw,
+            mut c,
+            mut first_op_cmds,
+            mut batch_seen_groups,
+            now_ms,
+            mut tmp_reply,
+            mut vsr_effects,
+        )
+
+        let r3 = c.resp3
+        let is_write = st.node.is_write_command(cmd)
+        let mirror_kse = !c.in_multi && st.num_cores > 1u64 && rx_mc_is_kse_sub_cmd(cmd)
+        let use_real_cid = c.in_multi
+            || rx_needs_real_cid(op)
+            || (st.node.tracking.enabled && (!is_write || !st.local_vsr_waiters.contains(cid)))
+        let exec_cid: u64 = if use_real_cid {
+            cid
+        } else {
+            let wid = RX_WAIT_ID_BIT | st.next_wait_id
+            st.next_wait_id += 1u64
+            wid
+        }
+        let direct_write = c.pending_slots.is_empty()
+        let write_before = c.write_buf.len()
+        let outc = if direct_write {
+            st.node.exec_command(exec_cid, r3, cmd, now_ms, mut c.write_buf, mut vsr_effects)
+        } else {
+            tmp_reply.clear()
+            st.node.exec_command(exec_cid, r3, cmd, now_ms, mut tmp_reply, mut vsr_effects)
+        }
+        if mirror_kse {
+            for k in 0u64..st.num_cores {
+                if k != st.core_id {
+                    st.extra_core_msgs.push((k, RxCoreMsg.KseSubSync {
+                        conn_id: cid,
+                        resp3: r3,
+                        cmd: cmd.clone(),
+                    }))
+                }
+            }
+        }
+
+        if st.num_cores > 1u64 && (is_pub || is_spub) && (outc is .Replied) {
+            let first_byte: u8 = if direct_write {
+                if c.write_buf.len() > write_before { c.write_buf.view_of()[write_before] } else { 0u8 }
+            } else {
+                if !tmp_reply.is_empty() { tmp_reply.view_of()[0u64] } else { 0u8 }
+            }
+            if first_byte != '-' {
+                let ch_bytes = cmd.args[1u64].clone()
+                let msg_bytes = cmd.args[2u64].clone()
+                for k in 0u64..st.num_cores {
+                    if k != st.core_id {
+                        st.extra_core_msgs.push((k, RxCoreMsg.PubSubPublish {
+                            is_sharded: is_spub,
+                            channel: ch_bytes.clone(),
+                            message: msg_bytes.clone(),
+                        }))
+                    }
+                }
+            }
+        }
+
+        if is_multi && !c.in_multi {
+            c.in_multi = true
+        } else if is_discard || is_exec {
+            c.in_multi = false
+        }
+
+        let wait_exec: bool = false
+        match outc {
+            .Replied => {
+                if !direct_write {
+                    let seq = c.next_seq
+                    c.next_seq += 1u64
+                    let rslot = rx_make_ready_span(mut c.pending_raw, seq, tmp_reply.view_of())
+                    c.pending_slots.push(move rslot)
+                }
+            },
+            .SwitchProtocol { resp3 } => {
+                c.resp3 = resp3
+                if st.num_cores > 1u64 && (st.node.tracking.enabled || st.node.kse.observer_count > 0u64) {
+                    for k in 0u64..st.num_cores {
+                        if k != st.core_id {
+                            st.extra_core_msgs.push((k, RxCoreMsg.ClientResp3 { conn_id: cid, resp3 }))
+                        }
+                    }
+                }
+                if !direct_write {
+                    let seq = c.next_seq
+                    c.next_seq += 1u64
+                    let rslot = rx_make_ready_span(mut c.pending_raw, seq, tmp_reply.view_of())
+                    c.pending_slots.push(move rslot)
+                }
+            },
+            .StartDrain => {
+                let drain_comp: Vec<CompletedReply> = []
+                rx_cluster_start_drain(
+                    mut st,
+                    mut poll,
+                    client_listen_raw,
+                    now_ms,
+                    "drain initiated via CLUSTER DRAIN",
+                    mut vsr_effects,
+                    mut drain_comp,
+                )
+                if !direct_write {
+                    let seq = c.next_seq
+                    c.next_seq += 1u64
+                    let rslot = rx_make_ready_span(mut c.pending_raw, seq, tmp_reply.view_of())
+                    c.pending_slots.push(move rslot)
+                }
+            },
+            .PendingReplication { group_id, .. } => {
+                let seq = c.next_seq
+                c.next_seq += 1u64
+                c.pending_slots.push(RxReplySlot.Pending { seq })
+                st.local_vsr_waiters.insert(exec_cid, RxClusterWaiter {
+                    reply_core: st.core_id,
+                    conn_id: cid,
+                    seq,
+                    part_idx: 0u64,
+                    group_id: .Some(group_id),
+                })
+                if is_exec {
+                    wait_exec = true
+                }
+            },
+            .Blocked => {
+                c.is_blocked = true
+                let seq = c.next_seq
+                c.next_seq += 1u64
+                c.pending_slots.push(RxReplySlot.Pending { seq })
+                st.local_vsr_waiters.insert(exec_cid, RxClusterWaiter {
+                    reply_core: st.core_id,
+                    conn_id: cid,
+                    seq,
+                    part_idx: 0u64,
+                    group_id: .None,
+                })
+                wait_exec = true
+            },
+            .ProxyTo { node_id, slot: _ } => {
+                if st.node.tracking.enabled && !is_write && cmd.args.len() >= 2u64 {
+                    st.node.tracking.on_key_read(cmd.args[1u64].view_of(), cid, mut st.node.out_pushes)
+                }
+                let raw_buf = std.bytes.Bytes.new()
+                if is_exec {
+                    let tx_cmds = st.node.take_last_proxied_tx()
+                    if !tx_cmds.is_empty() {
+                        encode_resp_command_raw(RespCommand { args: [rx_vec_copy(b"MULTI")] }, mut raw_buf)
+                        for ti in 0u64..tx_cmds.len() {
+                            encode_resp_command_raw(tx_cmds[ti], mut raw_buf)
+                        }
+                    }
+                }
+                encode_resp_command_raw(cmd, mut raw_buf)
+                let req_id = st.next_proxy_req_id
+                st.next_proxy_req_id += 1u64
+                let frame = BusFrame.ProxyReq {
+                    req_id,
+                    resp3: r3,
+                    raw_cmd: std.bytes.Bytes.into_vec(move raw_buf),
+                }
+                if rx_enqueue_peer_proxy_frame(mut st, mut poll, opt_tune_ring, node_id, frame, now_ms) {
+                    let seq = c.next_seq
+                    c.next_seq += 1u64
+                    c.pending_slots.push(RxReplySlot.Pending { seq })
+                    st.local_proxy_waiters.insert(req_id, RxLocalProxyWaiter {
+                        reply_core: st.core_id,
+                        conn_id: cid,
+                        seq,
+                        part_idx: 0u64,
+                        peer_node_id: node_id,
+                    })
+                } else {
+                    rx_cluster_emit_local_reply(mut c, b"-TRYAGAIN proxy target node unavailable\r\n")
+                }
+            },
+        }
+        if is_quit {
+            c.closing = true
+            break
+        }
+        if rx_cluster_client_pending_write(c) > MAX_CONN_WRITE_BUF {
+            return false
+        }
+        if wait_exec {
+            break
+        }
+    }
+
+    rx_cluster_flush_write_batcher(
+        mut st,
+        mut poll,
+        opt_tune_ring,
+        client_listen_raw,
+        mut c,
+        mut first_op_cmds,
+        mut batch_seen_groups,
+        now_ms,
+        mut tmp_reply,
+        mut vsr_effects,
+    )
+    rx_cluster_client_pending_write(c) <= MAX_CONN_WRITE_BUF
+}

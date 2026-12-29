@@ -1,0 +1,1347 @@
+namespace solen
+
+priv fn rx_wake_target(peer_wakers: Vec<RxWake>, target: u64) {
+    let ws = peer_wakers.view_linear()
+    if target < ws.len() {
+        rx_wake_signal(ws[target])
+    }
+}
+
+priv fn rx_wake_all(peer_wakers: Vec<RxWake>) {
+    let ws = peer_wakers.view_linear()
+    for i in 0u64..ws.len() {
+        rx_wake_signal_force(ws[i])
+    }
+}
+
+@derive(Copy, Eq)
+priv enum RxFanOutKind {
+    MGet,
+    MSet,
+    IntSum,
+    OkAll,
+    AllOne,
+    FirstReply,
+    ExecArray,
+    UniqueBulkArray,
+    ConcatBulkArray,
+    PubSubNumSub,
+    InfoMerge,
+    ConstOne,
+    BgSaveS3Sum,
+}
+
+priv enum RxCrossFetchOp {
+    Copy { dst_key: Vec<u8>, replace: bool },
+    SetRead { mode: u8 },
+    SetInterCard { limit: u64 },
+    SetStore { mode: u8, dst_key: Vec<u8> },
+    ZSetRead { mode: u8, weights: Vec<f64>, agg: ZAggregate, withscores: bool, resp3: bool },
+    ZSetInterCard { limit: u64 },
+    ZSetStore { mode: u8, dst_key: Vec<u8>, weights: Vec<f64>, agg: ZAggregate },
+    BitOp { bitop: Vec<u8>, dst_key: Vec<u8> },
+    PfCount,
+    PfMerge { dst_key: Vec<u8> },
+    MSetNx { pairs: Vec<(Vec<u8>, Vec<u8>)> },
+    MSetEx { pairs: Vec<(Vec<u8>, Vec<u8>)>, mode: u8, ttl_args: Vec<Vec<u8>> },
+}
+
+priv enum RxReplySlot {
+    Ready { seq: u64, bytes: Vec<u8> },
+    ReadySpan { seq: u64, off: u64, len: u64 },
+    Pending { seq: u64 },
+    Scan { seq: u64, target_core: u64, num_cores: u64 },
+    MGetFanOut {
+        seq: u64
+        expected: u64
+        received: u64
+        first_err: Option<Vec<u8>>
+        buf: std.bytes.Bytes
+        part_spans: Vec<(u64, u64)>
+    },
+    ClusterMGetFanOut {
+        seq: u64
+        resp3: bool
+        total_keys: u64
+        expected: u64
+        received: u64
+        first_err: Option<Vec<u8>>
+        group_key_indices: Vec<Vec<u64>>
+        elem_replies: Vec<Option<Vec<u8>>>
+    },
+    FanOut {
+        seq: u64
+        kind: RxFanOutKind
+        expected: u64
+        received: u64
+        int_sum: i64
+        first_err: Option<Vec<u8>>
+        parts: Vec<Option<Vec<u8>>>
+    },
+    FetchGather {
+        seq: u64
+        op: RxCrossFetchOp
+        expected: u64
+        received: u64
+        fetched: Vec<Option<(bool, u64, Vec<u8>)>>
+    },
+    RdbGather {
+        seq: u64
+        path: str
+        expected: u64
+        received: u64
+        total_entries: u64
+        parts: Vec<Option<Vec<u8>>>
+    },
+    StatsGather {
+        seq: u64
+        kind: u8
+        limit: u64
+        expected: u64
+        received: u64
+        hotkeys: Vec<Vec<(Vec<u8>, u64)>>
+        prefixes: Vec<Vec<PrefixStats>>
+        bigkeys: Vec<Vec<BigKeyEntry>>
+    },
+}
+
+priv struct RxMcClientState {
+    conn_id: u64
+    resp3: bool
+    authed: bool
+    authed_user: str
+    acl_epoch: u64
+    closing: bool
+    in_multi: bool
+    multi_aborted: bool
+    multi_queue: Vec<RespCommand>
+    watched: Vec<(Vec<u8>, u64, u64)>
+    next_seq: u64
+    pending_slots: Vec<RxReplySlot>
+    pending_raw: std.bytes.Bytes
+    write_buf: std.bytes.Bytes
+    is_blocked: bool
+    blocked_seq: u64
+    queued_cmds: std.VecDeque<RespCommand>
+}
+
+priv fn rx_mc_client_state_new(conn_id: u64) -> RxMcClientState {
+    RxMcClientState {
+        conn_id,
+        resp3: false,
+        authed: false,
+        authed_user: "default",
+        acl_epoch: 0u64,
+        closing: false,
+        in_multi: false,
+        multi_aborted: false,
+        multi_queue: [],
+        watched: [],
+        next_seq: 1u64,
+        pending_slots: [],
+        pending_raw: std.bytes.Bytes.new(),
+        write_buf: std.bytes.Bytes.with_capacity(4096u64),
+        is_blocked: false,
+        blocked_seq: 0u64,
+        queued_cmds: std.VecDeque.new<RespCommand>(),
+    }
+}
+
+/// Refcounted active-only `WATCH` version table with global-generation overflow fallback.
+/// Only currently watched keys live in `entries` so arbitrary unwatched writes never fill the table.
+@derive(Copy, Eq)
+priv struct RxWatchEntry {
+    version: u64
+    watchers: u64
+}
+
+priv struct RxWatchTable {
+    entries: Map<Vec<u8>, RxWatchEntry>
+    global_gen: u64
+}
+
+priv fn rx_watch_table_new() -> RxWatchTable {
+    RxWatchTable {
+        entries: Map.new<Vec<u8>, RxWatchEntry>(),
+        global_gen: 0u64,
+    }
+}
+
+priv const RX_MAX_WATCH_ENTRIES: u64 = 65_536u64
+
+priv fn rx_mc_watch_inc(watch_active: Shared<Atomic<u32>>) {
+    watch_active.with { a =>
+        let _ = a.fetch_add(1u32, std.sync.Ordering.AcqRel)
+    }
+}
+
+priv fn rx_mc_watch_dec(watch_active: Shared<Atomic<u32>>) {
+    watch_active.with { a =>
+        let _ = a.fetch_sub(1u32, std.sync.Ordering.AcqRel)
+    }
+}
+
+priv fn rx_watch_table_touch_key_locked(mut wt: RxWatchTable, key: [u8]) {
+    if wt.entries.index_of_slice_opt(key) is .Some(idx) {
+        wt.entries.with_value_mut(idx) { mut e => e.version += 1u64 }
+    } else if wt.entries.len() >= RX_MAX_WATCH_ENTRIES {
+        wt.global_gen += 1u64
+    }
+}
+
+priv fn rx_mc_watch_touch_key(
+    watch_active: Shared<Atomic<u32>>,
+    watch_vers: Shared<Mutex<RxWatchTable>>,
+    key: [u8],
+) {
+    if !rx_flag_load(watch_active) {
+        return
+    }
+    watch_vers.with_mutex { mut wt =>
+        rx_watch_table_touch_key_locked(mut wt, key)
+    }
+}
+
+priv fn rx_mc_watch_touch_all(
+    watch_active: Shared<Atomic<u32>>,
+    watch_vers: Shared<Mutex<RxWatchTable>>,
+) {
+    if !rx_flag_load(watch_active) {
+        return
+    }
+    watch_vers.with_mutex { mut wt =>
+        wt.global_gen += 1u64
+    }
+}
+
+/// Returns `false` if a write command's RESP reply proves it was a no-op or errored (e.g., failed `SET NX`).
+priv fn rx_mc_watch_reply_mutated(op: [u8], reply: [u8]) -> bool {
+    if reply.is_empty() {
+        return true
+    }
+    if reply[0u64] == '-' {
+        return false
+    }
+    if cmd_eq_ascii(op, "SET") {
+        if std.bytes.eq(reply, b"$-1\r\n") || std.bytes.eq(reply, b"_\r\n") {
+            return false
+        }
+        return true
+    }
+    if cmd_eq_ascii(op, "SETNX")
+        || cmd_eq_ascii(op, "DEL")
+        || cmd_eq_ascii(op, "UNLINK")
+        || cmd_eq_ascii(op, "DELEX")
+        || cmd_eq_ascii(op, "EXPIRE")
+        || cmd_eq_ascii(op, "PEXPIRE")
+        || cmd_eq_ascii(op, "EXPIREAT")
+        || cmd_eq_ascii(op, "PEXPIREAT")
+        || cmd_eq_ascii(op, "PERSIST")
+        || cmd_eq_ascii(op, "RENAMENX")
+        || cmd_eq_ascii(op, "COPY")
+        || cmd_eq_ascii(op, "HSETNX")
+        || cmd_eq_ascii(op, "HDEL")
+        || cmd_eq_ascii(op, "SREM")
+        || cmd_eq_ascii(op, "ZREM")
+        || cmd_eq_ascii(op, "MSETNX")
+        || cmd_eq_ascii(op, "MSETEX")
+    {
+        if std.bytes.eq(reply, b":0\r\n") {
+            return false
+        }
+    }
+    true
+}
+
+priv fn rx_watch_table_touch_cmd_locked(mut wt: RxWatchTable, cmd: RespCommand) {
+    if cmd.args.is_empty() {
+        return
+    }
+    let op = cmd.args[0u64].view_of()
+    if cmd_eq_ascii(op, "FLUSHALL") || cmd_eq_ascii(op, "FLUSHDB") {
+        wt.global_gen += 1u64
+        return
+    }
+    if cmd.args.len() < 2u64 {
+        return
+    }
+    if cmd_eq_ascii(op, "DEL") || cmd_eq_ascii(op, "UNLINK") {
+        for i in 1u64..cmd.args.len() {
+            rx_watch_table_touch_key_locked(mut wt, cmd.args[i].view_of())
+        }
+        return
+    }
+    if cmd_eq_ascii(op, "MSET") || cmd_eq_ascii(op, "MSETNX") {
+        let i: u64 = 1u64
+        while i + 1u64 < cmd.args.len() {
+            rx_watch_table_touch_key_locked(mut wt, cmd.args[i].view_of())
+            i += 2u64
+        }
+        return
+    }
+    if cmd_eq_ascii(op, "MSETEX") {
+        if cmd.args.len() >= 4u64 {
+            if (try parse_u64_bytes(cmd.args[1u64].view_of())) is .Ok(nk) {
+                for ki in 0u64..nk {
+                    let idx = 2u64 + ki * 2u64
+                    if idx < cmd.args.len() {
+                        rx_watch_table_touch_key_locked(mut wt, cmd.args[idx].view_of())
+                    }
+                }
+            }
+        }
+        return
+    }
+    if cmd_eq_ascii(op, "RENAME")
+        || cmd_eq_ascii(op, "RENAMENX")
+        || cmd_eq_ascii(op, "LMOVE")
+        || cmd_eq_ascii(op, "RPOPLPUSH")
+        || cmd_eq_ascii(op, "BLMOVE")
+        || cmd_eq_ascii(op, "BRPOPLPUSH")
+        || cmd_eq_ascii(op, "SMOVE")
+    {
+        if cmd.args.len() >= 3u64 {
+            rx_watch_table_touch_key_locked(mut wt, cmd.args[1u64].view_of())
+            rx_watch_table_touch_key_locked(mut wt, cmd.args[2u64].view_of())
+        }
+        return
+    }
+    if cmd_eq_ascii(op, "COPY") || cmd_eq_ascii(op, "BITOP") || cmd_eq_ascii(op, "XGROUP") {
+        if cmd.args.len() >= 3u64 {
+            rx_watch_table_touch_key_locked(mut wt, cmd.args[2u64].view_of())
+        }
+        return
+    }
+    if cmd_eq_ascii(op, "BLPOP")
+        || cmd_eq_ascii(op, "BRPOP")
+        || cmd_eq_ascii(op, "BZPOPMIN")
+        || cmd_eq_ascii(op, "BZPOPMAX")
+    {
+        if cmd.args.len() >= 3u64 {
+            let last_key = cmd.args.len() - 1u64
+            for i in 1u64..last_key {
+                rx_watch_table_touch_key_locked(mut wt, cmd.args[i].view_of())
+            }
+        }
+        return
+    }
+    if cmd_eq_ascii(op, "LMPOP") || cmd_eq_ascii(op, "ZMPOP") {
+        if cmd.args.len() >= 4u64 {
+            if (try parse_u64_bytes(cmd.args[1u64].view_of())) is .Ok(nk) {
+                for ki in 0u64..nk {
+                    if 2u64 + ki < cmd.args.len() {
+                        rx_watch_table_touch_key_locked(mut wt, cmd.args[2u64 + ki].view_of())
+                    }
+                }
+            }
+        }
+        return
+    }
+    if cmd_eq_ascii(op, "BLMPOP") || cmd_eq_ascii(op, "BZMPOP") {
+        if cmd.args.len() >= 5u64 {
+            if (try parse_u64_bytes(cmd.args[2u64].view_of())) is .Ok(nk) {
+                for ki in 0u64..nk {
+                    if 3u64 + ki < cmd.args.len() {
+                        rx_watch_table_touch_key_locked(mut wt, cmd.args[3u64 + ki].view_of())
+                    }
+                }
+            }
+        }
+        return
+    }
+    if cmd_eq_ascii(op, "XREADGROUP") {
+        for i in 1u64..cmd.args.len() {
+            if cmd_eq_ascii(cmd.args[i].view_of(), "STREAMS") {
+                let after = cmd.args.len() - (i + 1u64)
+                let nk = after / 2u64
+                for ki in 0u64..nk {
+                    rx_watch_table_touch_key_locked(mut wt, cmd.args[i + 1u64 + ki].view_of())
+                }
+                break
+            }
+        }
+        return
+    }
+    if cmd_eq_ascii(op, "EVAL") || cmd_eq_ascii(op, "EVALSHA") {
+        if cmd.args.len() >= 3u64 {
+            if (try parse_u64_bytes(cmd.args[2u64].view_of())) is .Ok(nk) {
+                if nk == 0u64 {
+                    wt.global_gen += 1u64
+                } else {
+                    for ki in 0u64..nk {
+                        if 3u64 + ki < cmd.args.len() {
+                            rx_watch_table_touch_key_locked(mut wt, cmd.args[3u64 + ki].view_of())
+                        }
+                    }
+                }
+            }
+        }
+        return
+    }
+    if cmd_eq_ascii(op, "SET")
+        || cmd_eq_ascii(op, "SETEX")
+        || cmd_eq_ascii(op, "PSETEX")
+        || cmd_eq_ascii(op, "SETNX")
+        || cmd_eq_ascii(op, "GETSET")
+        || cmd_eq_ascii(op, "GETDEL")
+        || cmd_eq_ascii(op, "GETEX")
+        || cmd_eq_ascii(op, "DELEX")
+        || cmd_eq_ascii(op, "APPEND")
+        || cmd_eq_ascii(op, "SETRANGE")
+        || cmd_eq_ascii(op, "INCR")
+        || cmd_eq_ascii(op, "DECR")
+        || cmd_eq_ascii(op, "INCRBY")
+        || cmd_eq_ascii(op, "DECRBY")
+        || cmd_eq_ascii(op, "INCRBYFLOAT")
+        || cmd_eq_ascii(op, "EXPIRE")
+        || cmd_eq_ascii(op, "PEXPIRE")
+        || cmd_eq_ascii(op, "EXPIREAT")
+        || cmd_eq_ascii(op, "PEXPIREAT")
+        || cmd_eq_ascii(op, "PERSIST")
+        || cmd_eq_ascii(op, "HSET")
+        || cmd_eq_ascii(op, "HMSET")
+        || cmd_eq_ascii(op, "HSETNX")
+        || cmd_eq_ascii(op, "HSETEX")
+        || cmd_eq_ascii(op, "HGETDEL")
+        || cmd_eq_ascii(op, "HGETEX")
+        || cmd_eq_ascii(op, "HDEL")
+        || cmd_eq_ascii(op, "HEXPIRE")
+        || cmd_eq_ascii(op, "HPEXPIRE")
+        || cmd_eq_ascii(op, "HEXPIREAT")
+        || cmd_eq_ascii(op, "HPEXPIREAT")
+        || cmd_eq_ascii(op, "HPERSIST")
+        || cmd_eq_ascii(op, "HINCRBY")
+        || cmd_eq_ascii(op, "HINCRBYFLOAT")
+        || cmd_eq_ascii(op, "LPUSH")
+        || cmd_eq_ascii(op, "RPUSH")
+        || cmd_eq_ascii(op, "LPUSHX")
+        || cmd_eq_ascii(op, "RPUSHX")
+        || cmd_eq_ascii(op, "LPOP")
+        || cmd_eq_ascii(op, "RPOP")
+        || cmd_eq_ascii(op, "LTRIM")
+        || cmd_eq_ascii(op, "LREM")
+        || cmd_eq_ascii(op, "LSET")
+        || cmd_eq_ascii(op, "LINSERT")
+        || cmd_eq_ascii(op, "SADD")
+        || cmd_eq_ascii(op, "SREM")
+        || cmd_eq_ascii(op, "SPOP")
+        || cmd_eq_ascii(op, "SINTERSTORE")
+        || cmd_eq_ascii(op, "SUNIONSTORE")
+        || cmd_eq_ascii(op, "SDIFFSTORE")
+        || cmd_eq_ascii(op, "ZADD")
+        || cmd_eq_ascii(op, "ZREM")
+        || cmd_eq_ascii(op, "ZINCRBY")
+        || cmd_eq_ascii(op, "ZPOPMIN")
+        || cmd_eq_ascii(op, "ZPOPMAX")
+        || cmd_eq_ascii(op, "ZREMRANGEBYSCORE")
+        || cmd_eq_ascii(op, "ZREMRANGEBYRANK")
+        || cmd_eq_ascii(op, "ZREMRANGEBYLEX")
+        || cmd_eq_ascii(op, "ZUNIONSTORE")
+        || cmd_eq_ascii(op, "ZINTERSTORE")
+        || cmd_eq_ascii(op, "ZDIFFSTORE")
+        || cmd_eq_ascii(op, "XADD")
+        || cmd_eq_ascii(op, "XDEL")
+        || cmd_eq_ascii(op, "XTRIM")
+        || cmd_eq_ascii(op, "XACK")
+        || cmd_eq_ascii(op, "XCLAIM")
+        || cmd_eq_ascii(op, "XAUTOCLAIM")
+        || cmd_eq_ascii(op, "XSETID")
+        || cmd_eq_ascii(op, "SETBIT")
+        || cmd_eq_ascii(op, "PFADD")
+        || cmd_eq_ascii(op, "PFMERGE")
+    {
+        rx_watch_table_touch_key_locked(mut wt, cmd.args[1u64].view_of())
+    }
+}
+
+priv fn rx_mc_watch_touch_cmd(
+    watch_active: Shared<Atomic<u32>>,
+    watch_vers: Shared<Mutex<RxWatchTable>>,
+    cmd: RespCommand,
+) {
+    if !rx_flag_load(watch_active) || cmd.args.is_empty() {
+        return
+    }
+    watch_vers.with_mutex { mut wt =>
+        rx_watch_table_touch_cmd_locked(mut wt, cmd)
+    }
+}
+
+priv fn rx_mc_watch_touch_cmd_checked(
+    watch_active: Shared<Atomic<u32>>,
+    watch_vers: Shared<Mutex<RxWatchTable>>,
+    cmd: RespCommand,
+    reply: [u8],
+) {
+    if !rx_flag_load(watch_active) || cmd.args.is_empty() {
+        return
+    }
+    if !rx_mc_watch_reply_mutated(cmd.args[0u64].view_of(), reply) {
+        return
+    }
+    watch_vers.with_mutex { mut wt =>
+        rx_watch_table_touch_cmd_locked(mut wt, cmd)
+    }
+}
+
+priv fn rx_watch_table_release_snaps_locked(mut wt: RxWatchTable, snaps: [(Vec<u8>, u64, u64)]) {
+    for i in 0u64..snaps.len() {
+        if snaps[i].1 == 0u64 {
+            continue
+        }
+        let k = snaps[i].0.view_of()
+        if wt.entries.index_of_slice_opt(k) is .Some(idx) {
+            let became_zero: bool = false
+            wt.entries.with_value_mut(idx) { mut e =>
+                if e.watchers > 1u64 {
+                    e.watchers -= 1u64
+                } else {
+                    e.watchers = 0u64
+                    became_zero = true
+                }
+            }
+            if became_zero {
+                let _ = wt.entries.remove(snaps[i].0.clone())
+            }
+        }
+    }
+}
+
+priv fn rx_mc_watch_clear(
+    mut cst: RxMcClientState,
+    watch_active: Shared<Atomic<u32>>,
+    watch_vers: Shared<Mutex<RxWatchTable>>,
+) {
+    if !cst.watched.is_empty() {
+        let snaps = std.mem.take(mut cst.watched)
+        watch_vers.with_mutex { mut wt =>
+            rx_watch_table_release_snaps_locked(mut wt, snaps.view_of())
+        }
+        rx_mc_watch_dec(watch_active)
+    }
+}
+
+/// Checks watched key snapshots against `watch_vers`, releases watcher refcounts, and when not aborted
+/// reserves mutations for `touch_cmds` atomically inside the same mutex acquisition.
+priv fn rx_mc_watch_check_and_release(
+    snaps: [(Vec<u8>, u64, u64)],
+    touch_cmds: [RespCommand],
+    watch_active: Shared<Atomic<u32>>,
+    watch_vers: Shared<Mutex<RxWatchTable>>,
+) -> bool {
+    if snaps.is_empty() {
+        return false
+    }
+    let aborted = watch_vers.with_mutex { mut wt =>
+        let is_aborted = for i in 0u64..snaps.len() {
+            if wt.global_gen != snaps[i].2 {
+                break true
+            }
+            if snaps[i].1 != 0u64 {
+                let cur_ver: u64 = match wt.entries.index_of_slice_opt(snaps[i].0.view_of()) {
+                    .Some(idx) => wt.entries.values_view()[idx].version,
+                    .None => 0u64,
+                }
+                if cur_ver != snaps[i].1 {
+                    break true
+                }
+            }
+        } else {
+            false
+        }
+        rx_watch_table_release_snaps_locked(mut wt, snaps)
+        if !is_aborted {
+            for ci in 0u64..touch_cmds.len() {
+                rx_watch_table_touch_cmd_locked(mut wt, touch_cmds[ci])
+            }
+        }
+        is_aborted
+    }
+    rx_mc_watch_dec(watch_active)
+    aborted
+}
+
+/// Notifies `watch_vers` when `node.on_tick` expires keys owned by `core_id` while `WATCH` is active.
+priv fn rx_mc_watch_check_expired_on_core(
+    core_id: u64,
+    num_groups: u16,
+    num_cores: u16,
+    node: SolenNode,
+    now_ms: u64,
+    watch_active: Shared<Atomic<u32>>,
+    watch_vers: Shared<Mutex<RxWatchTable>>,
+) {
+    if !rx_flag_load(watch_active) {
+        return
+    }
+    let watched_keys: Vec<Vec<u8>> = watch_vers.with_mutex { wt =>
+        let ks = wt.entries.keys_view()
+        let out: Vec<Vec<u8>> = []
+        for i in 0u64..ks.len() {
+            if rx_key_owner(ks[i].view_of(), num_groups, num_cores) == core_id {
+                out.push(ks[i].clone())
+            }
+        }
+        out
+    }
+    for i in 0u64..watched_keys.len() {
+        let k = watched_keys[i].view_of()
+        let slot = vsr.redis_hash_slot(k)
+        let gidx = node.placement.group_for_slot(slot).to_u64()
+        let is_expired: bool = if gidx < node.stores.len() {
+            match node.stores[gidx].table.locate(k, hash_key(k)) {
+                .Some(loc) => {
+                    let meta = node.stores[gidx].table.get_at_meta(loc.0, loc.1, loc.2)
+                    meta.expire_at_ms != NO_EXPIRE && meta.expire_at_ms <= now_ms
+                },
+                .None => false,
+            }
+        } else {
+            false
+        }
+        if is_expired {
+            rx_mc_watch_touch_key(watch_active, watch_vers, k)
+        }
+    }
+}
+
+/// Validates command name & minimum arity when queueing inside multi-core `MULTI` (for `EXECABORT`).
+priv fn rx_sanitize_err_token(raw: [u8]) -> str {
+    let cap = if raw.len() < 64u64 { raw.len() } else { 64u64 }
+    let b = std.bytes.Bytes.with_capacity(cap)
+    for i in 0u64..cap {
+        let c = raw[i]
+        if c >= 32u8 && c <= 126u8 {
+            b.push_byte(c)
+        } else {
+            b.push_byte('?')
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move b)
+}
+
+priv fn rx_mc_validate_multi_cmd(cmd: RespCommand) -> Option<str> {
+    if cmd.args.is_empty() {
+        return .Some("ERR empty command")
+    }
+    let op = cmd.args[0u64].view_of()
+    let argc = cmd.args.len()
+    let min_arity: Option<u64> = if cmd_eq_ascii(op, "PING")
+        || cmd_eq_ascii(op, "QUIT")
+        || cmd_eq_ascii(op, "RESET")
+        || cmd_eq_ascii(op, "TIME")
+        || cmd_eq_ascii(op, "INFO")
+        || cmd_eq_ascii(op, "DBSIZE")
+        || cmd_eq_ascii(op, "FLUSHDB")
+        || cmd_eq_ascii(op, "FLUSHALL")
+        || cmd_eq_ascii(op, "RANDOMKEY")
+        || cmd_eq_ascii(op, "READONLY")
+        || cmd_eq_ascii(op, "READWRITE")
+        || cmd_eq_ascii(op, "SAVE")
+        || cmd_eq_ascii(op, "BGSAVE")
+        || cmd_eq_ascii(op, "ASKING")
+        || cmd_eq_ascii(op, "HELLO")
+        || cmd_eq_ascii(op, "COMMAND")
+    {
+        .Some(1u64)
+    } else if cmd_eq_ascii(op, "GET")
+        || cmd_eq_ascii(op, "DEL")
+        || cmd_eq_ascii(op, "UNLINK")
+        || cmd_eq_ascii(op, "DELEX")
+        || cmd_eq_ascii(op, "EXISTS")
+        || cmd_eq_ascii(op, "TOUCH")
+        || cmd_eq_ascii(op, "TYPE")
+        || cmd_eq_ascii(op, "TTL")
+        || cmd_eq_ascii(op, "PTTL")
+        || cmd_eq_ascii(op, "EXPIRETIME")
+        || cmd_eq_ascii(op, "PEXPIRETIME")
+        || cmd_eq_ascii(op, "PERSIST")
+        || cmd_eq_ascii(op, "INCR")
+        || cmd_eq_ascii(op, "DECR")
+        || cmd_eq_ascii(op, "STRLEN")
+        || cmd_eq_ascii(op, "GETDEL")
+        || cmd_eq_ascii(op, "GETEX")
+        || cmd_eq_ascii(op, "MGET")
+        || cmd_eq_ascii(op, "KEYS")
+        || cmd_eq_ascii(op, "SCAN")
+        || cmd_eq_ascii(op, "ECHO")
+        || cmd_eq_ascii(op, "AUTH")
+        || cmd_eq_ascii(op, "SELECT")
+        || cmd_eq_ascii(op, "CLIENT")
+        || cmd_eq_ascii(op, "CLUSTER")
+        || cmd_eq_ascii(op, "ACL")
+        || cmd_eq_ascii(op, "SLOWLOG")
+        || cmd_eq_ascii(op, "SCRIPT")
+        || cmd_eq_ascii(op, "PUBSUB")
+        || cmd_eq_ascii(op, "MEMORY")
+        || cmd_eq_ascii(op, "OBJECT")
+        || cmd_eq_ascii(op, "HGETALL")
+        || cmd_eq_ascii(op, "HKEYS")
+        || cmd_eq_ascii(op, "HVALS")
+        || cmd_eq_ascii(op, "HLEN")
+        || cmd_eq_ascii(op, "HRANDFIELD")
+        || cmd_eq_ascii(op, "LLEN")
+        || cmd_eq_ascii(op, "LPOP")
+        || cmd_eq_ascii(op, "RPOP")
+        || cmd_eq_ascii(op, "SCARD")
+        || cmd_eq_ascii(op, "SMEMBERS")
+        || cmd_eq_ascii(op, "SPOP")
+        || cmd_eq_ascii(op, "SRANDMEMBER")
+        || cmd_eq_ascii(op, "SINTER")
+        || cmd_eq_ascii(op, "SUNION")
+        || cmd_eq_ascii(op, "SDIFF")
+        || cmd_eq_ascii(op, "ZCARD")
+        || cmd_eq_ascii(op, "ZPOPMIN")
+        || cmd_eq_ascii(op, "ZPOPMAX")
+        || cmd_eq_ascii(op, "XLEN")
+        || cmd_eq_ascii(op, "XINFO")
+        || cmd_eq_ascii(op, "XGROUP")
+        || cmd_eq_ascii(op, "BITCOUNT")
+        || cmd_eq_ascii(op, "PFADD")
+        || cmd_eq_ascii(op, "PFCOUNT")
+        || cmd_eq_ascii(op, "PFMERGE")
+        || cmd_eq_ascii(op, "SUBSCRIBE")
+        || cmd_eq_ascii(op, "UNSUBSCRIBE")
+        || cmd_eq_ascii(op, "PSUBSCRIBE")
+        || cmd_eq_ascii(op, "PUNSUBSCRIBE")
+        || cmd_eq_ascii(op, "SSUBSCRIBE")
+        || cmd_eq_ascii(op, "SUNSUBSCRIBE")
+    {
+        .Some(2u64)
+    } else if cmd_eq_ascii(op, "SET")
+        || cmd_eq_ascii(op, "SETNX")
+        || cmd_eq_ascii(op, "GETSET")
+        || cmd_eq_ascii(op, "APPEND")
+        || cmd_eq_ascii(op, "INCRBY")
+        || cmd_eq_ascii(op, "DECRBY")
+        || cmd_eq_ascii(op, "INCRBYFLOAT")
+        || cmd_eq_ascii(op, "EXPIRE")
+        || cmd_eq_ascii(op, "PEXPIRE")
+        || cmd_eq_ascii(op, "EXPIREAT")
+        || cmd_eq_ascii(op, "PEXPIREAT")
+        || cmd_eq_ascii(op, "RENAME")
+        || cmd_eq_ascii(op, "RENAMENX")
+        || cmd_eq_ascii(op, "COPY")
+        || cmd_eq_ascii(op, "MSET")
+        || cmd_eq_ascii(op, "MSETNX")
+        || cmd_eq_ascii(op, "CONFIG")
+        || cmd_eq_ascii(op, "PUBLISH")
+        || cmd_eq_ascii(op, "SPUBLISH")
+        || cmd_eq_ascii(op, "HGET")
+        || cmd_eq_ascii(op, "HDEL")
+        || cmd_eq_ascii(op, "HEXISTS")
+        || cmd_eq_ascii(op, "HMGET")
+        || cmd_eq_ascii(op, "HSCAN")
+        || cmd_eq_ascii(op, "HGETDEL")
+        || cmd_eq_ascii(op, "HGETEX")
+        || cmd_eq_ascii(op, "HPERSIST")
+        || cmd_eq_ascii(op, "HPTTL")
+        || cmd_eq_ascii(op, "HTTL")
+        || cmd_eq_ascii(op, "LPUSH")
+        || cmd_eq_ascii(op, "RPUSH")
+        || cmd_eq_ascii(op, "LPUSHX")
+        || cmd_eq_ascii(op, "RPUSHX")
+        || cmd_eq_ascii(op, "LINDEX")
+        || cmd_eq_ascii(op, "LPOS")
+        || cmd_eq_ascii(op, "RPOPLPUSH")
+        || cmd_eq_ascii(op, "BLPOP")
+        || cmd_eq_ascii(op, "BRPOP")
+        || cmd_eq_ascii(op, "SADD")
+        || cmd_eq_ascii(op, "SREM")
+        || cmd_eq_ascii(op, "SISMEMBER")
+        || cmd_eq_ascii(op, "SMISMEMBER")
+        || cmd_eq_ascii(op, "SSCAN")
+        || cmd_eq_ascii(op, "SINTERCARD")
+        || cmd_eq_ascii(op, "SINTERSTORE")
+        || cmd_eq_ascii(op, "SUNIONSTORE")
+        || cmd_eq_ascii(op, "SDIFFSTORE")
+        || cmd_eq_ascii(op, "ZREM")
+        || cmd_eq_ascii(op, "ZSCORE")
+        || cmd_eq_ascii(op, "ZMSCORE")
+        || cmd_eq_ascii(op, "ZRANK")
+        || cmd_eq_ascii(op, "ZREVRANK")
+        || cmd_eq_ascii(op, "ZSCAN")
+        || cmd_eq_ascii(op, "ZUNION")
+        || cmd_eq_ascii(op, "ZINTER")
+        || cmd_eq_ascii(op, "ZDIFF")
+        || cmd_eq_ascii(op, "ZINTERCARD")
+        || cmd_eq_ascii(op, "BZPOPMIN")
+        || cmd_eq_ascii(op, "BZPOPMAX")
+        || cmd_eq_ascii(op, "XDEL")
+        || cmd_eq_ascii(op, "XPENDING")
+        || cmd_eq_ascii(op, "XSETID")
+        || cmd_eq_ascii(op, "GETBIT")
+        || cmd_eq_ascii(op, "BITPOS")
+        || cmd_eq_ascii(op, "EVAL")
+        || cmd_eq_ascii(op, "EVALSHA")
+        || cmd_eq_ascii(op, "EVAL_RO")
+        || cmd_eq_ascii(op, "EVALSHA_RO")
+    {
+        .Some(3u64)
+    } else if cmd_eq_ascii(op, "SETEX")
+        || cmd_eq_ascii(op, "PSETEX")
+        || cmd_eq_ascii(op, "GETRANGE")
+        || cmd_eq_ascii(op, "SETRANGE")
+        || cmd_eq_ascii(op, "MSETEX")
+        || cmd_eq_ascii(op, "HSET")
+        || cmd_eq_ascii(op, "HMSET")
+        || cmd_eq_ascii(op, "HSETNX")
+        || cmd_eq_ascii(op, "HSETEX")
+        || cmd_eq_ascii(op, "HINCRBY")
+        || cmd_eq_ascii(op, "HINCRBYFLOAT")
+        || cmd_eq_ascii(op, "HEXPIRE")
+        || cmd_eq_ascii(op, "HPEXPIRE")
+        || cmd_eq_ascii(op, "HEXPIREAT")
+        || cmd_eq_ascii(op, "HPEXPIREAT")
+        || cmd_eq_ascii(op, "LRANGE")
+        || cmd_eq_ascii(op, "LTRIM")
+        || cmd_eq_ascii(op, "LREM")
+        || cmd_eq_ascii(op, "LSET")
+        || cmd_eq_ascii(op, "LMPOP")
+        || cmd_eq_ascii(op, "BRPOPLPUSH")
+        || cmd_eq_ascii(op, "SMOVE")
+        || cmd_eq_ascii(op, "ZADD")
+        || cmd_eq_ascii(op, "ZINCRBY")
+        || cmd_eq_ascii(op, "ZRANGE")
+        || cmd_eq_ascii(op, "ZREVRANGE")
+        || cmd_eq_ascii(op, "ZRANGEBYSCORE")
+        || cmd_eq_ascii(op, "ZREVRANGEBYSCORE")
+        || cmd_eq_ascii(op, "ZRANGEBYLEX")
+        || cmd_eq_ascii(op, "ZCOUNT")
+        || cmd_eq_ascii(op, "ZLEXCOUNT")
+        || cmd_eq_ascii(op, "ZREMRANGEBYSCORE")
+        || cmd_eq_ascii(op, "ZREMRANGEBYRANK")
+        || cmd_eq_ascii(op, "ZREMRANGEBYLEX")
+        || cmd_eq_ascii(op, "ZUNIONSTORE")
+        || cmd_eq_ascii(op, "ZINTERSTORE")
+        || cmd_eq_ascii(op, "ZDIFFSTORE")
+        || cmd_eq_ascii(op, "ZMPOP")
+        || cmd_eq_ascii(op, "XRANGE")
+        || cmd_eq_ascii(op, "XREVRANGE")
+        || cmd_eq_ascii(op, "XTRIM")
+        || cmd_eq_ascii(op, "XREAD")
+        || cmd_eq_ascii(op, "XACK")
+        || cmd_eq_ascii(op, "SETBIT")
+        || cmd_eq_ascii(op, "BITOP")
+    {
+        .Some(4u64)
+    } else if cmd_eq_ascii(op, "LMOVE")
+        || cmd_eq_ascii(op, "LINSERT")
+        || cmd_eq_ascii(op, "BLMPOP")
+        || cmd_eq_ascii(op, "BZMPOP")
+        || cmd_eq_ascii(op, "XADD")
+        || cmd_eq_ascii(op, "XCLAIM")
+        || cmd_eq_ascii(op, "XAUTOCLAIM")
+    {
+        .Some(5u64)
+    } else if cmd_eq_ascii(op, "BLMOVE") || cmd_eq_ascii(op, "XREADGROUP") {
+        .Some(6u64)
+    } else {
+        .None
+    }
+
+    match min_arity {
+        .None => {
+            let safe_op = rx_sanitize_err_token(op)
+            .Some("ERR unknown command '$safe_op'")
+        },
+        .Some(min_a) => {
+            if argc < min_a {
+                let lower = rx_sanitize_err_token(op)
+                .Some("ERR wrong number of arguments for '$lower' command")
+            } else {
+                .None
+            }
+        },
+    }
+}
+
+priv enum RxXBlockKind {
+    BlPop,
+    BrPop,
+    BlMove { src_left: bool, dst_left: bool, dst_key: Vec<u8> },
+    BzPopMin,
+    BzPopMax,
+    BlMPop { is_left: bool, count: u64 },
+    BzMPop { is_max: bool, count: u64 },
+    XRead { ids: Vec<Vec<u8>>, count_opt: Option<u64> },
+}
+
+priv struct RxCrossBlockWaiter {
+    conn_id: u64
+    seq: u64
+    resp3: bool
+    kind: RxXBlockKind
+    keys: Vec<Vec<u8>>
+    deadline_ms: u64
+    probing: bool
+    nonblocking: bool
+}
+
+priv struct RxCrossReq {
+    conn_id: u64
+    seq: u64
+    part_idx: u64
+    resp3: bool
+    cmd: RespCommand
+    force_proxy: bool = false
+}
+
+priv struct RxCrossResp {
+    conn_id: u64
+    seq: u64
+    part_idx: u64
+    bytes: Vec<u8>
+}
+
+@derive(Copy, Eq)
+priv struct RxFastReqMeta {
+    conn_id: u64
+    seq: u64
+    part_idx: u64
+    arg_offset: u64
+    arg_count: u64
+    slot: u16
+    gid: u16
+    fast_op: u8
+    resp3: bool
+}
+
+priv struct RxFastReqBatch {
+    raw: std.bytes.Bytes
+    spans: Vec<RespSpan>
+    items: Vec<RxFastReqMeta>
+}
+
+@derive(Copy, Eq)
+priv struct RxFastRespMeta {
+    conn_id: u64
+    seq: u64
+    part_idx: u64
+    start: u64
+    end: u64
+}
+
+priv struct RxFastRespBatch {
+    raw: std.bytes.Bytes
+    items: Vec<RxFastRespMeta>
+}
+
+priv fn rx_fast_req_batch_new() -> RxFastReqBatch {
+    RxFastReqBatch {
+        raw: std.bytes.Bytes.new(),
+        spans: [],
+        items: [],
+    }
+}
+
+priv fn rx_fast_resp_batch_new() -> RxFastRespBatch {
+    RxFastRespBatch {
+        raw: std.bytes.Bytes.new(),
+        items: [],
+    }
+}
+
+priv fn rx_fast_req_take_or_new(
+    req_recycle: Vec<std.sync.Channel<RxFastReqBatch>>,
+    core_id: u64,
+) -> RxFastReqBatch {
+    let chs = req_recycle.view_linear()
+    if core_id < chs.len() {
+        if std.sync.Channel.try_recv(chs[core_id]) is .Ok(b) {
+            return move b
+        }
+    }
+    rx_fast_req_batch_new()
+}
+
+priv fn rx_fast_req_recycle(
+    req_recycle: Vec<std.sync.Channel<RxFastReqBatch>>,
+    origin: u64,
+    move batch: RxFastReqBatch,
+) {
+    let b = move batch
+    if b.raw.len() <= 65536u64 {
+        b.raw.clear()
+        b.spans.clear()
+        b.items.clear()
+        let chs = req_recycle.view_linear()
+        if origin < chs.len() {
+            let _ = std.sync.Channel.try_send(chs[origin], move b)
+        }
+    }
+}
+
+priv fn rx_fast_resp_take_or_new(
+    resp_recycle: Vec<std.sync.Channel<RxFastRespBatch>>,
+    core_id: u64,
+) -> RxFastRespBatch {
+    let chs = resp_recycle.view_linear()
+    if core_id < chs.len() {
+        if std.sync.Channel.try_recv(chs[core_id]) is .Ok(b) {
+            return move b
+        }
+    }
+    rx_fast_resp_batch_new()
+}
+
+priv fn rx_fast_resp_recycle(
+    resp_recycle: Vec<std.sync.Channel<RxFastRespBatch>>,
+    origin: u64,
+    move batch: RxFastRespBatch,
+) {
+    let b = move batch
+    if b.raw.len() <= 2_097_152u64 {
+        b.raw.clear()
+        b.items.clear()
+        let chs = resp_recycle.view_linear()
+        if origin < chs.len() {
+            let _ = std.sync.Channel.try_send(chs[origin], move b)
+        }
+    }
+}
+
+priv fn rx_fast_req_ensure_cap(mut batch: RxFastReqBatch) {
+    if batch.items.is_empty() && batch.raw.is_empty() {
+        if batch.raw.cap() == 0u64 {
+            batch.raw = std.bytes.Bytes.with_capacity(1024u64)
+            batch.spans = Vec.with_capacity<RespSpan>(64u64)
+            batch.items = Vec.with_capacity<RxFastReqMeta>(24u64)
+        }
+    }
+}
+
+priv fn rx_fast_resp_ensure_cap(mut batch: RxFastRespBatch) {
+    if batch.items.is_empty() && batch.raw.is_empty() {
+        if batch.raw.cap() == 0u64 {
+            batch.raw = std.bytes.Bytes.with_capacity(2048u64)
+            batch.items = Vec.with_capacity<RxFastRespMeta>(24u64)
+        }
+    }
+}
+
+priv fn rx_fast_req_push_spans(
+    mut batch: RxFastReqBatch,
+    conn_id: u64,
+    seq: u64,
+    part_idx: u64,
+    resp3: bool,
+    fast_op: u8,
+    slot: u16,
+    gid: u16,
+    skip_arg0: bool,
+    buf: [u8],
+    spans: [RespSpan],
+    sc: RespSliceCmd,
+) {
+    rx_fast_req_ensure_cap(mut batch)
+    let arg_offset = batch.spans.len()
+    let start_ai: u64 = if skip_arg0 && sc.arg_count >= 1u64 {
+        batch.spans.push(RespSpan { start: 0u64, end: 0u64 })
+        1u64
+    } else {
+        0u64
+    }
+    for ai in start_ai..sc.arg_count {
+        let sp = spans[sc.arg_offset + ai]
+        let start = batch.raw.len()
+        batch.raw.push_bytes(buf[sp.start..sp.end])
+        let end = batch.raw.len()
+        batch.spans.push(RespSpan { start, end })
+    }
+    batch.items.push(RxFastReqMeta {
+        conn_id,
+        seq,
+        part_idx,
+        arg_offset,
+        arg_count: sc.arg_count,
+        slot,
+        gid,
+        fast_op,
+        resp3,
+    })
+}
+
+priv fn rx_fast_req_push_2(
+    mut batch: RxFastReqBatch,
+    conn_id: u64,
+    seq: u64,
+    part_idx: u64,
+    resp3: bool,
+    fast_op: u8,
+    slot: u16,
+    gid: u16,
+    skip_arg0: bool,
+    a0: [u8],
+    a1: [u8],
+) {
+    rx_fast_req_ensure_cap(mut batch)
+    let arg_offset = batch.spans.len()
+    if skip_arg0 {
+        batch.spans.push(RespSpan { start: 0u64, end: 0u64 })
+    } else {
+        let s0 = batch.raw.len()
+        batch.raw.push_bytes(a0)
+        let e0 = batch.raw.len()
+        batch.spans.push(RespSpan { start: s0, end: e0 })
+    }
+    let s1 = batch.raw.len()
+    batch.raw.push_bytes(a1)
+    let e1 = batch.raw.len()
+    batch.spans.push(RespSpan { start: s1, end: e1 })
+    batch.items.push(RxFastReqMeta {
+        conn_id,
+        seq,
+        part_idx,
+        arg_offset,
+        arg_count: 2u64,
+        slot,
+        gid,
+        fast_op,
+        resp3,
+    })
+}
+
+priv fn rx_fast_req_push_3(
+    mut batch: RxFastReqBatch,
+    conn_id: u64,
+    seq: u64,
+    part_idx: u64,
+    resp3: bool,
+    fast_op: u8,
+    slot: u16,
+    gid: u16,
+    skip_arg0: bool,
+    a0: [u8],
+    a1: [u8],
+    a2: [u8],
+) {
+    rx_fast_req_ensure_cap(mut batch)
+    let arg_offset = batch.spans.len()
+    if skip_arg0 {
+        batch.spans.push(RespSpan { start: 0u64, end: 0u64 })
+    } else {
+        let s0 = batch.raw.len()
+        batch.raw.push_bytes(a0)
+        let e0 = batch.raw.len()
+        batch.spans.push(RespSpan { start: s0, end: e0 })
+    }
+    let s1 = batch.raw.len()
+    batch.raw.push_bytes(a1)
+    let e1 = batch.raw.len()
+    batch.spans.push(RespSpan { start: s1, end: e1 })
+    let s2 = e1
+    batch.raw.push_bytes(a2)
+    let e2 = batch.raw.len()
+    batch.spans.push(RespSpan { start: s2, end: e2 })
+    batch.items.push(RxFastReqMeta {
+        conn_id,
+        seq,
+        part_idx,
+        arg_offset,
+        arg_count: 3u64,
+        slot,
+        gid,
+        fast_op,
+        resp3,
+    })
+}
+
+priv enum RxCoreMsg {
+    Empty,
+    FastReqBatch { from_core: u64, batch: RxFastReqBatch },
+    FastRespBatch { from_core: u64, batch: RxFastRespBatch },
+    ReqBatch { from_core: u64, items: Vec<RxCrossReq> },
+    RespBatch { items: Vec<RxCrossResp> },
+    RenameTake {
+        from_core: u64
+        conn_id: u64
+        seq: u64
+        part_idx: u64
+        dst_core: u64
+        nx: bool
+        src_key: Vec<u8>
+        dst_key: Vec<u8>
+    },
+    RenamePut {
+        from_core: u64
+        conn_id: u64
+        seq: u64
+        part_idx: u64
+        src_core: u64
+        move_id: u64
+        nx: bool
+        src_key: Vec<u8>
+        dst_key: Vec<u8>
+        expire_at_ms: u64
+        encoded_val: Vec<u8>
+    },
+    RenameFinishSrc {
+        src_key: Vec<u8>
+        move_id: u64
+        delete_src: bool
+    },
+    FetchKey {
+        from_core: u64
+        conn_id: u64
+        seq: u64
+        part_idx: u64
+        key: Vec<u8>
+    },
+    FetchKeyResp {
+        conn_id: u64
+        seq: u64
+        part_idx: u64
+        present: bool
+        expire_at_ms: u64
+        encoded_val: Vec<u8>
+    },
+    PutKey {
+        from_core: u64
+        conn_id: u64
+        seq: u64
+        part_idx: u64
+        dst_key: Vec<u8>
+        expire_at_ms: u64
+        encoded_val: Vec<u8>
+        replace: bool
+        delete_if_empty: bool
+        reply_bytes: Vec<u8>
+    },
+    ListMovePop {
+        from_core: u64
+        conn_id: u64
+        seq: u64
+        part_idx: u64
+        resp3: bool
+        dst_core: u64
+        src_key: Vec<u8>
+        dst_key: Vec<u8>
+        src_left: bool
+        dst_left: bool
+    },
+    ListMovePush {
+        from_core: u64
+        conn_id: u64
+        seq: u64
+        part_idx: u64
+        src_core: u64
+        src_key: Vec<u8>
+        dst_key: Vec<u8>
+        src_left: bool
+        dst_left: bool
+        elem: Vec<u8>
+    },
+    ListMoveRestore {
+        key: Vec<u8>
+        to_left: bool
+        elem: Vec<u8>
+    },
+    WatchExec {
+        from_core: u64
+        conn_id: u64
+        seq: u64
+        resp3: bool
+        watched: Vec<(Vec<u8>, u64, u64)>
+        queue: Vec<RespCommand>
+    },
+    KeyPushed {
+        key: Vec<u8>
+        is_zset: bool
+        is_stream: bool
+        count: u64
+    },
+    XBlockProbe {
+        from_core: u64
+        conn_id: u64
+        seq: u64
+        key_idx: u64
+        resp3: bool
+        matched_key: Vec<u8>
+        cmd: RespCommand
+    },
+    XBlockProbeResp {
+        conn_id: u64
+        seq: u64
+        key_idx: u64
+        matched_key: Vec<u8>
+        reply_bytes: Vec<u8>
+    },
+    FireAndForget {
+        cmd: RespCommand
+    },
+    GroupPlacement {
+        group_id: u16
+        primary_node: u16
+        voters: Vec<u16>
+    },
+    PeerAdd {
+        spec: PeerSpec
+        locality: str
+    },
+    ReconfigCount {
+        from_core: u64
+        count: u64
+    },
+    PubSubPublish {
+        is_sharded: bool
+        channel: Vec<u8>
+        message: Vec<u8>
+    },
+    ClientDisconnect {
+        conn_id: u64
+    },
+    ClientPush {
+        conn_id: u64
+        bytes: Vec<u8>
+    },
+    AdminOp {
+        payload: Vec<u8>
+    },
+    AdminSyncBlob {
+        payload: Vec<u8>
+    },
+    SyncExec {
+        cmd: RespCommand
+        resp3: bool
+    },
+    RdbDumpReq {
+        from_core: u64
+        conn_id: u64
+        seq: u64
+        part_idx: u64
+    },
+    RdbDumpResp {
+        conn_id: u64
+        seq: u64
+        part_idx: u64
+        entry_count: u64
+        raw_entries: Vec<u8>
+    },
+    StatsCollectReq {
+        from_core: u64
+        conn_id: u64
+        seq: u64
+        part_idx: u64
+        kind: u8
+        limit: u64
+    },
+    StatsCollectResp {
+        conn_id: u64
+        seq: u64
+        part_idx: u64
+        kind: u8
+        hotkeys: Vec<(Vec<u8>, u64)>
+        prefixes: Vec<PrefixStats>
+        bigkeys: Vec<BigKeyEntry>
+    },
+    KseSubSync {
+        conn_id: u64
+        resp3: bool
+        cmd: RespCommand
+    },
+    ClientResp3 {
+        conn_id: u64
+        resp3: bool
+    },
+}

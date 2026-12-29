@@ -1,0 +1,1976 @@
+namespace solen
+
+/// Non-blocking poll wait helper for S3 `StatusProbe` peer sockets with a bounded wall-clock deadline.
+priv fn rx_probe_wait_fd(
+    mut poll: std.sys.Poller,
+    fd: i32,
+    mut watched_mask: u8,
+    want_mask: u8,
+    clk: RxClock,
+    deadline_ms: u64,
+    mut evs: Vec<std.sys.PollEvent>,
+) -> bool needs { std.sys.Poll, std.sys.Clock } {
+    let now_ms = rx_clock_now_ms(clk)
+    if now_ms >= deadline_ms {
+        return false
+    }
+    let rem_ms = deadline_ms - now_ms
+    let (ok_w, new_wm) = rx_update_watch(mut poll, fd, 1u64, watched_mask, want_mask)
+    if !ok_w {
+        return false
+    }
+    watched_mask = new_wm
+    evs.clear()
+    let res = try std.sys.Poll.wait(mut poll, mut evs, .Some(rem_ms * 1_000_000u64))
+    match res {
+        .Ok(_) => {
+            if evs.is_empty() {
+                rx_clock_now_ms(clk) < deadline_ms
+            } else {
+                !evs[0u64].error
+            }
+        },
+        .Err(err) => err.is_interrupted() && rx_clock_now_ms(clk) < deadline_ms,
+    }
+}
+
+/// Probes ALL configured peer cluster-bus ports with `BusFrame.StatusProbe` (including optional
+/// mTLS handshake and `BUS_TAG_AUTH` with a boot-salted non-zero nonce) and waits up to 500 ms per
+/// peer for `BusFrame.StatusReply`.
+/// Returns `(live_group_counts, peer_max_admin_epoch)` where `live_group_counts[gid]` is the number
+/// of distinct reachable peers that reported committed ops (`op > 0`) for `gid`, and
+/// `peer_max_admin_epoch` is the maximum `max_admin_epoch` observed across all reachable peers.
+priv fn rx_probe_live_peers_detailed(
+    cfg: ServerConfig,
+    limits: ReactorLimits,
+    core_port_offset: u16,
+    tls_cli_ctx: Option<TlsClientCtx>,
+    probe_salt: u64,
+) -> (Map<u16, u64>, u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, OpenSslTls } {
+    let live_group_counts: Map<u16, u64> = Map.new()
+    let peer_max_admin_epoch: u64 = 0u64
+    if cfg.peers.len() <= 1u64 {
+        return (move live_group_counts, 0u64)
+    }
+    let poll = match try std.sys.Poll.open() {
+        .Ok(p) => p,
+        .Err(_) => return (move live_group_counts, 0u64),
+    }
+    let clk = rx_clock_new()
+    let evs: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(4u64)
+    let timeout = std.os.Timespec { sec: 0i64, nsec: 250_000_000i64 }
+    let probe_id: u64 = 1u64
+    let base_salt: u64 = {
+        let masked = probe_salt & 0x00ff_ffff_ffff_0000u64
+        if masked == 0u64 { 0x009e_3779_b97f_0000u64 } else { masked }
+    }
+
+    for i in 0u64..cfg.peers.len() {
+        let p = cfg.peers[i]
+        if p.node_id == cfg.node_id {
+            continue
+        }
+        let port = p.cluster_port + core_port_offset
+        let .Some(addr) = rx_resolve_addr(p.host, port) else { continue }
+        let fd_res = try std.sys.Net.connect(addr, .Some(timeout))
+        let .Ok(fd) = move fd_res else { continue }
+        let nb_ok: bool = try {
+            std.sys.Net.set_nonblocking(fd, true)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        let raw_fd = std.os.into_raw(move fd)
+        if !nb_ok {
+            rx_close_fd(raw_fd)
+            continue
+        }
+
+        let deadline_ms = rx_clock_now_ms(clk) + 500u64
+        let tls_conn_opt: Option<TlsConn> = if tls_cli_ctx is .Some(ctx) {
+            match ctx.connect_fd(raw_fd, .Some(p.host.clone())) {
+                .Ok(conn) => .Some(move conn),
+                .Err(_) => {
+                    rx_close_fd(raw_fd)
+                    continue
+                },
+            }
+        } else {
+            .None
+        }
+
+        let watched_mask: u8 = RX_WATCH_NONE
+        let ok: bool = true
+
+        // 1. Optional non-blocking mTLS handshake
+        if tls_conn_opt is .Some(_) {
+            loop {
+                let .Some(conn_raw) = std.mem.replace(mut tls_conn_opt, Option<TlsConn>.None) else {
+                    ok = false
+                    break
+                }
+                let conn = move conn_raw
+                let hs = conn.handshake()
+                tls_conn_opt = .Some(move conn)
+                match hs {
+                    .Complete => break,
+                    .WantRead => {
+                        if !rx_probe_wait_fd(mut poll, raw_fd, mut watched_mask, RX_WATCH_READ, clk, deadline_ms, mut evs) {
+                            ok = false
+                            break
+                        }
+                    },
+                    .WantWrite => {
+                        if !rx_probe_wait_fd(mut poll, raw_fd, mut watched_mask, RX_WATCH_WRITE, clk, deadline_ms, mut evs) {
+                            ok = false
+                            break
+                        }
+                    },
+                    .Error { .. } => {
+                        ok = false
+                        break
+                    },
+                }
+            }
+        }
+
+        // 2. Encode bus auth identity/HMAC + StatusProbe frame
+        let tx = std.bytes.Bytes.with_capacity(128u64)
+        if ok {
+            let sec_bytes = std.bytes.of_str(limits.cluster_secret)
+            let nonce = base_salt + i + 1u64
+            encode_bus_auth(sec_bytes.view_of(), nonce, cfg.node_id, mut tx)
+            if (try encode_bus_frame(BusFrame.StatusProbe { probe_id }, mut tx)).is_err() {
+                ok = false
+            }
+        }
+
+        // 3. Non-blocking write loop
+        let tx_off: u64 = 0u64
+        while ok && tx_off < tx.len() {
+            if tls_conn_opt is .Some(_) {
+                let .Some(conn_raw) = std.mem.replace(mut tls_conn_opt, Option<TlsConn>.None) else {
+                    ok = false
+                    break
+                }
+                let conn = move conn_raw
+                let wr = conn.write(tx.view_of()[tx_off..tx.len()])
+                tls_conn_opt = .Some(move conn)
+                match wr {
+                    .Ok { bytes } => {
+                        tx_off += bytes
+                    },
+                    .WantRead => {
+                        if !rx_probe_wait_fd(mut poll, raw_fd, mut watched_mask, RX_WATCH_READ, clk, deadline_ms, mut evs) {
+                            ok = false
+                        }
+                    },
+                    .WantWrite => {
+                        if !rx_probe_wait_fd(mut poll, raw_fd, mut watched_mask, RX_WATCH_WRITE, clk, deadline_ms, mut evs) {
+                            ok = false
+                        }
+                    },
+                    .Eof | .Error { .. } => {
+                        ok = false
+                    },
+                }
+            } else {
+                match rx_write_some(raw_fd, tx, tx_off) {
+                    .Moved { n } => {
+                        if n == 0u64 {
+                            ok = false
+                        } else {
+                            tx_off += n
+                        }
+                    },
+                    .Blocked => {
+                        if !rx_probe_wait_fd(mut poll, raw_fd, mut watched_mask, RX_WATCH_WRITE, clk, deadline_ms, mut evs) {
+                            ok = false
+                        }
+                    },
+                    .Ended | .Failed => {
+                        ok = false
+                    },
+                }
+            }
+        }
+
+        // 4. Non-blocking read loop awaiting BusFrame.StatusReply
+        let rx = std.bytes.Bytes.with_capacity(4096u64)
+        let scratch = Vec.filled<u8>(4096u64, 0u8)
+        let got_reply: bool = false
+        while ok && !got_reply && rx_clock_now_ms(clk) < deadline_ms {
+            let made_progress: bool = false
+            if tls_conn_opt is .Some(_) {
+                let .Some(conn_raw) = std.mem.replace(mut tls_conn_opt, Option<TlsConn>.None) else {
+                    break
+                }
+                let conn = move conn_raw
+                let rd = conn.read(mut scratch.items.slice_mut(0u64, 4096u64))
+                let has_pending = conn.pending() > 0u64
+                tls_conn_opt = .Some(move conn)
+                match rd {
+                    .Ok { bytes } => {
+                        if bytes > 0u64 {
+                            rx.push_bytes(scratch.view_of()[0u64..bytes])
+                            made_progress = true
+                        }
+                        let _ = has_pending
+                    },
+                    .WantRead => {
+                        if !rx_probe_wait_fd(mut poll, raw_fd, mut watched_mask, RX_WATCH_READ, clk, deadline_ms, mut evs) {
+                            break
+                        }
+                    },
+                    .WantWrite => {
+                        if !rx_probe_wait_fd(mut poll, raw_fd, mut watched_mask, RX_WATCH_WRITE, clk, deadline_ms, mut evs) {
+                            break
+                        }
+                    },
+                    .Eof | .Error { .. } => break,
+                }
+            } else {
+                match rx_read_some(raw_fd, mut rx, 4096u64) {
+                    .Moved { n } => {
+                        if n > 0u64 {
+                            made_progress = true
+                        }
+                    },
+                    .Blocked => {
+                        if !rx_probe_wait_fd(mut poll, raw_fd, mut watched_mask, RX_WATCH_READ, clk, deadline_ms, mut evs) {
+                            break
+                        }
+                    },
+                    .Ended | .Failed => break,
+                }
+            }
+            if made_progress && !rx.is_empty() {
+                let frames: Vec<BusFrame> = []
+                let auth_f: Vec<BusAuthFrame> = []
+                match try decode_bus_frames_with_auth(rx.view_of(), mut frames, mut auth_f) {
+                    .Ok(consumed) => {
+                        if consumed > 0u64 {
+                            rx.consume(consumed)
+                        }
+                        for fi in 0u64..frames.len() {
+                            if frames[fi] is .StatusReply {
+                                probe_id: rid,
+                                max_commit_op,
+                                recovering_groups: _,
+                                max_admin_epoch,
+                                group_commit_ops,
+                            } {
+                                if rid == probe_id {
+                                    got_reply = true
+                                    if max_admin_epoch > peer_max_admin_epoch {
+                                        peer_max_admin_epoch = max_admin_epoch
+                                    }
+                                    if !group_commit_ops.is_empty() {
+                                        for gi in 0u64..group_commit_ops.len() {
+                                            let (gid, gop) = group_commit_ops[gi]
+                                            if gop > 0u64 {
+                                                let prev = live_group_counts.get_view(gid) ?? 0u64
+                                                live_group_counts.insert(gid, prev + 1u64)
+                                            }
+                                        }
+                                    } else if max_commit_op > 0u64 {
+                                        for g in 0u64..cfg.num_groups.to_u64() {
+                                            let gid = g.to_u16()
+                                            let prev = live_group_counts.get_view(gid) ?? 0u64
+                                            live_group_counts.insert(gid, prev + 1u64)
+                                        }
+                                    }
+                                    break
+                                }
+                            }
+                        }
+                    },
+                    .Err(_) => break,
+                }
+                if rx.len() > 524_288u64 {
+                    break
+                }
+            }
+        }
+
+        rx_tls_close_opt(mut tls_conn_opt)
+        if watched_mask != RX_WATCH_NONE {
+            std.sys.Poll.deregister(mut poll, raw_fd) ?? ()
+        }
+        rx_close_fd(raw_fd)
+    }
+
+    std.sys.Poll.close(mut poll) ?? ()
+    (move live_group_counts, peer_max_admin_epoch)
+}
+
+/// Returns `true` when `report` contains any recovered local WAL records, loaded snapshots, or ops.
+priv fn rx_wal_report_has_state(report: WalRecoverReport) -> bool {
+    if report.total_records > 0u64 {
+        return true
+    }
+    for i in 0u64..report.groups.len() {
+        let gr = report.groups[i]
+        if gr.snapshot_loaded || gr.recovered_cp_op > 0u64 || gr.recovered_commit_op > 0u64 {
+            return true
+        }
+    }
+    false
+}
+
+/// Runs the per-group 5-layer fenced S3 cold-start auto-recovery check at boot for owned groups
+/// when `limits.s3.enabled && limits.s3.auto_restore` and either local disk has zero state OR
+/// `report.needs_recovery_groups` is non-empty. Also probes live peers for per-group commit ops
+/// and `peer_max_admin_epoch` on multi-node clusters.
+/// Fails closed (returns `.Err(detail)`) on ANY S3 transport/5xx/403/SHA-256/corruption failure.
+/// Clears per-group `recovering-g<gid>.flag` on successful `.Restored` before reloading WAL state.
+priv fn rx_try_s3_cold_start_restore(
+    cfg: ServerConfig,
+    limits: ReactorLimits,
+    core_port_offset: u16,
+    tls_cli_ctx: Option<TlsClientCtx>,
+    probe_salt: u64,
+    mut wal: WalStore,
+    mut node: SolenNode,
+    init_ms: u64,
+    move init_report: WalRecoverReport,
+) -> Result<(WalRecoverReport, u64), str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Stdio, OpenSslTls } {
+    let report = move init_report
+    let (live_group_counts, peer_max_admin_epoch) = if cfg.peers.len() > 1u64 {
+        rx_probe_live_peers_detailed(cfg, limits, core_port_offset, tls_cli_ctx, probe_salt)
+    } else {
+        (Map.new<u16, u64>(), 0u64)
+    }
+    if !limits.s3.enabled || !limits.s3.auto_restore {
+        return .Ok((report, peer_max_admin_epoch))
+    }
+    let local_has_state = if wal.enabled {
+        rx_wal_report_has_state(report)
+    } else {
+        node.total_keys(init_ms) > 0u64
+    }
+    if local_has_state && report.needs_recovery_groups.is_empty() {
+        return .Ok((report, peer_max_admin_epoch))
+    }
+    let restore_dir: str = if wal.enabled {
+        wal.wal_dir.clone()
+    } else if !cfg.data_dir.is_empty() {
+        "${cfg.data_dir}/node-${cfg.node_id}"
+    } else {
+        "./solen-data/node-${cfg.node_id}"
+    }
+    let is_blank_pvc_wipe = !local_has_state && report.needs_recovery_groups.is_empty()
+    let any_restored: bool = false
+    let ng = node.vsr_node.groups.len()
+    for g in 0u64..ng {
+        if !node.owns_group(g) || node.vsr_node.groups[g].retired {
+            continue
+        }
+        let gid = g.to_u16()
+        let needs_rec = report.needs_recovery_groups.contains(gid)
+        if needs_rec {
+            if cfg.replication_factor > 1u8 {
+                std.sys.Stdio.eprintln(
+                    "solen: S3 cold-start restore skipped for corrupt group $gid (RF>1): keeping Recovering fence until healthy quorum heals it",
+                )
+                continue
+            }
+        } else if !is_blank_pvc_wipe {
+            continue
+        }
+        // Quorum-intersection fence: skip S3 restore for group `gid` ONLY when at least a VSR
+        // quorum (`floor(rf/2) + 1`, e.g. >= 2 for RF=3) of live peers already hold committed
+        // state for `gid`. With fewer than quorum live peers (e.g. pod 0 booting ahead of
+        // pods 1..N during a staggered total PVC wipe), restoring from S3 is mandatory so the
+        // remaining wiped pods do not form a blank majority and strand the lone restored peer.
+        let grp_quorum = node.vsr_node.groups[g].quorum()
+        let live_cnt = live_group_counts.get_view(gid) ?? 0u64
+        let grp_live = live_cnt >= grp_quorum
+        if grp_live {
+            std.sys.Stdio.eprintln(
+                "solen: S3 cold-start restore skipped for group $gid: live quorum ($live_cnt/$grp_quorum peers) with committed state detected (joining VSR quorum)",
+            )
+            continue
+        }
+        let fence = S3RestoreFenceContext {
+            local_has_state: false,
+            live_peer_detected: false,
+        }
+        match s3_fenced_cold_restore_group(
+            limits.s3,
+            restore_dir,
+            limits.cluster_id,
+            gid,
+            fence,
+            0u64,
+        ) {
+            .Restored { group_id, cp_op, cp_view, cp_checksum, local_snap_path } => {
+                std.sys.Stdio.eprintln(
+                    "solen: S3 cold-start restored group $group_id (op=$cp_op view=$cp_view ck=$cp_checksum path=$local_snap_path)",
+                )
+                any_restored = true
+                if wal.enabled {
+                    match try wal.clear_group_recovery_flag(group_id) {
+                        .Ok(_) => {},
+                        .Err(e) => std.sys.Stdio.eprintln(
+                            "solen: WARNING failed clearing recovery flag for group $group_id: $e",
+                        ),
+                    }
+                } else {
+                    let .Some(hdr) = wal_install_snap_v3_into_node(local_snap_path, mut node, group_id, init_ms) else {
+                        return .Err("S3 cold-start failed to install v3 snapshot '$local_snap_path' for group $group_id")
+                    }
+                    let eff_op = if cp_op > 0u64 { cp_op } else { hdr.cp_op }
+                    let eff_view = if cp_view > 0u64 { cp_view } else { hdr.cp_view }
+                    let eff_ck = if cp_checksum != 0u64 { cp_checksum } else { hdr.cp_ck }
+                    let gidx = group_id.to_u64()
+                    let cur_ep = if gidx < node.vsr_node.groups.len() { node.vsr_node.groups[gidx].config_epoch } else { 0u64 }
+                    let cur_voters = if gidx < node.vsr_node.groups.len() { node.vsr_node.groups[gidx].voters.clone() } else { [] }
+                    node.restore_group_from_disk(
+                        group_id,
+                        eff_view,
+                        cur_ep,
+                        move cur_voters,
+                        eff_op,
+                        eff_view,
+                        eff_ck,
+                        eff_op,
+                        [],
+                        init_ms,
+                    )
+                }
+            },
+            .SkippedLivePeer => {
+                std.sys.Stdio.eprintln(
+                    "solen: S3 cold-start restore skipped for group $gid: live cluster peer with committed state detected (joining VSR quorum)",
+                )
+            },
+            .NoManifest => {
+                std.sys.Stdio.eprintln(
+                    "solen: S3 cold-start restore: no manifest for group $gid (HTTP 404 — brand-new cluster)",
+                )
+            },
+            .Skipped { reason } => {
+                std.sys.Stdio.eprintln("solen: S3 cold-start restore skipped for group $gid: $reason")
+            },
+            .Failed { detail } => {
+                std.sys.Stdio.eprintln("solen: S3 cold-start restore FAILED CLOSED for group $gid: $detail")
+                return .Err("S3 cold-start restore failed for group $gid: $detail")
+            },
+        }
+    }
+    if any_restored && wal.enabled {
+        let prev_quarantined = move report.quarantined_files
+        return match try wal.recover_into_node_detailed(mut node, init_ms) {
+            .Ok(rep_raw) => {
+                let rep = move rep_raw
+                for qf in move prev_quarantined {
+                    rep.quarantined_files.push(move qf)
+                }
+                .Ok((move rep, peer_max_admin_epoch))
+            },
+            .Err(err) => .Err("failed to reload restored S3 snapshot into WAL: $err"),
+        }
+    }
+    .Ok((report, peer_max_admin_epoch))
+}
+
+/// Streams an `"ASNP"` v3 snapshot directly from `node.stores[group_id]` to `spath` without requiring WAL.
+/// When `durable == false`, uses `WalSnapWriter.finish_ephemeral()` (no `F_FULLFSYNC`/dir-fsync)
+/// for disposable off-thread S3 upload staging files so `BGSAVE S3` never stalls VSR heartbeats.
+priv fn rx_write_group_snap_v3_direct(
+    mut node: SolenNode,
+    group_id: u16,
+    spath: str,
+    now_ms: u64,
+    durable: bool,
+) -> Result<(u64, u64, u64), str> needs { std.sys.Fs } {
+    let gidx = group_id.to_u64()
+    if gidx >= node.vsr_node.groups.len() || gidx >= node.stores.len() {
+        return .Err("group_id $group_id out of range")
+    }
+    let cp_op = node.vsr_node.groups[gidx].commit_op
+    let cp_view = node.vsr_node.groups[gidx].view
+    let cp_ck = node.vsr_node.groups[gidx].last_committed_checksum
+    let writer = match try WalSnapWriter.create(spath, group_id, cp_op, cp_view, cp_ck) {
+        .Ok(w) => w,
+        .Err(e) => return .Err("failed to create v3 snapshot '$spath': $e"),
+    }
+    let snap_ver = node.stores[gidx].table.begin_snapshot()
+    let val_scratch = std.bytes.Bytes.with_capacity(256u64)
+    let stream_err: Option<std.sys.IoError> = try {
+        let num_segs = node.stores[gidx].table.segment_count()
+        for si in 0u64..num_segs {
+            for bi in 0u64..DASH_TOTAL_BUCKETS {
+                if !node.stores[gidx].table.bucket_needs_snapshot(si, bi, snap_ver) {
+                    continue
+                }
+                let occ = node.stores[gidx].table.segments[si].buckets[bi].occupied
+                if occ != 0u16 {
+                    let m: u32 = occ.to_u32()
+                    while m != 0u32 {
+                        let slot = std.u32.trailing_zeros(m).to_u64()
+                        m = m & (m - 1u32)
+                        if slot >= DASH_SLOTS {
+                            continue
+                        }
+                        let key_view = node.stores[gidx].table.segments[si].buckets[bi].keys[slot].view_of()
+                        if node.stores[gidx].table.cow_has_key(key_view) {
+                            continue
+                        }
+                        let meta = node.stores[gidx].table.get_at_meta(si, bi, slot)
+                        if meta.expire_at_ms > NO_EXPIRE && meta.expire_at_ms <= now_ms {
+                            continue
+                        }
+                        if node.stores[gidx].table.get_at_val(si, bi, slot) is .Some(val_view) {
+                            val_scratch.clear()
+                            encode_compact_val(val_view, mut val_scratch)
+                            writer.write_entry(meta.expire_at_ms, meta.slot, key_view, val_scratch.view_of())?
+                        }
+                    }
+                }
+                node.stores[gidx].table.mark_bucket_snapshotted(si, bi, snap_ver)
+            }
+        }
+        let num_ov = node.stores[gidx].table.overflow_buckets.len()
+        for obi in 0u64..num_ov {
+            if !node.stores[gidx].table.bucket_needs_snapshot(DASH_OVERFLOW_SEG, obi, snap_ver) {
+                continue
+            }
+            let occ = node.stores[gidx].table.overflow_buckets[obi].occupied
+            if occ != 0u16 {
+                let m: u32 = occ.to_u32()
+                while m != 0u32 {
+                    let slot = std.u32.trailing_zeros(m).to_u64()
+                    m = m & (m - 1u32)
+                    if slot >= DASH_SLOTS {
+                        continue
+                    }
+                    let key_view = node.stores[gidx].table.overflow_buckets[obi].keys[slot].view_of()
+                    if node.stores[gidx].table.cow_has_key(key_view) {
+                        continue
+                    }
+                    let meta = node.stores[gidx].table.get_at_meta(DASH_OVERFLOW_SEG, obi, slot)
+                    if meta.expire_at_ms > NO_EXPIRE && meta.expire_at_ms <= now_ms {
+                        continue
+                    }
+                    if node.stores[gidx].table.get_at_val(DASH_OVERFLOW_SEG, obi, slot) is .Some(val_view) {
+                        val_scratch.clear()
+                        encode_compact_val(val_view, mut val_scratch)
+                        writer.write_entry(meta.expire_at_ms, meta.slot, key_view, val_scratch.view_of())?
+                    }
+                }
+            }
+            node.stores[gidx].table.mark_bucket_snapshotted(DASH_OVERFLOW_SEG, obi, snap_ver)
+        }
+        for ci in 0u64..node.stores[gidx].table.cow_shadow.len() {
+            if node.stores[gidx].table.cow_shadow[ci].1 is .Some(entry) {
+                let meta = entry.0
+                if meta.expire_at_ms > NO_EXPIRE && meta.expire_at_ms <= now_ms {
+                    continue
+                }
+                val_scratch.clear()
+                encode_compact_val(entry.1, mut val_scratch)
+                writer.write_entry(
+                    meta.expire_at_ms,
+                    meta.slot,
+                    node.stores[gidx].table.cow_shadow[ci].0.view_of(),
+                    val_scratch.view_of(),
+                )?
+            }
+        }
+        if group_id == 0u16
+            && 0u64 < node.stores.len()
+            && node.admin_epoch > 0u64
+        {
+            let admin_blob = node.encode_admin_state()
+            let admin_val = CompactVal.from_string_bytes(move admin_blob)
+            let meta_key = eng_admin_meta_key()
+            val_scratch.clear()
+            encode_compact_val(admin_val, mut val_scratch)
+            writer.write_entry(NO_EXPIRE, 0u16, meta_key.view_of(), val_scratch.view_of())?
+        }
+        if durable {
+            let _ = writer.finish()?
+        } else {
+            let _ = writer.finish_ephemeral()?
+        }
+        .None
+    } catch {
+        err => .Some(err),
+    }
+    node.stores[gidx].table.end_snapshot()
+    if stream_err is .Some(err) {
+        writer.abort()
+        return .Err("v3 snapshot stream failed: $err")
+    }
+    .Ok((cp_op, cp_view, cp_ck))
+}
+
+/// Formats a slice of `u16` group IDs as deduplicated ascending comma-separated decimal text.
+priv fn rx_format_u16_csv(gids_in: [u16]) -> str {
+    let sorted: Vec<u16> = Vec.with_capacity<u16>(gids_in.len())
+    for i in 0u64..gids_in.len() {
+        sorted.push(gids_in[i])
+    }
+    sorted.sort()
+    let s: str = ""
+    let prev_set: bool = false
+    let prev_val: u16 = 0u16
+    for i in 0u64..sorted.len() {
+        let g = sorted[i]
+        if prev_set && g == prev_val {
+            continue
+        }
+        if prev_set {
+            s.push(",")
+        }
+        std.text.push_u64(mut s, g.to_u64())
+        prev_set = true
+        prev_val = g
+    }
+    s
+}
+
+/// Formats `+Background S3 saving completed (groups=N gids=...)\r\n` with deduplicated sorted ascending gids.
+priv fn rx_format_bgsave_s3_reply(gids_in: [u16]) -> Vec<u8> {
+    let sorted: Vec<u16> = Vec.with_capacity<u16>(gids_in.len())
+    for i in 0u64..gids_in.len() {
+        sorted.push(gids_in[i])
+    }
+    sorted.sort()
+    let uniq: Vec<u16> = Vec.with_capacity<u16>(sorted.len())
+    for i in 0u64..sorted.len() {
+        let g = sorted[i]
+        if uniq.is_empty() || uniq[uniq.len() - 1u64] != g {
+            uniq.push(g)
+        }
+    }
+    let ob = std.bytes.Bytes.with_capacity(64u64 + uniq.len() * 4u64)
+    ob.push_str("+Background S3 saving completed (groups=")
+    ob.push_u64(uniq.len())
+    ob.push_str(" gids=")
+    for i in 0u64..uniq.len() {
+        if i > 0u64 {
+            ob.push_byte(',')
+        }
+        ob.push_u64(uniq[i].to_u64())
+    }
+    ob.push_str(")\r\n")
+    std.bytes.Bytes.into_vec(move ob)
+}
+
+/// Returns `true` when `cmd` is `BGSAVE S3 [...]`.
+priv fn rx_is_bgsave_s3_cmd(cmd: RespCommand) -> bool {
+    cmd.args.len() >= 2u64
+        && cmd_eq_ascii(cmd.args[0u64].view_of(), "BGSAVE")
+        && cmd_eq_ascii(cmd.args[1u64].view_of(), "S3")
+}
+
+/// Validates and parses `BGSAVE S3 [<s3://bucket/prefix>]` arguments into `(eff_s3, is_canonical)`.
+priv fn rx_parse_bgsave_s3_cmd(
+    cmd: RespCommand,
+    base_s3: S3Config,
+) -> Result<(S3Config, bool), Vec<u8>> {
+    if cmd.args.len() > 3u64 {
+        return .Err(rx_vec_copy(b"-ERR wrong number of arguments for 'bgsave' command\r\n"))
+    }
+    let eff_s3 = base_s3.clone()
+    let is_canonical: bool = true
+    if cmd.args.len() == 3u64 {
+        let uri_str = try {
+            std.text.from_utf8_slice(cmd.args[2u64].view_of())?
+        } catch {
+            std.Malformed { .. } => return .Err(rx_vec_copy(b"-ERR invalid UTF-8 in BGSAVE S3 URI\r\n")),
+        }
+        let trimmed = uri_str.trim()
+        if !trimmed.is_empty() {
+            is_canonical = false
+        }
+        if trimmed.starts_with("s3://") {
+            let tail_v: view str = trimmed[5u64..trimmed.len()]
+            let tail = tail_v.to_owned()
+            let (bucket, prefix): (str, str) = try {
+                let sp = std.text.split_once(tail, "/")?
+                (sp.before, sp.after)
+            } catch {
+                std.NotFound {} => (tail, ""),
+            }
+            if bucket.is_empty() {
+                return .Err(rx_vec_copy(b"-ERR empty bucket in BGSAVE S3 URI\r\n"))
+            }
+            eff_s3.bucket = bucket
+            eff_s3.enabled = true
+            if !prefix.is_empty() {
+                eff_s3.prefix = prefix
+            }
+            if eff_s3.endpoint.is_empty() {
+                eff_s3.endpoint = "https://s3.${eff_s3.r#region}.amazonaws.com"
+            }
+        } else if !trimmed.is_empty() {
+            eff_s3.prefix = trimmed
+        }
+    }
+    if !eff_s3.enabled || eff_s3.bucket.is_empty() {
+        return .Err(rx_vec_copy(b"-ERR S3 backup not configured (pass --s3-bucket or BGSAVE S3 s3://bucket/prefix)\r\n"))
+    }
+    .Ok((move eff_s3, is_canonical))
+}
+
+/// One prepared local snapshot file scheduled for off-thread S3 upload.
+priv struct RxS3UploadJobItem {
+    group_id: u16
+    local_path: str
+    config_epoch: u64
+    cp_op: u64
+    cp_view: u64
+    cp_checksum: u64
+    commit_op: u64
+}
+
+/// Batch of local snapshot temp files handed off to a background S3 upload worker thread.
+priv struct RxS3UploadJob {
+    job_id: u64
+    is_periodic: bool
+    is_canonical: bool
+    s3_cfg: S3Config
+    cluster_id: u64
+    node_id: u16
+    now_ms: u64
+    prep_err: Option<str>
+    items: Vec<RxS3UploadJobItem>
+}
+
+/// Result emitted by an off-thread S3 upload worker back to the owning reactor over a `Channel`.
+priv struct RxS3UploadResult {
+    job_id: u64
+    is_periodic: bool
+    is_canonical: bool
+    now_ms: u64
+    uploaded_groups: Vec<(u16, u64)>
+    error_count: u64
+    first_err: Option<str>
+}
+
+/// Parked explicit `BGSAVE S3` waiter on a cluster reactor (direct client, MC fan-out, or `ProxyReq`).
+@derive(Copy, Eq)
+priv struct RxS3ExplicitWaiter {
+    is_proxy_req: bool
+    inbound_id_or_reply_core: u64
+    req_id_or_conn_id: u64
+    seq: u64
+    part_idx: u64
+}
+
+priv fn rx_s3_cleanup_job_files(items: [RxS3UploadJobItem]) needs { std.sys.Fs } {
+    for i in 0u64..items.len() {
+        let _ = try {
+            std.sys.Fs.remove(items[i].local_path)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+    }
+}
+
+/// Persistent off-thread S3 upload worker task running on `std.tasks.PoolTasks` (real OS carrier
+/// thread, lending its pool slot while idle on `Channel.recv`). Streams prepared local temp
+/// snapshot files via `s3_upload_snapshot_file`, deletes each temp file, sends `RxS3UploadResult`
+/// back on `result_ch`, and wakes the owning reactor poller immediately via `waker_opt`.
+priv fn rx_s3_worker_loop(
+    job_ch: std.sync.Channel<RxS3UploadJob>,
+    result_ch: std.sync.Channel<RxS3UploadResult>,
+    waker: std.sys.Waker,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Stdio, OpenSslTls } {
+    loop {
+        let .Ok(job) = try std.sync.Channel.recv(job_ch) else { break }
+        let uploaded_groups: Vec<(u16, u64)> = []
+        let error_count: u64 = 0u64
+        let first_err: Option<str> = move job.prep_err
+        for item in move job.items {
+            match s3_upload_snapshot_file(
+                job.s3_cfg,
+                item.local_path,
+                job.cluster_id,
+                job.node_id,
+                item.group_id,
+                item.config_epoch,
+                item.cp_op,
+                item.cp_view,
+                item.cp_checksum,
+                0u64,
+            ) {
+                .Ok(_) => {
+                    uploaded_groups.push((item.group_id, item.commit_op))
+                },
+                .Err(msg) => {
+                    error_count += 1u64
+                    std.sys.Stdio.eprintln("solen: S3 upload failed for group ${item.group_id}: $msg")
+                    if first_err.is_none() {
+                        first_err = .Some(msg)
+                    }
+                },
+            }
+            let _ = try {
+                std.sys.Fs.remove(item.local_path)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+        }
+        let res = RxS3UploadResult {
+            job_id: job.job_id,
+            is_periodic: job.is_periodic,
+            is_canonical: job.is_canonical,
+            now_ms: s3_wall_now_ms(),
+            uploaded_groups: move uploaded_groups,
+            error_count,
+            first_err: move first_err,
+        }
+        let _ = std.sync.Channel.send(result_ch, move res)
+        waker.wake()
+    }
+}
+
+/// Dispatches a prepared S3 upload job onto the off-thread S3 worker's `job_ch` without blocking
+/// the reactor loop, failing cleanly to `result_ch` if the upload queue is saturated or closed.
+priv fn rx_spawn_s3_upload_worker(
+    move job: RxS3UploadJob,
+    job_ch: std.sync.Channel<RxS3UploadJob>,
+    result_ch: std.sync.Channel<RxS3UploadResult>,
+) needs { std.sys.Fs, std.sys.Stdio } {
+    let send_err = std.Result.err(std.sync.Channel.try_send(job_ch, move job))
+    if move send_err is .Some(serr) {
+        let failed_job = match move serr {
+            .Full { item } | .Closed { item } => move item,
+        }
+        rx_s3_cleanup_job_files(failed_job.items.view_of())
+        let err_msg = "background S3 upload queue full or closed"
+        std.sys.Stdio.eprintln("solen: $err_msg")
+        let res = RxS3UploadResult {
+            job_id: failed_job.job_id,
+            is_periodic: failed_job.is_periodic,
+            is_canonical: failed_job.is_canonical,
+            now_ms: failed_job.now_ms,
+            uploaded_groups: [],
+            error_count: 1u64,
+            first_err: .Some(move err_msg),
+        }
+        let _ = std.sync.Channel.try_send(result_ch, move res)
+    }
+}
+
+/// Persists `"ASNP"` v3 snapshots for owned primary groups (or all owned groups when `force_all`)
+/// and streams them to S3 via `s3_upload_snapshot_file`, updating backup telemetry counters.
+/// Only advances `last_s3_snap_op` when `is_canonical` is `true` so custom point-in-time archive
+/// uploads (`BGSAVE S3 s3://...`) never suppress periodic canonical DR backups.
+priv fn rx_s3_backup_owned_groups(
+    mut wal: WalStore,
+    mut node: SolenNode,
+    s3_cfg: S3Config,
+    cluster_id: u64,
+    mut last_snap_op: Vec<u64>,
+    mut last_s3_snap_op: Vec<u64>,
+    mut s3_last_backup_ts: u64,
+    mut s3_backup_errors: u64,
+    mut wal_io_failed: bool,
+    force_all: bool,
+    is_canonical: bool,
+    now_ms: u64,
+) -> Result<Vec<u16>, str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Stdio, OpenSslTls } {
+    if !s3_cfg.enabled {
+        return .Err("S3 backup is not configured")
+    }
+    let ng = node.vsr_node.groups.len()
+    let is_replicated = node.vsr_node.router.num_nodes > 1u8
+    let uploaded_gids: Vec<u16> = []
+    let any_wal_snap: bool = false
+    let first_err: Option<str> = .None
+    let fallback_dir: str = if wal.enabled {
+        wal.wal_dir.clone()
+    } else if !node.config.data_dir.is_empty() {
+        "${node.config.data_dir}/node-${node.config.node_id}"
+    } else {
+        "./solen-data/node-${node.config.node_id}"
+    }
+    if !wal.enabled {
+        let _ = try {
+            std.sys.Fs.make_dir_all(fallback_dir)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+    }
+
+    for g in 0u64..ng {
+        if !node.owns_group(g) {
+            continue
+        }
+        let grp = node.vsr_node.groups[g]
+        if grp.retired {
+            continue
+        }
+        if is_replicated && !grp.is_primary() {
+            continue
+        }
+        let cop = grp.commit_op
+        let prev_s3 = if g < last_s3_snap_op.len() { last_s3_snap_op[g] } else { 0u64 }
+        if !force_all && cop <= prev_s3 {
+            continue
+        }
+        let gid = g.to_u16()
+        let spath = if wal.enabled {
+            "$fallback_dir/snap-g$gid.bin"
+        } else {
+            "$fallback_dir/s3-job-standalone-g$gid-$now_ms.bin"
+        }
+        let snap_meta_res: Result<(u64, u64, u64), str> = if wal.enabled {
+            let prev_disk = if g < last_snap_op.len() { last_snap_op[g] } else { 0u64 }
+            let need_disk = force_all || cop > prev_disk || !(try {
+                std.sys.Fs.exists(spath)?
+            } catch {
+                std.sys.IoError { .. } => false,
+            })
+            if need_disk {
+                match try rx_wal_persist_group_snapshot_v3(mut wal, mut node, gid, now_ms) {
+                    .Ok(_) => {
+                        if g < last_snap_op.len() {
+                            last_snap_op[g] = cop
+                        }
+                        any_wal_snap = true
+                        let g2 = node.vsr_node.groups[g]
+                        .Ok((g2.checkpoint_op, g2.checkpoint_view, g2.checkpoint_checksum))
+                    },
+                    .Err(e) => {
+                        let _ = rx_wal_check_io_err(mut wal, mut wal_io_failed)
+                        .Err("WAL v3 snapshot failed for group $gid: $e")
+                    },
+                }
+            } else {
+                let g2 = node.vsr_node.groups[g]
+                .Ok((g2.checkpoint_op, g2.checkpoint_view, g2.checkpoint_checksum))
+            }
+        } else {
+            rx_write_group_snap_v3_direct(mut node, gid, spath, now_ms, false)
+        }
+
+        let (cp_op, cp_view, cp_ck) = match snap_meta_res {
+            .Ok(triple) => triple,
+            .Err(msg) => {
+                s3_backup_errors += 1u64
+                std.sys.Stdio.eprintln("solen: S3 backup snapshot error: $msg")
+                if first_err.is_none() {
+                    first_err = .Some(msg)
+                }
+                continue
+            },
+        }
+        let eff_ep = node.vsr_node.groups[g].config_epoch
+        match s3_upload_snapshot_file(
+            s3_cfg,
+            spath,
+            cluster_id,
+            node.config.node_id,
+            gid,
+            eff_ep,
+            cp_op,
+            cp_view,
+            cp_ck,
+            0u64,
+        ) {
+            .Ok(_) => {
+                uploaded_gids.push(gid)
+                if is_canonical && g < last_s3_snap_op.len() {
+                    last_s3_snap_op[g] = cop
+                }
+                if is_canonical {
+                    s3_last_backup_ts = s3_wall_now_ms() / 1000u64
+                }
+            },
+            .Err(msg) => {
+                s3_backup_errors += 1u64
+                std.sys.Stdio.eprintln("solen: S3 upload failed for group $gid: $msg")
+                if first_err.is_none() {
+                    first_err = .Some(msg)
+                }
+            },
+        }
+        if !wal.enabled {
+            let _ = try {
+                std.sys.Fs.remove(spath)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+        }
+    }
+
+    if any_wal_snap && wal.enabled {
+        rx_wal_gc_for_node(mut wal, node)
+    }
+    if first_err is .Some(err_msg) {
+        return .Err(err_msg)
+    }
+    uploaded_gids.sort()
+    .Ok(move uploaded_gids)
+}
+
+/// Encodes all live RDB body entries across groups owned by `node` using `rdb_encode_dash_table`
+/// (covering both primary segments and `overflow_buckets`, and pruning expired keys/members).
+priv fn rx_encode_node_rdb_entries(node: SolenNode, now_ms: u64) -> (u64, Vec<u8>) {
+    let rdb_body = std.bytes.Bytes.with_capacity(4096u64)
+    let emitted: u64 = 0u64
+    for g in 0u64..node.stores.len() {
+        if !node.owns_group(g) {
+            continue
+        }
+        emitted += rdb_encode_dash_table(node.stores[g].table, now_ms, mut rdb_body)
+    }
+    (emitted, std.bytes.Bytes.into_vec(move rdb_body))
+}
+
+/// Wraps gathered per-core RDB entry chunks in ONE RDB v11 header + EOF + CRC64-Jones checksum
+/// and atomically writes `rdb_path`, returning the RESP wire reply.
+priv fn rx_write_rdb_from_parts(
+    rdb_path: str,
+    total_entries: u64,
+    parts: [Option<Vec<u8>>],
+) -> Vec<u8> needs { std.sys.Fs } {
+    let body_bytes: u64 = 0u64
+    for i in 0u64..parts.len() {
+        if parts[i] is .Some(pb) {
+            body_bytes += pb.len()
+        }
+    }
+    let rdb_buf = std.bytes.Bytes.with_capacity(64u64 + body_bytes)
+    rdb_encode_db_header(mut rdb_buf, 0u64, total_entries, 0u64)
+    for i in 0u64..parts.len() {
+        if parts[i] is .Some(pb) {
+            rdb_buf.push_bytes(pb.view_of())
+        }
+    }
+    rdb_encode_eof(mut rdb_buf)
+    let ok_w = try {
+        std.sys.Fs.write_durable(rdb_path, rdb_buf.view_of(), std.os.SyncMode.Stable)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if ok_w {
+        rx_vec_copy(b"+Background RDB saving completed\r\n")
+    } else {
+        rx_vec_copy(b"-ERR failed writing RDB file\r\n")
+    }
+}
+
+/// Parses `groups=N` from a `+Background S3 saving completed (groups=N ...)\r\n` reply for multi-core sum.
+priv fn rx_parse_bgsave_s3_groups(reply: [u8]) -> u64 {
+    let n = reply.len()
+    let pat = b"groups="
+    let plen = pat.len()
+    if n < plen + 1u64 {
+        return 0u64
+    }
+    let limit = n - plen
+    for i in 0u64..limit {
+        if std.bytes.eq(reply[i..(i + plen)], pat) {
+            let p = i + plen
+            let acc: u64 = 0u64
+            let saw: bool = false
+            while p < n && reply[p] >= '0' && reply[p] <= '9' {
+                acc = acc * 10u64 + (reply[p] - '0').to_u64()
+                saw = true
+                p += 1u64
+            }
+            if saw {
+                return acc
+            }
+        }
+    }
+    0u64
+}
+
+/// Parses `gids=0,3,6,9` from a `+Background S3 saving completed (groups=N gids=...)\r\n` reply.
+priv fn rx_parse_bgsave_s3_gids(reply: [u8]) -> Vec<u16> {
+    let out: Vec<u16> = []
+    let n = reply.len()
+    let pat = b"gids="
+    let plen = pat.len()
+    if n < plen {
+        return out
+    }
+    let limit = n - plen + 1u64
+    for i in 0u64..limit {
+        if std.bytes.eq(reply[i..(i + plen)], pat) {
+            let p = i + plen
+            let acc: u64 = 0u64
+            let in_num: bool = false
+            while p < n {
+                let b = reply[p]
+                if b >= '0' && b <= '9' {
+                    acc = acc * 10u64 + (b - '0').to_u64()
+                    in_num = true
+                } else if b == ',' {
+                    if in_num && acc <= 65_535u64 {
+                        out.push(acc.to_u16())
+                    }
+                    acc = 0u64
+                    in_num = false
+                } else {
+                    break
+                }
+                p += 1u64
+            }
+            if in_num && acc <= 65_535u64 {
+                out.push(acc.to_u16())
+            }
+            return out
+        }
+    }
+    out
+}
+
+/// Reads an `.rdb` file from `cmd.args[1]` and loads all entries belonging to locally owned
+/// (and primary in cluster mode) groups via `node.propose_rdb_entries`, returning a RESP reply.
+priv fn rx_exec_local_rdbload(
+    mut node: SolenNode,
+    cmd: RespCommand,
+    now_ms: u64,
+    mut vsr_effects: Vec<vsr.Effect>,
+) -> Vec<u8> needs { std.sys.Fs } {
+    if cmd.args.len() != 2u64 {
+        return rx_vec_copy(b"-ERR wrong number of arguments for 'rdbload' command\r\n")
+    }
+    let rdb_path = try {
+        std.text.from_utf8_slice(cmd.args[1u64].view_of())?
+    } catch {
+        std.Malformed { .. } => return rx_vec_copy(b"-ERR invalid UTF-8 in RDB path\r\n"),
+    }
+    let raw_opt: Option<std.bytes.Bytes> = try {
+        .Some(std.sys.Fs.read_regular_bounded(rdb_path, 268_435_456u64)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(raw) = move raw_opt else {
+        return rx_vec_copy(b"-ERR failed reading RDB file\r\n")
+    }
+    let parsed = match try rdb_parse_db_entries(raw.view_of()) {
+        .Ok(db) => move db,
+        .Err(_) => return rx_vec_copy(b"-ERR corrupt or unsupported RDB file\r\n"),
+    }
+    let entries: Vec<(Vec<u8>, CompactVal, u64)> = Vec.with_capacity<(Vec<u8>, CompactVal, u64)>(parsed.entries.len())
+    for ent in move parsed.entries {
+        entries.push((move ent.key, move ent.val, ent.expire_at_ms))
+    }
+    match node.propose_rdb_entries(entries.view_of(), now_ms, mut vsr_effects) {
+        .Ok(loaded) => {
+            let ob = std.bytes.Bytes.new()
+            resp_write_int(mut ob, loaded.to_i64())
+            std.bytes.Bytes.into_vec(move ob)
+        },
+        .Err(msg) => {
+            let eb = std.bytes.Bytes.new()
+            resp_write_error(mut eb, msg)
+            std.bytes.Bytes.into_vec(move eb)
+        },
+    }
+}
+
+/// Handles `BGSAVE RDB <path>`, `RDBLOAD <path>`, and `BGSAVE S3 [<s3://bucket/prefix>]`.
+/// - `BGSAVE RDB`: encodes all live entries via `rdb_encode_dash_table` (including `overflow_buckets`).
+/// - `RDBLOAD`: replicates & persists decoded entries through `node.propose_rdb_entries` (`ENG_OP_PUT_RAW`).
+/// - `BGSAVE S3`: uploads all owned primary groups, returns `+Background S3 saving completed (groups=N)`,
+///   and leaves canonical `last_s3_snap_op` untouched when a custom archive URI is passed.
+priv fn rx_try_handle_bgsave_s3(
+    cmd: RespCommand,
+    mut wal: WalStore,
+    mut node: SolenNode,
+    base_s3: S3Config,
+    cluster_id: u64,
+    mut last_snap_op: Vec<u64>,
+    mut last_s3_snap_op: Vec<u64>,
+    mut s3_last_backup_ts: u64,
+    mut s3_backup_errors: u64,
+    mut wal_io_failed: bool,
+    now_ms: u64,
+    mut vsr_effects: Vec<vsr.Effect>,
+) -> Option<Vec<u8>> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Stdio, OpenSslTls } {
+    if cmd.args.len() == 3u64
+        && cmd_eq_ascii(cmd.args[0u64].view_of(), "BGSAVE")
+        && cmd_eq_ascii(cmd.args[1u64].view_of(), "RDB")
+    {
+        let rdb_path = try {
+            std.text.from_utf8_slice(cmd.args[2u64].view_of())?
+        } catch {
+            std.Malformed { .. } => return .Some(rx_vec_copy(b"-ERR invalid UTF-8 in RDB path\r\n")),
+        }
+        let (emitted, raw_entries) = rx_encode_node_rdb_entries(node, now_ms)
+        let parts: Vec<Option<Vec<u8>>> = [.Some(move raw_entries)]
+        return .Some(rx_write_rdb_from_parts(rdb_path, emitted, parts.view_of()))
+    }
+    if cmd.args.len() == 2u64 && cmd_eq_ascii(cmd.args[0u64].view_of(), "RDBLOAD") {
+        let rdb_path = try {
+            std.text.from_utf8_slice(cmd.args[1u64].view_of())?
+        } catch {
+            std.Malformed { .. } => return .Some(rx_vec_copy(b"-ERR invalid UTF-8 in RDB path\r\n")),
+        }
+        let raw_opt: Option<std.bytes.Bytes> = try {
+            .Some(std.sys.Fs.read_regular_bounded(rdb_path, 268_435_456u64)?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        let .Some(raw) = move raw_opt else {
+            return .Some(rx_vec_copy(b"-ERR failed reading RDB file\r\n"))
+        }
+        let parsed = match try rdb_parse_db_entries(raw.view_of()) {
+            .Ok(db) => move db,
+            .Err(_) => return .Some(rx_vec_copy(b"-ERR corrupt or unsupported RDB file\r\n")),
+        }
+        let entries: Vec<(Vec<u8>, CompactVal, u64)> = Vec.with_capacity<(Vec<u8>, CompactVal, u64)>(parsed.entries.len())
+        for ent in move parsed.entries {
+            entries.push((move ent.key, move ent.val, ent.expire_at_ms))
+        }
+        match node.propose_rdb_entries(entries.view_of(), now_ms, mut vsr_effects) {
+            .Ok(loaded) => {
+                let ob = std.bytes.Bytes.new()
+                resp_write_int(mut ob, loaded.to_i64())
+                return .Some(std.bytes.Bytes.into_vec(move ob))
+            },
+            .Err(msg) => {
+                let eb = std.bytes.Bytes.new()
+                resp_write_error(mut eb, msg)
+                return .Some(std.bytes.Bytes.into_vec(move eb))
+            },
+        }
+    }
+    if !rx_is_bgsave_s3_cmd(cmd) {
+        return .None
+    }
+    let (eff_s3, is_canonical) = match rx_parse_bgsave_s3_cmd(cmd, base_s3) {
+        .Ok(pair) => move pair,
+        .Err(err_wire) => return .Some(move err_wire),
+    }
+    match rx_s3_backup_owned_groups(
+        mut wal,
+        mut node,
+        eff_s3,
+        cluster_id,
+        mut last_snap_op,
+        mut last_s3_snap_op,
+        mut s3_last_backup_ts,
+        mut s3_backup_errors,
+        mut wal_io_failed,
+        true,
+        is_canonical,
+        now_ms,
+    ) {
+        .Ok(gids) => .Some(rx_format_bgsave_s3_reply(gids.view_of())),
+        .Err(msg) => {
+            let eb = std.bytes.Bytes.new()
+            resp_write_error(mut eb, "ERR S3 backup failed: $msg")
+            .Some(std.bytes.Bytes.into_vec(move eb))
+        },
+    }
+}
+
+/// Computes the exact byte length of one complete RESP2/RESP3 frame starting at `buf[start..]`,
+/// returning `.None` if incomplete or malformed (bounded recursion depth 16).
+priv fn rx_resp_frame_len_at(buf: [u8], start: u64, depth: u64) -> Option<u64> {
+    if depth > 16u64 || start >= buf.len() {
+        return .None
+    }
+    let tag = buf[start]
+    let .Some(eol) = find_crlf(buf, start + 1u64) else { return .None }
+    let line_next = eol + 2u64
+    if tag == '+' || tag == '-' || tag == ':' || tag == '_' || tag == '#' || tag == ',' || tag == '(' {
+        return .Some(line_next - start)
+    }
+    if tag == '$' || tag == '!' || tag == '=' {
+        let .Ok(blen_i) = try parse_i64_bytes(buf[(start + 1u64)..eol]) else { return .None }
+        if blen_i < 0i64 {
+            return .Some(line_next - start)
+        }
+        let blen = blen_i.to_u64()
+        let end = line_next + blen + 2u64
+        if end > buf.len() {
+            return .None
+        }
+        return .Some(end - start)
+    }
+    if tag == '*' || tag == '~' || tag == '>' {
+        let .Ok(cnt_i) = try parse_i64_bytes(buf[(start + 1u64)..eol]) else { return .None }
+        if cnt_i < 0i64 {
+            return .Some(line_next - start)
+        }
+        let cnt = cnt_i.to_u64()
+        let pos = line_next
+        for _ in 0u64..cnt {
+            let .Some(elem_len) = rx_resp_frame_len_at(buf, pos, depth + 1u64) else { return .None }
+            pos += elem_len
+        }
+        return .Some(pos - start)
+    }
+    if tag == '%' {
+        let .Ok(pairs_i) = try parse_i64_bytes(buf[(start + 1u64)..eol]) else { return .None }
+        if pairs_i < 0i64 {
+            return .Some(line_next - start)
+        }
+        let elems = pairs_i.to_u64() * 2u64
+        let pos = line_next
+        for _ in 0u64..elems {
+            let .Some(elem_len) = rx_resp_frame_len_at(buf, pos, depth + 1u64) else { return .None }
+            pos += elem_len
+        }
+        return .Some(pos - start)
+    }
+    .None
+}
+
+/// Splits a RESP array wire reply (`*<n>\r\n<elem0><elem1>...`) into raw wire byte slices per element.
+priv fn rx_split_resp_array_raw_items(reply: [u8]) -> Option<Vec<Vec<u8>>> {
+    if reply.len() < 4u64 || reply[0u64] != '*' {
+        return .None
+    }
+    let .Some(eol) = find_crlf(reply, 1u64) else { return .None }
+    let .Ok(cnt_i) = try parse_i64_bytes(reply[1u64..eol]) else { return .None }
+    if cnt_i < 0i64 {
+        return .None
+    }
+    let cnt = cnt_i.to_u64()
+    let out: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(cnt)
+    let pos = eol + 2u64
+    for _ in 0u64..cnt {
+        let .Some(elen) = rx_resp_frame_len_at(reply, pos, 1u64) else { return .None }
+        out.push(rx_vec_copy(reply[pos..(pos + elen)]))
+        pos += elen
+    }
+    .Some(move out)
+}
+
+/// Parsed options for `CLUSTERSCAN <cursor> [MATCH pat] [COUNT n] [TYPE t]`.
+@derive(Copy)
+priv struct RxClusterScanOpts {
+    cursor: u64
+    has_pattern: bool
+    pat_idx: u64
+    count: u64
+    has_type: bool
+    want_type: ValueType
+}
+
+priv fn rx_parse_clusterscan_opts(cmd: RespCommand) -> Result<RxClusterScanOpts, str> {
+    if cmd.args.len() < 2u64 {
+        let is_scan = !cmd.args.is_empty() && cmd_eq_ascii(cmd.args[0u64].view_of(), "SCAN")
+        return .Err(if is_scan {
+            "ERR wrong number of arguments for 'scan' command"
+        } else {
+            "ERR wrong number of arguments for 'clusterscan' command"
+        })
+    }
+    let .Ok(cursor) = try parse_u64_bytes(cmd.args[1u64].view_of()) else {
+        return .Err("ERR invalid cursor")
+    }
+    let has_pattern = false
+    let pat_idx: u64 = 0u64
+    let count: u64 = 10u64
+    let has_type = false
+    let want_type = ValueType.String
+    let i: u64 = 2u64
+    while i < cmd.args.len() {
+        let opt = cmd.args[i].view_of()
+        if cmd_eq_ascii(opt, "MATCH") && i + 1u64 < cmd.args.len() {
+            has_pattern = true
+            pat_idx = i + 1u64
+            i += 2u64
+        } else if cmd_eq_ascii(opt, "COUNT") && i + 1u64 < cmd.args.len() {
+            let .Ok(c_i) = try parse_i64_bytes(cmd.args[i + 1u64].view_of()) else {
+                return .Err(kv_error_message(KvError.NotInteger))
+            }
+            if c_i < 1i64 {
+                return .Err(kv_error_message(KvError.SyntaxError))
+            }
+            count = c_i.to_u64()
+            i += 2u64
+        } else if cmd_eq_ascii(opt, "TYPE") && i + 1u64 < cmd.args.len() {
+            let tn = cmd.args[i + 1u64].view_of()
+            has_type = true
+            if cmd_eq_ascii(tn, "STRING") {
+                want_type = ValueType.String
+            } else if cmd_eq_ascii(tn, "HASH") {
+                want_type = ValueType.Hash
+            } else if cmd_eq_ascii(tn, "SET") {
+                want_type = ValueType.Set
+            } else if cmd_eq_ascii(tn, "LIST") {
+                want_type = ValueType.List
+            } else if cmd_eq_ascii(tn, "ZSET") {
+                want_type = ValueType.ZSet
+            } else if cmd_eq_ascii(tn, "STREAM") {
+                want_type = ValueType.Stream
+            } else if cmd_eq_ascii(tn, "REJSON-RL") || cmd_eq_ascii(tn, "JSON") {
+                want_type = ValueType.Json
+            } else if cmd_eq_ascii(tn, "MBBLOOM--") || cmd_eq_ascii(tn, "BLOOM") {
+                want_type = ValueType.Bloom
+            } else if cmd_eq_ascii(tn, "MBBLOOMCF") || cmd_eq_ascii(tn, "CUCKOO") {
+                want_type = ValueType.Cuckoo
+            } else if cmd_eq_ascii(tn, "VECTORSET") || cmd_eq_ascii(tn, "VECTOR") {
+                want_type = ValueType.Vector
+            } else {
+                return .Err(kv_error_message(KvError.SyntaxError))
+            }
+            i += 2u64
+        } else {
+            return .Err(kv_error_message(KvError.SyntaxError))
+        }
+    }
+    .Ok(RxClusterScanOpts {
+        cursor,
+        has_pattern,
+        pat_idx,
+        count,
+        has_type,
+        want_type,
+    })
+}
+
+/// Scans one locally owned primary group `gidx` (and optionally advances past consecutive empty
+/// locally owned primary groups in the same shard) for `CLUSTERSCAN`, returning the encoded RESP array.
+priv fn rx_exec_clusterscan_local_group(
+    node: SolenNode,
+    cmd: RespCommand,
+    opts: RxClusterScanOpts,
+    now_ms: u64,
+    only_primary: bool,
+) -> Vec<u8> {
+    let ng = node.stores.len()
+    let gidx = opts.cursor >> 48u64
+    let local_cur = opts.cursor & 0x0000_ffff_ffff_ffffu64
+    let keys_out: Vec<Vec<u8>> = []
+    let steps: u64 = 0u64
+
+    while gidx < ng && keys_out.len() < opts.count && steps < ng + 2u64 {
+        if !node.owns_group(gidx) {
+            break
+        }
+        if only_primary && node.vsr_node.router.num_nodes > 1u8 {
+            if gidx >= node.vsr_node.groups.len()
+                || node.vsr_node.groups[gidx].retired
+                || !node.vsr_node.groups[gidx].is_primary()
+            {
+                break
+            }
+        }
+        steps += 1u64
+        let rem = opts.count - keys_out.len()
+        let (next_local, batch) = node.stores[gidx].table.scan_keys(local_cur, rem, now_ms)
+        for k in move batch {
+            let kh = hash_key(k.view_of())
+            let ok = match node.stores[gidx].table.locate(k.view_of(), kh) {
+                .Some(loc) => {
+                    if eng_is_entry_dead(node.stores[gidx], loc, now_ms) {
+                        false
+                    } else if opts.has_type {
+                        node.stores[gidx].table.get_at_meta(loc.0, loc.1, loc.2).val_type == opts.want_type
+                    } else {
+                        true
+                    }
+                },
+                .None => false,
+            }
+            if ok && opts.has_pattern && !eng_glob_match(cmd.args[opts.pat_idx].view_of(), k.view_of()) {
+                ok = false
+            }
+            if ok {
+                keys_out.push(move k)
+            }
+        }
+        if next_local == 0u64 {
+            gidx += 1u64
+            local_cur = 0u64
+        } else {
+            local_cur = next_local
+            break
+        }
+    }
+
+    let next_cursor: u64 = if gidx >= ng {
+        0u64
+    } else {
+        (gidx << 48u64) | (local_cur & 0x0000_ffff_ffff_ffffu64)
+    }
+
+    let out = std.bytes.Bytes.with_capacity(64u64 + keys_out.len() * 24u64)
+    let cur_str: str = ""
+    std.text.push_u64(mut cur_str, next_cursor)
+    resp_write_array_header(mut out, 2u64)
+    resp_write_bulk_str(mut out, cur_str)
+    resp_write_array_header(mut out, keys_out.len())
+    for k in keys_out {
+        resp_write_bulk(mut out, k.view_of())
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn rx_is_batchable_write_op(op: [u8]) -> bool {
+    cmd_eq_ascii(op, "SET")
+        || cmd_eq_ascii(op, "INCR")
+        || cmd_eq_ascii(op, "DECR")
+        || cmd_eq_ascii(op, "INCRBY")
+        || cmd_eq_ascii(op, "DECRBY")
+        || cmd_eq_ascii(op, "HSET")
+        || cmd_eq_ascii(op, "LPUSH")
+        || cmd_eq_ascii(op, "RPUSH")
+        || cmd_eq_ascii(op, "SADD")
+        || cmd_eq_ascii(op, "ZADD")
+        || cmd_eq_ascii(op, "DEL")
+        || cmd_eq_ascii(op, "UNLINK")
+        || cmd_eq_ascii(op, "MSET")
+}
+
+priv fn rx_standalone_flush_wal(
+    mut wal: WalStore,
+    mut node: SolenNode,
+    mut c: RxClientConn,
+    mut vsr_effects: Vec<vsr.Effect>,
+    mut completed: Vec<CompletedReply>,
+    mut other_replies: Vec<CompletedReply>,
+    now_ms: u64,
+    sync_watch: Shared<Atomic<u64>>,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    if !wal.enabled {
+        vsr_effects.clear()
+        return
+    }
+    let effs = std.mem.take(mut vsr_effects)
+    let out_vsr: Vec<vsr.Effect> = []
+    completed.clear()
+    rx_wal_process_effects(mut wal, mut node, move effs, now_ms, mut out_vsr, mut completed, sync_watch)
+    let cid = c.conn_id
+    for rep in move std.mem.take(mut completed) {
+        if rep.conn_id == cid {
+            c.write_buf.push_bytes(rep.bytes.view_of())
+        } else {
+            other_replies.push(move rep)
+        }
+    }
+}
+
+priv fn rx_standalone_poll_deliver_bytes(
+    mut poll: std.sys.Poller,
+    mut node: SolenNode,
+    mut clients: Map<u64, RxClientConn>,
+    target_cid: u64,
+    bytes: [u8],
+    unblock: bool,
+    mut wal: WalStore,
+    mut wal_io_failed: bool,
+    mut vsr_effects: Vec<vsr.Effect>,
+    mut completed: Vec<CompletedReply>,
+    mut other_replies: Vec<CompletedReply>,
+    mut tmp_auth: std.bytes.Bytes,
+    mut draining: bool,
+    mut drain_start_ms: u64,
+    mut drain_deadline_ms: u64,
+    listen_raw: i32,
+    metrics_listen_raw: i32,
+    now_ms: u64,
+    sync_watch: Shared<Atomic<u64>>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio, OpenSslTls } {
+    let .Some(c) = clients.remove(target_cid) else { return }
+    let cfd = c.fd
+    let alive: bool = true
+    c.write_buf.push_bytes(bytes)
+    c.last_active_ms = now_ms
+    if unblock {
+        c.is_blocked = false
+    }
+    if alive && !c.closing && !c.is_blocked && !c.queued_cmds.is_empty() {
+        let pending_wal_writes: u64 = 0u64
+        while !c.closing && !c.is_blocked && !c.queued_cmds.is_empty() {
+            let .Some(qcmd) = c.queued_cmds.pop_front() else { break }
+            let op_slice = if !qcmd.args.is_empty() { qcmd.args[0u64].view_of() } else { b"" }
+            tmp_auth.clear()
+            if rx_check_auth_cmd(mut node, mut c.authed, mut c.authed_user, mut c.acl_epoch, mut c.resp3, qcmd, mut tmp_auth) == RxAuthAction.Handled {
+                if pending_wal_writes > 0u64 {
+                    rx_standalone_flush_wal(mut wal, mut node, mut c, mut vsr_effects, mut completed, mut other_replies, now_ms, sync_watch)
+                    let _ = rx_wal_check_io_err(mut wal, mut wal_io_failed)
+                    pending_wal_writes = 0u64
+                }
+                c.write_buf.push_bytes(tmp_auth.view_of())
+                if rx_client_pending_write(c) > MAX_CONN_WRITE_BUF {
+                    alive = false
+                    break
+                }
+                continue
+            }
+            if rx_wal_check_io_err(mut wal, mut wal_io_failed) && node.is_write_command(qcmd) {
+                c.write_buf.push_str(RX_MISCONF_WIRE)
+                continue
+            }
+            if !op_slice.is_empty() && cmd_eq_ascii(op_slice, "PING") {
+                let arg1_opt: Option<[u8]> = if qcmd.args.len() >= 2u64 { .Some(qcmd.args[1u64].view_of()) } else { .None }
+                if rx_try_subscribed_ping(mut node, target_cid, c.resp3, qcmd.args.len(), arg1_opt, mut c.write_buf) {
+                    continue
+                }
+            }
+            if pending_wal_writes > 0u64 && !rx_is_batchable_write_op(op_slice) {
+                rx_standalone_flush_wal(mut wal, mut node, mut c, mut vsr_effects, mut completed, mut other_replies, now_ms, sync_watch)
+                pending_wal_writes = 0u64
+            }
+            if rx_is_acl_load_cmd(qcmd) {
+                let rep = rx_exec_acl_load(mut node, qcmd.args.len())
+                c.write_buf.push_bytes(rep.view_of())
+                if rx_client_pending_write(c) > MAX_CONN_WRITE_BUF {
+                    alive = false
+                    break
+                }
+                continue
+            }
+            let is_quit = rx_is_quit_cmd(qcmd)
+            let r3 = c.resp3
+            if !wal.enabled {
+                vsr_effects.clear()
+            }
+            let t0 = std.sys.Clock.now()
+            let outc = node.exec_command(target_cid, r3, qcmd, now_ms, mut c.write_buf, mut vsr_effects)
+            let t1 = std.sys.Clock.now()
+            let dur_us: u64 = if t1 > t0 { (t1 - t0) / 1_000u64 } else { 0u64 }
+            node.metrics.record_duration_us(op_slice, dur_us, now_ms, qcmd.args.view_of())
+            match outc {
+                .Replied => {},
+                .SwitchProtocol { resp3 } => { c.resp3 = resp3 },
+                .StartDrain => {
+                    if !draining {
+                        std.sys.Stdio.eprintln("solen: drain initiated via CLUSTER DRAIN")
+                        draining = true
+                        drain_start_ms = now_ms
+                        drain_deadline_ms = now_ms + node.config.drain_grace_ms
+                        std.sys.Poll.deregister(mut poll, listen_raw) ?? ()
+                        if metrics_listen_raw >= 0i32 {
+                            std.sys.Poll.deregister(mut poll, metrics_listen_raw) ?? ()
+                        }
+                    }
+                },
+                .PendingReplication { .. } => { pending_wal_writes += 1u64 },
+                .Blocked => {
+                    if pending_wal_writes > 0u64 {
+                        rx_standalone_flush_wal(mut wal, mut node, mut c, mut vsr_effects, mut completed, mut other_replies, now_ms, sync_watch)
+                        pending_wal_writes = 0u64
+                    }
+                    c.is_blocked = true
+                },
+                .ProxyTo { .. } => {},
+            }
+            if is_quit {
+                c.closing = true
+                break
+            }
+            if rx_client_pending_write(c) > MAX_CONN_WRITE_BUF {
+                alive = false
+                break
+            }
+        }
+        if wal.enabled && (!vsr_effects.is_empty() || pending_wal_writes > 0u64) {
+            rx_standalone_flush_wal(mut wal, mut node, mut c, mut vsr_effects, mut completed, mut other_replies, now_ms, sync_watch)
+        }
+    }
+    if alive && c.tls_ready && rx_client_pending_write(c) > 0u64 {
+        let off = c.write_off
+        let (ok_w, new_off, want_r) = rx_flush_buf_tls(cfd, mut c.tls, mut c.write_buf, off)
+        c.write_off = new_off
+        c.tls_want_read = want_r
+        if !ok_w {
+            alive = false
+        }
+    }
+    if alive && rx_client_pending_write(c) > MAX_CONN_WRITE_BUF {
+        alive = false
+    }
+    if alive && c.closing && rx_client_pending_write(c) == 0u64 {
+        alive = false
+    }
+    if alive {
+        let has_w = rx_client_pending_write(c) > 0u64 || c.tls_want_write
+        let read_cap = rx_effective_read_cap(node.acl_is_auth_required(), c.authed)
+        let can_r = (!c.closing && c.read_buf.len() < read_cap && c.queued_cmds.len() < RX_CLUSTER_MAX_PENDING_CMDS) || c.tls_want_read
+        let cur_wm = c.watched_mask
+        let (ok, wm) = rx_sync_poll_watch(mut poll, cfd, RX_TOK_CLIENT | target_cid, cur_wm, can_r, has_w)
+        if ok {
+            c.watched_mask = wm
+            clients.insert(target_cid, move c)
+        } else {
+            std.sys.Poll.deregister(mut poll, cfd) ?? ()
+            rx_tls_close_opt(mut c.tls)
+            rx_close_fd(cfd)
+            node.on_client_disconnect(target_cid)
+            node.on_client_disconnect_state(target_cid)
+        }
+    } else {
+        std.sys.Poll.deregister(mut poll, cfd) ?? ()
+        rx_tls_close_opt(mut c.tls)
+        rx_close_fd(cfd)
+        node.on_client_disconnect(target_cid)
+        node.on_client_disconnect_state(target_cid)
+    }
+}
+
+priv fn rx_standalone_poll_drain_push_and_async(
+    mut poll: std.sys.Poller,
+    mut node: SolenNode,
+    mut clients: Map<u64, RxClientConn>,
+    mut ps_deliveries: Vec<PubSubDelivery>,
+    mut async_reps: Vec<CompletedReply>,
+    mut wal: WalStore,
+    mut wal_io_failed: bool,
+    mut vsr_effects: Vec<vsr.Effect>,
+    mut completed: Vec<CompletedReply>,
+    mut other_replies: Vec<CompletedReply>,
+    mut tmp_auth: std.bytes.Bytes,
+    mut draining: bool,
+    mut drain_start_ms: u64,
+    mut drain_deadline_ms: u64,
+    listen_raw: i32,
+    metrics_listen_raw: i32,
+    now_ms: u64,
+    sync_watch: Shared<Atomic<u64>>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio, OpenSslTls } {
+    ps_deliveries.clear()
+    node.drain_pubsub(mut ps_deliveries)
+    if !ps_deliveries.is_empty() {
+        let items = std.mem.take(mut ps_deliveries)
+        for d in move items {
+            rx_standalone_poll_deliver_bytes(
+                mut poll,
+                mut node,
+                mut clients,
+                d.conn_id,
+                d.payload.view_of(),
+                false,
+                mut wal,
+                mut wal_io_failed,
+                mut vsr_effects,
+                mut completed,
+                mut other_replies,
+                mut tmp_auth,
+                mut draining,
+                mut drain_start_ms,
+                mut drain_deadline_ms,
+                listen_raw,
+                metrics_listen_raw,
+                now_ms,
+                sync_watch,
+            )
+        }
+    }
+    let pushes = node.drain_pushes()
+    if !pushes.is_empty() {
+        for pair in move pushes {
+            let (p_cid, pbytes) = move pair
+            rx_standalone_poll_deliver_bytes(
+                mut poll,
+                mut node,
+                mut clients,
+                p_cid,
+                pbytes.view_of(),
+                false,
+                mut wal,
+                mut wal_io_failed,
+                mut vsr_effects,
+                mut completed,
+                mut other_replies,
+                mut tmp_auth,
+                mut draining,
+                mut drain_start_ms,
+                mut drain_deadline_ms,
+                listen_raw,
+                metrics_listen_raw,
+                now_ms,
+                sync_watch,
+            )
+        }
+    }
+    async_reps.clear()
+    node.drain_async_replies(mut async_reps)
+    if !async_reps.is_empty() {
+        let reps = std.mem.take(mut async_reps)
+        for rep in move reps {
+            rx_standalone_poll_deliver_bytes(
+                mut poll,
+                mut node,
+                mut clients,
+                rep.conn_id,
+                rep.bytes.view_of(),
+                true,
+                mut wal,
+                mut wal_io_failed,
+                mut vsr_effects,
+                mut completed,
+                mut other_replies,
+                mut tmp_auth,
+                mut draining,
+                mut drain_start_ms,
+                mut drain_deadline_ms,
+                listen_raw,
+                metrics_listen_raw,
+                now_ms,
+                sync_watch,
+            )
+        }
+    }
+}
+
+priv fn rx_client_pending_write(c: RxClientConn) -> u64 {
+    if c.write_buf.len() > c.write_off {
+        c.write_buf.len() - c.write_off
+    } else {
+        0u64
+    }
+}
+
+/// Records VSR persistence effects into `wal`, flushes according to durability mode, and delivers
+/// `on_wal_written` notifications + resulting replies into `completed`.
+priv fn rx_resolve_entry_group_id(node: SolenNode, entry: vsr.LogEntry) -> Option<u16> {
+    if eng_peek_op_group_id(entry.payload.view_of()) is .Some(gid) {
+        return .Some(gid)
+    }
+    // Internal VSR entries (e.g. Ongaro §4.1 reconfig payloads `VSRC`) do not carry an Solen
+    // op header; locate the owning group by matching `(entry.op, entry.checksum)` in its ring.
+    for g in 0u64..node.vsr_node.groups.len() {
+        if node.vsr_node.groups[g].ring.get_view(entry.op) is .Some(slot) {
+            if !(slot.state is .Empty) && slot.checksum == entry.checksum {
+                return .Some(g.to_u16())
+            }
+        }
+    }
+    .None
+}
+
+priv fn rx_wal_process_effects(
+    mut wal: WalStore,
+    mut node: SolenNode,
+    move effs: Vec<vsr.Effect>,
+    now_ms: u64,
+    mut out_vsr: Vec<vsr.Effect>,
+    mut completed: Vec<CompletedReply>,
+    sync_watch: Shared<Atomic<u64>>,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let saw_view: bool = false
+    let saw_config: bool = false
+    for eff in move effs {
+        match move eff {
+            vsr.Effect.Persist { entry } => {
+                if wal.enabled {
+                    if rx_resolve_entry_group_id(node, entry) is .Some(gid) {
+                        wal.record_entry(gid, entry)
+                    }
+                }
+            },
+            vsr.Effect.RepairPersist { entry } => {
+                if wal.enabled {
+                    if rx_resolve_entry_group_id(node, entry) is .Some(gid) {
+                        wal.record_entry(gid, entry)
+                    }
+                }
+            },
+            vsr.Effect.PersistView { group_id, view } => {
+                if wal.enabled {
+                    wal.record_view(group_id, view)
+                    saw_view = true
+                }
+            },
+            vsr.Effect.ConfigChanged { group_id, config_epoch, voters, retired } => {
+                if wal.enabled {
+                    wal.record_config(group_id, config_epoch, voters.view_of())
+                    saw_config = true
+                }
+                out_vsr.push(vsr.Effect.ConfigChanged {
+                    group_id,
+                    config_epoch,
+                    voters: move voters,
+                    retired,
+                })
+            },
+            other => {
+                out_vsr.push(move other)
+            },
+        }
+    }
+    if !wal.enabled {
+        return
+    }
+    // Vanlightly Defect #5: NEVER send outgoing VSR frames (Prepare/PrepareOk/StartView/DoViewChange)
+    // when WAL I/O has failed or pending metadata/log records cannot be durably synced first!
+    if wal.is_io_failed() {
+        out_vsr.clear()
+        return
+    }
+    let saw_view_or_config = saw_view || saw_config
+    if !wal.has_pending() && !saw_view_or_config {
+        return
+    }
+    if wal.durability == DurabilityMode.QuorumDurable || saw_view_or_config {
+        if wal.has_pending() {
+            match try wal.flush_sync_tracked(sync_watch) {
+                .Ok(synced) => {
+                    if wal.durability == DurabilityMode.QuorumDurable {
+                        for pair in move synced {
+                            let (gid, op) = pair
+                            let sub_fx: Vec<vsr.Effect> = []
+                            node.on_wal_written(gid, op, now_ms, mut sub_fx, mut completed)
+                            let gidx = gid.to_u64()
+                            if gidx < node.vsr_node.groups.len() {
+                                wal.record_commit(gid, node.vsr_node.groups[gidx].commit_op)
+                            }
+                            for s in move sub_fx {
+                                out_vsr.push(move s)
+                            }
+                        }
+                        if wal.has_pending() {
+                            match try wal.flush_sync_tracked(sync_watch) {
+                                .Ok(_) => {},
+                                .Err(e) => {
+                                    std.sys.Stdio.eprintln("solen: WAL commit watermark flush failed: $e")
+                                    out_vsr.clear()
+                                    return
+                                },
+                            }
+                        }
+                    }
+                },
+                .Err(e) => {
+                    std.sys.Stdio.eprintln("solen: WAL flush_sync failed: $e")
+                    out_vsr.clear()
+                    return
+                },
+            }
+        }
+        // `WAL_TAG_VIEW` is already durably synced in the active WAL segment above (and replayed
+        // on recovery; WAL GC only runs after `persist_meta`), so avoid redundant `F_FULLFSYNC`
+        // superblock rewrites on every view change that can stall heartbeats on slow storage.
+        if saw_config {
+            match try wal.persist_meta(node) {
+                .Ok(_) => {},
+                .Err(e) => {
+                    std.sys.Stdio.eprintln("solen: WAL persist_meta failed on config change: $e")
+                    out_vsr.clear()
+                    return
+                },
+            }
+        }
+    } else {
+        // QuorumRamWalAsync: append commit watermarks and flush asynchronously without blocking on fsync.
+        for g in 0u64..node.vsr_node.groups.len() {
+            let cop = node.vsr_node.groups[g].commit_op
+            if cop > 0u64 {
+                wal.record_commit(g.to_u16(), cop)
+            }
+        }
+        match try wal.flush_nosync() {
+            .Ok(_) => {},
+            .Err(e) => {
+                std.sys.Stdio.eprintln("solen: async WAL write failed: $e")
+                out_vsr.clear()
+                return
+            },
+        }
+    }
+}

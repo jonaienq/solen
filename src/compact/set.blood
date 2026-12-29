@@ -1,0 +1,1456 @@
+namespace solen
+
+/// Three-tier Redis/Valkey Set representation:
+/// - `IntSet`: sorted `Vec<i64>` with binary search while all members are canonical `i64`s (`<= T1_MAX_ELEMS`).
+/// - `Packed`: contiguous length-framed blob (`mlen(u16 LE) || member`) for small non-int sets.
+/// - `Full`: `Map<Vec<u8>, u8>` for zero-alloc slice lookups (`index_of_slice_opt`) and optional
+///   cold per-member TTL (`has_ttl == false` -> 0% hot-path overhead).
+pub enum SetVal {
+    IntSet { items: Vec<i64> }
+    Packed { count: u64, blob: Vec<u8> }
+    Full { items: Map<Vec<u8>, u8>, payload_bytes: u64, has_ttl: bool, expiries: Map<Vec<u8>, u64> }
+}
+
+priv fn sv_i64_lower_bound(items: [i64], target: i64) -> u64 {
+    let lo: u64 = 0u64
+    let hi: u64 = items.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if items[mid] < target {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+/// Locates `member` inside a packed `SetVal` blob, returning `(rec_start, rec_end)`.
+priv fn sv_packed_find(blob: [u8], member: [u8]) -> Option<(u64, u64)> {
+    let n = blob.len()
+    let off: u64 = 0u64
+    while off + 2u64 <= n {
+        let mlen = std.bytes.load_u16_le(blob, off).to_u64()
+        let m_start = off + 2u64
+        let m_end = m_start + mlen
+        if m_end > n {
+            break
+        }
+        if mlen == member.len() && std.bytes.eq(blob[m_start..m_end], member) {
+            return .Some((off, m_end))
+        }
+        off = m_end
+    }
+    .None
+}
+
+/// Creates an empty `SetVal` starting in the `IntSet` fast path.
+pub fn SetVal.new() -> SetVal {
+    SetVal.IntSet { items: [] }
+}
+
+/// Number of members in `s`.
+@inline
+pub fn SetVal.len(s: SetVal) -> u64 {
+    match s {
+        .IntSet { items } => items.len(),
+        .Packed { count, .. } => count,
+        .Full { items, .. } => items.len(),
+    }
+}
+
+/// Returns `true` if `member` is present in `s` with ZERO heap allocation across all tiers.
+pub fn SetVal.contains(s: SetVal, member: [u8]) -> bool {
+    match s {
+        .IntSet { items } => {
+            let .Some(val) = cv_parse_canonical_i64(member) else { return false }
+            let pos = sv_i64_lower_bound(items.view_of(), val)
+            pos < items.len() && items[pos] == val
+        },
+        .Packed { blob, .. } => sv_packed_find(blob.view_of(), member) is .Some(_),
+        .Full { items, .. } => items.index_of_slice_opt(member).is_some(),
+    }
+}
+
+/// Adds `member` to `s`, returning `true` if newly inserted or `false` if already present.
+/// Upgrades `IntSet -> Packed -> Full` atomically when type or T1 bounds require it.
+pub fn SetVal.add(mut s: SetVal, move member: Vec<u8>) -> bool {
+    let cur = std.mem.replace(mut s, SetVal.IntSet { items: [] })
+    match move cur {
+        .IntSet { items } => {
+            let nums = move items
+            if cv_parse_canonical_i64(member.view_of()) is .Some(val) {
+                let pos = sv_i64_lower_bound(nums.view_of(), val)
+                if pos < nums.len() && nums[pos] == val {
+                    s = SetVal.IntSet { items: move nums }
+                    return false
+                }
+                if nums.len() < T1_MAX_ELEMS {
+                    btree_vec_insert<i64>(mut nums, pos, val)
+                    s = SetVal.IntSet { items: move nums }
+                    return true
+                }
+                // Crossed `T1_MAX_ELEMS`: upgrade directly to `Full`.
+                let full: Map<Vec<u8>, u8> = Map.with_capacity<Vec<u8>, u8>(nums.len() + 1u64)
+                let pb: u64 = 0u64
+                for i in 0u64..nums.len() {
+                    let dec = cv_i64_to_vec(nums[i])
+                    pb += dec.len()
+                    full.insert(move dec, 1u8)
+                }
+                pb += member.len()
+                full.insert(move member, 1u8)
+                s = SetVal.Full {
+                    items: move full,
+                    payload_bytes: pb,
+                    has_ttl: false,
+                    expiries: Map.new(),
+                }
+                return true
+            }
+
+            // Non-canonical-i64 member: upgrade `IntSet -> Packed` (or `Full` if exceeding T1 bounds).
+            let new_count = nums.len() + 1u64
+            let mlen = member.len()
+            let total_bytes: u64 = 2u64 + mlen
+            for i in 0u64..nums.len() {
+                total_bytes += 2u64 + cv_i64_decimal_len(nums[i])
+            }
+            let fits_t1 = (new_count <= T1_MAX_ELEMS)
+                && (total_bytes <= T1_MAX_BLOB_BYTES)
+                && (mlen <= CV_MAX_PACKED_ITEM_LEN)
+            if fits_t1 {
+                let blob: Vec<u8> = Vec.with_capacity_u8(total_bytes)
+                for i in 0u64..nums.len() {
+                    let dec = cv_i64_to_vec(nums[i])
+                    blob.push_u16_le(dec.len().to_u16())
+                    blob.push_bytes(dec.view_of())
+                }
+                blob.push_u16_le(mlen.to_u16())
+                blob.push_bytes(member.view_of())
+                s = SetVal.Packed { count: new_count, blob: move blob }
+                return true
+            }
+            let full: Map<Vec<u8>, u8> = Map.with_capacity<Vec<u8>, u8>(new_count)
+            let pb: u64 = 0u64
+            for i in 0u64..nums.len() {
+                let dec = cv_i64_to_vec(nums[i])
+                pb += dec.len()
+                full.insert(move dec, 1u8)
+            }
+            pb += mlen
+            full.insert(move member, 1u8)
+            s = SetVal.Full {
+                items: move full,
+                payload_bytes: pb,
+                has_ttl: false,
+                expiries: Map.new(),
+            }
+            true
+        },
+        .Packed { count, blob } => {
+            let buf = move blob
+            if sv_packed_find(buf.view_of(), member.view_of()) is .Some(_) {
+                s = SetVal.Packed { count, blob: move buf }
+                return false
+            }
+            let mlen = member.len()
+            let new_count = count + 1u64
+            let new_bytes = buf.len() + 2u64 + mlen
+            let fits_t1 = (new_count <= T1_MAX_ELEMS)
+                && (new_bytes <= T1_MAX_BLOB_BYTES)
+                && (mlen <= CV_MAX_PACKED_ITEM_LEN)
+            if fits_t1 {
+                buf.push_u16_le(mlen.to_u16())
+                buf.push_bytes(member.view_of())
+                s = SetVal.Packed { count: new_count, blob: move buf }
+                return true
+            }
+            // Upgrade `Packed -> Full`.
+            let full: Map<Vec<u8>, u8> = Map.with_capacity<Vec<u8>, u8>(new_count)
+            let pb: u64 = 0u64
+            let b = buf.view_of()
+            let n = b.len()
+            let off: u64 = 0u64
+            while off + 2u64 <= n {
+                let rlen = std.bytes.load_u16_le(b, off).to_u64()
+                let m_start = off + 2u64
+                let m_end = m_start + rlen
+                if m_end > n {
+                    break
+                }
+                if full.index_of_slice_opt(b[m_start..m_end]).is_none() {
+                    full.insert(std.slice.to_vec(b[m_start..m_end]), 1u8)
+                    pb += rlen
+                }
+                off = m_end
+            }
+            if full.index_of_slice_opt(member.view_of()).is_none() {
+                full.insert(move member, 1u8)
+                pb += mlen
+            }
+            s = SetVal.Full {
+                items: move full,
+                payload_bytes: pb,
+                has_ttl: false,
+                expiries: Map.new(),
+            }
+            true
+        },
+        .Full { items, payload_bytes, has_ttl, expiries } => {
+            let set = move items
+            let pb = payload_bytes
+            if set.index_of_slice_opt(member.view_of()).is_some() {
+                s = SetVal.Full {
+                    items: move set,
+                    payload_bytes: pb,
+                    has_ttl,
+                    expiries: move expiries,
+                }
+                return false
+            }
+            let mlen = member.len()
+            set.insert(move member, 1u8)
+            pb += mlen
+            s = SetVal.Full {
+                items: move set,
+                payload_bytes: pb,
+                has_ttl,
+                expiries: move expiries,
+            }
+            true
+        },
+    }
+}
+
+/// Removes `member` from `s`, returning `true` if removed or `false` if absent.
+/// Shifts `Packed` entries in place via byte shift and checks `Full` via zero-alloc slice lookup.
+pub fn SetVal.remove(mut s: SetVal, member: [u8]) -> bool {
+    let cur = std.mem.replace(mut s, SetVal.IntSet { items: [] })
+    match move cur {
+        .IntSet { items } => {
+            let nums = move items
+            let .Some(val) = cv_parse_canonical_i64(member) else {
+                s = SetVal.IntSet { items: move nums }
+                return false
+            }
+            let pos = sv_i64_lower_bound(nums.view_of(), val)
+            if pos < nums.len() && nums[pos] == val {
+                let _ = nums.try_remove(pos)
+                s = SetVal.IntSet { items: move nums }
+                return true
+            }
+            s = SetVal.IntSet { items: move nums }
+            false
+        },
+        .Packed { count, blob } => {
+            let buf = move blob
+            let found_opt = sv_packed_find(buf.view_of(), member)
+            let .Some(found) = found_opt else {
+                s = SetVal.Packed { count, blob: move buf }
+                return false
+            }
+            cv_packed_erase_range(mut buf, found.0, found.1)
+            let next_count = if count > 0u64 { count - 1u64 } else { 0u64 }
+            s = SetVal.Packed { count: next_count, blob: move buf }
+            true
+        },
+        .Full { items, payload_bytes, has_ttl, expiries } => {
+            let set = move items
+            let exps = move expiries
+            let pb = payload_bytes
+            let next_ttl = has_ttl
+            if set.index_of_slice_opt(member).is_none() {
+                s = SetVal.Full {
+                    items: move set,
+                    payload_bytes: pb,
+                    has_ttl: next_ttl,
+                    expiries: move exps,
+                }
+                return false
+            }
+            let mlen = member.len()
+            let k = std.slice.to_vec(member)
+            let removed = set.remove(k) is .Some(_)
+            if removed {
+                pb = cv_sub_u64(pb, mlen)
+                if next_ttl && exps.index_of_slice_opt(member).is_some() {
+                    let _ = exps.remove(std.slice.to_vec(member))
+                    if exps.is_empty() {
+                        next_ttl = false
+                    }
+                }
+            }
+            s = SetVal.Full {
+                items: move set,
+                payload_bytes: pb,
+                has_ttl: next_ttl,
+                expiries: move exps,
+            }
+            removed
+        },
+    }
+}
+
+/// Returns all members of `s` as owned byte vectors.
+pub fn SetVal.members(s: SetVal) -> Vec<Vec<u8>> {
+    match s {
+        .IntSet { items } => {
+            let out: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(items.len())
+            for i in 0u64..items.len() {
+                out.push(cv_i64_to_vec(items[i]))
+            }
+            out
+        },
+        .Packed { count, blob } => {
+            let out: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(count)
+            let b = blob.view_of()
+            let n = b.len()
+            let off: u64 = 0u64
+            while off + 2u64 <= n {
+                let mlen = std.bytes.load_u16_le(b, off).to_u64()
+                let m_start = off + 2u64
+                let m_end = m_start + mlen
+                if m_end > n {
+                    break
+                }
+                out.push(std.slice.to_vec(b[m_start..m_end]))
+                off = m_end
+            }
+            out
+        },
+        .Full { items, .. } => {
+            let view = items.keys_view()
+            let out: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(view.len())
+            for i in 0u64..view.len() {
+                out.push(view[i].clone())
+            }
+            out
+        },
+    }
+}
+
+/// Writes all members of `s` directly as a RESP array into `out` with zero intermediate `Vec` allocations.
+pub fn SetVal.write_members_resp(s: SetVal, mut out: std.bytes.Bytes) {
+    match s {
+        .IntSet { items } => {
+            let n = items.len()
+            if n == 0u64 {
+                resp_write_array_header(mut out, 0u64)
+                return
+            }
+            out.reserve(n * 28u64 + 32u64)
+            resp_write_array_header(mut out, n)
+            for i in 0u64..n {
+                resp_write_bulk_i64_prealloc(mut out, items[i])
+            }
+        },
+        .Packed { count, blob } => {
+            if count == 0u64 {
+                resp_write_array_header(mut out, 0u64)
+                return
+            }
+            let b = blob.view_of()
+            let n = b.len()
+            out.reserve(n + count * 10u64 + 32u64)
+            resp_write_array_header(mut out, count)
+            let off: u64 = 0u64
+            while off + 2u64 <= n {
+                let mlen = std.bytes.load_u16_le(b, off).to_u64()
+                let m_start = off + 2u64
+                let m_end = m_start + mlen
+                if m_end > n {
+                    break
+                }
+                resp_write_bulk_prealloc(mut out, b[m_start..m_end])
+                off = m_end
+            }
+        },
+        .Full { items, payload_bytes, .. } => {
+            let view = items.keys_view()
+            let n = view.len()
+            if n == 0u64 {
+                resp_write_array_header(mut out, 0u64)
+                return
+            }
+            out.reserve(payload_bytes + n * 12u64 + 32u64)
+            resp_write_array_header(mut out, n)
+            for i in 0u64..n {
+                resp_write_bulk_prealloc(mut out, view[i].view_of())
+            }
+        },
+    }
+}
+
+/// Writes the 2-set intersection `a ∩ b` directly as a RESP array into `out` using scratch buffer `tmp`,
+/// iterating the smaller set with zero intermediate `Vec<Vec<u8>>` allocations.
+pub fn SetVal.write_inter_resp(a: SetVal, b: SetVal, mut tmp: std.bytes.Bytes, mut out: std.bytes.Bytes) {
+    let la = SetVal.len(a)
+    let lb = SetVal.len(b)
+    if la == 0u64 || lb == 0u64 {
+        resp_write_array_header(mut out, 0u64)
+        return
+    }
+    tmp.clear()
+    let matched: u64 = 0u64
+    if la <= lb {
+        match a {
+            .IntSet { items } => {
+                for i in 0u64..items.len() {
+                    let dec = cv_i64_to_vec(items[i])
+                    if SetVal.contains(b, dec.view_of()) {
+                        resp_write_bulk(mut tmp, dec.view_of())
+                        matched += 1u64
+                    }
+                }
+            },
+            .Packed { blob, .. } => {
+                let bv = blob.view_of()
+                let n = bv.len()
+                let off: u64 = 0u64
+                while off + 2u64 <= n {
+                    let mlen = std.bytes.load_u16_le(bv, off).to_u64()
+                    let m_start = off + 2u64
+                    let m_end = m_start + mlen
+                    if m_end > n {
+                        break
+                    }
+                    let elem = bv[m_start..m_end]
+                    if SetVal.contains(b, elem) {
+                        resp_write_bulk(mut tmp, elem)
+                        matched += 1u64
+                    }
+                    off = m_end
+                }
+            },
+            .Full { items, .. } => {
+                let view = items.keys_view()
+                for i in 0u64..view.len() {
+                    let elem = view[i].view_of()
+                    if SetVal.contains(b, elem) {
+                        resp_write_bulk(mut tmp, elem)
+                        matched += 1u64
+                    }
+                }
+            },
+        }
+    } else {
+        match b {
+            .IntSet { items } => {
+                for i in 0u64..items.len() {
+                    let dec = cv_i64_to_vec(items[i])
+                    if SetVal.contains(a, dec.view_of()) {
+                        resp_write_bulk(mut tmp, dec.view_of())
+                        matched += 1u64
+                    }
+                }
+            },
+            .Packed { blob, .. } => {
+                let bv = blob.view_of()
+                let n = bv.len()
+                let off: u64 = 0u64
+                while off + 2u64 <= n {
+                    let mlen = std.bytes.load_u16_le(bv, off).to_u64()
+                    let m_start = off + 2u64
+                    let m_end = m_start + mlen
+                    if m_end > n {
+                        break
+                    }
+                    let elem = bv[m_start..m_end]
+                    if SetVal.contains(a, elem) {
+                        resp_write_bulk(mut tmp, elem)
+                        matched += 1u64
+                    }
+                    off = m_end
+                }
+            },
+            .Full { items, .. } => {
+                let view = items.keys_view()
+                for i in 0u64..view.len() {
+                    let elem = view[i].view_of()
+                    if SetVal.contains(a, elem) {
+                        resp_write_bulk(mut tmp, elem)
+                        matched += 1u64
+                    }
+                }
+            },
+        }
+    }
+    out.reserve(16u64 + tmp.len())
+    resp_write_array_header(mut out, matched)
+    out.push_bytes(tmp.view_of())
+}
+
+/// Deterministic SplitMix64 generator for reproducible `SPOP` and `SRANDMEMBER` sampling.
+@overflow(wrap)
+priv fn sv_prng_next(mut state: u64) -> u64 {
+    state = state + 0x9e37_79b9_7f4a_7c15u64
+    let z = state
+    z = (z ^ (z >> 30u64)) * 0xbf58_476d_1ce4_e5b9u64
+    z = (z ^ (z >> 27u64)) * 0x94d0_49bb_1331_11ebu64
+    z ^ (z >> 31u64)
+}
+
+/// Removes and returns up to `count` deterministically pseudo-random members from `s` in O(count) time.
+pub fn SetVal.spop(mut s: SetVal, count: u64, seed: u64) -> Vec<Vec<u8>> {
+    let total = SetVal.len(s)
+    if count == 0u64 || total == 0u64 {
+        return []
+    }
+    let rng = seed
+    if count >= total {
+        let members = SetVal.members(s)
+        let n = members.len()
+        for i in 0u64..n {
+            let r = sv_prng_next(mut rng)
+            let j = i + (r % (n - i))
+            if i != j {
+                members.swap(i, j)
+            }
+        }
+        s = SetVal.new()
+        return members
+    }
+
+    let cur = std.mem.replace(mut s, SetVal.IntSet { items: [] })
+    match move cur {
+        .IntSet { items } => {
+            let nums = move items
+            let out: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(count)
+            for _ in 0u64..count {
+                let n = nums.len()
+                let idx = sv_prng_next(mut rng) % n
+                let v = nums[idx]
+                let _ = nums.try_remove(idx)
+                out.push(cv_i64_to_vec(v))
+            }
+            s = SetVal.IntSet { items: move nums }
+            out
+        },
+        .Packed { count: cnt, blob } => {
+            if count == 1u64 {
+                let buf = move blob
+                let target = sv_prng_next(mut rng) % cnt
+                let b = buf.view_of()
+                let bn = b.len()
+                let off: u64 = 0u64
+                let cur_i: u64 = 0u64
+                let found = false
+                let f_start: u64 = 0u64
+                let f_end: u64 = 0u64
+                let chosen: Vec<u8> = []
+                while off + 2u64 <= bn {
+                    let mlen = std.bytes.load_u16_le(b, off).to_u64()
+                    let m_start = off + 2u64
+                    let m_end = m_start + mlen
+                    if m_end > bn {
+                        break
+                    }
+                    if cur_i == target {
+                        chosen = std.slice.to_vec(b[m_start..m_end])
+                        f_start = off
+                        f_end = m_end
+                        found = true
+                        break
+                    }
+                    cur_i += 1u64
+                    off = m_end
+                }
+                if found {
+                    cv_packed_erase_range(mut buf, f_start, f_end)
+                    s = SetVal.Packed { count: cnt - 1u64, blob: move buf }
+                    return [move chosen]
+                }
+                s = SetVal.Packed { count: cnt, blob: move buf }
+                return []
+            }
+            s = SetVal.Packed { count: cnt, blob: move blob }
+            let members = SetVal.members(s)
+            let n = members.len()
+            for i in 0u64..count {
+                let r = sv_prng_next(mut rng)
+                let j = i + (r % (n - i))
+                if i != j {
+                    members.swap(i, j)
+                }
+            }
+            let out: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(count)
+            for i in 0u64..count {
+                let _ = SetVal.remove(mut s, members[i].view_of())
+                out.push(members[i].clone())
+            }
+            out
+        },
+        .Full { items, payload_bytes, has_ttl, expiries } => {
+            let set = move items
+            let exps = move expiries
+            let pb = payload_bytes
+            let next_ttl = has_ttl
+            let out: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(count)
+            for _ in 0u64..count {
+                let n = set.len()
+                if n == 0u64 {
+                    break
+                }
+                let idx = sv_prng_next(mut rng) % n
+                let chosen = set.keys_view()[idx].clone()
+                let clen = chosen.len()
+                if set.remove(chosen) is .Some(_) {
+                    pb = cv_sub_u64(pb, clen)
+                    if next_ttl && exps.index_of_slice_opt(chosen.view_of()).is_some() {
+                        let _ = exps.remove(chosen)
+                        if exps.is_empty() {
+                            next_ttl = false
+                        }
+                    }
+                }
+                out.push(move chosen)
+            }
+            s = SetVal.Full {
+                items: move set,
+                payload_bytes: pb,
+                has_ttl: next_ttl,
+                expiries: move exps,
+            }
+            out
+        },
+    }
+}
+
+/// Returns pseudo-random members from `s` without removing them:
+/// - `count == 0`: returns empty.
+/// - `count > 0`: up to `min(count, len)` distinct members.
+/// - `count < 0`: `|count|` members sampled with replacement, safely capped by `MAX_RAND_SAMPLES` and `MAX_RESP_BULK_BYTES`.
+pub fn SetVal.srandmember(s: SetVal, count: i64, seed: u64) -> Vec<Vec<u8>> {
+    if count == 0i64 {
+        return []
+    }
+    let total = SetVal.len(s)
+    if total == 0u64 {
+        return []
+    }
+    let members = SetVal.members(s)
+    let n = members.len()
+    let rng = seed
+    if count > 0i64 {
+        let want_raw = count.to_u64()
+        let want = if want_raw < n { want_raw } else { n }
+        for i in 0u64..want {
+            let r = sv_prng_next(mut rng)
+            let j = i + (r % (n - i))
+            if i != j {
+                members.swap(i, j)
+            }
+        }
+        while members.len() > want {
+            let _ = members.try_pop()
+        }
+        return members
+    }
+
+    let abs_want = if count == std.i64.MIN {
+        MAX_RAND_SAMPLES
+    } else {
+        (-count).to_u64()
+    }
+    let want = if abs_want > MAX_RAND_SAMPLES { MAX_RAND_SAMPLES } else { abs_want }
+    let out: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(want)
+    let copied_bytes: u64 = 0u64
+    for _ in 0u64..want {
+        let idx = sv_prng_next(mut rng) % n
+        let mlen = members[idx].len()
+        if !out.is_empty() && copied_bytes + mlen > MAX_RESP_BULK_BYTES {
+            break
+        }
+        copied_bytes += mlen
+        out.push(members[idx].clone())
+    }
+    out
+}
+
+/// Checks membership for multiple `members` in `s` (`SMISMEMBER`).
+pub fn SetVal.smismember(s: SetVal, members: [Vec<u8>]) -> Vec<bool> {
+    let out: Vec<bool> = Vec.with_capacity<bool>(members.len())
+    for i in 0u64..members.len() {
+        out.push(SetVal.contains(s, members[i].view_of()))
+    }
+    out
+}
+
+/// Cursor-paginated scan returning `(next_cursor, batch)` of members (`0` terminates).
+/// Slices directly from `cursor` without cloning the whole set.
+pub fn SetVal.sscan(s: SetVal, cursor: u64, count: u64) -> (u64, Vec<Vec<u8>>) {
+    let step = if count == 0u64 { 10u64 } else { count }
+    match s {
+        .IntSet { items } => {
+            let n = items.len()
+            if cursor >= n {
+                return (0u64, [])
+            }
+            let rem = n - cursor
+            let take = if step < rem { step } else { rem }
+            let end = cursor + take
+            let out: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(take)
+            for i in cursor..end {
+                out.push(cv_i64_to_vec(items[i]))
+            }
+            let next_cursor = if end >= n { 0u64 } else { end }
+            (next_cursor, move out)
+        },
+        .Packed { count: cnt, blob } => {
+            if cursor >= cnt {
+                return (0u64, [])
+            }
+            let rem = cnt - cursor
+            let take = if step < rem { step } else { rem }
+            let end = cursor + take
+            let out: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(take)
+            let b = blob.view_of()
+            let n = b.len()
+            let off: u64 = 0u64
+            let idx: u64 = 0u64
+            while off + 2u64 <= n && idx < end {
+                let mlen = std.bytes.load_u16_le(b, off).to_u64()
+                let m_start = off + 2u64
+                let m_end = m_start + mlen
+                if m_end > n {
+                    break
+                }
+                if idx >= cursor {
+                    out.push(std.slice.to_vec(b[m_start..m_end]))
+                }
+                idx += 1u64
+                off = m_end
+            }
+            let next_cursor = if end >= cnt { 0u64 } else { end }
+            (next_cursor, move out)
+        },
+        .Full { items, .. } => {
+            let view = items.keys_view()
+            let n = view.len()
+            if cursor >= n {
+                return (0u64, [])
+            }
+            let rem = n - cursor
+            let take = if step < rem { step } else { rem }
+            let end = cursor + take
+            let out: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(take)
+            for i in cursor..end {
+                out.push(view[i].clone())
+            }
+            let next_cursor = if end >= n { 0u64 } else { end }
+            (next_cursor, move out)
+        },
+    }
+}
+
+/// Counts the cardinality of the intersection of `sets` (`SINTERCARD`), stopping early once
+/// `limit > 0 && count >= limit`, without cloning any output elements.
+pub fn set_inter_card(sets: [SetVal], limit: u64) -> u64 {
+    if sets.is_empty() {
+        return 0u64
+    }
+    let min_idx: u64 = 0u64
+    let min_len = SetVal.len(sets[0u64])
+    if min_len == 0u64 {
+        return 0u64
+    }
+    for i in 1u64..sets.len() {
+        let slen = SetVal.len(sets[i])
+        if slen == 0u64 {
+            return 0u64
+        }
+        if slen < min_len {
+            min_len = slen
+            min_idx = i
+        }
+    }
+    if sets.len() == 1u64 {
+        return if limit > 0u64 && min_len > limit { limit } else { min_len }
+    }
+
+    let matched: u64 = 0u64
+    match sets[min_idx] {
+        .IntSet { items } => {
+            let scratch: Vec<u8> = Vec.with_capacity_u8(20u64)
+            for i in 0u64..items.len() {
+                scratch.clear()
+                scratch.push_i64(items[i])
+                let in_all = for k in 0u64..sets.len() {
+                    if k != min_idx && !SetVal.contains(sets[k], scratch.view_of()) {
+                        break false
+                    }
+                } else {
+                    true
+                }
+                if in_all {
+                    matched += 1u64
+                    if limit > 0u64 && matched >= limit {
+                        return matched
+                    }
+                }
+            }
+        },
+        .Packed { blob, .. } => {
+            let b = blob.view_of()
+            let n = b.len()
+            let off: u64 = 0u64
+            while off + 2u64 <= n {
+                let mlen = std.bytes.load_u16_le(b, off).to_u64()
+                let m_start = off + 2u64
+                let m_end = m_start + mlen
+                if m_end > n {
+                    break
+                }
+                let in_all = for k in 0u64..sets.len() {
+                    if k != min_idx && !SetVal.contains(sets[k], b[m_start..m_end]) {
+                        break false
+                    }
+                } else {
+                    true
+                }
+                if in_all {
+                    matched += 1u64
+                    if limit > 0u64 && matched >= limit {
+                        return matched
+                    }
+                }
+                off = m_end
+            }
+        },
+        .Full { items, .. } => {
+            let view = items.keys_view()
+            for i in 0u64..view.len() {
+                let in_all = for k in 0u64..sets.len() {
+                    if k != min_idx && !SetVal.contains(sets[k], view[i].view_of()) {
+                        break false
+                    }
+                } else {
+                    true
+                }
+                if in_all {
+                    matched += 1u64
+                    if limit > 0u64 && matched >= limit {
+                        return matched
+                    }
+                }
+            }
+        },
+    }
+    matched
+}
+
+/// Returns the deduplicated union of all members across `sets` (`SUNION`).
+pub fn set_union(sets: [SetVal]) -> Vec<Vec<u8>> {
+    let seen: Set<Vec<u8>> = Set.new()
+    let out: Vec<Vec<u8>> = []
+    for i in 0u64..sets.len() {
+        let ms = SetVal.members(sets[i])
+        for j in 0u64..ms.len() {
+            if seen.insert(ms[j].clone()) {
+                out.push(ms[j].clone())
+            }
+        }
+    }
+    out
+}
+
+/// Returns members present in every set of `sets` (`SINTER`).
+pub fn set_inter(sets: [SetVal]) -> Vec<Vec<u8>> {
+    if sets.is_empty() {
+        return []
+    }
+    let min_idx: u64 = 0u64
+    let min_len = SetVal.len(sets[0u64])
+    if min_len == 0u64 {
+        return []
+    }
+    for i in 1u64..sets.len() {
+        let slen = SetVal.len(sets[i])
+        if slen == 0u64 {
+            return []
+        }
+        if slen < min_len {
+            min_len = slen
+            min_idx = i
+        }
+    }
+    let base = SetVal.members(sets[min_idx])
+    let out: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(base.len())
+    for j in 0u64..base.len() {
+        let in_all = for k in 0u64..sets.len() {
+            if k != min_idx && !SetVal.contains(sets[k], base[j].view_of()) {
+                break false
+            }
+        } else {
+            true
+        }
+        if in_all {
+            out.push(base[j].clone())
+        }
+    }
+    out
+}
+
+/// Returns members in `first` that are absent from every set in `others` (`SDIFF`).
+pub fn set_diff(first: SetVal, others: [SetVal]) -> Vec<Vec<u8>> {
+    if SetVal.len(first) == 0u64 {
+        return []
+    }
+    let base = SetVal.members(first)
+    let out: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(base.len())
+    for j in 0u64..base.len() {
+        let excluded = for k in 0u64..others.len() {
+            if SetVal.contains(others[k], base[j].view_of()) {
+                break true
+            }
+        } else {
+            false
+        }
+        if !excluded {
+            out.push(base[j].clone())
+        }
+    }
+    out
+}
+
+/// Approximate memory usage in bytes (O(1)).
+pub fn SetVal.approx_bytes(s: SetVal) -> u64 {
+    match s {
+        .IntSet { items } => 48u64 + items.len() * 8u64,
+        .Packed { blob, .. } => 48u64 + blob.len(),
+        .Full { items, payload_bytes, has_ttl, expiries } => {
+            let exp_b = if has_ttl { expiries.len() * 48u64 } else { 0u64 }
+            96u64 + items.len() * 40u64 + payload_bytes + exp_b
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SetVal Per-Member TTL Operations (0% hot-path overhead when `!has_ttl`)
+// ---------------------------------------------------------------------------
+
+/// Returns `true` if `s` has any active per-member TTL entries.
+@inline
+priv fn set_val_has_ttl(s: SetVal) -> bool {
+    match s {
+        .Full { has_ttl, .. } => has_ttl,
+        _ => false,
+    }
+}
+
+/// Returns `true` if `member` carries an expired per-member TTL in `s` at `now_ms`.
+priv fn set_val_member_is_expired(s: SetVal, member: [u8], now_ms: u64) -> bool {
+    match s {
+        .Full { has_ttl, expiries, .. } => {
+            if !has_ttl {
+                return false
+            }
+            if expiries.index_of_slice_opt(member) is .Some(idx) {
+                let exp = expiries.values_view()[idx]
+                exp != NO_EXPIRE && now_ms >= exp
+            } else {
+                false
+            }
+        },
+        _ => false,
+    }
+}
+
+/// Upgrades `IntSet` or `Packed` into `SetVal.Full` (only called when setting a future per-member TTL).
+priv fn set_val_upgrade_to_full(mut s: SetVal) {
+    if s is .Full { .. } {
+        return
+    }
+    let cur = std.mem.replace(mut s, SetVal.IntSet { items: [] })
+    match move cur {
+        .IntSet { items } => {
+            let full: Map<Vec<u8>, u8> = Map.with_capacity<Vec<u8>, u8>(items.len())
+            let pb: u64 = 0u64
+            for i in 0u64..items.len() {
+                let dec = cv_i64_to_vec(items[i])
+                pb += dec.len()
+                full.insert(move dec, 1u8)
+            }
+            s = SetVal.Full {
+                items: move full,
+                payload_bytes: pb,
+                has_ttl: false,
+                expiries: Map.new(),
+            }
+        },
+        .Packed { count, blob } => {
+            let full: Map<Vec<u8>, u8> = Map.with_capacity<Vec<u8>, u8>(count)
+            let pb: u64 = 0u64
+            let b = blob.view_of()
+            let n = b.len()
+            let off: u64 = 0u64
+            while off + 2u64 <= n {
+                let rlen = std.bytes.load_u16_le(b, off).to_u64()
+                let m_start = off + 2u64
+                let m_end = m_start + rlen
+                if m_end > n {
+                    break
+                }
+                if full.index_of_slice_opt(b[m_start..m_end]).is_none() {
+                    full.insert(std.slice.to_vec(b[m_start..m_end]), 1u8)
+                    pb += rlen
+                }
+                off = m_end
+            }
+            s = SetVal.Full {
+                items: move full,
+                payload_bytes: pb,
+                has_ttl: false,
+                expiries: Map.new(),
+            }
+        },
+        other => {
+            s = move other
+        },
+    }
+}
+
+/// Attaches a raw per-member expiry timestamp during snapshot decoding.
+priv fn set_val_set_raw_expiry(mut s: SetVal, move member: Vec<u8>, expire_at_ms: u64) {
+    if expire_at_ms == NO_EXPIRE {
+        return
+    }
+    set_val_upgrade_to_full(mut s)
+    let cur = std.mem.replace(mut s, SetVal.IntSet { items: [] })
+    match move cur {
+        .Full { items, payload_bytes, has_ttl, expiries } => {
+            let exps = move expiries
+            let next_ttl = has_ttl
+            if items.index_of_slice_opt(member.view_of()).is_some() {
+                exps.insert(move member, expire_at_ms)
+                next_ttl = true
+            }
+            s = SetVal.Full {
+                items: move items,
+                payload_bytes,
+                has_ttl: next_ttl,
+                expiries: move exps,
+            }
+        },
+        other => {
+            s = move other
+        },
+    }
+}
+
+/// Live member count of `s` at `now_ms` (O(1) when `!has_ttl`).
+priv fn set_val_len_at(s: SetVal, now_ms: u64) -> u64 {
+    match s {
+        .IntSet { items } => items.len(),
+        .Packed { count, .. } => count,
+        .Full { items, has_ttl, expiries, .. } => {
+            if !has_ttl {
+                return items.len()
+            }
+            let vals = expiries.values_view()
+            let expired: u64 = 0u64
+            for i in 0u64..vals.len() {
+                let exp = vals[i]
+                if exp != NO_EXPIRE && now_ms >= exp {
+                    expired += 1u64
+                }
+            }
+            cv_sub_u64(items.len(), expired)
+        },
+    }
+}
+
+/// Live membership test at `now_ms` (zero alloc).
+priv fn set_val_contains_at(s: SetVal, member: [u8], now_ms: u64) -> bool {
+    if !set_val_has_ttl(s) {
+        return SetVal.contains(s, member)
+    }
+    if set_val_member_is_expired(s, member, now_ms) {
+        return false
+    }
+    SetVal.contains(s, member)
+}
+
+/// Adds `member` at `now_ms`, treating an expired member as newly added and clearing its stale TTL.
+priv fn set_val_add_at(mut s: SetVal, move member: Vec<u8>, now_ms: u64) -> bool {
+    if !set_val_has_ttl(s) {
+        return SetVal.add(mut s, move member)
+    }
+    let was_expired = set_val_member_is_expired(s, member.view_of(), now_ms)
+    if was_expired {
+        let _ = SetVal.remove(mut s, member.view_of())
+        let _ = SetVal.add(mut s, move member)
+        return true
+    }
+    SetVal.add(mut s, move member)
+}
+
+/// Removes `member` at `now_ms`, returning `true` only if a live member was removed.
+priv fn set_val_remove_at(mut s: SetVal, member: [u8], now_ms: u64) -> bool {
+    if !set_val_has_ttl(s) {
+        return SetVal.remove(mut s, member)
+    }
+    let was_expired = set_val_member_is_expired(s, member, now_ms)
+    let removed = SetVal.remove(mut s, member)
+    removed && !was_expired
+}
+
+/// Returns all live members of `s` at `now_ms`.
+priv fn set_val_members_at(s: SetVal, now_ms: u64) -> Vec<Vec<u8>> {
+    if !set_val_has_ttl(s) {
+        return SetVal.members(s)
+    }
+    match s {
+        .Full { items, expiries, .. } => {
+            let view = items.keys_view()
+            let out: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(view.len())
+            for i in 0u64..view.len() {
+                let m = view[i].view_of()
+                let dead = if expiries.index_of_slice_opt(m) is .Some(eidx) {
+                    let exp = expiries.values_view()[eidx]
+                    exp != NO_EXPIRE && now_ms >= exp
+                } else {
+                    false
+                }
+                if !dead {
+                    out.push(view[i].clone())
+                }
+            }
+            out
+        },
+        _ => SetVal.members(s),
+    }
+}
+
+/// Writes all live members of `s` directly as a RESP array into `out` at `now_ms`.
+priv fn set_val_write_members_resp_at(s: SetVal, now_ms: u64, mut out: std.bytes.Bytes) {
+    if !set_val_has_ttl(s) {
+        SetVal.write_members_resp(s, mut out)
+        return
+    }
+    match s {
+        .Full { items, payload_bytes, expiries, .. } => {
+            let exp_vals = expiries.values_view()
+            let expired: u64 = 0u64
+            for i in 0u64..exp_vals.len() {
+                let exp = exp_vals[i]
+                if exp != NO_EXPIRE && now_ms >= exp {
+                    expired += 1u64
+                }
+            }
+            let live = cv_sub_u64(items.len(), expired)
+            if live == 0u64 {
+                resp_write_array_header(mut out, 0u64)
+                return
+            }
+            out.reserve(payload_bytes + live * 12u64 + 32u64)
+            resp_write_array_header(mut out, live)
+            let view = items.keys_view()
+            for i in 0u64..view.len() {
+                let m = view[i].view_of()
+                let dead = if expiries.index_of_slice_opt(m) is .Some(eidx) {
+                    let exp = expiries.values_view()[eidx]
+                    exp != NO_EXPIRE && now_ms >= exp
+                } else {
+                    false
+                }
+                if !dead {
+                    resp_write_bulk_prealloc(mut out, m)
+                }
+            }
+        },
+        _ => SetVal.write_members_resp(s, mut out),
+    }
+}
+
+/// Checks live membership for `members` at `now_ms` (`SMISMEMBER`).
+priv fn set_val_smismember_at(s: SetVal, members: [Vec<u8>], now_ms: u64) -> Vec<bool> {
+    if !set_val_has_ttl(s) {
+        return SetVal.smismember(s, members)
+    }
+    let out: Vec<bool> = Vec.with_capacity<bool>(members.len())
+    for i in 0u64..members.len() {
+        out.push(set_val_contains_at(s, members[i].view_of(), now_ms))
+    }
+    out
+}
+
+/// Removes and returns up to `count` live pseudo-random members at `now_ms`.
+priv fn set_val_spop_at(mut s: SetVal, count: u64, seed: u64, now_ms: u64) -> Vec<Vec<u8>> {
+    if set_val_has_ttl(s) {
+        let _ = set_val_prune_expired(mut s, now_ms)
+    }
+    SetVal.spop(mut s, count, seed)
+}
+
+/// Samples live pseudo-random members at `now_ms` without mutating `s`.
+priv fn set_val_srandmember_at(s: SetVal, count: i64, seed: u64, now_ms: u64) -> Vec<Vec<u8>> {
+    if !set_val_has_ttl(s) {
+        return SetVal.srandmember(s, count, seed)
+    }
+    if count == 0i64 {
+        return []
+    }
+    let members = set_val_members_at(s, now_ms)
+    let n = members.len()
+    if n == 0u64 {
+        return []
+    }
+    let rng = seed
+    if count > 0i64 {
+        let want_raw = count.to_u64()
+        let want = if want_raw < n { want_raw } else { n }
+        for i in 0u64..want {
+            let r = sv_prng_next(mut rng)
+            let j = i + (r % (n - i))
+            if i != j {
+                members.swap(i, j)
+            }
+        }
+        while members.len() > want {
+            let _ = members.try_pop()
+        }
+        return members
+    }
+    let abs_want = if count == std.i64.MIN { MAX_RAND_SAMPLES } else { (-count).to_u64() }
+    let want = if abs_want > MAX_RAND_SAMPLES { MAX_RAND_SAMPLES } else { abs_want }
+    let out: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(want)
+    let copied_bytes: u64 = 0u64
+    for _ in 0u64..want {
+        let idx = sv_prng_next(mut rng) % n
+        let mlen = members[idx].len()
+        if !out.is_empty() && copied_bytes + mlen > MAX_RESP_BULK_BYTES {
+            break
+        }
+        copied_bytes += mlen
+        out.push(members[idx].clone())
+    }
+    out
+}
+
+/// Cursor-paginated scan of live set members at `now_ms`.
+priv fn set_val_sscan_at(s: SetVal, cursor: u64, count: u64, now_ms: u64) -> (u64, Vec<Vec<u8>>) {
+    if !set_val_has_ttl(s) {
+        return SetVal.sscan(s, cursor, count)
+    }
+    let step = if count == 0u64 { 10u64 } else { count }
+    let members = set_val_members_at(s, now_ms)
+    let n = members.len()
+    if cursor >= n {
+        return (0u64, [])
+    }
+    let rem = n - cursor
+    let take = if step < rem { step } else { rem }
+    let end = cursor + take
+    let out: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(take)
+    for i in cursor..end {
+        out.push(members[i].clone())
+    }
+    let next_cursor = if end >= n { 0u64 } else { end }
+    (next_cursor, move out)
+}
+
+/// Sets per-member expiration (`SEXPIRE`/`SPEXPIRE`/`SEXPIREAT`/`SPEXPIREAT`) with `NX`/`XX`/`GT`/`LT`.
+/// Returns `-2` (missing/expired), `0` (condition unmet), `1` (updated), `2` (deleted immediately).
+priv fn set_val_sexpire_member(
+    mut s: SetVal,
+    member: [u8],
+    expire_at_ms: u64,
+    cond: HExpireCond,
+    now_ms: u64,
+) -> i64 {
+    if !SetVal.contains(s, member) {
+        return -2i64
+    }
+    if !(s is .Full { .. }) {
+        if !hv_expire_cond_allows(cond, NO_EXPIRE, expire_at_ms) {
+            return 0i64
+        }
+        if expire_at_ms <= now_ms {
+            let _ = SetVal.remove(mut s, member)
+            return 2i64
+        }
+        set_val_upgrade_to_full(mut s)
+    }
+    let cur = std.mem.replace(mut s, SetVal.IntSet { items: [] })
+    match move cur {
+        .Full { items, payload_bytes, has_ttl, expiries } => {
+            let set = move items
+            let exps = move expiries
+            let pb = payload_bytes
+            let next_ttl = has_ttl
+            let cur_exp: u64 = if next_ttl {
+                if exps.index_of_slice_opt(member) is .Some(eidx) {
+                    exps.values_view()[eidx]
+                } else {
+                    NO_EXPIRE
+                }
+            } else {
+                NO_EXPIRE
+            }
+            if cur_exp != NO_EXPIRE && now_ms >= cur_exp {
+                let k = std.slice.to_vec(member)
+                if set.remove(k) is .Some(_) {
+                    pb = cv_sub_u64(pb, member.len())
+                }
+                let _ = exps.remove(std.slice.to_vec(member))
+                if exps.is_empty() {
+                    next_ttl = false
+                }
+                s = SetVal.Full { items: move set, payload_bytes: pb, has_ttl: next_ttl, expiries: move exps }
+                return -2i64
+            }
+            if !hv_expire_cond_allows(cond, cur_exp, expire_at_ms) {
+                s = SetVal.Full { items: move set, payload_bytes: pb, has_ttl: next_ttl, expiries: move exps }
+                return 0i64
+            }
+            if expire_at_ms <= now_ms {
+                let k = std.slice.to_vec(member)
+                if set.remove(k) is .Some(_) {
+                    pb = cv_sub_u64(pb, member.len())
+                }
+                if next_ttl && exps.index_of_slice_opt(member).is_some() {
+                    let _ = exps.remove(std.slice.to_vec(member))
+                    if exps.is_empty() {
+                        next_ttl = false
+                    }
+                }
+                s = SetVal.Full { items: move set, payload_bytes: pb, has_ttl: next_ttl, expiries: move exps }
+                return 2i64
+            }
+            exps.insert(std.slice.to_vec(member), expire_at_ms)
+            s = SetVal.Full { items: move set, payload_bytes: pb, has_ttl: true, expiries: move exps }
+            1i64
+        },
+        other => {
+            s = move other
+            -2i64
+        },
+    }
+}
+
+/// Returns remaining millisecond TTL for set `member` (`-2` missing/expired, `-1` persistent, `>= 0` ms).
+priv fn set_val_spttl_member(s: SetVal, member: [u8], now_ms: u64) -> i64 {
+    if !SetVal.contains(s, member) {
+        return -2i64
+    }
+    match s {
+        .Full { has_ttl, expiries, .. } => {
+            if !has_ttl {
+                return -1i64
+            }
+            let .Some(eidx) = expiries.index_of_slice_opt(member) else {
+                return -1i64
+            }
+            let exp = expiries.values_view()[eidx]
+            if exp == NO_EXPIRE {
+                return -1i64
+            }
+            if now_ms >= exp {
+                return -2i64
+            }
+            let rem = exp - now_ms
+            let max_i64_u = (std.i64.MAX).to_u64()
+            if rem > max_i64_u { std.i64.MAX } else { rem.to_i64() }
+        },
+        _ => -1i64,
+    }
+}
+
+/// Removes per-member TTL (`SPERSIST`): returns `-2` missing/expired, `-1` persistent, `1` cleared.
+priv fn set_val_spersist_member(mut s: SetVal, member: [u8], now_ms: u64) -> i64 {
+    if !SetVal.contains(s, member) {
+        return -2i64
+    }
+    if !set_val_has_ttl(s) {
+        return -1i64
+    }
+    let cur = std.mem.replace(mut s, SetVal.IntSet { items: [] })
+    match move cur {
+        .Full { items, payload_bytes, has_ttl, expiries } => {
+            let set = move items
+            let exps = move expiries
+            let pb = payload_bytes
+            let next_ttl = has_ttl
+            let .Some(eidx) = exps.index_of_slice_opt(member) else {
+                s = SetVal.Full { items: move set, payload_bytes: pb, has_ttl: next_ttl, expiries: move exps }
+                return -1i64
+            }
+            let exp = exps.values_view()[eidx]
+            if exp != NO_EXPIRE && now_ms >= exp {
+                let _ = set.remove(std.slice.to_vec(member))
+                pb = cv_sub_u64(pb, member.len())
+                let _ = exps.remove(std.slice.to_vec(member))
+                if exps.is_empty() {
+                    next_ttl = false
+                }
+                s = SetVal.Full { items: move set, payload_bytes: pb, has_ttl: next_ttl, expiries: move exps }
+                return -2i64
+            }
+            if exp == NO_EXPIRE {
+                s = SetVal.Full { items: move set, payload_bytes: pb, has_ttl: next_ttl, expiries: move exps }
+                return -1i64
+            }
+            let _ = exps.remove(std.slice.to_vec(member))
+            if exps.is_empty() {
+                next_ttl = false
+            }
+            s = SetVal.Full { items: move set, payload_bytes: pb, has_ttl: next_ttl, expiries: move exps }
+            1i64
+        },
+        other => {
+            s = move other
+            -1i64
+        },
+    }
+}
+
+/// Purges all expired members from `s` at `now_ms`, returning the count removed.
+priv fn set_val_prune_expired(mut s: SetVal, now_ms: u64) -> u64 {
+    if !set_val_has_ttl(s) {
+        return 0u64
+    }
+    let cur = std.mem.replace(mut s, SetVal.IntSet { items: [] })
+    match move cur {
+        .Full { items, payload_bytes, has_ttl, expiries } => {
+            let set = move items
+            let exps = move expiries
+            let pb = payload_bytes
+            let stale: Vec<Vec<u8>> = []
+            let keys = exps.keys_view()
+            let vals = exps.values_view()
+            for i in 0u64..keys.len() {
+                let exp = vals[i]
+                if exp != NO_EXPIRE && now_ms >= exp {
+                    stale.push(keys[i].clone())
+                }
+            }
+            let removed: u64 = 0u64
+            for i in 0u64..stale.len() {
+                let mlen = stale[i].len()
+                if set.remove(stale[i]) is .Some(_) {
+                    pb = cv_sub_u64(pb, mlen)
+                    removed += 1u64
+                }
+                let _ = exps.remove(stale[i])
+            }
+            let next_ttl = has_ttl && !exps.is_empty()
+            s = SetVal.Full { items: move set, payload_bytes: pb, has_ttl: next_ttl, expiries: move exps }
+            removed
+        },
+        other => {
+            s = move other
+            0u64
+        },
+    }
+}
+
+/// Returns `true` if `s` has zero live members at `now_ms`.
+priv fn set_val_is_effectively_empty(s: SetVal, now_ms: u64) -> bool {
+    set_val_len_at(s, now_ms) == 0u64
+}
+
+// ---------------------------------------------------------------------------
+// ListVal (T1 Packed Blob -> T2 Ring-Buffer QuickList via `std.VecDeque`)
+// ---------------------------------------------------------------------------

@@ -1,0 +1,1028 @@
+namespace solen
+
+/// Atomically reserves a pod-wide outbound checkpoint transfer slot (`0 -> 1`) when bounded
+/// by a Linux cgroup memory limit, serializing multi-group scale-up transfers across cores.
+priv fn rx_cp_tx_try_reserve_raw(
+    pod_active: Shared<Atomic<u64>>,
+    cgroup_limit: u64,
+    local_active_count: u64,
+) -> bool {
+    if cgroup_limit == 0u64 {
+        return local_active_count < 2u64
+    }
+    pod_active.with { a =>
+        let (_, ok) = a.compare_exchange(
+            0u64,
+            1u64,
+            std.sync.Ordering.AcqRel,
+            std.sync.Ordering.Acquire,
+        )
+        ok
+    }
+}
+
+/// Releases one pod-wide outbound checkpoint transfer slot (saturating at 0).
+priv fn rx_cp_tx_release_raw(pod_active: Shared<Atomic<u64>>, cgroup_limit: u64) {
+    if cgroup_limit == 0u64 {
+        return
+    }
+    pod_active.with { a =>
+        loop {
+            let cur = a.load(std.sync.Ordering.Acquire)
+            if cur == 0u64 {
+                break
+            }
+            let (_, ok) = a.compare_exchange(
+                cur,
+                cur - 1u64,
+                std.sync.Ordering.AcqRel,
+                std.sync.Ordering.Acquire,
+            )
+            if ok {
+                break
+            }
+        }
+    }
+}
+
+priv fn rx_cp_tx_try_reserve(st: RxClusterState, tx_key: u64) -> bool {
+    if st.outbound_cp_transfers.contains(tx_key) {
+        return true
+    }
+    rx_cp_tx_try_reserve_raw(
+        st.pod_cp_tx_active,
+        st.limits.cgroup_memory_limit_bytes,
+        st.outbound_cp_transfers.len(),
+    )
+}
+
+priv fn rx_cp_tx_finish_entry(mut st: RxClusterState, tx_key: u64) {
+    if st.outbound_cp_transfers.remove(tx_key).is_some() {
+        rx_cp_tx_release_raw(st.pod_cp_tx_active, st.limits.cgroup_memory_limit_bytes)
+        if st.limits.cgroup_memory_limit_bytes > 0u64 {
+            st.trim_requested = true
+        }
+    }
+}
+
+/// Pumps up to `rx_cp_effective_window` in-flight `BusFrame.CheckpointChunk` frames for one
+/// active outbound checkpoint transfer, respecting write-buffer headroom so peer sockets never overflow.
+priv fn rx_cluster_pump_cp_transfer(
+    mut st: RxClusterState,
+    mut poll: std.sys.Poller,
+    opt_tune_ring: Option<std.sys.Uring>,
+    tx_key: u64,
+    now_ms: u64,
+) -> bool needs { std.sys.Poll, std.sys.Net, std.sys.Dns, OpenSslTls } {
+    let .Some(tx_raw) = st.outbound_cp_transfers.remove(tx_key) else {
+        return false
+    }
+    let tx = move tx_raw
+    if tx.acked_idx >= tx.total_chunks {
+        rx_cp_tx_release_raw(st.pod_cp_tx_active, st.limits.cgroup_memory_limit_bytes)
+        if st.limits.cgroup_memory_limit_bytes > 0u64 {
+            st.trim_requested = true
+        }
+        return true
+    }
+    let total_bytes = tx.payload.len()
+    let max_c = BUS_CHECKPOINT_CHUNK_MAX_BYTES
+    let base_win = rx_cp_effective_window(st.limits.cgroup_memory_limit_bytes)
+    let win_chunks = if st.limits.cgroup_memory_limit_bytes > 0u64 && tx.acked_idx == 0u32 {
+        1u32
+    } else {
+        base_win
+    }
+    let bulk_cap = rx_cp_effective_bulk_cap(st.limits.cgroup_memory_limit_bytes)
+    let win_limit = if tx.acked_idx + win_chunks < tx.total_chunks {
+        tx.acked_idx + win_chunks
+    } else {
+        tx.total_chunks
+    }
+    let max_buf_budget = RX_PEER_MAX_WRITE_BUF / 2u64
+    let sent_any: bool = false
+    while tx.next_send_idx < win_limit {
+        let use_outbound = tx.prefer_outbound || tx.inbound_id_opt.is_none()
+        let headroom_ok = if use_outbound {
+            match st.peers.get_view(tx.target_node_id) {
+                .Some(pv) => pv.state == RxPeerState.Connected
+                    && rx_peer_bulk_pending_write(pv) < bulk_cap
+                    && rx_peer_pending_write(pv) + max_c + 1024u64 <= max_buf_budget,
+                .None => false,
+            }
+        } else if tx.inbound_id_opt is .Some(inb_id) {
+            match st.inbound_peers.get_view(inb_id) {
+                .Some(iv) => rx_inbound_bulk_pending_write(iv) < bulk_cap
+                    && rx_inbound_pending_write(iv) + max_c + 1024u64 <= max_buf_budget,
+                .None => false,
+            }
+        } else {
+            false
+        }
+        if !headroom_ok {
+            break
+        }
+        let ci = tx.next_send_idx
+        let off = ci.to_u64() * max_c
+        let end = if off + max_c < total_bytes { off + max_c } else { total_bytes }
+        let chunk = rx_vec_copy(tx.payload.view_of()[off..end])
+        let frame = BusFrame.CheckpointChunk {
+            group_id: tx.group_id,
+            cp_op: tx.snapshot_op,
+            cp_view: tx.snapshot_view,
+            cp_checksum: tx.cp_checksum,
+            chunk_idx: ci,
+            total_chunks: tx.total_chunks,
+            total_bytes,
+            data: move chunk,
+        }
+        let enq_ok = if use_outbound {
+            rx_enqueue_peer_vsr_frame(mut st, mut poll, opt_tune_ring, tx.target_node_id, frame, now_ms)
+        } else if tx.inbound_id_opt is .Some(inb_id) {
+            let .Some(inb) = st.inbound_peers.remove(inb_id) else {
+                break
+            }
+            let ok = rx_inbound_enqueue_frame_tiered(mut inb, frame)
+            st.inbound_peers.insert(inb_id, move inb)
+            ok
+        } else {
+            false
+        }
+        if !enq_ok {
+            break
+        }
+        tx.next_send_idx += 1u32
+        tx.last_activity_ms = now_ms
+        sent_any = true
+    }
+    st.outbound_cp_transfers.insert(tx_key, move tx)
+    sent_any
+}
+
+/// Resumes any active outbound checkpoint transfers targeting `peer_node_id` from `acked_idx` on reconnect.
+priv fn rx_cluster_resume_cp_transfers_for_peer(
+    mut st: RxClusterState,
+    mut poll: std.sys.Poller,
+    opt_tune_ring: Option<std.sys.Uring>,
+    peer_node_id: u16,
+    now_ms: u64,
+) needs { std.sys.Poll, std.sys.Net, std.sys.Dns, OpenSslTls } {
+    if st.outbound_cp_transfers.is_empty() {
+        return
+    }
+    let ks = st.outbound_cp_transfers.keys()
+    for i in 0u64..ks.len() {
+        let k = ks[i]
+        let matched = match st.outbound_cp_transfers.get_view(k) {
+            .Some(tx) => tx.target_node_id == peer_node_id,
+            .None => false,
+        }
+        if matched {
+            if st.outbound_cp_transfers.index_of_opt(k) is .Some(idx) {
+                st.outbound_cp_transfers.with_value_mut(idx) { mut tx =>
+                    tx.prefer_outbound = true
+                    tx.next_send_idx = tx.acked_idx
+                    tx.last_activity_ms = now_ms
+                }
+            }
+            let _ = rx_cluster_pump_cp_transfer(mut st, mut poll, opt_tune_ring, k, now_ms)
+        }
+    }
+}
+
+/// Tick driver for active outbound windowed checkpoint transfers: pumps freed write buffers,
+/// retransmits from `acked_idx` after `RX_CP_TX_RETRANSMIT_MS` (5s), and evicts stale transfers (>60s).
+priv fn rx_cluster_tick_outbound_cp_transfers(
+    mut st: RxClusterState,
+    mut poll: std.sys.Poller,
+    opt_tune_ring: Option<std.sys.Uring>,
+    now_ms: u64,
+) needs { std.sys.Poll, std.sys.Net, std.sys.Dns, OpenSslTls } {
+    if st.outbound_cp_transfers.is_empty() {
+        return
+    }
+    let win_chunks = rx_cp_effective_window(st.limits.cgroup_memory_limit_bytes)
+    let ks = st.outbound_cp_transfers.keys()
+    for i in 0u64..ks.len() {
+        let k = ks[i]
+        let action: u8 = match st.outbound_cp_transfers.get_view(k) {
+            .Some(tx) => {
+                let eff_win = if st.limits.cgroup_memory_limit_bytes > 0u64 && tx.acked_idx == 0u32 {
+                    1u32
+                } else {
+                    win_chunks
+                }
+                let retransmit_ms = if st.limits.cgroup_memory_limit_bytes > 0u64 && tx.acked_idx == 0u32 {
+                    500u64
+                } else {
+                    RX_CP_TX_RETRANSMIT_MS
+                }
+                if tx.acked_idx >= tx.total_chunks || now_ms >= tx.last_progress_ms + RX_CP_TX_STALE_MS {
+                    1u8
+                } else if now_ms >= tx.last_activity_ms + retransmit_ms {
+                    2u8
+                } else if tx.next_send_idx < tx.total_chunks && tx.next_send_idx < tx.acked_idx + eff_win {
+                    3u8
+                } else {
+                    0u8
+                }
+            },
+            .None => 0u8,
+        }
+        if action == 1u8 {
+            rx_cp_tx_finish_entry(mut st, k)
+        } else if action == 2u8 {
+            if st.outbound_cp_transfers.index_of_opt(k) is .Some(idx) {
+                st.outbound_cp_transfers.with_value_mut(idx) { mut tx =>
+                    tx.next_send_idx = tx.acked_idx
+                    tx.last_activity_ms = now_ms
+                }
+            }
+            let _ = rx_cluster_pump_cp_transfer(mut st, mut poll, opt_tune_ring, k, now_ms)
+        } else if action == 3u8 {
+            let _ = rx_cluster_pump_cp_transfer(mut st, mut poll, opt_tune_ring, k, now_ms)
+        }
+    }
+}
+
+/// Handles an inbound `BusFrame.CheckpointChunkAck` to advance `acked_idx` and pump the next sliding window.
+priv fn rx_cluster_handle_checkpoint_chunk_ack(
+    mut st: RxClusterState,
+    mut poll: std.sys.Poller,
+    opt_tune_ring: Option<std.sys.Uring>,
+    inbound_id_opt: Option<u64>,
+    peer_node_id_opt: Option<u16>,
+    group_id: u16,
+    snapshot_op: u64,
+    next_chunk_idx: u32,
+    now_ms: u64,
+) needs { std.sys.Poll, std.sys.Net, std.sys.Dns, OpenSslTls } {
+    if st.outbound_cp_transfers.is_empty() {
+        return
+    }
+    let sender_nid_opt: Option<u16> = match peer_node_id_opt {
+        .Some(nid) => .Some(nid),
+        .None => match inbound_id_opt {
+            .Some(iid) => match st.inbound_peers.get_view(iid) {
+                .Some(iv) => iv.peer_node_id,
+                .None => .None,
+            },
+            .None => .None,
+        },
+    }
+    let matched_key: Option<u64> = if sender_nid_opt is .Some(snid) {
+        let cand = rx_cp_tx_key(snid, group_id)
+        match st.outbound_cp_transfers.get_view(cand) {
+            .Some(tx) => if tx.snapshot_op == snapshot_op { .Some(cand) } else { .None },
+            .None => .None,
+        }
+    } else {
+        .None
+    }
+    let target_key: Option<u64> = match matched_key {
+        .Some(k) => .Some(k),
+        .None => {
+            let ks = st.outbound_cp_transfers.keys()
+            for i in 0u64..ks.len() {
+                let k = ks[i]
+                if st.outbound_cp_transfers.get_view(k) is .Some(tx) {
+                    if tx.group_id == group_id && tx.snapshot_op == snapshot_op {
+                        if inbound_id_opt.is_none() || tx.inbound_id_opt == inbound_id_opt {
+                            break .Some(k)
+                        }
+                    }
+                }
+            } else {
+                .None
+            }
+        },
+    }
+    let .Some(tx_key) = target_key else { return }
+    let gidx = group_id.to_u64()
+    let cur_commit: u64 = if gidx < st.node.vsr_node.groups.len() {
+        st.node.vsr_node.groups[gidx].commit_op
+    } else {
+        0u64
+    }
+    let done: bool = false
+    let restart_fresh_target: Option<u16> = .None
+    if st.outbound_cp_transfers.index_of_opt(tx_key) is .Some(idx) {
+        st.outbound_cp_transfers.with_value_mut(idx) { mut tx =>
+            if next_chunk_idx > tx.acked_idx {
+                tx.acked_idx = next_chunk_idx
+                tx.last_progress_ms = now_ms
+            } else if next_chunk_idx == 0u32 && tx.acked_idx > 0u32 {
+                if cur_commit > tx.snapshot_op + 512u64 {
+                    restart_fresh_target = .Some(tx.target_node_id)
+                } else {
+                    tx.acked_idx = 0u32
+                    tx.next_send_idx = 0u32
+                    tx.last_progress_ms = now_ms
+                }
+            }
+            if tx.next_send_idx < tx.acked_idx {
+                tx.next_send_idx = tx.acked_idx
+            }
+            tx.last_activity_ms = now_ms
+            if tx.acked_idx >= tx.total_chunks {
+                done = true
+            }
+        }
+    }
+    if restart_fresh_target is .Some(tgt) {
+        rx_cp_tx_finish_entry(mut st, tx_key)
+        let _ = rx_cluster_send_group_checkpoint(mut st, mut poll, opt_tune_ring, group_id, tgt, now_ms)
+    } else if done {
+        rx_cp_tx_finish_entry(mut st, tx_key)
+    } else {
+        let _ = rx_cluster_pump_cp_transfer(mut st, mut poll, opt_tune_ring, tx_key, now_ms)
+    }
+}
+
+/// Streams a serialized group checkpoint `data` over the cluster bus:
+/// uses a single `BusFrame.CheckpointData` when `data.len() <= BUS_CHECKPOINT_CHUNK_MAX_BYTES`,
+/// otherwise registers a sliding-window resumable transfer in `st.outbound_cp_transfers`.
+/// When `slot_reserved` is true, either transfers ownership of the reserved pod-wide slot into
+/// the new `outbound_cp_transfers` entry or releases it on single-frame / existing-transfer paths.
+priv fn rx_cluster_send_checkpoint_payload(
+    mut st: RxClusterState,
+    mut poll: std.sys.Poller,
+    opt_tune_ring: Option<std.sys.Uring>,
+    target_node_id: u16,
+    inbound_id_opt: Option<u64>,
+    prefer_outbound: bool,
+    group_id: u16,
+    cp_op: u64,
+    cp_view: u64,
+    cp_checksum: u64,
+    move data: Vec<u8>,
+    slot_reserved: bool,
+    now_ms: u64,
+) -> bool needs { std.sys.Poll, std.sys.Net, std.sys.Dns, OpenSslTls } {
+    if data.len() <= BUS_CHECKPOINT_CHUNK_MAX_BYTES {
+        let frame = BusFrame.CheckpointData {
+            group_id,
+            cp_op,
+            cp_view,
+            cp_checksum,
+            data: move data,
+        }
+        let ok = if prefer_outbound {
+            rx_enqueue_peer_vsr_frame(mut st, mut poll, opt_tune_ring, target_node_id, frame, now_ms)
+        } else if inbound_id_opt is .Some(inb_id) {
+            rx_enqueue_inbound_frame(mut st, inb_id, frame)
+            true
+        } else {
+            rx_enqueue_peer_vsr_frame(mut st, mut poll, opt_tune_ring, target_node_id, frame, now_ms)
+        }
+        if slot_reserved {
+            rx_cp_tx_release_raw(st.pod_cp_tx_active, st.limits.cgroup_memory_limit_bytes)
+        }
+        return ok
+    }
+
+    let total_bytes = data.len()
+    let max_c = BUS_CHECKPOINT_CHUNK_MAX_BYTES
+    let total_chunks = ((total_bytes + max_c - 1u64) / max_c).to_u32()
+    let tx_key = rx_cp_tx_key(target_node_id, group_id)
+    let (resume_existing, keep_pinned) = match st.outbound_cp_transfers.get_view(tx_key) {
+        .Some(cur) => {
+            let same = cur.snapshot_op == cp_op && cur.snapshot_view == cp_view && cur.cp_checksum == cp_checksum
+            let pinned = prefer_outbound
+                && !same
+                && cur.snapshot_op != cp_op
+                && cur.acked_idx < cur.total_chunks
+                && now_ms < cur.last_progress_ms + 15_000u64
+            (same, pinned)
+        },
+        .None => (false, false),
+    }
+    if keep_pinned {
+        if slot_reserved {
+            rx_cp_tx_release_raw(st.pod_cp_tx_active, st.limits.cgroup_memory_limit_bytes)
+        }
+        return rx_cluster_pump_cp_transfer(mut st, mut poll, opt_tune_ring, tx_key, now_ms)
+    }
+    if resume_existing {
+        if slot_reserved {
+            rx_cp_tx_release_raw(st.pod_cp_tx_active, st.limits.cgroup_memory_limit_bytes)
+        }
+        if st.outbound_cp_transfers.index_of_opt(tx_key) is .Some(idx) {
+            st.outbound_cp_transfers.with_value_mut(idx) { mut tx =>
+                tx.prefer_outbound = prefer_outbound
+                if inbound_id_opt.is_some() {
+                    tx.inbound_id_opt = inbound_id_opt
+                }
+                tx.next_send_idx = tx.acked_idx
+                tx.last_activity_ms = now_ms
+            }
+        }
+    } else {
+        if st.outbound_cp_transfers.contains(tx_key) {
+            rx_cp_tx_finish_entry(mut st, tx_key)
+        }
+        st.outbound_cp_transfers.insert(tx_key, RxOutboundCpTransfer {
+            target_node_id,
+            inbound_id_opt,
+            prefer_outbound,
+            group_id,
+            snapshot_op: cp_op,
+            snapshot_view: cp_view,
+            cp_checksum,
+            payload: move data,
+            total_chunks,
+            next_send_idx: 0u32,
+            acked_idx: 0u32,
+            last_activity_ms: now_ms,
+            last_progress_ms: now_ms,
+        })
+    }
+    rx_cluster_pump_cp_transfer(mut st, mut poll, opt_tune_ring, tx_key, now_ms)
+}
+
+/// Encodes and sends a verified checkpoint (`CheckpointData` or `<= 1 MiB` `CheckpointChunk`s)
+/// for `group_id` to `target_node_id`. Checks existing active/pinned transfers and pod-wide
+/// checkpoint pacing BEFORE allocating/encoding snapshot bytes so retries and multi-group
+/// scale-ups cannot spike RAM under tight container memory limits.
+priv fn rx_cluster_send_group_checkpoint(
+    mut st: RxClusterState,
+    mut poll: std.sys.Poller,
+    opt_tune_ring: Option<std.sys.Uring>,
+    group_id: u16,
+    target_node_id: u16,
+    now_ms: u64,
+) -> bool needs { std.sys.Poll, std.sys.Net, std.sys.Dns, OpenSslTls } {
+    let gidx = group_id.to_u64()
+    if gidx >= st.node.vsr_node.groups.len() {
+        return false
+    }
+    let cp_op = st.node.vsr_node.groups[gidx].commit_op
+    let cp_view = st.node.vsr_node.groups[gidx].view
+    let cp_ck = st.node.vsr_node.groups[gidx].last_committed_checksum
+    let tx_key = rx_cp_tx_key(target_node_id, group_id)
+    let existing_action: u8 = match st.outbound_cp_transfers.get_view(tx_key) {
+        .Some(cur) => {
+            let same = cur.snapshot_op == cp_op && cur.snapshot_view == cp_view && cur.cp_checksum == cp_ck
+            let pinned = cur.acked_idx < cur.total_chunks && now_ms < cur.last_progress_ms + 15_000u64
+            if same {
+                1u8
+            } else if pinned {
+                2u8
+            } else {
+                3u8
+            }
+        },
+        .None => 0u8,
+    }
+    if existing_action == 1u8 {
+        if st.outbound_cp_transfers.index_of_opt(tx_key) is .Some(idx) {
+            st.outbound_cp_transfers.with_value_mut(idx) { mut tx =>
+                tx.prefer_outbound = true
+                tx.next_send_idx = tx.acked_idx
+                tx.last_activity_ms = now_ms
+            }
+        }
+        return rx_cluster_pump_cp_transfer(mut st, mut poll, opt_tune_ring, tx_key, now_ms)
+    }
+    if existing_action == 2u8 {
+        return rx_cluster_pump_cp_transfer(mut st, mut poll, opt_tune_ring, tx_key, now_ms)
+    }
+    if existing_action == 3u8 {
+        rx_cp_tx_finish_entry(mut st, tx_key)
+    }
+    if !rx_cp_tx_try_reserve(st, tx_key) {
+        return false
+    }
+    let data = st.node.encode_group_checkpoint(group_id, now_ms)
+    rx_cluster_send_checkpoint_payload(
+        mut st,
+        mut poll,
+        opt_tune_ring,
+        target_node_id,
+        .None,
+        true,
+        group_id,
+        cp_op,
+        cp_view,
+        cp_ck,
+        move data,
+        true,
+        now_ms,
+    )
+}
+
+/// Validates, durably persists to disk FIRST (when WAL is enabled), and ONLY THEN installs a
+/// received group checkpoint into RAM & VSR. On disk persist failure, latches `st.wal_io_failed`,
+/// abdicates primaries, and NEVER advances VSR `checkpoint_op`.
+priv fn rx_cluster_install_received_checkpoint(
+    mut st: RxClusterState,
+    mut poll: std.sys.Poller,
+    opt_tune_ring: Option<std.sys.Uring>,
+    client_listen_raw: i32,
+    inbound_id_opt: Option<u64>,
+    group_id: u16,
+    cp_op: u64,
+    cp_view: u64,
+    cp_checksum: u64,
+    data: [u8],
+    now_ms: u64,
+    mut vsr_effects: Vec<vsr.Effect>,
+) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Stdio, OpenSslTls } {
+    if st.node.epoch0_mismatch {
+        return
+    }
+    let gidx = group_id.to_u64()
+    if gidx >= st.node.vsr_node.groups.len() || gidx >= st.node.stores.len() || data.len() < 16u64 {
+        return
+    }
+    let body_len = data.len() - 4u64
+    let want_crc = std.bytes.load_u32_le(data, body_len)
+    if std.hash.crc32c(data[0u64..body_len]) != want_crc {
+        return
+    }
+    let magic = std.bytes.load_u32_le(data, 0u64)
+    if magic != ENG_CP_MAGIC || data[4u64] != ENG_CP_VERSION {
+        return
+    }
+
+    if st.node.vsr_node.groups[gidx].retired {
+        // Joining non-voting learner installing snapshot ahead of Step 1 (`3 -> 4`).
+        // DISK-BEFORE-VSR: durably persist snapshot BEFORE installing into RAM / advancing VSR!
+        if st.wal.enabled {
+            let persist_ok: bool = match try st.wal.persist_received_snapshot(
+                st.node,
+                group_id,
+                cp_op,
+                cp_view,
+                cp_checksum,
+                data,
+            ) {
+                .Ok(_) => {
+                    if gidx < st.last_snap_op.len() {
+                        st.last_snap_op[gidx] = cp_op
+                    }
+                    true
+                },
+                .Err(e) => {
+                    std.sys.Stdio.eprintln("solen: learner WAL snapshot persist failed (aborting VSR install): $e")
+                    false
+                },
+            }
+            if !persist_ok {
+                st.wal_io_failed = true
+                rx_cluster_sync_wal_io_failed(mut st, mut poll, opt_tune_ring, client_listen_raw, now_ms, mut vsr_effects)
+                return
+            }
+        }
+        let ok = st.node.install_disk_snapshot(group_id, data, now_ms)
+        if ok {
+            let old_cp_op = st.node.vsr_node.groups[gidx].checkpoint_op
+            let old_cp_view = st.node.vsr_node.groups[gidx].checkpoint_view
+            let old_cp_ck = st.node.vsr_node.groups[gidx].checkpoint_checksum
+            if cp_op == 0u64
+                || (cp_op <= old_cp_op
+                    && (cp_op != old_cp_op || cp_view != old_cp_view || cp_checksum != old_cp_ck))
+            {
+                st.node.vsr_node.groups[gidx].checkpoint_op = 0u64
+                st.node.vsr_node.groups[gidx].checkpoint_view = 0u64
+                st.node.vsr_node.groups[gidx].checkpoint_checksum = 0u64
+                st.node.vsr_node.groups[gidx].commit_op = 0u64
+                st.node.vsr_node.groups[gidx].op = 0u64
+                st.node.vsr_node.groups[gidx].max_buffered_op = 0u64
+                st.node.vsr_node.groups[gidx].last_prepared_checksum = 0u64
+                st.node.vsr_node.groups[gidx].last_committed_checksum = 0u64
+                st.node.vsr_node.groups[gidx].ring.clear_all()
+            }
+            if cp_op > 0u64 {
+                let raw_fx: Vec<vsr.Effect> = []
+                st.node.vsr_node.groups[gidx].install_checkpoint(cp_op, cp_view, cp_checksum, now_ms, mut raw_fx)
+            }
+            let _ = st.node.evict_over_budget_tick(now_ms, mut vsr_effects)
+            if st.limits.cgroup_memory_limit_bytes > 0u64 {
+                st.trim_requested = true
+            }
+            if st.wal.enabled {
+                match try st.wal.persist_meta(st.node) {
+                    .Ok(_) => rx_wal_gc_for_node(mut st.wal, st.node),
+                    .Err(e) => {
+                        std.sys.Stdio.eprintln("solen: learner WAL post-install meta persist failed: $e")
+                        rx_cluster_sync_wal_io_failed(mut st, mut poll, opt_tune_ring, client_listen_raw, now_ms, mut vsr_effects)
+                        return
+                    },
+                }
+            }
+            let ready_frame = BusFrame.LearnerReady {
+                group_id,
+                node_id: st.self_node_id,
+                op: cp_op,
+            }
+            if inbound_id_opt is .Some(inb_id) {
+                rx_enqueue_inbound_frame(mut st, inb_id, ready_frame)
+            }
+            let all_pids = st.peers.keys()
+            for pi in 0u64..all_pids.len() {
+                let _ = rx_enqueue_peer_vsr_frame(
+                    mut st,
+                    mut poll,
+                    opt_tune_ring,
+                    all_pids[pi],
+                    ready_frame,
+                    now_ms,
+                )
+            }
+        }
+        return
+    }
+
+    let use_op = cp_op
+    let use_view = cp_view
+    let use_ck = cp_checksum
+    if use_op == 0u64 && use_view == 0u64 && use_ck == 0u64 {
+        if st.pending_cp.get_view(group_id) is .Some(p) {
+            use_op = p.cp_op
+            use_view = p.cp_view
+            use_ck = p.cp_checksum
+        }
+    }
+    if st.node.vsr_node.router.num_nodes > 1u8 {
+        let grp = st.node.vsr_node.groups[gidx]
+        let need_cp_recover = (grp.status is .Recovering) && use_op > grp.checkpoint_op
+        if use_op == 0u64 || (use_op <= grp.commit_op && !need_cp_recover) {
+            return
+        }
+    }
+    // CRITICAL DISK-BEFORE-VSR ORDERING: durably persist snapshot BEFORE advancing VSR `checkpoint_op`!
+    if st.wal.enabled {
+        let persist_ok: bool = match try st.wal.persist_received_snapshot(
+            st.node,
+            group_id,
+            use_op,
+            use_view,
+            use_ck,
+            data,
+        ) {
+            .Ok(_) => {
+                if gidx < st.last_snap_op.len() {
+                    st.last_snap_op[gidx] = use_op
+                }
+                true
+            },
+            .Err(e) => {
+                std.sys.Stdio.eprintln("solen: backup WAL snapshot persist failed (aborting VSR install): $e")
+                false
+            },
+        }
+        if !persist_ok {
+            st.wal_io_failed = true
+            rx_cluster_sync_wal_io_failed(mut st, mut poll, opt_tune_ring, client_listen_raw, now_ms, mut vsr_effects)
+            return
+        }
+    }
+    let installed = st.node.install_group_checkpoint(
+        group_id,
+        data,
+        use_op,
+        use_view,
+        use_ck,
+        now_ms,
+        mut vsr_effects,
+    )
+    if installed {
+        let _ = st.pending_cp.remove(group_id)
+        let _ = st.node.evict_over_budget_tick(now_ms, mut vsr_effects)
+        if st.limits.cgroup_memory_limit_bytes > 0u64 {
+            st.trim_requested = true
+        }
+        if st.wal.enabled {
+            match try st.wal.persist_meta(st.node) {
+                .Ok(_) => rx_wal_gc_for_node(mut st.wal, st.node),
+                .Err(e) => {
+                    std.sys.Stdio.eprintln("solen: backup WAL post-install meta persist failed: $e")
+                    rx_cluster_sync_wal_io_failed(mut st, mut poll, opt_tune_ring, client_listen_raw, now_ms, mut vsr_effects)
+                },
+            }
+        }
+    }
+}
+
+/// Reassembles one inbound `BusFrame.CheckpointChunk` into bounded `st.cp_reassembly[group_id]`,
+/// acknowledges contiguous progress via `BusFrame.CheckpointChunkAck`, and installs the complete
+/// snapshot via `rx_cluster_install_received_checkpoint` once all chunks arrive.
+priv fn rx_cluster_handle_checkpoint_chunk(
+    mut st: RxClusterState,
+    mut poll: std.sys.Poller,
+    opt_tune_ring: Option<std.sys.Uring>,
+    client_listen_raw: i32,
+    inbound_id_opt: Option<u64>,
+    peer_node_id_opt: Option<u16>,
+    group_id: u16,
+    cp_op: u64,
+    cp_view: u64,
+    cp_checksum: u64,
+    chunk_idx: u32,
+    total_chunks: u32,
+    total_bytes: u64,
+    move data: Vec<u8>,
+    now_ms: u64,
+    mut vsr_effects: Vec<vsr.Effect>,
+) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Stdio, OpenSslTls } {
+    if total_chunks == 0u32
+        || chunk_idx >= total_chunks
+        || total_bytes == 0u64
+        || total_bytes > RX_CP_REASSEMBLY_MAX_BYTES
+        || data.len() > BUS_CHECKPOINT_CHUNK_MAX_BYTES
+    {
+        return
+    }
+    let tc_u64 = total_chunks.to_u64()
+    if tc_u64 > (RX_CP_REASSEMBLY_MAX_BYTES / BUS_CHECKPOINT_CHUNK_MAX_BYTES) + 2u64 {
+        return
+    }
+    let gidx = group_id.to_u64()
+    if st.node.vsr_node.router.num_nodes > 1u8
+        && gidx < st.node.vsr_node.groups.len()
+        && !st.node.vsr_node.groups[gidx].retired
+        && cp_op > 0u64
+        && st.node.vsr_node.groups[gidx].commit_op >= cp_op
+        && !((st.node.vsr_node.groups[gidx].status is .Recovering)
+            && cp_op > st.node.vsr_node.groups[gidx].checkpoint_op)
+    {
+        let ack_done = BusFrame.CheckpointChunkAck {
+            group_id,
+            snapshot_op: cp_op,
+            next_chunk_idx: total_chunks,
+        }
+        if inbound_id_opt is .Some(inb_id) {
+            rx_enqueue_inbound_frame(mut st, inb_id, ack_done)
+        } else if peer_node_id_opt is .Some(pnid) {
+            let _ = rx_enqueue_peer_vsr_frame(mut st, mut poll, opt_tune_ring, pnid, ack_done, now_ms)
+        }
+        // Release any stale in-flight reassembly slot for `group_id` immediately so `pod_cp_rx_active`
+        // cannot stay pinned until the idle sweep timeout after VSR/GroupConfig already caught up.
+        if st.cp_reassembly.remove(group_id).is_some() {
+            rx_cp_tx_release_raw(st.pod_cp_rx_active, st.limits.cgroup_memory_limit_bytes)
+            if st.limits.cgroup_memory_limit_bytes > 0u64 {
+                st.trim_requested = true
+            }
+        }
+        return
+    }
+    let existing = st.cp_reassembly.remove(group_id)
+    let state: RxCpReassembly = match move existing {
+        .Some(cur) => {
+            if cur.cp_op > cp_op {
+                st.cp_reassembly.insert(group_id, move cur)
+                return
+            }
+            if cur.cp_op == cp_op
+                && cur.cp_view == cp_view
+                && cur.cp_checksum == cp_checksum
+                && cur.total_chunks == total_chunks
+                && cur.total_bytes == total_bytes
+            {
+                move cur
+            } else {
+                RxCpReassembly {
+                    group_id,
+                    cp_op,
+                    cp_view,
+                    cp_checksum,
+                    total_chunks,
+                    total_bytes,
+                    received_count: 0u32,
+                    contiguous_idx: 0u32,
+                    received_flags: Vec.filled<bool>(tc_u64, false),
+                    chunks: Vec.filled<Vec<u8>>(tc_u64, []),
+                    buf: [],
+                    updated_ms: now_ms,
+                }
+            }
+        },
+        .None => {
+            if st.cp_reassembly.len() >= RX_CP_REASSEMBLY_MAX_GROUPS {
+                return
+            }
+            if st.limits.cgroup_memory_limit_bytes > 0u64
+                && !rx_cp_tx_try_reserve_raw(
+                    st.pod_cp_rx_active,
+                    st.limits.cgroup_memory_limit_bytes,
+                    st.cp_reassembly.len(),
+                )
+            {
+                return
+            }
+            RxCpReassembly {
+                group_id,
+                cp_op,
+                cp_view,
+                cp_checksum,
+                total_chunks,
+                total_bytes,
+                received_count: 0u32,
+                contiguous_idx: 0u32,
+                received_flags: Vec.filled<bool>(tc_u64, false),
+                chunks: Vec.filled<Vec<u8>>(tc_u64, []),
+                buf: [],
+                updated_ms: now_ms,
+            }
+        },
+    }
+
+    let ci = chunk_idx.to_u64()
+    if ci < state.received_flags.len() && !state.received_flags[ci] {
+        state.received_flags[ci] = true
+        state.chunks[ci] = move data
+        state.received_count += 1u32
+    }
+    while state.contiguous_idx < state.total_chunks && state.received_flags[state.contiguous_idx.to_u64()] {
+        state.contiguous_idx += 1u32
+    }
+    state.updated_ms = now_ms
+
+    let ack_frame = BusFrame.CheckpointChunkAck {
+        group_id,
+        snapshot_op: cp_op,
+        next_chunk_idx: state.contiguous_idx,
+    }
+    if inbound_id_opt is .Some(inb_id) {
+        rx_enqueue_inbound_frame(mut st, inb_id, ack_frame)
+    } else if peer_node_id_opt is .Some(pnid) {
+        let _ = rx_enqueue_peer_vsr_frame(mut st, mut poll, opt_tune_ring, pnid, ack_frame, now_ms)
+    }
+
+    if state.received_count >= state.total_chunks {
+        let out = std.bytes.Bytes.with_capacity(state.total_bytes)
+        for i in 0u64..state.chunks.len() {
+            out.push_bytes(state.chunks[i].view_of())
+            state.chunks[i] = []
+        }
+        // Release raw chunk buffers BEFORE installing the shadow DashTable to avoid 3x peak RAM.
+        state.chunks.clear()
+        let joined = std.bytes.Bytes.into_vec(move out)
+        if joined.len() == state.total_bytes {
+            rx_cluster_install_received_checkpoint(
+                mut st,
+                mut poll,
+                opt_tune_ring,
+                client_listen_raw,
+                inbound_id_opt,
+                group_id,
+                cp_op,
+                cp_view,
+                cp_checksum,
+                joined.view_of(),
+                now_ms,
+                mut vsr_effects,
+            )
+        }
+        joined.clear()
+        rx_cp_tx_release_raw(st.pod_cp_rx_active, st.limits.cgroup_memory_limit_bytes)
+        if st.limits.cgroup_memory_limit_bytes > 0u64 {
+            st.trim_requested = true
+        }
+    } else {
+        st.cp_reassembly.insert(group_id, move state)
+    }
+}
+
+/// Evicts stalled or already-superseded incomplete chunked checkpoint reassembly buffers and
+/// releases `pod_cp_rx_active` immediately so other groups never stall waiting for a 60s timeout.
+priv fn rx_cluster_sweep_cp_reassembly(mut st: RxClusterState, now_ms: u64) {
+    if st.cp_reassembly.is_empty() {
+        return
+    }
+    let timeout_ms = if st.limits.cgroup_memory_limit_bytes > 0u64 {
+        10_000u64
+    } else {
+        RX_CP_REASSEMBLY_TIMEOUT_MS
+    }
+    let gids = st.cp_reassembly.keys()
+    for i in 0u64..gids.len() {
+        let gid = gids[i]
+        let gidx = gid.to_u64()
+        let drop_entry = match st.cp_reassembly.get_view(gid) {
+            .Some(r) => {
+                let stale = now_ms >= r.updated_ms + timeout_ms
+                let caught_up = st.node.vsr_node.router.num_nodes > 1u8
+                    && gidx < st.node.vsr_node.groups.len()
+                    && !st.node.vsr_node.groups[gidx].retired
+                    && r.cp_op > 0u64
+                    && st.node.vsr_node.groups[gidx].commit_op >= r.cp_op
+                    && !((st.node.vsr_node.groups[gidx].status is .Recovering)
+                        && r.cp_op > st.node.vsr_node.groups[gidx].checkpoint_op)
+                stale || caught_up
+            },
+            .None => false,
+        }
+        if drop_entry {
+            if st.cp_reassembly.remove(gid).is_some() {
+                rx_cp_tx_release_raw(st.pod_cp_rx_active, st.limits.cgroup_memory_limit_bytes)
+                if st.limits.cgroup_memory_limit_bytes > 0u64 {
+                    st.trim_requested = true
+                }
+            }
+        }
+    }
+}
+
+/// Dispatches a `CLUSTER SWAP` or `CLUSTER REMOVEVOTER` control command to `target_node_id` via `ProxyReq`.
+priv fn rx_cluster_send_control_cmd(
+    mut st: RxClusterState,
+    mut poll: std.sys.Poller,
+    opt_tune_ring: Option<std.sys.Uring>,
+    target_node_id: u16,
+    cmd: RespCommand,
+    now_ms: u64,
+) -> bool needs { std.sys.Poll, std.sys.Net, std.sys.Dns, OpenSslTls } {
+    let raw_buf = std.bytes.Bytes.new()
+    encode_resp_command_raw(cmd, mut raw_buf)
+    let req_id = st.next_proxy_req_id
+    st.next_proxy_req_id += 1u64
+    let frame = BusFrame.ProxyReq {
+        req_id,
+        resp3: false,
+        raw_cmd: std.bytes.Bytes.into_vec(move raw_buf),
+    }
+    rx_enqueue_peer_vsr_frame(mut st, mut poll, opt_tune_ring, target_node_id, frame, now_ms)
+}
+
+priv fn rx_u16_to_bytes(v: u16) -> Vec<u8> {
+    let s: str = ""
+    std.text.push_u64(mut s, v.to_u64())
+    std.bytes.of_str(s)
+}
+
+priv fn rx_vec_contains_u16(xs: [u16], needle: u16) -> bool {
+    for i in 0u64..xs.len() {
+        if xs[i] == needle {
+            return true
+        }
+    }
+    false
+}
+
+/// Plans balanced RF-preserving swaps for all `G` groups onto `target_nodes` (sorted ascending)
+/// and dispatches each group's swap chain to its current primary.
+priv fn rx_gcd_u64(a_in: u64, b_in: u64) -> u64 {
+    let a = a_in
+    let b = b_in
+    while b != 0u64 {
+        let r = a % b
+        a = b
+        b = r
+    }
+    if a == 0u64 { 1u64 } else { a }
+}
+
+/// Computes the count of locally owned non-retired groups currently reconfiguring
+/// (either active in `st.group_swaps` or holding a voter count != `target_rf`).
+priv fn rx_cluster_compute_local_reconfiguring_groups(st: RxClusterState) -> u64 {
+    let rf = st.node.placement.replication_factor.to_u64()
+    let is_cluster = st.node.vsr_node.router.num_nodes > 1u8
+    let cnt: u64 = 0u64
+    let g_count = st.node.placement.groups.len()
+    for g in 0u64..g_count {
+        if !st.node.owns_group(g) {
+            continue
+        }
+        let gid = g.to_u16()
+        if st.group_swaps.contains(gid) {
+            cnt += 1u64
+        } else if is_cluster
+            && rf > 0u64
+            && g < st.node.vsr_node.groups.len()
+            && !st.node.vsr_node.groups[g].retired
+            && st.node.vsr_node.groups[g].voters.len() != rf
+        {
+            cnt += 1u64
+        }
+    }
+    cnt
+}
+
+/// Syncs `st.node.live_reconfiguring_groups` across this core and sibling cores so
+/// `CLUSTER INFO` and `CLUSTER UPGRADE FINALIZE` always reflect live reactor swaps.
+priv fn rx_cluster_sync_live_reconfiguring_groups(mut st: RxClusterState) {
+    let local_cnt = rx_cluster_compute_local_reconfiguring_groups(st)
+    if st.core_id < st.core_reconfiguring_counts.len() {
+        st.core_reconfiguring_counts[st.core_id] = local_cnt
+        let total: u64 = 0u64
+        for ci in 0u64..st.core_reconfiguring_counts.len() {
+            total += st.core_reconfiguring_counts[ci]
+        }
+        st.node.live_reconfiguring_groups = total
+    } else {
+        st.node.live_reconfiguring_groups = local_cnt
+    }
+    if st.num_cores > 1u64 && local_cnt != st.last_local_reconf_count {
+        st.last_local_reconf_count = local_cnt
+        for tc in 0u64..st.num_cores {
+            if tc != st.core_id {
+                st.extra_core_msgs.push((tc, RxCoreMsg.ReconfigCount {
+                    from_core: st.core_id,
+                    count: local_cnt,
+                }))
+            }
+        }
+    }
+}

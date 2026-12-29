@@ -1,0 +1,1717 @@
+namespace solen
+
+priv fn ext_store_zset_pop_one(
+    mut store: GroupStore,
+    key: [u8],
+    is_max: bool,
+    now_ms: u64,
+) -> Option<(Vec<u8>, f64)> {
+    let h = hash_key(key)
+    let .Some(loc) = eng_store_locate_live_mut(mut store, key, h, now_ms) else {
+        return .None
+    }
+    if store.table.get_at_meta(loc.0, loc.1, loc.2).val_type != ValueType.ZSet {
+        return .None
+    }
+    let .Some(val) = store.table.take_at_val(loc.0, loc.1, loc.2) else {
+        return .None
+    }
+    let old_bytes = val.approx_bytes()
+    match move val {
+        .ZSet { val: z } => {
+            let mz = move z
+            let popped = if is_max { mz.zpopmax(1u64) } else { mz.zpopmin(1u64) }
+            if mz.len() == 0u64 {
+                let _ = store.table.remove_at(loc.0, loc.1, loc.2, 0u64)
+                store.table.sub_bytes(old_bytes)
+            } else {
+                let updated = CompactVal.ZSet { val: move mz }
+                let new_bytes = updated.approx_bytes()
+                store.table.put_at_val(loc.0, loc.1, loc.2, move updated, old_bytes, new_bytes)
+            }
+            if popped.is_empty() {
+                .None
+            } else {
+                .Some((popped[0u64].0.clone(), popped[0u64].1))
+            }
+        },
+        other => {
+            store.table.put_at_val(loc.0, loc.1, loc.2, move other, old_bytes, old_bytes)
+            .None
+        },
+    }
+}
+
+/// Wakes parked `XREAD BLOCK` waiters watching stream `key` when a new entry arrives.
+priv fn eng_ext_wake_xread_standalone(
+    mut node: SolenNode,
+    gid: u16,
+    key: [u8],
+    now_ms: u64,
+) {
+    let gidx = gid.to_u64()
+    if node.xread_waiters.is_empty() || gidx >= node.stores.len() {
+        return
+    }
+    let h = hash_key(key)
+    let .Some(loc) = node.stores[gidx].table.locate(key, h) else { return }
+    let meta = node.stores[gidx].table.get_at_meta(loc.0, loc.1, loc.2)
+    if eng_is_expired(meta, now_ms) || meta.val_type != ValueType.Stream {
+        return
+    }
+    let kept: Vec<EngXReadWaiter> = []
+    let all = std.mem.take(mut node.xread_waiters)
+    for w in move all {
+        let matched_after: Option<StreamId> = for si in 0u64..w.streams.len() {
+            if std.bytes.eq(w.streams[si].0.view_of(), key) {
+                break .Some(w.streams[si].1)
+            }
+        } else {
+            .None
+        }
+        let .Some(after_id) = matched_after else {
+            kept.push(move w)
+            continue
+        }
+        let entries: Vec<StreamEntry> = match node.stores[gidx].table.get_at_val(loc.0, loc.1, loc.2) {
+            .Some(v) => match v {
+                .Stream { val } => val.xread_after(after_id, w.count_opt),
+                _ => [],
+            },
+            .None => [],
+        }
+        if entries.is_empty() {
+            kept.push(move w)
+            continue
+        }
+        let out = std.bytes.Bytes.new()
+        let res_vec: Vec<(Vec<u8>, Vec<StreamEntry>)> = [(std.slice.to_vec(key), move entries)]
+        ext_write_xread_results(res_vec.view_of(), w.resp3, mut out)
+        node.pending_async_replies.push(CompletedReply {
+            conn_id: w.conn_id,
+            bytes: std.bytes.Bytes.into_vec(move out),
+        })
+    }
+    node.xread_waiters = move kept
+}
+
+/// Wakes parked `BLMPOP` (`is_zset == false`) or `BZMPOP` (`is_zset == true`) waiters watching `key`.
+priv fn eng_ext_wake_mpop_standalone(
+    mut node: SolenNode,
+    gid: u16,
+    key: [u8],
+    is_zset: bool,
+    now_ms: u64,
+) {
+    let gidx = gid.to_u64()
+    if node.mpop_waiters.is_empty() || gidx >= node.stores.len() {
+        return
+    }
+    let kept: Vec<EngMpopWaiter> = []
+    let all = std.mem.take(mut node.mpop_waiters)
+    for w in move all {
+        if w.is_zset != is_zset {
+            kept.push(move w)
+            continue
+        }
+        let watches = for ki in 0u64..w.keys.len() {
+            if std.bytes.eq(w.keys[ki].view_of(), key) {
+                break true
+            }
+        } else {
+            false
+        }
+        if !watches {
+            kept.push(move w)
+            continue
+        }
+        if !is_zset {
+            if ext_store_list_len(mut node.stores[gidx], key, now_ms) == 0u64 {
+                kept.push(move w)
+                continue
+            }
+            let popped: Vec<Vec<u8>> = []
+            for _ in 0u64..w.count {
+                let .Some(el) = ext_store_list_pop_one(mut node.stores[gidx], key, !w.is_max_or_right, now_ms) else {
+                    break
+                }
+                popped.push(move el)
+            }
+            if popped.is_empty() {
+                kept.push(move w)
+                continue
+            }
+            eng_touch_key_version(mut node, key)
+            let out = std.bytes.Bytes.new()
+            resp_write_array_header(mut out, 2u64)
+            resp_write_bulk(mut out, key)
+            resp_write_array_header(mut out, popped.len())
+            for pi in 0u64..popped.len() {
+                resp_write_bulk(mut out, popped[pi].view_of())
+            }
+            node.pending_async_replies.push(CompletedReply {
+                conn_id: w.conn_id,
+                bytes: std.bytes.Bytes.into_vec(move out),
+            })
+        } else {
+            if ext_store_zset_len(mut node.stores[gidx], key, now_ms) == 0u64 {
+                kept.push(move w)
+                continue
+            }
+            let popped: Vec<(Vec<u8>, f64)> = []
+            for _ in 0u64..w.count {
+                let .Some(pair) = ext_store_zset_pop_one(mut node.stores[gidx], key, w.is_max_or_right, now_ms) else {
+                    break
+                }
+                popped.push(move pair)
+            }
+            if popped.is_empty() {
+                kept.push(move w)
+                continue
+            }
+            eng_touch_key_version(mut node, key)
+            let out = std.bytes.Bytes.new()
+            resp_write_array_header(mut out, 2u64)
+            resp_write_bulk(mut out, key)
+            resp_write_array_header(mut out, popped.len())
+            for pi in 0u64..popped.len() {
+                resp_write_array_header(mut out, 2u64)
+                resp_write_bulk(mut out, popped[pi].0.view_of())
+                resp_write_double(mut out, popped[pi].1, w.resp3)
+            }
+            node.pending_async_replies.push(CompletedReply {
+                conn_id: w.conn_id,
+                bytes: std.bytes.Bytes.into_vec(move out),
+            })
+        }
+    }
+    node.mpop_waiters = move kept
+}
+
+/// Wakes blocked list waiters (`BLPOP`, `BRPOP`, `BLMOVE`, `BLMPOP`) in standalone RF=1 mode.
+priv fn eng_ext_wake_list_standalone(
+    mut node: SolenNode,
+    gid: u16,
+    key: [u8],
+    max_wakes: u64,
+    now_ms: u64,
+) {
+    let gidx = gid.to_u64()
+    if gidx >= node.stores.len() {
+        return
+    }
+    if node.blocking.is_empty() {
+        if !node.mpop_waiters.is_empty() {
+            eng_ext_wake_mpop_standalone(mut node, gid, key, false, now_ms)
+        }
+        return
+    }
+    let rem = max_wakes
+    let chain_dsts: Vec<(u16, Vec<u8>)> = []
+    while rem > 0u64 && node.blocking.has_waiters_for_key(key) {
+        if ext_store_list_len(mut node.stores[gidx], key, now_ms) == 0u64 {
+            break
+        }
+        let .Some(w) = node.blocking.pop_waiter_for_key(key) else {
+            break
+        }
+        match move w.op {
+            .BlPop => {
+                if ext_store_list_pop_one(mut node.stores[gidx], key, true, now_ms) is .Some(elem) {
+                    eng_touch_key_version(mut node, key)
+                    let out = std.bytes.Bytes.new()
+                    resp_write_array_header(mut out, 2u64)
+                    resp_write_bulk(mut out, key)
+                    resp_write_bulk(mut out, elem.view_of())
+                    node.pending_async_replies.push(CompletedReply {
+                        conn_id: w.conn_id,
+                        bytes: std.bytes.Bytes.into_vec(move out),
+                    })
+                    rem -= 1u64
+                }
+            },
+            .BrPop => {
+                if ext_store_list_pop_one(mut node.stores[gidx], key, false, now_ms) is .Some(elem) {
+                    eng_touch_key_version(mut node, key)
+                    let out = std.bytes.Bytes.new()
+                    resp_write_array_header(mut out, 2u64)
+                    resp_write_bulk(mut out, key)
+                    resp_write_bulk(mut out, elem.view_of())
+                    node.pending_async_replies.push(CompletedReply {
+                        conn_id: w.conn_id,
+                        bytes: std.bytes.Bytes.into_vec(move out),
+                    })
+                    rem -= 1u64
+                }
+            },
+            .BlMove { src_left, dst_left, dst_key } => {
+                if ext_store_list_pop_one(mut node.stores[gidx], key, src_left, now_ms) is .Some(elem) {
+                    let dslot = vsr.redis_hash_slot(dst_key.view_of())
+                    let dgid = node.placement.group_for_slot(dslot)
+                    let didx = dgid.to_u64()
+                    let out = std.bytes.Bytes.new()
+                    if didx < node.stores.len()
+                        && ext_store_list_push_one(mut node.stores[didx], dst_key.view_of(), dst_left, elem.clone(), now_ms)
+                    {
+                        eng_touch_key_version(mut node, key)
+                        eng_touch_key_version(mut node, dst_key.view_of())
+                        resp_write_bulk(mut out, elem.view_of())
+                        chain_dsts.push((dgid, move dst_key))
+                    } else {
+                        // Restore popped item if destination is WRONGTYPE.
+                        let _ = ext_store_list_push_one(mut node.stores[gidx], key, src_left, move elem, now_ms)
+                        eng_write_kv_err(mut out, KvError.WrongType)
+                    }
+                    node.pending_async_replies.push(CompletedReply {
+                        conn_id: w.conn_id,
+                        bytes: std.bytes.Bytes.into_vec(move out),
+                    })
+                    rem -= 1u64
+                }
+            },
+            .BzPopMin | .BzPopMax => {
+                let out = std.bytes.Bytes.new()
+                eng_write_kv_err(mut out, KvError.WrongType)
+                node.pending_async_replies.push(CompletedReply {
+                    conn_id: w.conn_id,
+                    bytes: std.bytes.Bytes.into_vec(move out),
+                })
+            },
+        }
+    }
+    for i in 0u64..chain_dsts.len() {
+        if node.blocking.has_waiters_for_key(chain_dsts[i].1.view_of()) || !node.mpop_waiters.is_empty() {
+            eng_ext_wake_list_standalone(mut node, chain_dsts[i].0, chain_dsts[i].1.view_of(), 1u64, now_ms)
+        }
+    }
+    if !node.mpop_waiters.is_empty() {
+        eng_ext_wake_mpop_standalone(mut node, gid, key, false, now_ms)
+    }
+}
+
+/// Wakes blocked sorted-set waiters (`BZPOPMIN`, `BZPOPMAX`, `BZMPOP`) in standalone RF=1 mode.
+priv fn eng_ext_wake_zset_standalone(
+    mut node: SolenNode,
+    gid: u16,
+    key: [u8],
+    max_wakes: u64,
+    now_ms: u64,
+) {
+    let gidx = gid.to_u64()
+    if gidx >= node.stores.len() {
+        return
+    }
+    if node.blocking.is_empty() {
+        if !node.mpop_waiters.is_empty() {
+            eng_ext_wake_mpop_standalone(mut node, gid, key, true, now_ms)
+        }
+        return
+    }
+    let rem = max_wakes
+    while rem > 0u64 && node.blocking.has_waiters_for_key(key) {
+        if ext_store_zset_len(mut node.stores[gidx], key, now_ms) == 0u64 {
+            break
+        }
+        let .Some(w) = node.blocking.pop_waiter_for_key(key) else {
+            break
+        }
+        match w.op {
+            .BzPopMin | .BzPopMax => {
+                let is_max = w.op is .BzPopMax
+                if ext_store_zset_pop_one(mut node.stores[gidx], key, is_max, now_ms) is .Some(pair) {
+                    eng_touch_key_version(mut node, key)
+                    let out = std.bytes.Bytes.new()
+                    resp_write_array_header(mut out, 3u64)
+                    resp_write_bulk(mut out, key)
+                    resp_write_bulk(mut out, pair.0.view_of())
+                    resp_write_double(mut out, pair.1, w.resp3)
+                    node.pending_async_replies.push(CompletedReply {
+                        conn_id: w.conn_id,
+                        bytes: std.bytes.Bytes.into_vec(move out),
+                    })
+                    rem -= 1u64
+                }
+            },
+            _ => {
+                let out = std.bytes.Bytes.new()
+                eng_write_kv_err(mut out, KvError.WrongType)
+                node.pending_async_replies.push(CompletedReply {
+                    conn_id: w.conn_id,
+                    bytes: std.bytes.Bytes.into_vec(move out),
+                })
+            },
+        }
+    }
+    if !node.mpop_waiters.is_empty() {
+        eng_ext_wake_mpop_standalone(mut node, gid, key, true, now_ms)
+    }
+}
+
+/// Inspects a committed op payload to extract `(kind: 0=list 1=zset 2=stream, key, count)` for wakeup checks.
+priv fn ext_extract_push_wakeup_target(payload: [u8]) -> Option<(u8, Vec<u8>, u64)> {
+    if payload.len() < 4u64 || payload[0u64] != ENG_OP_MAGIC {
+        return .None
+    }
+    let opcode = payload[3u64]
+    let r = std.bytes.Reader.new(payload)
+    let .Some(_) = r.skip(4u64) else { return .None }
+    if opcode == ENG_OP_LPUSH || opcode == ENG_OP_RPUSH {
+        let .Some(key) = eng_read_len_vec(mut r) else { return .None }
+        let .Some(cnt) = r.u32_le() else { return .None }
+        return .Some((0u8, move key, cnt.to_u64()))
+    }
+    if opcode == ENG_OP_LMOVE {
+        let .Some(_) = r.skip(2u64) else { return .None }
+        let .Some(_) = eng_read_len_vec(mut r) else { return .None }
+        let .Some(dst) = eng_read_len_vec(mut r) else { return .None }
+        return .Some((0u8, move dst, 1u64))
+    }
+    if opcode == ENG_OP_ZADD {
+        let .Some(_) = r.skip(1u64) else { return .None }
+        let .Some(key) = eng_read_len_vec(mut r) else { return .None }
+        let .Some(cnt) = r.u32_le() else { return .None }
+        return .Some((1u8, move key, cnt.to_u64()))
+    }
+    if opcode == ENG_OP_XADD {
+        let .Some(_) = r.skip(45u64) else { return .None }
+        let .Some(key) = eng_read_len_vec(mut r) else { return .None }
+        return .Some((2u8, move key, 1u64))
+    }
+    .None
+}
+
+priv fn eng_ext_wake_after_op_standalone(
+    mut node: SolenNode,
+    gid: u16,
+    payload: [u8],
+    now_ms: u64,
+) {
+    let .Some(info) = ext_extract_push_wakeup_target(payload) else {
+        return
+    }
+    if info.0 == 0u8 {
+        eng_ext_wake_list_standalone(mut node, gid, info.1.view_of(), info.2, now_ms)
+    } else if info.0 == 1u8 {
+        eng_ext_wake_zset_standalone(mut node, gid, info.1.view_of(), info.2, now_ms)
+    } else {
+        eng_ext_wake_xread_standalone(mut node, gid, info.1.view_of(), now_ms)
+    }
+}
+
+/// Wakes blocked waiters on a cluster primary by proposing replicated pop ops via Multi-VSR+,
+/// ensuring primary and backups converge byte-for-byte before the woken client receives the item.
+priv fn eng_ext_wake_after_op_cluster(
+    mut node: SolenNode,
+    gid: u16,
+    payload: [u8],
+    now_ms: u64,
+    mut vsr_effects: Vec<vsr.Effect>,
+) {
+    let gidx = gid.to_u64()
+    if gidx >= node.stores.len() || gidx >= node.vsr_node.groups.len() {
+        return
+    }
+    let .Some(info) = ext_extract_push_wakeup_target(payload) else {
+        return
+    }
+    if info.0 == 2u8 {
+        if !node.xread_waiters.is_empty() {
+            eng_ext_wake_xread_standalone(mut node, gid, info.1.view_of(), now_ms)
+        }
+        return
+    }
+    if node.blocking.is_empty() {
+        return
+    }
+    let is_zset = info.0 == 1u8
+    let key = move info.1
+    let pushed = info.2
+    if !node.blocking.has_waiters_for_key(key.view_of()) {
+        return
+    }
+    let avail = if is_zset {
+        ext_store_zset_len(mut node.stores[gidx], key.view_of(), now_ms)
+    } else {
+        ext_store_list_len(mut node.stores[gidx], key.view_of(), now_ms)
+    }
+    let wakes = if pushed < avail { pushed } else { avail }
+    for _ in 0u64..wakes {
+        if !node.blocking.has_waiters_for_key(key.view_of()) {
+            break
+        }
+        if node.pending.len() >= ENG_MAX_PENDING_WAITERS {
+            break
+        }
+        let .Some(w) = node.blocking.pop_waiter_for_key(key.view_of()) else {
+            break
+        }
+        let op_buf = std.bytes.Bytes.with_capacity(32u64 + key.len())
+        let khs: Vec<u64> = [hash_key(key.view_of())]
+        match move w.op {
+            .BlPop => {
+                eng_push_op_header(mut op_buf, gid, ENG_OP_BLPOP_NOW)
+                op_buf.push_byte(1u8)
+                op_buf.push_u32_le(1u32)
+                eng_push_len_bytes(mut op_buf, key.view_of())
+            },
+            .BrPop => {
+                eng_push_op_header(mut op_buf, gid, ENG_OP_BLPOP_NOW)
+                op_buf.push_byte(0u8)
+                op_buf.push_u32_le(1u32)
+                eng_push_len_bytes(mut op_buf, key.view_of())
+            },
+            .BlMove { src_left, dst_left, dst_key } => {
+                eng_push_op_header(mut op_buf, gid, ENG_OP_LMOVE)
+                op_buf.push_byte(if src_left { 1u8 } else { 0u8 })
+                op_buf.push_byte(if dst_left { 1u8 } else { 0u8 })
+                eng_push_len_bytes(mut op_buf, key.view_of())
+                eng_push_len_bytes(mut op_buf, dst_key.view_of())
+                khs.push(hash_key(dst_key.view_of()))
+            },
+            .BzPopMin => {
+                eng_push_op_header(mut op_buf, gid, ENG_OP_ZPOP)
+                op_buf.push_byte(0u8)
+                op_buf.push_byte(1u8)
+                op_buf.push_u64_le(1u64)
+                eng_push_len_bytes(mut op_buf, key.view_of())
+            },
+            .BzPopMax => {
+                eng_push_op_header(mut op_buf, gid, ENG_OP_ZPOP)
+                op_buf.push_byte(1u8)
+                op_buf.push_byte(1u8)
+                op_buf.push_u64_le(1u64)
+                eng_push_len_bytes(mut op_buf, key.view_of())
+            },
+        }
+        let req_id = node.next_req_id
+        node.next_req_id += 1u64
+        let raw_fx: Vec<vsr.Effect> = []
+        let prop = try node.vsr_node.groups[gidx].propose(
+            std.bytes.Bytes.into_vec(move op_buf),
+            khs.view_of(),
+            req_id,
+            now_ms,
+            mut raw_fx,
+        )
+        if prop is .Ok(op_num) {
+            node.pending.push(PendingWaiter {
+                group_id: gid,
+                op: op_num,
+                req_id,
+                conn_id: w.conn_id,
+                resp3: w.resp3,
+            })
+            for fx in move raw_fx {
+                vsr_effects.push(move fx)
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Extended Deterministic State Machine Appliers (`30..=71`)
+// ---------------------------------------------------------------------------
+
+priv fn ext_encode_score_bound(b: ScoreBound, mut out: std.bytes.Bytes) {
+    match b {
+        .NegInf => {
+            out.push_byte(0u8)
+            out.push_u64_le(0u64)
+        },
+        .PosInf => {
+            out.push_byte(1u8)
+            out.push_u64_le(0u64)
+        },
+        .Incl { val } => {
+            out.push_byte(2u8)
+            out.push_u64_le(std.f64.to_bits(val))
+        },
+        .Excl { val } => {
+            out.push_byte(3u8)
+            out.push_u64_le(std.f64.to_bits(val))
+        },
+    }
+}
+
+priv fn ext_decode_score_bound(mut r: std.bytes.Reader) -> Option<ScoreBound> {
+    let .Some(kind) = r.u8() else { return .None }
+    let .Some(bits) = r.u64_le() else { return .None }
+    if kind == 0u8 {
+        .Some(ScoreBound.NegInf)
+    } else if kind == 1u8 {
+        .Some(ScoreBound.PosInf)
+    } else if kind == 2u8 {
+        .Some(ScoreBound.Incl { val: std.f64.from_bits(bits) })
+    } else {
+        .Some(ScoreBound.Excl { val: std.f64.from_bits(bits) })
+    }
+}
+
+priv fn ext_encode_lex_bound(b: LexBound, mut out: std.bytes.Bytes) {
+    match b {
+        .NegInf => {
+            out.push_byte(0u8)
+            eng_push_len_bytes(mut out, b"")
+        },
+        .PosInf => {
+            out.push_byte(1u8)
+            eng_push_len_bytes(mut out, b"")
+        },
+        .Incl { bytes } => {
+            out.push_byte(2u8)
+            eng_push_len_bytes(mut out, bytes.view_of())
+        },
+        .Excl { bytes } => {
+            out.push_byte(3u8)
+            eng_push_len_bytes(mut out, bytes.view_of())
+        },
+    }
+}
+
+priv fn ext_decode_lex_bound(mut r: std.bytes.Reader) -> Option<LexBound> {
+    let .Some(kind) = r.u8() else { return .None }
+    let .Some(bytes) = eng_read_len_vec(mut r) else { return .None }
+    if kind == 0u8 {
+        .Some(LexBound.NegInf)
+    } else if kind == 1u8 {
+        .Some(LexBound.PosInf)
+    } else if kind == 2u8 {
+        .Some(LexBound.Incl { bytes: move bytes })
+    } else {
+        .Some(LexBound.Excl { bytes: move bytes })
+    }
+}
+
+priv fn ext_encode_stream_trim(trim_opt: Option<StreamTrim>, mut out: std.bytes.Bytes) {
+    match trim_opt {
+        .None => {
+            out.push_byte(0u8)
+            out.push_byte(0u8)
+            out.push_u64_le(0u64)
+            out.push_u64_le(0u64)
+            out.push_byte(0u8)
+            out.push_u64_le(0u64)
+        },
+        .Some(.MaxLen { threshold, mode, limit }) => {
+            out.push_byte(1u8)
+            out.push_byte(if mode is .Approx { 1u8 } else { 0u8 })
+            out.push_u64_le(threshold)
+            out.push_u64_le(0u64)
+            match limit {
+                .Some(l) => {
+                    out.push_byte(1u8)
+                    out.push_u64_le(l)
+                },
+                .None => {
+                    out.push_byte(0u8)
+                    out.push_u64_le(0u64)
+                },
+            }
+        },
+        .Some(.MinId { threshold, mode, limit }) => {
+            out.push_byte(2u8)
+            out.push_byte(if mode is .Approx { 1u8 } else { 0u8 })
+            out.push_u64_le(threshold.ms)
+            out.push_u64_le(threshold.seq)
+            match limit {
+                .Some(l) => {
+                    out.push_byte(1u8)
+                    out.push_u64_le(l)
+                },
+                .None => {
+                    out.push_byte(0u8)
+                    out.push_u64_le(0u64)
+                },
+            }
+        },
+    }
+}
+
+priv fn ext_decode_stream_trim(mut r: std.bytes.Reader) -> Option<Option<StreamTrim>> {
+    let .Some(tkind) = r.u8() else { return .None }
+    let .Some(tmode_b) = r.u8() else { return .None }
+    let .Some(ta) = r.u64_le() else { return .None }
+    let .Some(tb) = r.u64_le() else { return .None }
+    let .Some(has_lim) = r.u8() else { return .None }
+    let .Some(lim) = r.u64_le() else { return .None }
+    let mode = if tmode_b == 1u8 { StreamTrimMode.Approx } else { StreamTrimMode.Exact }
+    let lim_opt: Option<u64> = if has_lim == 1u8 { .Some(lim) } else { .None }
+    if tkind == 0u8 {
+        .Some(.None)
+    } else if tkind == 1u8 {
+        .Some(.Some(StreamTrim.MaxLen { threshold: ta, mode, limit: lim_opt }))
+    } else {
+        .Some(.Some(StreamTrim.MinId { threshold: StreamId { ms: ta, seq: tb }, mode, limit: lim_opt }))
+    }
+}
+
+priv fn ext_apply_incrbyfloat(
+    mut store: GroupStore,
+    mut r: std.bytes.Reader,
+    ts_ms: u64,
+    want_reply: bool,
+    mut out: std.bytes.Bytes,
+) -> bool {
+    let .Some(delta_bits) = r.u64_le() else { return false }
+    let delta = std.f64.from_bits(delta_bits)
+    let .Some(key) = eng_read_len_vec(mut r) else { return false }
+
+    if !std.f64.is_finite(delta) {
+        if want_reply {
+            resp_write_error(mut out, "ERR increment would produce NaN or Infinity")
+        }
+        return false
+    }
+
+    let h = hash_key(key.view_of())
+    let slot = vsr.redis_hash_slot(key.view_of())
+    if eng_store_locate_live_mut(mut store, key.view_of(), h, ts_ms) is .Some(loc) {
+        let meta = store.table.get_at_meta(loc.0, loc.1, loc.2)
+        if meta.val_type != ValueType.String {
+            if want_reply {
+                eng_write_kv_err(mut out, KvError.WrongType)
+            }
+            return false
+        }
+        let cur: f64 = match store.table.get_at_val(loc.0, loc.1, loc.2) {
+            .Some(v) => match v {
+                .Int { value } => value.to_f64(),
+                .Str { bytes } => {
+                    let .Some(parsed) = cv_parse_redis_f64(bytes.view_of()) else {
+                        if want_reply {
+                            resp_write_error(mut out, "ERR value is not a valid float")
+                        }
+                        return false
+                    }
+                    parsed
+                },
+                _ => {
+                    if want_reply {
+                        eng_write_kv_err(mut out, KvError.WrongType)
+                    }
+                    return false
+                },
+            },
+            .None => {
+                if want_reply {
+                    eng_write_kv_err(mut out, KvError.WrongType)
+                }
+                return false
+            },
+        }
+        let next_raw = cur + delta
+        if !std.f64.is_finite(next_raw) {
+            if want_reply {
+                resp_write_error(mut out, "ERR increment would produce NaN or Infinity")
+            }
+            return false
+        }
+        let next = if next_raw == 0.0f64 { 0.0f64 } else { next_raw }
+        let formatted = ext_format_f64(next)
+        let fbytes = std.bytes.of_str(formatted)
+        let .Some(old_v) = store.table.take_at_val(loc.0, loc.1, loc.2) else { return false }
+        let old_bytes = old_v.approx_bytes()
+        let new_v = CompactVal.Str { bytes: move fbytes }
+        let new_bytes = new_v.approx_bytes()
+        store.table.put_at_val(loc.0, loc.1, loc.2, move new_v, old_bytes, new_bytes)
+        if want_reply {
+            resp_write_bulk_str(mut out, formatted)
+        }
+        return true
+    }
+
+    let next = if delta == 0.0f64 { 0.0f64 } else { delta }
+    let formatted = ext_format_f64(next)
+    let cv = CompactVal.Str { bytes: std.bytes.of_str(formatted) }
+    let meta = EntryMeta { expire_at_ms: NO_EXPIRE, slot, val_type: ValueType.String }
+    eng_store_put_val(mut store, move key, h, meta, move cv, ts_ms)
+    if want_reply {
+        resp_write_bulk_str(mut out, formatted)
+    }
+    true
+}
+
+priv fn ext_apply_hincrby(
+    mut store: GroupStore,
+    mut r: std.bytes.Reader,
+    ts_ms: u64,
+    want_reply: bool,
+    mut out: std.bytes.Bytes,
+) -> bool {
+    let .Some(delta_bits) = r.u64_le() else { return false }
+    let delta = delta_bits.to_i64()
+    let .Some(key) = eng_read_len_vec(mut r) else { return false }
+    let .Some(field) = eng_read_len_vec(mut r) else { return false }
+
+    let h = hash_key(key.view_of())
+    let slot = vsr.redis_hash_slot(key.view_of())
+    if eng_store_locate_live_mut(mut store, key.view_of(), h, ts_ms) is .Some(loc) {
+        let meta = store.table.get_at_meta(loc.0, loc.1, loc.2)
+        if meta.val_type != ValueType.Hash {
+            if want_reply {
+                eng_write_kv_err(mut out, KvError.WrongType)
+            }
+            return false
+        }
+        let .Some(val) = store.table.take_at_val(loc.0, loc.1, loc.2) else { return false }
+        let old_bytes = val.approx_bytes()
+        match move val {
+            .Hash { val: hv } => {
+                let mhv = move hv
+                let res = mhv.hincrby_at(field.view_of(), delta, ts_ms)
+                let ok = res.is_ok()
+                let updated = CompactVal.Hash { val: move mhv }
+                let new_bytes = updated.approx_bytes()
+                store.table.put_at_val(loc.0, loc.1, loc.2, move updated, old_bytes, new_bytes)
+                if want_reply {
+                    match res {
+                        .Ok(v) => resp_write_int(mut out, v),
+                        .Err(msg) => resp_write_error(mut out, msg),
+                    }
+                }
+                return ok
+            },
+            other => {
+                store.table.put_at_val(loc.0, loc.1, loc.2, move other, old_bytes, old_bytes)
+                if want_reply {
+                    eng_write_kv_err(mut out, KvError.WrongType)
+                }
+                return false
+            },
+        }
+    }
+
+    let hv = HashVal.new()
+    let res = hv.hincrby_at(field.view_of(), delta, ts_ms)
+    match res {
+        .Ok(v) => {
+            let cv = CompactVal.Hash { val: move hv }
+            let meta = EntryMeta { expire_at_ms: NO_EXPIRE, slot, val_type: ValueType.Hash }
+            eng_store_put_val(mut store, move key, h, meta, move cv, ts_ms)
+            if want_reply {
+                resp_write_int(mut out, v)
+            }
+            true
+        },
+        .Err(msg) => {
+            if want_reply {
+                resp_write_error(mut out, msg)
+            }
+            false
+        },
+    }
+}
+
+priv fn ext_apply_hincrbyfloat(
+    mut store: GroupStore,
+    mut r: std.bytes.Reader,
+    ts_ms: u64,
+    want_reply: bool,
+    mut out: std.bytes.Bytes,
+) -> bool {
+    let .Some(delta_bits) = r.u64_le() else { return false }
+    let delta = std.f64.from_bits(delta_bits)
+    let .Some(key) = eng_read_len_vec(mut r) else { return false }
+    let .Some(field) = eng_read_len_vec(mut r) else { return false }
+
+    if !std.f64.is_finite(delta) {
+        if want_reply {
+            resp_write_error(mut out, "ERR increment would produce NaN or Infinity")
+        }
+        return false
+    }
+
+    let h = hash_key(key.view_of())
+    let slot = vsr.redis_hash_slot(key.view_of())
+    if eng_store_locate_live_mut(mut store, key.view_of(), h, ts_ms) is .Some(loc) {
+        let meta = store.table.get_at_meta(loc.0, loc.1, loc.2)
+        if meta.val_type != ValueType.Hash {
+            if want_reply {
+                eng_write_kv_err(mut out, KvError.WrongType)
+            }
+            return false
+        }
+        let .Some(val) = store.table.take_at_val(loc.0, loc.1, loc.2) else { return false }
+        let old_bytes = val.approx_bytes()
+        match move val {
+            .Hash { val: hv } => {
+                let mhv = move hv
+                let res = mhv.hincrbyfloat_at(field.view_of(), delta, ts_ms)
+                let ok = res.is_ok()
+                let updated = CompactVal.Hash { val: move mhv }
+                let new_bytes = updated.approx_bytes()
+                store.table.put_at_val(loc.0, loc.1, loc.2, move updated, old_bytes, new_bytes)
+                if want_reply {
+                    match res {
+                        .Ok(v) => resp_write_bulk_str(mut out, ext_format_f64(v)),
+                        .Err(msg) => resp_write_error(mut out, msg),
+                    }
+                }
+                return ok
+            },
+            other => {
+                store.table.put_at_val(loc.0, loc.1, loc.2, move other, old_bytes, old_bytes)
+                if want_reply {
+                    eng_write_kv_err(mut out, KvError.WrongType)
+                }
+                return false
+            },
+        }
+    }
+
+    let hv = HashVal.new()
+    let res = hv.hincrbyfloat_at(field.view_of(), delta, ts_ms)
+    match res {
+        .Ok(v) => {
+            let cv = CompactVal.Hash { val: move hv }
+            let meta = EntryMeta { expire_at_ms: NO_EXPIRE, slot, val_type: ValueType.Hash }
+            eng_store_put_val(mut store, move key, h, meta, move cv, ts_ms)
+            if want_reply {
+                resp_write_bulk_str(mut out, ext_format_f64(v))
+            }
+            true
+        },
+        .Err(msg) => {
+            if want_reply {
+                resp_write_error(mut out, msg)
+            }
+            false
+        },
+    }
+}
+
+priv fn ext_apply_ltrim(
+    mut store: GroupStore,
+    mut r: std.bytes.Reader,
+    ts_ms: u64,
+    want_reply: bool,
+    mut out: std.bytes.Bytes,
+) -> bool {
+    let .Some(start_u) = r.u64_le() else { return false }
+    let .Some(stop_u) = r.u64_le() else { return false }
+    let .Some(key) = eng_read_len_vec(mut r) else { return false }
+    let h = hash_key(key.view_of())
+    let .Some(loc) = eng_store_locate_live_mut(mut store, key.view_of(), h, ts_ms) else {
+        if want_reply {
+            resp_write_ok(mut out)
+        }
+        return false
+    }
+    if store.table.get_at_meta(loc.0, loc.1, loc.2).val_type != ValueType.List {
+        if want_reply {
+            eng_write_kv_err(mut out, KvError.WrongType)
+        }
+        return false
+    }
+    let .Some(val) = store.table.take_at_val(loc.0, loc.1, loc.2) else { return false }
+    let old_bytes = val.approx_bytes()
+    match move val {
+        .List { val: l } => {
+            let ml = move l
+            ml.ltrim(start_u.to_i64(), stop_u.to_i64())
+            if ml.len() == 0u64 {
+                let _ = store.table.remove_at(loc.0, loc.1, loc.2, 0u64)
+                store.table.sub_bytes(old_bytes)
+            } else {
+                let updated = CompactVal.List { val: move ml }
+                let new_bytes = updated.approx_bytes()
+                store.table.put_at_val(loc.0, loc.1, loc.2, move updated, old_bytes, new_bytes)
+            }
+            if want_reply {
+                resp_write_ok(mut out)
+            }
+            true
+        },
+        other => {
+            store.table.put_at_val(loc.0, loc.1, loc.2, move other, old_bytes, old_bytes)
+            if want_reply {
+                eng_write_kv_err(mut out, KvError.WrongType)
+            }
+            false
+        },
+    }
+}
+
+priv fn ext_apply_lrem(
+    mut store: GroupStore,
+    mut r: std.bytes.Reader,
+    ts_ms: u64,
+    want_reply: bool,
+    mut out: std.bytes.Bytes,
+) -> bool {
+    let .Some(cnt_u) = r.u64_le() else { return false }
+    let .Some(key) = eng_read_len_vec(mut r) else { return false }
+    let .Some(elem) = eng_read_len_vec(mut r) else { return false }
+    let h = hash_key(key.view_of())
+    let .Some(loc) = eng_store_locate_live_mut(mut store, key.view_of(), h, ts_ms) else {
+        if want_reply {
+            resp_write_int(mut out, 0i64)
+        }
+        return false
+    }
+    if store.table.get_at_meta(loc.0, loc.1, loc.2).val_type != ValueType.List {
+        if want_reply {
+            eng_write_kv_err(mut out, KvError.WrongType)
+        }
+        return false
+    }
+    let .Some(val) = store.table.take_at_val(loc.0, loc.1, loc.2) else { return false }
+    let old_bytes = val.approx_bytes()
+    match move val {
+        .List { val: l } => {
+            let ml = move l
+            let removed = ml.lrem(cnt_u.to_i64(), elem.view_of())
+            if ml.len() == 0u64 {
+                let _ = store.table.remove_at(loc.0, loc.1, loc.2, 0u64)
+                store.table.sub_bytes(old_bytes)
+            } else {
+                let updated = CompactVal.List { val: move ml }
+                let new_bytes = updated.approx_bytes()
+                store.table.put_at_val(loc.0, loc.1, loc.2, move updated, old_bytes, new_bytes)
+            }
+            if want_reply {
+                resp_write_int(mut out, removed.to_i64())
+            }
+            removed > 0u64
+        },
+        other => {
+            store.table.put_at_val(loc.0, loc.1, loc.2, move other, old_bytes, old_bytes)
+            if want_reply {
+                eng_write_kv_err(mut out, KvError.WrongType)
+            }
+            false
+        },
+    }
+}
+
+priv fn ext_apply_lset(
+    mut store: GroupStore,
+    mut r: std.bytes.Reader,
+    ts_ms: u64,
+    want_reply: bool,
+    mut out: std.bytes.Bytes,
+) -> bool {
+    let .Some(idx_u) = r.u64_le() else { return false }
+    let .Some(key) = eng_read_len_vec(mut r) else { return false }
+    let .Some(elem) = eng_read_len_vec(mut r) else { return false }
+    let h = hash_key(key.view_of())
+    let .Some(loc) = eng_store_locate_live_mut(mut store, key.view_of(), h, ts_ms) else {
+        if want_reply {
+            resp_write_error(mut out, "ERR no such key")
+        }
+        return false
+    }
+    if store.table.get_at_meta(loc.0, loc.1, loc.2).val_type != ValueType.List {
+        if want_reply {
+            eng_write_kv_err(mut out, KvError.WrongType)
+        }
+        return false
+    }
+    let .Some(val) = store.table.take_at_val(loc.0, loc.1, loc.2) else { return false }
+    let old_bytes = val.approx_bytes()
+    match move val {
+        .List { val: l } => {
+            let ml = move l
+            let res = ml.lset(idx_u.to_i64(), move elem)
+            let ok = res.is_ok()
+            let updated = CompactVal.List { val: move ml }
+            let new_bytes = updated.approx_bytes()
+            store.table.put_at_val(loc.0, loc.1, loc.2, move updated, old_bytes, new_bytes)
+            if want_reply {
+                match res {
+                    .Ok(_) => resp_write_ok(mut out),
+                    .Err(msg) => resp_write_error(mut out, msg),
+                }
+            }
+            ok
+        },
+        other => {
+            store.table.put_at_val(loc.0, loc.1, loc.2, move other, old_bytes, old_bytes)
+            if want_reply {
+                eng_write_kv_err(mut out, KvError.WrongType)
+            }
+            false
+        },
+    }
+}
+
+priv fn ext_apply_lmove(
+    mut store: GroupStore,
+    mut r: std.bytes.Reader,
+    ts_ms: u64,
+    resp3: bool,
+    want_reply: bool,
+    mut out: std.bytes.Bytes,
+) -> bool {
+    let .Some(sl) = r.u8() else { return false }
+    let .Some(dl) = r.u8() else { return false }
+    let .Some(src_k) = eng_read_len_vec(mut r) else { return false }
+    let .Some(dst_k) = eng_read_len_vec(mut r) else { return false }
+    let src_left = sl == 1u8
+    let dst_left = dl == 1u8
+
+    let sh = hash_key(src_k.view_of())
+    let .Some(sloc) = eng_store_locate_live_mut(mut store, src_k.view_of(), sh, ts_ms) else {
+        if want_reply {
+            resp_write_null(mut out, resp3)
+        }
+        return false
+    }
+    if store.table.get_at_meta(sloc.0, sloc.1, sloc.2).val_type != ValueType.List {
+        if want_reply {
+            eng_write_kv_err(mut out, KvError.WrongType)
+        }
+        return false
+    }
+
+    if std.bytes.eq(src_k.view_of(), dst_k.view_of()) {
+        let .Some(val) = store.table.take_at_val(sloc.0, sloc.1, sloc.2) else { return false }
+        let old_bytes = val.approx_bytes()
+        match move val {
+            .List { val: l } => {
+                let ml = move l
+                let popped = if src_left { ml.lpop() } else { ml.rpop() }
+                if popped is .Some(elem) {
+                    let reply_copy = elem.clone()
+                    if dst_left {
+                        let _ = ml.lpush(move elem)
+                    } else {
+                        let _ = ml.rpush(move elem)
+                    }
+                    let updated = CompactVal.List { val: move ml }
+                    let new_bytes = updated.approx_bytes()
+                    store.table.put_at_val(sloc.0, sloc.1, sloc.2, move updated, old_bytes, new_bytes)
+                    if want_reply {
+                        resp_write_bulk(mut out, reply_copy.view_of())
+                    }
+                    return true
+                }
+                let restored = CompactVal.List { val: move ml }
+                store.table.put_at_val(sloc.0, sloc.1, sloc.2, move restored, old_bytes, old_bytes)
+                if want_reply {
+                    resp_write_null(mut out, resp3)
+                }
+                return false
+            },
+            other => {
+                store.table.put_at_val(sloc.0, sloc.1, sloc.2, move other, old_bytes, old_bytes)
+                if want_reply {
+                    eng_write_kv_err(mut out, KvError.WrongType)
+                }
+                return false
+            },
+        }
+    }
+
+    // Verify destination type BEFORE mutating source.
+    let dh = hash_key(dst_k.view_of())
+    if eng_store_locate_live_mut(mut store, dst_k.view_of(), dh, ts_ms) is .Some(dloc) {
+        if store.table.get_at_meta(dloc.0, dloc.1, dloc.2).val_type != ValueType.List {
+            if want_reply {
+                eng_write_kv_err(mut out, KvError.WrongType)
+            }
+            return false
+        }
+    }
+
+    let .Some(elem) = ext_store_list_pop_one(mut store, src_k.view_of(), src_left, ts_ms) else {
+        if want_reply {
+            resp_write_null(mut out, resp3)
+        }
+        return false
+    }
+    let reply_copy = elem.clone()
+    let _ = ext_store_list_push_one(mut store, dst_k.view_of(), dst_left, move elem, ts_ms)
+    if want_reply {
+        resp_write_bulk(mut out, reply_copy.view_of())
+    }
+    true
+}
+
+priv fn ext_apply_blpop_now(
+    mut store: GroupStore,
+    mut r: std.bytes.Reader,
+    ts_ms: u64,
+    resp3: bool,
+    want_reply: bool,
+    mut out: std.bytes.Bytes,
+) -> bool {
+    let .Some(is_left_b) = r.u8() else { return false }
+    let .Some(cnt_u32) = r.u32_le() else { return false }
+    let is_left = is_left_b == 1u8
+    let cnt = cnt_u32.to_u64()
+    if cnt > MAX_RESP_ARRAY_LEN {
+        return false
+    }
+    let keys: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(cnt)
+    for _ in 0u64..cnt {
+        let .Some(k) = eng_read_len_vec(mut r) else { break }
+        keys.push(move k)
+    }
+    for i in 0u64..keys.len() {
+        let k = keys[i].view_of()
+        let h = hash_key(k)
+        if eng_store_locate_live_mut(mut store, k, h, ts_ms) is .Some(loc) {
+            if store.table.get_at_meta(loc.0, loc.1, loc.2).val_type != ValueType.List {
+                if want_reply {
+                    eng_write_kv_err(mut out, KvError.WrongType)
+                }
+                return false
+            }
+            if ext_store_list_pop_one(mut store, k, is_left, ts_ms) is .Some(elem) {
+                if want_reply {
+                    resp_write_array_header(mut out, 2u64)
+                    resp_write_bulk(mut out, k)
+                    resp_write_bulk(mut out, elem.view_of())
+                }
+                return true
+            }
+        }
+    }
+    if want_reply {
+        resp_write_null_array(mut out, resp3)
+    }
+    false
+}
+
+priv fn ext_apply_spop(
+    mut store: GroupStore,
+    mut r: std.bytes.Reader,
+    ts_ms: u64,
+    resp3: bool,
+    want_reply: bool,
+    mut out: std.bytes.Bytes,
+) -> bool {
+    let .Some(has_count) = r.u8() else { return false }
+    let .Some(count) = r.u64_le() else { return false }
+    let .Some(seed) = r.u64_le() else { return false }
+    let .Some(key) = eng_read_len_vec(mut r) else { return false }
+    let h = hash_key(key.view_of())
+    let .Some(loc) = eng_store_locate_live_mut(mut store, key.view_of(), h, ts_ms) else {
+        if want_reply {
+            if has_count == 1u8 {
+                resp_write_array_header(mut out, 0u64)
+            } else {
+                resp_write_null(mut out, resp3)
+            }
+        }
+        return false
+    }
+    if store.table.get_at_meta(loc.0, loc.1, loc.2).val_type != ValueType.Set {
+        if want_reply {
+            eng_write_kv_err(mut out, KvError.WrongType)
+        }
+        return false
+    }
+    let .Some(val) = store.table.take_at_val(loc.0, loc.1, loc.2) else { return false }
+    let old_bytes = val.approx_bytes()
+    match move val {
+        .Set { val: s } => {
+            let ms = move s
+            let popped = set_val_spop_at(mut ms, if has_count == 1u8 { count } else { 1u64 }, seed, ts_ms)
+            let did = !popped.is_empty()
+            if set_val_is_effectively_empty(ms, ts_ms) {
+                let _ = store.table.remove_at(loc.0, loc.1, loc.2, 0u64)
+                store.table.sub_bytes(old_bytes)
+            } else {
+                let updated = CompactVal.Set { val: move ms }
+                let new_bytes = updated.approx_bytes()
+                store.table.put_at_val(loc.0, loc.1, loc.2, move updated, old_bytes, new_bytes)
+            }
+            if want_reply {
+                if has_count == 0u8 {
+                    if popped.is_empty() {
+                        resp_write_null(mut out, resp3)
+                    } else {
+                        resp_write_bulk(mut out, popped[0u64].view_of())
+                    }
+                } else {
+                    resp_write_array_header(mut out, popped.len())
+                    for i in 0u64..popped.len() {
+                        resp_write_bulk(mut out, popped[i].view_of())
+                    }
+                }
+            }
+            did
+        },
+        other => {
+            store.table.put_at_val(loc.0, loc.1, loc.2, move other, old_bytes, old_bytes)
+            if want_reply {
+                eng_write_kv_err(mut out, KvError.WrongType)
+            }
+            false
+        },
+    }
+}
+
+priv fn ext_apply_zpop(
+    mut store: GroupStore,
+    mut r: std.bytes.Reader,
+    ts_ms: u64,
+    resp3: bool,
+    want_reply: bool,
+    mut out: std.bytes.Bytes,
+) -> bool {
+    let .Some(is_max_b) = r.u8() else { return false }
+    let .Some(wrap_key) = r.u8() else { return false }
+    let .Some(count) = r.u64_le() else { return false }
+    let .Some(key) = eng_read_len_vec(mut r) else { return false }
+    let is_max = is_max_b == 1u8
+
+    let h = hash_key(key.view_of())
+    let .Some(loc) = eng_store_locate_live_mut(mut store, key.view_of(), h, ts_ms) else {
+        if want_reply {
+            if wrap_key == 1u8 {
+                resp_write_null_array(mut out, resp3)
+            } else {
+                resp_write_array_header(mut out, 0u64)
+            }
+        }
+        return false
+    }
+    if store.table.get_at_meta(loc.0, loc.1, loc.2).val_type != ValueType.ZSet {
+        if want_reply {
+            eng_write_kv_err(mut out, KvError.WrongType)
+        }
+        return false
+    }
+    let .Some(val) = store.table.take_at_val(loc.0, loc.1, loc.2) else { return false }
+    let old_bytes = val.approx_bytes()
+    match move val {
+        .ZSet { val: z } => {
+            let mz = move z
+            if zset_val_has_ttl(mz) {
+                let _ = zset_val_prune_expired(mut mz, ts_ms)
+            }
+            let popped = if is_max { mz.zpopmax(count) } else { mz.zpopmin(count) }
+            let did = !popped.is_empty()
+            if zset_val_is_effectively_empty(mz, ts_ms) {
+                let _ = store.table.remove_at(loc.0, loc.1, loc.2, 0u64)
+                store.table.sub_bytes(old_bytes)
+            } else {
+                let updated = CompactVal.ZSet { val: move mz }
+                let new_bytes = updated.approx_bytes()
+                store.table.put_at_val(loc.0, loc.1, loc.2, move updated, old_bytes, new_bytes)
+            }
+            if want_reply {
+                if wrap_key == 1u8 {
+                    if popped.is_empty() {
+                        resp_write_null_array(mut out, resp3)
+                    } else {
+                        resp_write_array_header(mut out, 3u64)
+                        resp_write_bulk(mut out, key.view_of())
+                        resp_write_bulk(mut out, popped[0u64].0.view_of())
+                        resp_write_double(mut out, popped[0u64].1, resp3)
+                    }
+                } else {
+                    eng_write_zrange_pairs(popped.view_of(), true, resp3, mut out)
+                }
+            }
+            did
+        },
+        other => {
+            store.table.put_at_val(loc.0, loc.1, loc.2, move other, old_bytes, old_bytes)
+            if want_reply {
+                eng_write_kv_err(mut out, KvError.WrongType)
+            }
+            false
+        },
+    }
+}
+
+priv fn ext_apply_zremrangebyscore(
+    mut store: GroupStore,
+    mut r: std.bytes.Reader,
+    ts_ms: u64,
+    want_reply: bool,
+    mut out: std.bytes.Bytes,
+) -> bool {
+    let .Some(min_b) = ext_decode_score_bound(mut r) else { return false }
+    let .Some(max_b) = ext_decode_score_bound(mut r) else { return false }
+    let .Some(key) = eng_read_len_vec(mut r) else { return false }
+
+    let h = hash_key(key.view_of())
+    let .Some(loc) = eng_store_locate_live_mut(mut store, key.view_of(), h, ts_ms) else {
+        if want_reply {
+            resp_write_int(mut out, 0i64)
+        }
+        return false
+    }
+    if store.table.get_at_meta(loc.0, loc.1, loc.2).val_type != ValueType.ZSet {
+        if want_reply {
+            eng_write_kv_err(mut out, KvError.WrongType)
+        }
+        return false
+    }
+    let .Some(val) = store.table.take_at_val(loc.0, loc.1, loc.2) else { return false }
+    let old_bytes = val.approx_bytes()
+    match move val {
+        .ZSet { val: z } => {
+            let mz = move z
+            let removed = mz.zremrangebyscore_bounds(min_b, max_b)
+            if mz.len() == 0u64 {
+                let _ = store.table.remove_at(loc.0, loc.1, loc.2, 0u64)
+                store.table.sub_bytes(old_bytes)
+            } else {
+                let updated = CompactVal.ZSet { val: move mz }
+                let new_bytes = updated.approx_bytes()
+                store.table.put_at_val(loc.0, loc.1, loc.2, move updated, old_bytes, new_bytes)
+            }
+            if want_reply {
+                resp_write_int(mut out, removed.to_i64())
+            }
+            removed > 0u64
+        },
+        other => {
+            store.table.put_at_val(loc.0, loc.1, loc.2, move other, old_bytes, old_bytes)
+            if want_reply {
+                eng_write_kv_err(mut out, KvError.WrongType)
+            }
+            false
+        },
+    }
+}
+
+priv fn ext_apply_zremrangebyrank(
+    mut store: GroupStore,
+    mut r: std.bytes.Reader,
+    ts_ms: u64,
+    want_reply: bool,
+    mut out: std.bytes.Bytes,
+) -> bool {
+    let .Some(start_u) = r.u64_le() else { return false }
+    let .Some(stop_u) = r.u64_le() else { return false }
+    let .Some(key) = eng_read_len_vec(mut r) else { return false }
+    let h = hash_key(key.view_of())
+    let .Some(loc) = eng_store_locate_live_mut(mut store, key.view_of(), h, ts_ms) else {
+        if want_reply {
+            resp_write_int(mut out, 0i64)
+        }
+        return false
+    }
+    if store.table.get_at_meta(loc.0, loc.1, loc.2).val_type != ValueType.ZSet {
+        if want_reply {
+            eng_write_kv_err(mut out, KvError.WrongType)
+        }
+        return false
+    }
+    let .Some(val) = store.table.take_at_val(loc.0, loc.1, loc.2) else { return false }
+    let old_bytes = val.approx_bytes()
+    match move val {
+        .ZSet { val: z } => {
+            let mz = move z
+            let removed = mz.zremrangebyrank(start_u.to_i64(), stop_u.to_i64())
+            if mz.len() == 0u64 {
+                let _ = store.table.remove_at(loc.0, loc.1, loc.2, 0u64)
+                store.table.sub_bytes(old_bytes)
+            } else {
+                let updated = CompactVal.ZSet { val: move mz }
+                let new_bytes = updated.approx_bytes()
+                store.table.put_at_val(loc.0, loc.1, loc.2, move updated, old_bytes, new_bytes)
+            }
+            if want_reply {
+                resp_write_int(mut out, removed.to_i64())
+            }
+            removed > 0u64
+        },
+        other => {
+            store.table.put_at_val(loc.0, loc.1, loc.2, move other, old_bytes, old_bytes)
+            if want_reply {
+                eng_write_kv_err(mut out, KvError.WrongType)
+            }
+            false
+        },
+    }
+}
+
+priv fn ext_apply_xadd(
+    mut store: GroupStore,
+    mut r: std.bytes.Reader,
+    ts_ms: u64,
+    resp3: bool,
+    want_reply: bool,
+    mut out: std.bytes.Bytes,
+) -> bool {
+    let .Some(nomk_b) = r.u8() else { return false }
+    let .Some(id_kind) = r.u8() else { return false }
+    let .Some(id_ms) = r.u64_le() else { return false }
+    let .Some(id_seq) = r.u64_le() else { return false }
+    let .Some(trim_opt) = ext_decode_stream_trim(mut r) else { return false }
+    let .Some(key) = eng_read_len_vec(mut r) else { return false }
+    let .Some(fcnt_u32) = r.u32_le() else { return false }
+    let fcnt = fcnt_u32.to_u64()
+    if fcnt > MAX_RESP_ARRAY_LEN {
+        return false
+    }
+    let fields: Vec<(Vec<u8>, Vec<u8>)> = Vec.with_capacity<(Vec<u8>, Vec<u8>)>(fcnt)
+    for _ in 0u64..fcnt {
+        let .Some(f) = eng_read_len_vec(mut r) else { break }
+        let .Some(v) = eng_read_len_vec(mut r) else { break }
+        fields.push((move f, move v))
+    }
+
+    let nomkstream = nomk_b == 1u8
+    let id_spec = if id_kind == 0u8 {
+        StreamAddId.Auto
+    } else if id_kind == 1u8 {
+        StreamAddId.AutoSeq { ms: id_ms }
+    } else {
+        StreamAddId.Explicit { id: StreamId { ms: id_ms, seq: id_seq } }
+    }
+
+    let h = hash_key(key.view_of())
+    let slot = vsr.redis_hash_slot(key.view_of())
+    if eng_store_locate_live_mut(mut store, key.view_of(), h, ts_ms) is .Some(loc) {
+        if store.table.get_at_meta(loc.0, loc.1, loc.2).val_type != ValueType.Stream {
+            if want_reply {
+                eng_write_kv_err(mut out, KvError.WrongType)
+            }
+            return false
+        }
+        let .Some(val) = store.table.take_at_val(loc.0, loc.1, loc.2) else { return false }
+        let old_bytes = val.approx_bytes()
+        match move val {
+            .Stream { val: st } => {
+                let mst = move st
+                let res = mst.xadd_with(id_spec, ts_ms, move fields, trim_opt)
+                let ok = res.is_ok()
+                let updated = CompactVal.Stream { val: move mst }
+                let new_bytes = updated.approx_bytes()
+                store.table.put_at_val(loc.0, loc.1, loc.2, move updated, old_bytes, new_bytes)
+                if want_reply {
+                    match res {
+                        .Ok(new_id) => StreamId.write_bulk(new_id, mut out),
+                        .Err(err) => resp_write_error(mut out, stream_error_message(err)),
+                    }
+                }
+                return ok
+            },
+            other => {
+                store.table.put_at_val(loc.0, loc.1, loc.2, move other, old_bytes, old_bytes)
+                if want_reply {
+                    eng_write_kv_err(mut out, KvError.WrongType)
+                }
+                return false
+            },
+        }
+    }
+
+    if nomkstream {
+        if want_reply {
+            resp_write_null(mut out, resp3)
+        }
+        return false
+    }
+
+    let st = StreamVal.new()
+    match st.xadd_with(id_spec, ts_ms, move fields, trim_opt) {
+        .Ok(new_id) => {
+            let cv = CompactVal.Stream { val: move st }
+            let meta = EntryMeta { expire_at_ms: NO_EXPIRE, slot, val_type: ValueType.Stream }
+            eng_store_put_val(mut store, move key, h, meta, move cv, ts_ms)
+            if want_reply {
+                StreamId.write_bulk(new_id, mut out)
+            }
+            true
+        },
+        .Err(err) => {
+            if want_reply {
+                resp_write_error(mut out, stream_error_message(err))
+            }
+            false
+        },
+    }
+}
+
+priv fn ext_apply_xdel(
+    mut store: GroupStore,
+    mut r: std.bytes.Reader,
+    ts_ms: u64,
+    want_reply: bool,
+    mut out: std.bytes.Bytes,
+) -> bool {
+    let .Some(key) = eng_read_len_vec(mut r) else { return false }
+    let .Some(cnt_u32) = r.u32_le() else { return false }
+    let cnt = cnt_u32.to_u64()
+    if cnt > MAX_RESP_ARRAY_LEN {
+        return false
+    }
+    let ids: Vec<StreamId> = Vec.with_capacity<StreamId>(cnt)
+    for _ in 0u64..cnt {
+        let .Some(ms) = r.u64_le() else { break }
+        let .Some(seq) = r.u64_le() else { break }
+        ids.push(StreamId { ms, seq })
+    }
+    let h = hash_key(key.view_of())
+    let .Some(loc) = eng_store_locate_live_mut(mut store, key.view_of(), h, ts_ms) else {
+        if want_reply {
+            resp_write_int(mut out, 0i64)
+        }
+        return false
+    }
+    if store.table.get_at_meta(loc.0, loc.1, loc.2).val_type != ValueType.Stream {
+        if want_reply {
+            eng_write_kv_err(mut out, KvError.WrongType)
+        }
+        return false
+    }
+    let .Some(val) = store.table.take_at_val(loc.0, loc.1, loc.2) else { return false }
+    let old_bytes = val.approx_bytes()
+    match move val {
+        .Stream { val: st } => {
+            let mst = move st
+            let deleted = mst.xdel(ids.view_of())
+            let updated = CompactVal.Stream { val: move mst }
+            let new_bytes = updated.approx_bytes()
+            store.table.put_at_val(loc.0, loc.1, loc.2, move updated, old_bytes, new_bytes)
+            if want_reply {
+                resp_write_int(mut out, deleted.to_i64())
+            }
+            deleted > 0u64
+        },
+        other => {
+            store.table.put_at_val(loc.0, loc.1, loc.2, move other, old_bytes, old_bytes)
+            if want_reply {
+                eng_write_kv_err(mut out, KvError.WrongType)
+            }
+            false
+        },
+    }
+}
+
+priv fn ext_apply_xtrim(
+    mut store: GroupStore,
+    mut r: std.bytes.Reader,
+    ts_ms: u64,
+    want_reply: bool,
+    mut out: std.bytes.Bytes,
+) -> bool {
+    let .Some(trim_opt) = ext_decode_stream_trim(mut r) else { return false }
+    let .Some(key) = eng_read_len_vec(mut r) else { return false }
+    let .Some(trim) = trim_opt else { return false }
+    let h = hash_key(key.view_of())
+    let .Some(loc) = eng_store_locate_live_mut(mut store, key.view_of(), h, ts_ms) else {
+        if want_reply {
+            resp_write_int(mut out, 0i64)
+        }
+        return false
+    }
+    if store.table.get_at_meta(loc.0, loc.1, loc.2).val_type != ValueType.Stream {
+        if want_reply {
+            eng_write_kv_err(mut out, KvError.WrongType)
+        }
+        return false
+    }
+    let .Some(val) = store.table.take_at_val(loc.0, loc.1, loc.2) else { return false }
+    let old_bytes = val.approx_bytes()
+    match move val {
+        .Stream { val: st } => {
+            let mst = move st
+            let dropped = mst.xtrim(trim)
+            let updated = CompactVal.Stream { val: move mst }
+            let new_bytes = updated.approx_bytes()
+            store.table.put_at_val(loc.0, loc.1, loc.2, move updated, old_bytes, new_bytes)
+            if want_reply {
+                resp_write_int(mut out, dropped.to_i64())
+            }
+            dropped > 0u64
+        },
+        other => {
+            store.table.put_at_val(loc.0, loc.1, loc.2, move other, old_bytes, old_bytes)
+            if want_reply {
+                eng_write_kv_err(mut out, KvError.WrongType)
+            }
+            false
+        },
+    }
+}
+
+priv fn ext_apply_xgroup_create(
+    mut store: GroupStore,
+    mut r: std.bytes.Reader,
+    ts_ms: u64,
+    want_reply: bool,
+    mut out: std.bytes.Bytes,
+) -> bool {
+    let .Some(mkstream) = r.u8() else { return false }
+    let .Some(use_dollar) = r.u8() else { return false }
+    let .Some(start_ms) = r.u64_le() else { return false }
+    let .Some(start_seq) = r.u64_le() else { return false }
+    let .Some(key) = eng_read_len_vec(mut r) else { return false }
+    let .Some(group) = eng_read_len_vec(mut r) else { return false }
+
+    let h = hash_key(key.view_of())
+    let slot = vsr.redis_hash_slot(key.view_of())
+    if eng_store_locate_live_mut(mut store, key.view_of(), h, ts_ms) is .Some(loc) {
+        if store.table.get_at_meta(loc.0, loc.1, loc.2).val_type != ValueType.Stream {
+            if want_reply {
+                eng_write_kv_err(mut out, KvError.WrongType)
+            }
+            return false
+        }
+        let .Some(val) = store.table.take_at_val(loc.0, loc.1, loc.2) else { return false }
+        let old_bytes = val.approx_bytes()
+        match move val {
+            .Stream { val: st } => {
+                let mst = move st
+                let sid = if use_dollar == 1u8 {
+                    mst.last_id
+                } else {
+                    StreamId { ms: start_ms, seq: start_seq }
+                }
+                let res = mst.xgroup_create(group.view_of(), sid)
+                let ok = res.is_ok()
+                let updated = CompactVal.Stream { val: move mst }
+                let new_bytes = updated.approx_bytes()
+                store.table.put_at_val(loc.0, loc.1, loc.2, move updated, old_bytes, new_bytes)
+                if want_reply {
+                    match res {
+                        .Ok(_) => resp_write_ok(mut out),
+                        .Err(msg) => resp_write_error(mut out, msg),
+                    }
+                }
+                return ok
+            },
+            other => {
+                store.table.put_at_val(loc.0, loc.1, loc.2, move other, old_bytes, old_bytes)
+                if want_reply {
+                    eng_write_kv_err(mut out, KvError.WrongType)
+                }
+                return false
+            },
+        }
+    }
+
+    if mkstream == 0u8 {
+        if want_reply {
+            resp_write_error(
+                mut out,
+                "ERR The XGROUP subcommand requires the key to exist. Note that for CREATE you may want to use the MKSTREAM option to create an empty stream automatically.",
+            )
+        }
+        return false
+    }
+    let st = StreamVal.new()
+    let sid = if use_dollar == 1u8 {
+        st.last_id
+    } else {
+        StreamId { ms: start_ms, seq: start_seq }
+    }
+    match st.xgroup_create(group.view_of(), sid) {
+        .Ok(_) => {
+            let cv = CompactVal.Stream { val: move st }
+            let meta = EntryMeta { expire_at_ms: NO_EXPIRE, slot, val_type: ValueType.Stream }
+            eng_store_put_val(mut store, move key, h, meta, move cv, ts_ms)
+            if want_reply {
+                resp_write_ok(mut out)
+            }
+            true
+        },
+        .Err(msg) => {
+            if want_reply {
+                resp_write_error(mut out, msg)
+            }
+            false
+        },
+    }
+}

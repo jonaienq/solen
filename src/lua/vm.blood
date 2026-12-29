@@ -1,0 +1,924 @@
+namespace solen
+
+priv fn vm_table_get_with_meta(
+    mut vm: Vm,
+    tid: u64,
+    key: VmVal,
+    exec_redis: (RespCommand) -> Vec<u8>,
+) -> Result<VmVal, VmErr> {
+    let cur_tid = tid
+    for _ in 0u64..MAX_LUA_DEPTH {
+        if cur_tid >= vm.tables.len() {
+            return .Ok(VmVal.Nil)
+        }
+        let raw = vm_table_rawget_unchecked(vm, cur_tid, key)
+        if !(raw is .Nil) {
+            vm_charge_val(mut vm, raw)?
+            return .Ok(move raw)
+        }
+        let mm = vm_table_get_metamethod(vm, cur_tid, "__index")
+        match mm {
+            .Nil => return .Ok(VmVal.Nil),
+            .TableRef { id: next_tid } => {
+                cur_tid = next_tid
+            },
+            other => {
+                let cargs: Vec<VmVal> = [VmVal.TableRef { id: cur_tid }, key.clone()]
+                let res = vm_call_sync(mut vm, other, cargs.view_of(), exec_redis)?
+                if res.is_empty() {
+                    return .Ok(VmVal.Nil)
+                }
+                return .Ok(res[0u64].clone())
+            },
+        }
+    }
+    .Err(vm_runtime_err("ERR loop in gettable (__index depth exceeded)"))
+}
+
+priv fn vm_table_set_with_meta(
+    mut vm: Vm,
+    tid: u64,
+    key: VmVal,
+    move val: VmVal,
+    exec_redis: (RespCommand) -> Vec<u8>,
+) -> Result<(), VmErr> {
+    let cur_tid = tid
+    for _ in 0u64..MAX_LUA_DEPTH {
+        if cur_tid >= vm.tables.len() {
+            return .Err(vm_runtime_err("ERR invalid table reference"))
+        }
+        if vm.tables[cur_tid].readonly {
+            return .Err(vm_runtime_err("ERR Attempt to modify a readonly table"))
+        }
+        if vm_table_has_key(vm, cur_tid, key) {
+            return vm_table_rawset(mut vm, cur_tid, key, move val)
+        }
+        let mm = vm_table_get_metamethod(vm, cur_tid, "__newindex")
+        match mm {
+            .Nil => return vm_table_rawset(mut vm, cur_tid, key, move val),
+            .TableRef { id: next_tid } => {
+                cur_tid = next_tid
+            },
+            other => {
+                let cargs: Vec<VmVal> = [VmVal.TableRef { id: cur_tid }, key.clone(), move val]
+                let _ = vm_call_sync(mut vm, other, cargs.view_of(), exec_redis)?
+                return .Ok(())
+            },
+        }
+    }
+    .Err(vm_runtime_err("ERR loop in settable (__newindex depth exceeded)"))
+}
+
+priv fn vm_sort_less(
+    mut vm: Vm,
+    tid: u64,
+    ia: u64,
+    ib: u64,
+    comp: VmVal,
+    exec_redis: (RespCommand) -> Vec<u8>,
+) -> Result<bool, VmErr> {
+    vm_step_tick(mut vm)?
+    if tid >= vm.tables.len() || ia >= vm.tables[tid].arr.len() || ib >= vm.tables[tid].arr.len() {
+        return .Err(vm_runtime_err("ERR invalid order function or modified table in table.sort"))
+    }
+    if comp is .Nil {
+        return vm_cmp_lt(vm.tables[tid].arr[ia], vm.tables[tid].arr[ib])
+    }
+    let a = vm.tables[tid].arr[ia].clone()
+    let b = vm.tables[tid].arr[ib].clone()
+    vm_charge_val(mut vm, a)?
+    vm_charge_val(mut vm, b)?
+    let cargs: Vec<VmVal> = [move a, move b]
+    let res = vm_call_sync(mut vm, comp, cargs.view_of(), exec_redis)?
+    .Ok(!res.is_empty() && vm_is_truthy(res[0u64]))
+}
+
+priv fn vm_sort_sift_down(
+    mut vm: Vm,
+    tid: u64,
+    start: u64,
+    end: u64,
+    comp: VmVal,
+    exec_redis: (RespCommand) -> Vec<u8>,
+) -> Result<(), VmErr> {
+    let root = start
+    loop {
+        let left = root * 2u64 + 1u64
+        if left > end {
+            break
+        }
+        let swap_idx = root
+        if vm_sort_less(mut vm, tid, swap_idx, left, comp, exec_redis)? {
+            swap_idx = left
+        }
+        let right = left + 1u64
+        if right <= end && vm_sort_less(mut vm, tid, swap_idx, right, comp, exec_redis)? {
+            swap_idx = right
+        }
+        if swap_idx == root {
+            break
+        }
+        if tid >= vm.tables.len() || root >= vm.tables[tid].arr.len() || swap_idx >= vm.tables[tid].arr.len() {
+            return .Err(vm_runtime_err("ERR table modified during table.sort"))
+        }
+        vm.tables[tid].arr.swap(root, swap_idx)
+        root = swap_idx
+    }
+    .Ok(())
+}
+
+priv fn vm_table_sort(
+    mut vm: Vm,
+    args: [VmVal],
+    exec_redis: (RespCommand) -> Vec<u8>,
+) -> Result<(), VmErr> {
+    if args.is_empty() {
+        return .Err(vm_runtime_err("ERR bad argument #1 to 'table.sort' (table expected)"))
+    }
+    let tid = match args[0u64] {
+        .TableRef { id } => id,
+        _ => return .Err(vm_runtime_err("ERR bad argument #1 to 'table.sort' (table expected)")),
+    }
+    if tid >= vm.tables.len() || vm.tables[tid].readonly {
+        return .Err(vm_runtime_err("ERR Attempt to modify a readonly table"))
+    }
+    let comp: VmVal = if args.len() >= 2u64 && !(args[1u64] is .Nil) {
+        match args[1u64] {
+            .FuncRef { .. } | .Builtin { .. } | .TableRef { .. } => args[1u64].clone(),
+            _ => return .Err(vm_runtime_err("ERR bad argument #2 to 'table.sort' (function expected)")),
+        }
+    } else {
+        VmVal.Nil
+    }
+    let n = vm_table_seq_len(vm.tables[tid])
+    if n <= 1u64 {
+        return .Ok(())
+    }
+    // Iterative O(n log n) heapsort: bounded depth, safe even under adversarial comparators.
+    let start = n / 2u64
+    while start > 0u64 {
+        start -= 1u64
+        vm_sort_sift_down(mut vm, tid, start, n - 1u64, comp, exec_redis)?
+    }
+    let end = n - 1u64
+    while end > 0u64 {
+        if tid >= vm.tables.len() || end >= vm.tables[tid].arr.len() {
+            return .Err(vm_runtime_err("ERR table modified during table.sort"))
+        }
+        vm.tables[tid].arr.swap(0u64, end)
+        end -= 1u64
+        vm_sort_sift_down(mut vm, tid, 0u64, end, comp, exec_redis)?
+    }
+    .Ok(())
+}
+
+priv fn vm_call_sync(
+    mut vm: Vm,
+    callee: VmVal,
+    args: [VmVal],
+    exec_redis: (RespCommand) -> Vec<u8>,
+) -> Result<Vec<VmVal>, VmErr> {
+    if vm.nested_calls >= MAX_LUA_DEPTH {
+        return .Err(vm_runtime_err("ERR Lua call depth exceeds maximum"))
+    }
+    // Resolve `__call` metamethod chain if callee is a table.
+    let cur_callee = callee.clone()
+    let has_owned_args = false
+    let owned_args: Vec<VmVal> = []
+    for _ in 0u64..MAX_LUA_DEPTH {
+        if cur_callee is .TableRef { id } {
+            let mm = vm_table_get_metamethod(vm, id, "__call")
+            if mm is .Nil {
+                return .Err(vm_runtime_err("ERR attempt to call a table value"))
+            }
+            let next_args: Vec<VmVal> = []
+            next_args.push(VmVal.TableRef { id })
+            if has_owned_args {
+                for a in move owned_args {
+                    next_args.push(move a)
+                }
+            } else {
+                for i in 0u64..args.len() {
+                    next_args.push(args[i].clone())
+                }
+            }
+            owned_args = move next_args
+            has_owned_args = true
+            cur_callee = move mm
+        } else {
+            break
+        }
+    }
+    if cur_callee is .TableRef { .. } {
+        return .Err(vm_runtime_err("ERR loop in __call metamethod"))
+    }
+    let call_args: [VmVal] = if has_owned_args { owned_args.view_of() } else { args }
+
+    match cur_callee {
+        .FuncRef { chunk_id } => {
+            let base_depth = vm.frames.len()
+            vm.nested_calls += 1u64
+            let push_res = vm_push_frame(mut vm, chunk_id, call_args, MULTI_RET)
+            if push_res is .Err(e) {
+                vm.nested_calls -= 1u64
+                return .Err(move e)
+            }
+            let run_res = vm_run_until(mut vm, base_depth, exec_redis)
+            vm.nested_calls -= 1u64
+            match move run_res {
+                .Ok(()) => vm_pop_args(mut vm, vm.last_multi),
+                .Err(e) => .Err(move e),
+            }
+        },
+        .Builtin { id } => {
+            if id == BI_REDIS_CALL || id == BI_REDIS_PCALL {
+                let cmd = vm_build_redis_cmd(call_args)?
+                let raw_resp = exec_redis(cmd)
+                let is_err_reply = !raw_resp.is_empty() && (raw_resp[0u64] == '-' || raw_resp[0u64] == '!')
+                let lua_reply = lua_resp_to_val(raw_resp.view_of())
+                if is_err_reply && id == BI_REDIS_CALL {
+                    let err_msg = match lua_reply {
+                        .Table { map, .. } => {
+                            if find_lua_map_field(map.view_of(), "err") is .Some(ei) {
+                                lua_val_to_inline_text(map[ei].1)
+                            } else {
+                                "ERR redis command failed"
+                            }
+                        },
+                        _ => "ERR redis command failed",
+                    }
+                    return .Err(vm_runtime_err(err_msg))
+                }
+                let vm_reply = vm_import_lua_val(mut vm, lua_reply, 0u64)?
+                let res_vec: Vec<VmVal> = []
+                res_vec.push(move vm_reply)
+                return .Ok(move res_vec)
+            }
+            if id == BI_PCALL {
+                if call_args.is_empty() {
+                    return .Err(vm_runtime_err("ERR bad argument #1 to 'pcall' (value expected)"))
+                }
+                let target = call_args[0u64].clone()
+                let sub_args: Vec<VmVal> = Vec.with_capacity<VmVal>(call_args.len() - 1u64)
+                for i in 1u64..call_args.len() {
+                    sub_args.push(call_args[i].clone())
+                }
+                let saved_frames = vm.frames.len()
+                let saved_locals = vm.locals.len()
+                let saved_stack = vm.stack.len()
+                vm.nested_calls += 1u64
+                let call_res = vm_call_sync(mut vm, target, sub_args.view_of(), exec_redis)
+                vm.nested_calls -= 1u64
+                match move call_res {
+                    .Ok(vals) => {
+                        let out: Vec<VmVal> = Vec.with_capacity<VmVal>(vals.len() + 1u64)
+                        out.push(VmVal.Bool { v: true })
+                        for v in move vals {
+                            out.push(move v)
+                        }
+                        return .Ok(move out)
+                    },
+                    .Err(e) => {
+                        if e.kind == VmErrKind.Fatal {
+                            return .Err(move e)
+                        }
+                        vm.frames.truncate(saved_frames)
+                        vm.locals.truncate(saved_locals)
+                        vm.stack.truncate(saved_stack)
+                        let err_bytes = std.bytes.of_str(e.msg)
+                        vm_charge_bytes(mut vm, err_bytes.len() + 32u64)?
+                        let out: Vec<VmVal> = [VmVal.Bool { v: false }, VmVal.Str { v: move err_bytes }]
+                        return .Ok(move out)
+                    },
+                }
+            }
+            if id == BI_XPCALL {
+                if call_args.len() < 2u64 {
+                    return .Err(vm_runtime_err("ERR bad argument #2 to 'xpcall' (value expected)"))
+                }
+                let target = call_args[0u64].clone()
+                let errh = call_args[1u64].clone()
+                let sub_args: Vec<VmVal> = Vec.with_capacity<VmVal>(call_args.len() - 2u64)
+                for i in 2u64..call_args.len() {
+                    sub_args.push(call_args[i].clone())
+                }
+                let saved_frames = vm.frames.len()
+                let saved_locals = vm.locals.len()
+                let saved_stack = vm.stack.len()
+                vm.nested_calls += 1u64
+                let call_res = vm_call_sync(mut vm, target, sub_args.view_of(), exec_redis)
+                vm.nested_calls -= 1u64
+                match move call_res {
+                    .Ok(vals) => {
+                        let out: Vec<VmVal> = Vec.with_capacity<VmVal>(vals.len() + 1u64)
+                        out.push(VmVal.Bool { v: true })
+                        for v in move vals {
+                            out.push(move v)
+                        }
+                        return .Ok(move out)
+                    },
+                    .Err(e) => {
+                        if e.kind == VmErrKind.Fatal {
+                            return .Err(move e)
+                        }
+                        vm.frames.truncate(saved_frames)
+                        vm.locals.truncate(saved_locals)
+                        vm.stack.truncate(saved_stack)
+                        let err_bytes = std.bytes.of_str(e.msg)
+                        vm_charge_bytes(mut vm, err_bytes.len() + 32u64)?
+                        let eh_args: Vec<VmVal> = [VmVal.Str { v: move err_bytes }]
+                        vm.nested_calls += 1u64
+                        let eh_res = vm_call_sync(mut vm, errh, eh_args.view_of(), exec_redis)
+                        vm.nested_calls -= 1u64
+                        match move eh_res {
+                            .Ok(eh_vals) => {
+                                let msg_val = if eh_vals.is_empty() { VmVal.Nil } else { eh_vals[0u64].clone() }
+                                let out: Vec<VmVal> = [VmVal.Bool { v: false }, move msg_val]
+                                return .Ok(move out)
+                            },
+                            .Err(eh_e) => {
+                                if eh_e.kind == VmErrKind.Fatal {
+                                    return .Err(move eh_e)
+                                }
+                                vm.frames.truncate(saved_frames)
+                                vm.locals.truncate(saved_locals)
+                                vm.stack.truncate(saved_stack)
+                                let out: Vec<VmVal> = [
+                                    VmVal.Bool { v: false },
+                                    VmVal.Str { v: std.bytes.of_str("error in error handling") },
+                                ]
+                                return .Ok(move out)
+                            },
+                        }
+                    },
+                }
+            }
+            if id == BI_TABLE_SORT {
+                vm.nested_calls += 1u64
+                let sort_res = vm_table_sort(mut vm, call_args, exec_redis)
+                vm.nested_calls -= 1u64
+                sort_res?
+                let empty: Vec<VmVal> = []
+                return .Ok(move empty)
+            }
+            if id == BI_TOSTRING {
+                let out: Vec<VmVal> = []
+                if call_args.is_empty() {
+                    out.push(VmVal.Str { v: std.bytes.of_str("nil") })
+                    return .Ok(move out)
+                }
+                if call_args[0u64] is .TableRef { id: tid } {
+                    let mm = vm_table_get_metamethod(vm, tid, "__tostring")
+                    if !(mm is .Nil) {
+                        let ts_args: Vec<VmVal> = [VmVal.TableRef { id: tid }]
+                        vm.nested_calls += 1u64
+                        let ts_res = vm_call_sync(mut vm, mm, ts_args.view_of(), exec_redis)
+                        vm.nested_calls -= 1u64
+                        let vals = ts_res?
+                        let bs = if vals.is_empty() {
+                            std.bytes.of_str("nil")
+                        } else {
+                            vm_tostring_bytes(vals[0u64])
+                        }
+                        vm_charge_bytes(mut vm, bs.len() + 32u64)?
+                        out.push(VmVal.Str { v: move bs })
+                        return .Ok(move out)
+                    }
+                }
+                let bs = vm_tostring_bytes(call_args[0u64])
+                vm_charge_bytes(mut vm, bs.len() + 32u64)?
+                out.push(VmVal.Str { v: move bs })
+                return .Ok(move out)
+            }
+            vm_exec_simple_builtin(mut vm, id, call_args)
+        },
+        _ => .Err(vm_runtime_err("ERR attempt to call a non-function value")),
+    }
+}
+
+priv fn vm_run_until(
+    mut vm: Vm,
+    base_depth: u64,
+    exec_redis: (RespCommand) -> Vec<u8>,
+) -> Result<(), VmErr> {
+    while vm.frames.len() > base_depth {
+        vm_step_tick(mut vm)?
+        let fi = vm.frames.len() - 1u64
+        let cid = vm.frames[fi].chunk_id
+        let pc = vm.frames[fi].pc
+        let lbase = vm.frames[fi].local_base
+        if pc >= vm.prog.chunks[cid].ops.len() {
+            let frame = vm.frames[fi]
+            vm.frames.truncate(fi)
+            vm.locals.truncate(frame.local_base)
+            vm.stack.truncate(frame.stack_base)
+            let empty_rets: Vec<VmVal> = []
+            vm_push_results(mut vm, move empty_rets, frame.want_results)?
+            continue
+        }
+        let op = vm.prog.chunks[cid].ops[pc]
+        vm.frames[fi].pc = pc + 1u64
+
+        match op {
+            .PushNil => vm_push(mut vm, VmVal.Nil)?,
+            .PushBool { v } => vm_push(mut vm, VmVal.Bool { v })?,
+            .PushInt { v } => vm_push(mut vm, VmVal.Int { v })?,
+            .PushFloat { v } => vm_push(mut vm, VmVal.Float { v })?,
+            .PushStr { idx } => {
+                let s = vm.prog.chunks[cid].str_pool[idx].clone()
+                vm_charge_bytes(mut vm, s.len() + 32u64)?
+                vm_push(mut vm, VmVal.Str { v: move s })?
+            },
+            .PushFunc { chunk_id } => vm_push(mut vm, VmVal.FuncRef { chunk_id })?,
+            .NewTable => {
+                let tid = vm_new_table(mut vm)?
+                vm_push(mut vm, VmVal.TableRef { id: tid })?
+            },
+            .Pop => {
+                let _ = vm_pop(mut vm)?
+            },
+            .GetLocal { slot } => {
+                vm_charge_val(mut vm, vm.locals[lbase + slot])?
+                let v = vm.locals[lbase + slot].clone()
+                vm_push(mut vm, move v)?
+            },
+            .SetLocal { slot } => {
+                let v = vm_pop(mut vm)?
+                vm.locals[lbase + slot] = move v
+            },
+            .GetTopLocal { slot } => {
+                vm_charge_val(mut vm, vm.locals[slot])?
+                let v = vm.locals[slot].clone()
+                vm_push(mut vm, move v)?
+            },
+            .SetTopLocal { slot } => {
+                let v = vm_pop(mut vm)?
+                vm.locals[slot] = move v
+            },
+            .GetGlobal { name_idx } => {
+                let key = vm.prog.chunks[cid].str_pool[name_idx].clone()
+                if vm.globals.get_cloned(key.clone()) is .Some(v) {
+                    vm_charge_val(mut vm, v)?
+                    vm_push(mut vm, move v)?
+                } else if vm_resolve_builtin_global(mut vm, key.view_of())? is .Some(bv) {
+                    vm_charge_val(mut vm, bv)?
+                    vm_push(mut vm, move bv)?
+                } else {
+                    let safe_name = sanitize_inline_resp_bytes(key.view_of())
+                    return .Err(vm_runtime_err("ERR Script attempted to access nonexistent global variable '$safe_name'"))
+                }
+            },
+            .SetGlobal { name_idx } => {
+                let _ = vm_pop(mut vm)?
+                let key = vm.prog.chunks[cid].str_pool[name_idx].clone()
+                let safe_name = sanitize_inline_resp_bytes(key.view_of())
+                if vm.globals.contains(key.clone()) || vm_is_builtin_global(key.view_of()) {
+                    return .Err(vm_runtime_err("ERR Attempt to modify a readonly table"))
+                }
+                return .Err(vm_runtime_err("ERR Script attempted to create global variable '$safe_name'"))
+            },
+            .GetTable => {
+                let key = vm_pop(mut vm)?
+                let tbl = vm_pop(mut vm)?
+                match tbl {
+                    .TableRef { id } => {
+                        let val = vm_table_get_with_meta(mut vm, id, key, exec_redis)?
+                        vm_push(mut vm, move val)?
+                    },
+                    .Str { .. } => {
+                        let stid = vm_ensure_string_lib(mut vm)?
+                        let val = vm_table_rawget(mut vm, stid, key)?
+                        vm_push(mut vm, move val)?
+                    },
+                    _ => return .Err(vm_runtime_err("ERR attempt to index a non-table value")),
+                }
+            },
+            .SetTable => {
+                let val = vm_pop(mut vm)?
+                let key = vm_pop(mut vm)?
+                let tbl = vm_pop(mut vm)?
+                let tid = match tbl {
+                    .TableRef { id } => id,
+                    _ => return .Err(vm_runtime_err("ERR attempt to index a non-table value")),
+                }
+                vm_table_set_with_meta(mut vm, tid, key, move val, exec_redis)?
+            },
+            .SetTableKeep => {
+                let val = vm_pop(mut vm)?
+                let key = vm_pop(mut vm)?
+                if vm.stack.is_empty() {
+                    return .Err(vm_runtime_err("ERR internal VM stack underflow"))
+                }
+                let tid = match vm.stack[vm.stack.len() - 1u64] {
+                    .TableRef { id } => id,
+                    _ => return .Err(vm_runtime_err("ERR internal table constructor error")),
+                }
+                vm_table_rawset(mut vm, tid, key, move val)?
+            },
+            .AppendTableKeep => {
+                let val = vm_pop(mut vm)?
+                if vm.stack.is_empty() {
+                    return .Err(vm_runtime_err("ERR internal VM stack underflow"))
+                }
+                let tid = match vm.stack[vm.stack.len() - 1u64] {
+                    .TableRef { id } => id,
+                    _ => return .Err(vm_runtime_err("ERR internal table constructor error")),
+                }
+                vm_table_append(mut vm, tid, move val)?
+            },
+            .AppendTableMultiKeep => {
+                let m = vm.last_multi
+                let elems = vm_pop_args(mut vm, m)?
+                if vm.stack.is_empty() {
+                    return .Err(vm_runtime_err("ERR internal VM stack underflow"))
+                }
+                let tid = match vm.stack[vm.stack.len() - 1u64] {
+                    .TableRef { id } => id,
+                    _ => return .Err(vm_runtime_err("ERR internal table constructor error")),
+                }
+                for e in move elems {
+                    vm_table_append(mut vm, tid, move e)?
+                }
+            },
+            .SetTableFromTemps { tbl_slot, key_slot } => {
+                let val = vm_pop(mut vm)?
+                let tid = match vm.locals[lbase + tbl_slot] {
+                    .TableRef { id } => id,
+                    _ => return .Err(vm_runtime_err("ERR attempt to index a non-table value")),
+                }
+                let key = vm.locals[lbase + key_slot].clone()
+                vm_table_set_with_meta(mut vm, tid, key, move val, exec_redis)?
+            },
+            .Neg => {
+                let v = vm_pop(mut vm)?
+                match vm_coerce_num(v) {
+                    .Int { v: n } => {
+                        let r = try std.i64.checked_neg(n)
+                        match r {
+                            .Ok(neg) => vm_push(mut vm, VmVal.Int { v: neg })?,
+                            .Err(_) => vm_push(mut vm, VmVal.Float { v: 0.0 - n.to_f64() })?,
+                        }
+                    },
+                    .Float { v: f } => vm_push(mut vm, VmVal.Float { v: 0.0 - f })?,
+                    .None => return .Err(vm_runtime_err("ERR attempt to negate a non-number value")),
+                }
+            },
+            .Not => {
+                let v = vm_pop(mut vm)?
+                vm_push(mut vm, VmVal.Bool { v: !vm_is_truthy(v) })?
+            },
+            .Len => {
+                let v = vm_pop(mut vm)?
+                match v {
+                    .Str { v: s } => vm_push(mut vm, VmVal.Int { v: s.len().to_i64() })?,
+                    .TableRef { id } => {
+                        let mm = vm_table_get_metamethod(vm, id, "__len")
+                        if !(mm is .Nil) {
+                            let largs: Vec<VmVal> = [VmVal.TableRef { id }]
+                            let res = vm_call_sync(mut vm, mm, largs.view_of(), exec_redis)?
+                            let lv = if res.is_empty() { VmVal.Nil } else { res[0u64].clone() }
+                            vm_push(mut vm, move lv)?
+                        } else {
+                            let n = vm_table_seq_len(vm.tables[id])
+                            vm_push(mut vm, VmVal.Int { v: n.to_i64() })?
+                        }
+                    },
+                    _ => return .Err(vm_runtime_err("ERR attempt to get length of a non-string/table value")),
+                }
+            },
+            .Add | .Sub | .Mul | .Div | .Mod | .Pow => {
+                let rhs = vm_pop(mut vm)?
+                let lhs = vm_pop(mut vm)?
+                let res = vm_arith(op, lhs, rhs)?
+                vm_push(mut vm, move res)?
+            },
+            .Concat => {
+                let rhs = vm_pop(mut vm)?
+                let lhs = vm_pop(mut vm)?
+                let a = vm_to_concat_bytes(lhs)?
+                let b = vm_to_concat_bytes(rhs)?
+                if a.len() + b.len() > MAX_LUA_STRING_BYTES {
+                    return .Err(vm_runtime_err("ERR concatenated string exceeds maximum size"))
+                }
+                vm_charge_bytes(mut vm, a.len() + b.len() + 32u64)?
+                let combined: Vec<u8> = Vec.with_capacity<u8>(a.len() + b.len())
+                combined.push_bytes(a.view_of())
+                combined.push_bytes(b.view_of())
+                vm_push(mut vm, VmVal.Str { v: move combined })?
+            },
+            .Eq => {
+                let rhs = vm_pop(mut vm)?
+                let lhs = vm_pop(mut vm)?
+                vm_push(mut vm, VmVal.Bool { v: vm_values_equal(lhs, rhs) })?
+            },
+            .Neq => {
+                let rhs = vm_pop(mut vm)?
+                let lhs = vm_pop(mut vm)?
+                vm_push(mut vm, VmVal.Bool { v: !vm_values_equal(lhs, rhs) })?
+            },
+            .Lt => {
+                let rhs = vm_pop(mut vm)?
+                let lhs = vm_pop(mut vm)?
+                let r = vm_cmp_lt(lhs, rhs)?
+                vm_push(mut vm, VmVal.Bool { v: r })?
+            },
+            .Le => {
+                let rhs = vm_pop(mut vm)?
+                let lhs = vm_pop(mut vm)?
+                let r = vm_cmp_le(lhs, rhs)?
+                vm_push(mut vm, VmVal.Bool { v: r })?
+            },
+            .Gt => {
+                let rhs = vm_pop(mut vm)?
+                let lhs = vm_pop(mut vm)?
+                let r = vm_cmp_lt(rhs, lhs)?
+                vm_push(mut vm, VmVal.Bool { v: r })?
+            },
+            .Ge => {
+                let rhs = vm_pop(mut vm)?
+                let lhs = vm_pop(mut vm)?
+                let r = vm_cmp_le(rhs, lhs)?
+                vm_push(mut vm, VmVal.Bool { v: r })?
+            },
+            .Jump { target } => {
+                vm.frames[fi].pc = target
+            },
+            .JumpIfFalsy { target } => {
+                let cond = vm_pop(mut vm)?
+                if !vm_is_truthy(cond) {
+                    vm.frames[fi].pc = target
+                }
+            },
+            .JumpIfFalsyKeep { target } => {
+                if vm.stack.is_empty() {
+                    return .Err(vm_runtime_err("ERR internal VM stack underflow"))
+                }
+                if !vm_is_truthy(vm.stack[vm.stack.len() - 1u64]) {
+                    vm.frames[fi].pc = target
+                } else {
+                    let _ = vm_pop(mut vm)?
+                }
+            },
+            .JumpIfTruthyKeep { target } => {
+                if vm.stack.is_empty() {
+                    return .Err(vm_runtime_err("ERR internal VM stack underflow"))
+                }
+                if vm_is_truthy(vm.stack[vm.stack.len() - 1u64]) {
+                    vm.frames[fi].pc = target
+                } else {
+                    let _ = vm_pop(mut vm)?
+                }
+            },
+            .ForNumInit { var_slot, limit_slot, step_slot, exit_target } => {
+                let step_v = vm_pop(mut vm)?
+                let limit_v = vm_pop(mut vm)?
+                let init_v = vm_pop(mut vm)?
+                let ni = vm_coerce_num(init_v)
+                let nl = vm_coerce_num(limit_v)
+                let ns = vm_coerce_num(step_v)
+                match (ni, nl, ns) {
+                    (.Int { v: iv }, .Int { v: lv }, .Int { v: sv }) => {
+                        vm.locals[lbase + var_slot] = VmVal.Int { v: iv }
+                        vm.locals[lbase + limit_slot] = VmVal.Int { v: lv }
+                        vm.locals[lbase + step_slot] = VmVal.Int { v: sv }
+                        let run = if sv >= 0i64 { iv <= lv } else { iv >= lv }
+                        if !run {
+                            vm.frames[fi].pc = exit_target
+                        }
+                    },
+                    (.None, _, _) | (_, .None, _) | (_, _, .None) => {
+                        return .Err(vm_runtime_err("ERR 'for' initial/limit/step value must be a number"))
+                    },
+                    _ => {
+                        let fiv = match ni { .Int { v } => v.to_f64(), .Float { v } => v, .None => 0.0 }
+                        let flv = match nl { .Int { v } => v.to_f64(), .Float { v } => v, .None => 0.0 }
+                        let fsv = match ns { .Int { v } => v.to_f64(), .Float { v } => v, .None => 0.0 }
+                        vm.locals[lbase + var_slot] = VmVal.Float { v: fiv }
+                        vm.locals[lbase + limit_slot] = VmVal.Float { v: flv }
+                        vm.locals[lbase + step_slot] = VmVal.Float { v: fsv }
+                        let run = if fsv >= 0.0 { fiv <= flv } else { fiv >= flv }
+                        if !run {
+                            vm.frames[fi].pc = exit_target
+                        }
+                    },
+                }
+            },
+            .ForNumStep { var_slot, limit_slot, step_slot, body_target } => {
+                let cur = vm.locals[lbase + var_slot]
+                let lim = vm.locals[lbase + limit_slot]
+                let stp = vm.locals[lbase + step_slot]
+                match (cur, lim, stp) {
+                    (.Int { v: iv }, .Int { v: lv }, .Int { v: sv }) => {
+                        let next_r = try std.i64.checked_add(iv, sv)
+                        if next_r is .Ok(nv) {
+                            let cont = if sv >= 0i64 { nv <= lv } else { nv >= lv }
+                            if cont {
+                                vm.locals[lbase + var_slot] = VmVal.Int { v: nv }
+                                vm.frames[fi].pc = body_target
+                            }
+                        }
+                    },
+                    (.Float { v: fiv }, .Float { v: flv }, .Float { v: fsv }) => {
+                        let nv = fiv + fsv
+                        let cont = if fsv >= 0.0 { nv <= flv } else { nv >= flv }
+                        if cont {
+                            vm.locals[lbase + var_slot] = VmVal.Float { v: nv }
+                            vm.frames[fi].pc = body_target
+                        }
+                    },
+                    _ => return .Err(vm_runtime_err("ERR internal numeric for state")),
+                }
+            },
+            .IterInit { mode: _, tbl_slot, idx_slot } => {
+                let tbl = vm_pop(mut vm)?
+                match tbl {
+                    .TableRef { id } => {
+                        vm.locals[lbase + tbl_slot] = VmVal.TableRef { id }
+                        vm.locals[lbase + idx_slot] = VmVal.Int { v: 0i64 }
+                    },
+                    _ => return .Err(vm_runtime_err("ERR bad argument #1 to 'ipairs/pairs' (table expected)")),
+                }
+            },
+            .IterNext { mode, tbl_slot, idx_slot, key_slot, val_slot, exit_target } => {
+                let tid = match vm.locals[lbase + tbl_slot] {
+                    .TableRef { id } => id,
+                    _ => return .Err(vm_runtime_err("ERR internal iterator table state")),
+                }
+                let cursor: u64 = match vm.locals[lbase + idx_slot] {
+                    .Int { v } => if v < 0i64 { 0u64 } else { v.to_u64() },
+                    _ => 0u64,
+                }
+                if mode == 0u8 {
+                    // ipairs
+                    if cursor < vm.tables[tid].arr.len() && !(vm.tables[tid].arr[cursor] is .Nil) {
+                        vm_charge_val(mut vm, vm.tables[tid].arr[cursor])?
+                        vm.locals[lbase + key_slot] = VmVal.Int { v: (cursor + 1u64).to_i64() }
+                        vm.locals[lbase + val_slot] = vm.tables[tid].arr[cursor].clone()
+                        vm.locals[lbase + idx_slot] = VmVal.Int { v: (cursor + 1u64).to_i64() }
+                    } else {
+                        vm.frames[fi].pc = exit_target
+                    }
+                } else {
+                    // pairs: scan array skipping nils, then int_map, then map
+                    let alen = vm.tables[tid].arr.len()
+                    let ilen = vm.tables[tid].int_map.len()
+                    let c = cursor
+                    while c < alen && vm.tables[tid].arr[c] is .Nil {
+                        c += 1u64
+                    }
+                    if c < alen {
+                        vm_charge_val(mut vm, vm.tables[tid].arr[c])?
+                        vm.locals[lbase + key_slot] = VmVal.Int { v: (c + 1u64).to_i64() }
+                        vm.locals[lbase + val_slot] = vm.tables[tid].arr[c].clone()
+                        vm.locals[lbase + idx_slot] = VmVal.Int { v: (c + 1u64).to_i64() }
+                    } else if c < alen + ilen {
+                        let ii = c - alen
+                        vm_charge_val(mut vm, vm.tables[tid].int_map[ii].1)?
+                        vm.locals[lbase + key_slot] = VmVal.Int { v: vm.tables[tid].int_map[ii].0 }
+                        vm.locals[lbase + val_slot] = vm.tables[tid].int_map[ii].1.clone()
+                        vm.locals[lbase + idx_slot] = VmVal.Int { v: (c + 1u64).to_i64() }
+                    } else {
+                        let mi = c - alen - ilen
+                        if mi < vm.tables[tid].map.len() {
+                            vm_charge_bytes(mut vm, vm.tables[tid].map[mi].0.len() + 32u64)?
+                            vm_charge_val(mut vm, vm.tables[tid].map[mi].1)?
+                            vm.locals[lbase + key_slot] = VmVal.Str { v: vm.tables[tid].map[mi].0.clone() }
+                            vm.locals[lbase + val_slot] = vm.tables[tid].map[mi].1.clone()
+                            vm.locals[lbase + idx_slot] = VmVal.Int { v: (c + 1u64).to_i64() }
+                        } else {
+                            vm.frames[fi].pc = exit_target
+                        }
+                    }
+                }
+            },
+            .Call { argc, want } | .CallVarArg { fixed_argc: argc, want } => {
+                let total_argc = match op {
+                    .Call { .. } => argc,
+                    _ => argc + vm.last_multi,
+                }
+                let args = vm_pop_args(mut vm, total_argc)?
+                let callee = vm_pop(mut vm)?
+                match callee {
+                    .FuncRef { chunk_id } => {
+                        vm_push_frame(mut vm, chunk_id, args.view_of(), want)?
+                    },
+                    other => {
+                        let rets = vm_call_sync(mut vm, other, args.view_of(), exec_redis)?
+                        vm_push_results(mut vm, move rets, want)?
+                    },
+                }
+            },
+            .MethodCall { name_idx, argc, want } | .MethodCallVarArg { name_idx, fixed_argc: argc, want } => {
+                let total_argc = match op {
+                    .MethodCall { .. } => argc,
+                    _ => argc + vm.last_multi,
+                }
+                let raw_args = vm_pop_args(mut vm, total_argc)?
+                let recv = vm_pop(mut vm)?
+                let mname = vm.prog.chunks[cid].str_pool[name_idx].clone()
+                let callee = match recv {
+                    .Str { .. } => {
+                        let stid = vm_ensure_string_lib(mut vm)?
+                        vm_table_rawget(mut vm, stid, VmVal.Str { v: move mname })?
+                    },
+                    .TableRef { id } => vm_table_get_with_meta(mut vm, id, VmVal.Str { v: move mname }, exec_redis)?,
+                    _ => return .Err(vm_runtime_err("ERR attempt to call method on unsupported value")),
+                }
+                let call_args: Vec<VmVal> = Vec.with_capacity<VmVal>(raw_args.len() + 1u64)
+                call_args.push(move recv)
+                for a in move raw_args {
+                    call_args.push(move a)
+                }
+                match callee {
+                    .FuncRef { chunk_id } => {
+                        vm_push_frame(mut vm, chunk_id, call_args.view_of(), want)?
+                    },
+                    .Builtin { id } => {
+                        if id == BI_REDIS_CALL || id == BI_REDIS_PCALL {
+                            return .Err(vm_runtime_err("ERR redis.call cannot be invoked as a method"))
+                        }
+                        let rets = vm_call_sync(mut vm, VmVal.Builtin { id }, call_args.view_of(), exec_redis)?
+                        vm_push_results(mut vm, move rets, want)?
+                    },
+                    .TableRef { id } => {
+                        let rets = vm_call_sync(mut vm, VmVal.TableRef { id }, call_args.view_of(), exec_redis)?
+                        vm_push_results(mut vm, move rets, want)?
+                    },
+                    _ => return .Err(vm_runtime_err("ERR attempt to call a nil method")),
+                }
+            },
+            .Return { count, has_multi } => {
+                let total = if has_multi { count + vm.last_multi } else { count }
+                let rets = vm_pop_args(mut vm, total)?
+                let frame = vm.frames[fi]
+                vm.frames.truncate(fi)
+                vm.locals.truncate(frame.local_base)
+                vm.stack.truncate(frame.stack_base)
+                vm_push_results(mut vm, move rets, frame.want_results)?
+            },
+        }
+    }
+    .Ok(())
+}
+
+/// Evaluates a precompiled `LuaProgram` with pre-populated `KEYS` and `ARGV` tables,
+/// invoking `exec_redis` for every `redis.call(...)` and `redis.pcall(...)`.
+pub fn lua_eval_program(
+    move prog: LuaProgram,
+    keys: [Vec<u8>],
+    argv: [Vec<u8>],
+    exec_redis: (RespCommand) -> Vec<u8>,
+) -> Result<LuaVal, str> {
+    let vm = Vm {
+        prog: move prog,
+        stack: Vec.with_capacity<VmVal>(16u64),
+        locals: Vec.with_capacity<VmVal>(8u64),
+        frames: Vec.with_capacity<CallFrame>(4u64),
+        tables: Vec.with_capacity<LuaTable>(4u64),
+        total_entries: 0u64,
+        alloc_bytes: 0u64,
+        globals: Map.new(),
+        string_lib_id: std.u64.MAX,
+        last_multi: 0u64,
+        steps: 0u64,
+        rng_state: 0x9E37_79B9_7F4A_7C15u64,
+        nested_calls: 0u64,
+    }
+    if vm_init_env(mut vm, keys, argv) is .Err(e) {
+        return .Err(sanitize_inline_resp_bytes(e.msg))
+    }
+    let empty_args: Vec<VmVal> = []
+    if vm_push_frame(mut vm, 0u64, empty_args.view_of(), 1u64) is .Err(e) {
+        return .Err(sanitize_inline_resp_bytes(e.msg))
+    }
+    if vm_run_until(mut vm, 0u64, exec_redis) is .Err(e) {
+        return .Err(sanitize_inline_resp_bytes(e.msg))
+    }
+    if vm.stack.is_empty() {
+        return .Ok(LuaVal.Nil)
+    }
+    let ret_val = std.mem.replace(mut vm.stack[0u64], VmVal.Nil)
+    let exported_nodes: u64 = 0u64
+    let exported_bytes: u64 = 0u64
+    match vm_export_lua_val(vm, ret_val, 0u64, mut exported_nodes, mut exported_bytes) {
+        .Ok(v) => .Ok(move v),
+        .Err(msg) => .Err(sanitize_inline_resp_bytes(msg)),
+    }
+}
+
+/// Evaluates a bounded Redis Lua 5.1 script with pre-populated `KEYS` and `ARGV` tables,
+/// invoking `exec_redis` for every `redis.call(...)` and `redis.pcall(...)`.
+/// Enforces `MAX_LUA_SCRIPT_BYTES`, `MAX_LUA_STEPS`, `MAX_LUA_DEPTH`, `MAX_LUA_HEAP_BYTES`,
+/// and `MAX_LUA_EXPORT_NODES`.
+priv fn lua_eval(
+    script: [u8],
+    keys: [Vec<u8>],
+    argv: [Vec<u8>],
+    exec_redis: (RespCommand) -> Vec<u8>,
+) -> Result<LuaVal, str> {
+    let prog = match compile_lua(script) {
+        .Ok(p) => p,
+        .Err(msg) => return .Err(sanitize_inline_resp_bytes(msg)),
+    }
+    lua_eval_program(move prog, keys, argv, exec_redis)
+}

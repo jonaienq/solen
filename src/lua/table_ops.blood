@@ -1,0 +1,964 @@
+namespace solen
+
+priv struct LuaTable {
+    arr: Vec<VmVal>
+    int_map: Vec<(i64, VmVal)>
+    map: Vec<(Vec<u8>, VmVal)>
+    metatable: Option<u64>
+    readonly: bool
+}
+
+@derive(Copy, Eq)
+priv struct CallFrame {
+    chunk_id: u64
+    pc: u64
+    local_base: u64
+    stack_base: u64
+    want_results: u64
+}
+
+priv struct Vm {
+    prog: LuaProgram
+    stack: Vec<VmVal>
+    locals: Vec<VmVal>
+    frames: Vec<CallFrame>
+    tables: Vec<LuaTable>
+    total_entries: u64
+    alloc_bytes: u64
+    globals: Map<Vec<u8>, VmVal>
+    string_lib_id: u64
+    last_multi: u64
+    steps: u64
+    rng_state: u64
+    nested_calls: u64
+}
+
+priv fn vm_step_tick(mut vm: Vm) -> Result<(), VmErr> {
+    vm.steps += 1u64
+    if vm.steps > MAX_LUA_STEPS {
+        return .Err(vm_fatal_err("ERR Lua script exceeded maximum execution steps"))
+    }
+    .Ok(())
+}
+
+priv fn vm_charge_bytes(mut vm: Vm, bytes: u64) -> Result<(), VmErr> {
+    if bytes == 0u64 {
+        return .Ok(())
+    }
+    let next = (try std.u64.checked_add(vm.alloc_bytes, bytes)).ok() ?? std.u64.MAX
+    if next > MAX_LUA_HEAP_BYTES {
+        return .Err(vm_fatal_err("ERR script exceeded memory limit"))
+    }
+    vm.alloc_bytes = next
+    .Ok(())
+}
+
+priv fn vm_val_str_bytes(v: VmVal) -> u64 {
+    match v {
+        .Str { v: s } => s.len() + 32u64,
+        _ => 0u64,
+    }
+}
+
+priv fn vm_charge_val(mut vm: Vm, v: VmVal) -> Result<(), VmErr> {
+    let b = vm_val_str_bytes(v)
+    if b > 0u64 {
+        vm_charge_bytes(mut vm, b)?
+    }
+    .Ok(())
+}
+
+priv fn vm_is_truthy(v: VmVal) -> bool {
+    match v {
+        .Nil => false,
+        .Bool { v: b } => b,
+        _ => true,
+    }
+}
+
+priv fn vm_push(mut vm: Vm, move v: VmVal) -> Result<(), VmErr> {
+    if vm.stack.len() >= MAX_LUA_STACK {
+        return .Err(vm_runtime_err("ERR Lua evaluation stack overflow"))
+    }
+    vm.stack.push(move v)
+    .Ok(())
+}
+
+priv fn vm_pop(mut vm: Vm) -> Result<VmVal, VmErr> {
+    if vm.stack.is_empty() {
+        return .Err(vm_runtime_err("ERR internal VM stack underflow"))
+    }
+    let v = (try vm.stack.pop()).ok() ?? VmVal.Nil
+    .Ok(move v)
+}
+
+priv fn vm_new_table(mut vm: Vm) -> Result<u64, VmErr> {
+    if vm.tables.len() >= MAX_LUA_TABLES {
+        return .Err(vm_runtime_err("ERR Lua table allocation limit exceeded"))
+    }
+    vm_charge_bytes(mut vm, 128u64)?
+    let id = vm.tables.len()
+    vm.tables.push(LuaTable {
+        arr: [],
+        int_map: [],
+        map: [],
+        metatable: .None,
+        readonly: false,
+    })
+    .Ok(id)
+}
+
+priv fn vm_table_trim_arr(mut tbl: LuaTable) {
+    while !tbl.arr.is_empty() {
+        let last = tbl.arr.len() - 1u64
+        if tbl.arr[last] is .Nil {
+            tbl.arr.truncate(last)
+        } else {
+            break
+        }
+    }
+}
+
+priv fn vm_table_seq_len(tbl: LuaTable) -> u64 {
+    let n: u64 = 0u64
+    while n < tbl.arr.len() {
+        if tbl.arr[n] is .Nil {
+            break
+        }
+        n += 1u64
+    }
+    n
+}
+
+priv fn vm_table_int_get_raw(vm: Vm, tid: u64, iv: i64) -> VmVal {
+    if iv >= 1i64 {
+        let idx = (iv - 1i64).to_u64()
+        if idx < vm.tables[tid].arr.len() {
+            return vm.tables[tid].arr[idx].clone()
+        }
+    }
+    let ilen = vm.tables[tid].int_map.len()
+    for i in 0u64..ilen {
+        if vm.tables[tid].int_map[i].0 == iv {
+            return vm.tables[tid].int_map[i].1.clone()
+        }
+    }
+    VmVal.Nil
+}
+
+priv fn vm_table_rawget_str(vm: Vm, tid: u64, name: [u8]) -> VmVal {
+    if tid >= vm.tables.len() {
+        return VmVal.Nil
+    }
+    let mlen = vm.tables[tid].map.len()
+    for i in 0u64..mlen {
+        if std.bytes.eq(vm.tables[tid].map[i].0.view_of(), name) {
+            return vm.tables[tid].map[i].1.clone()
+        }
+    }
+    VmVal.Nil
+}
+
+priv fn vm_table_rawget_unchecked(vm: Vm, tid: u64, key: VmVal) -> VmVal {
+    if tid >= vm.tables.len() {
+        return VmVal.Nil
+    }
+    match key {
+        .Int { v } => vm_table_int_get_raw(vm, tid, v),
+        .Float { v } => {
+            if std.f64.is_finite(v) && std.f64.floor(v) == v {
+                if lua_f64_to_i64_checked(v) is .Some(iv) {
+                    return vm_table_int_get_raw(vm, tid, iv)
+                }
+            }
+            VmVal.Nil
+        },
+        .Str { v } => vm_table_rawget_str(vm, tid, v.view_of()),
+        _ => VmVal.Nil,
+    }
+}
+
+priv fn vm_table_rawget(mut vm: Vm, tid: u64, key: VmVal) -> Result<VmVal, VmErr> {
+    let v = vm_table_rawget_unchecked(vm, tid, key)
+    vm_charge_val(mut vm, v)?
+    .Ok(move v)
+}
+
+priv fn vm_table_get_metamethod(vm: Vm, tid: u64, name: [u8]) -> VmVal {
+    if tid >= vm.tables.len() {
+        return VmVal.Nil
+    }
+    if vm.tables[tid].metatable is .Some(mt_id) {
+        return vm_table_rawget_str(vm, mt_id, name)
+    }
+    VmVal.Nil
+}
+
+priv fn vm_table_has_key(vm: Vm, tid: u64, key: VmVal) -> bool {
+    !(vm_table_rawget_unchecked(vm, tid, key) is .Nil)
+}
+
+priv fn vm_table_set_int_map(mut vm: Vm, tid: u64, key: i64, move val: VmVal) -> Result<(), VmErr> {
+    let val_bytes = vm_val_str_bytes(val)
+    let ilen = vm.tables[tid].int_map.len()
+    for i in 0u64..ilen {
+        if vm.tables[tid].int_map[i].0 == key {
+            if val is .Nil {
+                let removed = try vm.tables[tid].int_map.remove(i)
+                if removed is .Ok(_) && vm.total_entries > 0u64 {
+                    vm.total_entries -= 1u64
+                }
+            } else {
+                vm_charge_bytes(mut vm, val_bytes)?
+                vm.tables[tid].int_map[i].1 = move val
+            }
+            return .Ok(())
+        }
+    }
+    if val is .Nil {
+        return .Ok(())
+    }
+    let total_t = vm.tables[tid].arr.len() + ilen + vm.tables[tid].map.len()
+    if total_t >= MAX_LUA_TABLE_ENTRIES || vm.total_entries >= MAX_LUA_TOTAL_ENTRIES {
+        return .Err(vm_runtime_err("ERR Lua table entry limit exceeded"))
+    }
+    vm_charge_bytes(mut vm, val_bytes + 32u64)?
+    vm.tables[tid].int_map.push((key, move val))
+    vm.total_entries += 1u64
+    .Ok(())
+}
+
+priv fn vm_table_rawset(mut vm: Vm, tid: u64, key: VmVal, move val: VmVal) -> Result<(), VmErr> {
+    if tid >= vm.tables.len() {
+        return .Err(vm_runtime_err("ERR invalid table reference"))
+    }
+    if vm.tables[tid].readonly {
+        return .Err(vm_runtime_err("ERR Attempt to modify a readonly table"))
+    }
+    let int_key: Option<i64> = match key {
+        .Int { v } => .Some(v),
+        .Float { v } => {
+            if std.f64.is_finite(v) && std.f64.floor(v) == v {
+                lua_f64_to_i64_checked(v)
+            } else {
+                .None
+            }
+        },
+        _ => .None,
+    }
+
+    if int_key is .Some(iv) {
+        if iv < 1i64 {
+            return vm_table_set_int_map(mut vm, tid, iv, move val)
+        }
+        let idx = (iv - 1i64).to_u64()
+        let cur_len = vm.tables[tid].arr.len()
+        if idx >= MAX_LUA_TABLE_ENTRIES || idx > cur_len + 16u64 {
+            return vm_table_set_int_map(mut vm, tid, iv, move val)
+        }
+        if val is .Nil {
+            if idx < cur_len {
+                vm.tables[tid].arr[idx] = VmVal.Nil
+                vm_table_trim_arr(mut vm.tables[tid])
+            }
+            return .Ok(())
+        }
+        let val_bytes = vm_val_str_bytes(val)
+        if idx < cur_len {
+            vm_charge_bytes(mut vm, val_bytes)?
+            vm.tables[tid].arr[idx] = move val
+            return .Ok(())
+        }
+        let add = (idx + 1u64) - cur_len
+        if cur_len + add + vm.tables[tid].int_map.len() + vm.tables[tid].map.len() > MAX_LUA_TABLE_ENTRIES
+            || vm.total_entries + add > MAX_LUA_TOTAL_ENTRIES
+        {
+            return .Err(vm_runtime_err("ERR Lua table entry limit exceeded"))
+        }
+        vm_charge_bytes(mut vm, val_bytes + add * 24u64)?
+        while vm.tables[tid].arr.len() < idx {
+            vm.tables[tid].arr.push(VmVal.Nil)
+        }
+        vm.tables[tid].arr.push(move val)
+        vm.total_entries += add
+        return .Ok(())
+    }
+
+    match key {
+        .Str { v } => vm_table_set_str_key(mut vm, tid, v.clone(), move val),
+        .Nil => .Err(vm_runtime_err("ERR table index is nil")),
+        _ => .Err(vm_runtime_err("ERR unsupported Lua table key type")),
+    }
+}
+
+priv fn vm_table_set_str_key(mut vm: Vm, tid: u64, move key: Vec<u8>, move val: VmVal) -> Result<(), VmErr> {
+    if tid >= vm.tables.len() {
+        return .Err(vm_runtime_err("ERR invalid table reference"))
+    }
+    if vm.tables[tid].readonly {
+        return .Err(vm_runtime_err("ERR Attempt to modify a readonly table"))
+    }
+    let val_bytes = vm_val_str_bytes(val)
+    let mlen = vm.tables[tid].map.len()
+    for i in 0u64..mlen {
+        if std.bytes.eq(vm.tables[tid].map[i].0.view_of(), key.view_of()) {
+            if val is .Nil {
+                let removed = try vm.tables[tid].map.remove(i)
+                if removed is .Ok(_) && vm.total_entries > 0u64 {
+                    vm.total_entries -= 1u64
+                }
+            } else {
+                vm_charge_bytes(mut vm, val_bytes)?
+                vm.tables[tid].map[i].1 = move val
+            }
+            return .Ok(())
+        }
+    }
+    if val is .Nil {
+        return .Ok(())
+    }
+    if vm.tables[tid].arr.len() + vm.tables[tid].int_map.len() + mlen >= MAX_LUA_TABLE_ENTRIES
+        || vm.total_entries >= MAX_LUA_TOTAL_ENTRIES
+    {
+        return .Err(vm_runtime_err("ERR Lua table entry limit exceeded"))
+    }
+    vm_charge_bytes(mut vm, key.len() + val_bytes + 48u64)?
+    vm.tables[tid].map.push((move key, move val))
+    vm.total_entries += 1u64
+    .Ok(())
+}
+
+priv fn vm_table_append(mut vm: Vm, tid: u64, move val: VmVal) -> Result<(), VmErr> {
+    if tid >= vm.tables.len() {
+        return .Err(vm_runtime_err("ERR invalid table reference"))
+    }
+    if vm.tables[tid].readonly {
+        return .Err(vm_runtime_err("ERR Attempt to modify a readonly table"))
+    }
+    if vm.tables[tid].arr.len() + vm.tables[tid].int_map.len() + vm.tables[tid].map.len() >= MAX_LUA_TABLE_ENTRIES
+        || vm.total_entries >= MAX_LUA_TOTAL_ENTRIES
+    {
+        return .Err(vm_runtime_err("ERR Lua table entry limit exceeded"))
+    }
+    let val_bytes = vm_val_str_bytes(val)
+    vm_charge_bytes(mut vm, val_bytes + 24u64)?
+    vm.tables[tid].arr.push(move val)
+    vm.total_entries += 1u64
+    .Ok(())
+}
+
+priv fn vm_import_lua_val(mut vm: Vm, val: LuaVal, depth: u64) -> Result<VmVal, VmErr> {
+    if depth > MAX_LUA_DEPTH {
+        return .Err(vm_runtime_err("ERR reply nesting depth exceeds maximum"))
+    }
+    match val {
+        .Nil => .Ok(VmVal.Nil),
+        .Bool { v } => .Ok(VmVal.Bool { v }),
+        .Int { v } => .Ok(VmVal.Int { v }),
+        .Float { v } => .Ok(VmVal.Float { v }),
+        .Str { v } => {
+            vm_charge_bytes(mut vm, v.len() + 32u64)?
+            .Ok(VmVal.Str { v: v.clone() })
+        },
+        .Table { arr, map } => {
+            let tid = vm_new_table(mut vm)?
+            for i in 0u64..arr.len() {
+                let elem = vm_import_lua_val(mut vm, arr[i], depth + 1u64)?
+                vm_table_append(mut vm, tid, move elem)?
+            }
+            for i in 0u64..map.len() {
+                let elem = vm_import_lua_val(mut vm, map[i].1, depth + 1u64)?
+                vm_table_set_str_key(mut vm, tid, map[i].0.clone(), move elem)?
+            }
+            .Ok(VmVal.TableRef { id: tid })
+        },
+    }
+}
+
+priv fn vm_export_lua_val(
+    vm: Vm,
+    val: VmVal,
+    depth: u64,
+    mut exported_nodes: u64,
+    mut exported_bytes: u64,
+) -> Result<LuaVal, str> {
+    if depth > MAX_LUA_DEPTH {
+        return .Err("ERR Lua return table nesting depth exceeds maximum")
+    }
+    exported_nodes += 1u64
+    if exported_nodes > MAX_LUA_EXPORT_NODES {
+        return .Err("ERR Lua return value exceeds maximum node count")
+    }
+    match val {
+        .Nil => .Ok(LuaVal.Nil),
+        .Bool { v } => .Ok(LuaVal.Bool { v }),
+        .Int { v } => .Ok(LuaVal.Int { v }),
+        .Float { v } => .Ok(LuaVal.Float { v }),
+        .Str { v } => {
+            let next_b = (try std.u64.checked_add(exported_bytes, v.len() + 32u64)).ok() ?? std.u64.MAX
+            if next_b > MAX_LUA_HEAP_BYTES {
+                return .Err("ERR script exceeded memory limit")
+            }
+            exported_bytes = next_b
+            .Ok(LuaVal.Str { v: v.clone() })
+        },
+        .TableRef { id } => {
+            if id >= vm.tables.len() {
+                return .Ok(LuaVal.Nil)
+            }
+            let alen = vm.tables[id].arr.len()
+            let mlen = vm.tables[id].map.len()
+            let rem = MAX_LUA_EXPORT_NODES - exported_nodes
+            if alen > rem || mlen > rem {
+                return .Err("ERR Lua return value exceeds maximum node count")
+            }
+            let out_arr: Vec<LuaVal> = Vec.with_capacity<LuaVal>(alen)
+            for i in 0u64..alen {
+                let elem = vm_export_lua_val(
+                    vm,
+                    vm.tables[id].arr[i],
+                    depth + 1u64,
+                    mut exported_nodes,
+                    mut exported_bytes,
+                )?
+                out_arr.push(move elem)
+            }
+            let out_map: Vec<(Vec<u8>, LuaVal)> = Vec.with_capacity<(Vec<u8>, LuaVal)>(mlen)
+            for i in 0u64..mlen {
+                let elem = vm_export_lua_val(
+                    vm,
+                    vm.tables[id].map[i].1,
+                    depth + 1u64,
+                    mut exported_nodes,
+                    mut exported_bytes,
+                )?
+                out_map.push((vm.tables[id].map[i].0.clone(), move elem))
+            }
+            .Ok(LuaVal.Table { arr: move out_arr, map: move out_map })
+        },
+        .FuncRef { .. } | .Builtin { .. } | .JsonNull => .Ok(LuaVal.Nil),
+    }
+}
+
+// ============================================================================
+// Lua Value Operations (Arithmetic, Coercion, Comparisons)
+// ============================================================================
+
+priv fn vm_coerce_num(v: VmVal) -> ParsedNum {
+    match v {
+        .Int { v: n } => ParsedNum.Int { v: n },
+        .Float { v: f } => ParsedNum.Float { v: f },
+        .Str { v: s } => parse_lua_number_bytes(s.view_of()),
+        _ => ParsedNum.None,
+    }
+}
+
+priv fn vm_to_f64(v: VmVal) -> Option<f64> {
+    match vm_coerce_num(v) {
+        .Int { v: n } => .Some(n.to_f64()),
+        .Float { v: f } => .Some(f),
+        .None => .None,
+    }
+}
+
+priv fn vm_val_to_i64_checked(v: VmVal) -> Option<i64> {
+    match vm_coerce_num(v) {
+        .Int { v: n } => .Some(n),
+        .Float { v: f } => lua_f64_to_i64_checked(f),
+        .None => .None,
+    }
+}
+
+priv fn vm_to_concat_bytes(v: VmVal) -> Result<Vec<u8>, VmErr> {
+    match v {
+        .Str { v: s } => .Ok(s.clone()),
+        .Int { v: n } => .Ok(i64_to_bytes(n)),
+        .Float { v: f } => .Ok(std.bytes.of_str(format_lua_float(f))),
+        _ => .Err(vm_runtime_err("ERR attempt to concatenate a non-string value")),
+    }
+}
+
+priv fn vm_tostring_bytes(v: VmVal) -> Vec<u8> {
+    match v {
+        .Nil => std.bytes.of_str("nil"),
+        .Bool { v: b } => std.bytes.of_str(if b { "true" } else { "false" }),
+        .Int { v: n } => i64_to_bytes(n),
+        .Float { v: f } => std.bytes.of_str(format_lua_float(f)),
+        .Str { v: s } => s.clone(),
+        .TableRef { .. } => std.bytes.of_str("table"),
+        .FuncRef { .. } | .Builtin { .. } => std.bytes.of_str("function"),
+        .JsonNull => std.bytes.of_str("userdata: 0x0"),
+    }
+}
+
+priv fn vm_values_equal(a: VmVal, b: VmVal) -> bool {
+    match (a, b) {
+        (.Nil, .Nil) => true,
+        (.Bool { v: x }, .Bool { v: y }) => x == y,
+        (.Int { v: x }, .Int { v: y }) => x == y,
+        (.Float { v: x }, .Float { v: y }) => x == y,
+        (.Int { v: x }, .Float { v: y }) => {
+            if std.f64.is_nan(y) || std.f64.is_infinite(y) || std.f64.floor(y) != y {
+                false
+            } else {
+                x.to_f64() == y
+            }
+        },
+        (.Float { v: x }, .Int { v: y }) => {
+            if std.f64.is_nan(x) || std.f64.is_infinite(x) || std.f64.floor(x) != x {
+                false
+            } else {
+                x == y.to_f64()
+            }
+        },
+        (.Str { v: x }, .Str { v: y }) => std.bytes.eq(x.view_of(), y.view_of()),
+        (.TableRef { id: x }, .TableRef { id: y }) => x == y,
+        (.FuncRef { chunk_id: x }, .FuncRef { chunk_id: y }) => x == y,
+        (.Builtin { id: x }, .Builtin { id: y }) => x == y,
+        (.JsonNull, .JsonNull) => true,
+        _ => false,
+    }
+}
+
+priv fn bytes_cmp_unsigned(a: [u8], b: [u8]) -> i64 {
+    let min_len = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0u64..min_len {
+        if a[i] < b[i] {
+            return -1i64
+        }
+        if a[i] > b[i] {
+            return 1i64
+        }
+    }
+    if a.len() < b.len() {
+        -1i64
+    } else if a.len() > b.len() {
+        1i64
+    } else {
+        0i64
+    }
+}
+
+priv fn vm_cmp_lt(a: VmVal, b: VmVal) -> Result<bool, VmErr> {
+    match (a, b) {
+        (.Int { v: x }, .Int { v: y }) => .Ok(x < y),
+        (.Float { v: x }, .Float { v: y }) => .Ok(x < y),
+        (.Int { v: x }, .Float { v: y }) => .Ok(x.to_f64() < y),
+        (.Float { v: x }, .Int { v: y }) => .Ok(x < y.to_f64()),
+        (.Str { v: x }, .Str { v: y }) => .Ok(bytes_cmp_unsigned(x.view_of(), y.view_of()) < 0i64),
+        _ => .Err(vm_runtime_err("ERR attempt to compare incompatible values")),
+    }
+}
+
+priv fn vm_cmp_le(a: VmVal, b: VmVal) -> Result<bool, VmErr> {
+    match (a, b) {
+        (.Int { v: x }, .Int { v: y }) => .Ok(x <= y),
+        (.Float { v: x }, .Float { v: y }) => .Ok(x <= y),
+        (.Int { v: x }, .Float { v: y }) => .Ok(x.to_f64() <= y),
+        (.Float { v: x }, .Int { v: y }) => .Ok(x <= y.to_f64()),
+        (.Str { v: x }, .Str { v: y }) => .Ok(bytes_cmp_unsigned(x.view_of(), y.view_of()) <= 0i64),
+        _ => .Err(vm_runtime_err("ERR attempt to compare incompatible values")),
+    }
+}
+
+priv fn vm_arith(op: Op, lhs: VmVal, rhs: VmVal) -> Result<VmVal, VmErr> {
+    let a = vm_coerce_num(lhs)
+    let b = vm_coerce_num(rhs)
+    match (a, b) {
+        (.Int { v: x }, .Int { v: y }) => {
+            match op {
+                .Add => {
+                    let r = try std.i64.checked_add(x, y)
+                    match r {
+                        .Ok(v) => .Ok(VmVal.Int { v }),
+                        .Err(_) => .Ok(VmVal.Float { v: x.to_f64() + y.to_f64() }),
+                    }
+                },
+                .Sub => {
+                    let r = try std.i64.checked_sub(x, y)
+                    match r {
+                        .Ok(v) => .Ok(VmVal.Int { v }),
+                        .Err(_) => .Ok(VmVal.Float { v: x.to_f64() - y.to_f64() }),
+                    }
+                },
+                .Mul => {
+                    let r = try std.i64.checked_mul(x, y)
+                    match r {
+                        .Ok(v) => .Ok(VmVal.Int { v }),
+                        .Err(_) => .Ok(VmVal.Float { v: x.to_f64() * y.to_f64() }),
+                    }
+                },
+                .Div => .Ok(VmVal.Float { v: x.to_f64() / y.to_f64() }),
+                .Mod => {
+                    if y == 0i64 {
+                        .Ok(VmVal.Float { v: std.f64.NAN })
+                    } else if x == std.i64.MIN && y == -1i64 {
+                        .Ok(VmVal.Int { v: 0i64 })
+                    } else {
+                        .Ok(VmVal.Int { v: std.i64.rem_floor(x, y) })
+                    }
+                },
+                .Pow => .Ok(VmVal.Float { v: std.f64.pow(x.to_f64(), y.to_f64()) }),
+                _ => .Err(vm_runtime_err("ERR internal arithmetic op")),
+            }
+        },
+        (.None, _) | (_, .None) => .Err(vm_runtime_err("ERR attempt to perform arithmetic on a non-number value")),
+        _ => {
+            let fx = match a {
+                .Int { v } => v.to_f64(),
+                .Float { v } => v,
+                .None => 0.0,
+            }
+            let fy = match b {
+                .Int { v } => v.to_f64(),
+                .Float { v } => v,
+                .None => 0.0,
+            }
+            match op {
+                .Add => .Ok(VmVal.Float { v: fx + fy }),
+                .Sub => .Ok(VmVal.Float { v: fx - fy }),
+                .Mul => .Ok(VmVal.Float { v: fx * fy }),
+                .Div => .Ok(VmVal.Float { v: fx / fy }),
+                .Mod => {
+                    if fy == 0.0 {
+                        .Ok(VmVal.Float { v: std.f64.NAN })
+                    } else {
+                        .Ok(VmVal.Float { v: fx - std.f64.floor(fx / fy) * fy })
+                    }
+                },
+                .Pow => .Ok(VmVal.Float { v: std.f64.pow(fx, fy) }),
+                _ => .Err(vm_runtime_err("ERR internal arithmetic op")),
+            }
+        },
+    }
+}
+
+priv fn vm_push_results(mut vm: Vm, move results: Vec<VmVal>, want: u64) -> Result<(), VmErr> {
+    if want == MULTI_RET {
+        let count = results.len()
+        vm.last_multi = count
+        for x in move results {
+            vm_push(mut vm, move x)?
+        }
+        return .Ok(())
+    }
+    let pushed: u64 = 0u64
+    for x in move results {
+        if pushed < want {
+            vm_push(mut vm, move x)?
+            pushed += 1u64
+        }
+    }
+    while pushed < want {
+        vm_push(mut vm, VmVal.Nil)?
+        pushed += 1u64
+    }
+    .Ok(())
+}
+
+// ============================================================================
+// Builtin Implementations (math.*, table.*, string.*, bit.*, cjson.*, redis.*)
+// ============================================================================
+
+priv fn lua_clamp_index(idx: i64, len: u64) -> i64 {
+    if idx < 0i64 {
+        std.i64.saturating_add(std.i64.saturating_add(len.to_i64(), idx), 1i64)
+    } else {
+        idx
+    }
+}
+
+priv fn push_padded_bytes(
+    mut out: std.bytes.Bytes,
+    raw: [u8],
+    width: u64,
+    left_align: bool,
+    pad_byte: u8,
+) -> Result<(), VmErr> {
+    let pad_len: u64 = if width > raw.len() { width - raw.len() } else { 0u64 }
+    let need = raw.len() + pad_len
+    if out.len() + need > MAX_LUA_STRING_BYTES {
+        return .Err(vm_runtime_err("ERR string length exceeds maximum"))
+    }
+    if !left_align {
+        if pad_byte == '0' && !raw.is_empty() && (raw[0u64] == '-' || raw[0u64] == '+') {
+            out.push_byte(raw[0u64])
+            for _ in 0u64..pad_len {
+                out.push_byte('0')
+            }
+            out.push_bytes(raw[1u64..])
+            return .Ok(())
+        }
+        for _ in 0u64..pad_len {
+            out.push_byte(pad_byte)
+        }
+    }
+    out.push_bytes(raw)
+    if left_align {
+        for _ in 0u64..pad_len {
+            out.push_byte(' ')
+        }
+    }
+    .Ok(())
+}
+
+priv fn format_f64_fixed(v: f64, prec: u64) -> str {
+    if std.f64.is_nan(v) || std.f64.is_infinite(v) {
+        return format_lua_float(v)
+    }
+    let p = if prec > 15u64 { 15u64 } else { prec }
+    if p == 0u64 {
+        let r = std.f64.round(v)
+        if lua_f64_to_i64_checked(r) is .Some(iv) {
+            let b = std.bytes.Bytes.new()
+            b.push_i64(iv)
+            return std.bytes.Bytes.into_str_lossy(move b)
+        }
+        return format_lua_float(v)
+    }
+    let abs_v = std.f64.abs(v)
+    let scale = std.f64.pow(10.0, p.to_f64())
+    let scaled = std.f64.round(abs_v * scale)
+    if scaled >= 9_007_199_254_740_992.0 || std.f64.is_nan(scaled) || std.f64.is_infinite(scaled) {
+        return format_lua_float(v)
+    }
+    let .Some(scaled_u) = lua_f64_to_u64_checked(scaled) else {
+        return format_lua_float(v)
+    }
+    let div_u: u64 = 1u64
+    for _ in 0u64..p {
+        div_u *= 10u64
+    }
+    let int_part = scaled_u / div_u
+    let frac_part = scaled_u % div_u
+    let b = std.bytes.Bytes.new()
+    if v < 0.0 && (int_part > 0u64 || frac_part > 0u64) {
+        b.push_byte('-')
+    }
+    b.push_u64(int_part)
+    b.push_byte('.')
+    let frac_buf = std.bytes.Bytes.new()
+    frac_buf.push_u64(frac_part)
+    let frac_len = frac_buf.len()
+    if frac_len < p {
+        for _ in 0u64..(p - frac_len) {
+            b.push_byte('0')
+        }
+    }
+    b.push_bytes(frac_buf.view_of())
+    std.bytes.Bytes.into_str_lossy(move b)
+}
+
+priv fn eval_string_format(mut vm: Vm, args: [VmVal]) -> Result<Vec<u8>, VmErr> {
+    if args.is_empty() {
+        return .Err(vm_runtime_err("ERR bad argument #1 to 'string.format'"))
+    }
+    let fmt = vm_to_concat_bytes(args[0u64])?
+    let out = std.bytes.Bytes.new()
+    let ai: u64 = 1u64
+    let i: u64 = 0u64
+    let n = fmt.len()
+    while i < n {
+        if out.len() >= MAX_LUA_STRING_BYTES {
+            return .Err(vm_runtime_err("ERR string length exceeds maximum"))
+        }
+        let c = fmt[i]
+        if c != '%' {
+            out.push_byte(c)
+            i += 1u64
+            continue
+        }
+        i += 1u64
+        if i >= n {
+            return .Err(vm_runtime_err("ERR invalid format string"))
+        }
+        if fmt[i] == '%' {
+            out.push_byte('%')
+            i += 1u64
+            continue
+        }
+        // Parse optional flags, width, and precision (bounded by MAX_FORMAT_WIDTH).
+        let left_align = false
+        let zero_pad = false
+        let plus_sign = false
+        while i < n && (fmt[i] == '-' || fmt[i] == '+' || fmt[i] == ' ' || fmt[i] == '0' || fmt[i] == '#') {
+            if fmt[i] == '-' {
+                left_align = true
+            } else if fmt[i] == '0' {
+                zero_pad = true
+            } else if fmt[i] == '+' {
+                plus_sign = true
+            }
+            i += 1u64
+        }
+        let width: u64 = 0u64
+        while i < n && is_ascii_digit(fmt[i]) {
+            if width <= MAX_FORMAT_WIDTH {
+                width = width * 10u64 + (fmt[i] - '0').to_u64()
+            }
+            i += 1u64
+        }
+        if width > MAX_FORMAT_WIDTH {
+            return .Err(vm_runtime_err("ERR format width exceeds maximum in string.format"))
+        }
+        let has_prec = false
+        let prec: u64 = 0u64
+        if i < n && fmt[i] == '.' {
+            has_prec = true
+            i += 1u64
+            while i < n && is_ascii_digit(fmt[i]) {
+                if prec <= MAX_FORMAT_WIDTH {
+                    prec = prec * 10u64 + (fmt[i] - '0').to_u64()
+                }
+                i += 1u64
+            }
+            if prec > MAX_FORMAT_WIDTH {
+                return .Err(vm_runtime_err("ERR format precision exceeds maximum in string.format"))
+            }
+        }
+        if i >= n {
+            return .Err(vm_runtime_err("ERR invalid format specifier"))
+        }
+        let spec = fmt[i]
+        i += 1u64
+        if ai >= args.len() {
+            return .Err(vm_runtime_err("ERR not enough arguments to 'string.format'"))
+        }
+        let arg = args[ai]
+        ai += 1u64
+        let pad_byte: u8 = if zero_pad && !left_align { '0' } else { ' ' }
+        if spec == 's' {
+            let bs = vm_tostring_bytes(arg)
+            let slice_len = if has_prec && prec < bs.len() { prec } else { bs.len() }
+            push_padded_bytes(mut out, bs.view_of()[0u64..slice_len], width, left_align, ' ')?
+        } else if spec == 'q' {
+            let bs = vm_tostring_bytes(arg)
+            if bs.len() > MAX_LUA_STRING_BYTES {
+                return .Err(vm_runtime_err("ERR string length exceeds maximum"))
+            }
+            let qbuf = std.bytes.Bytes.with_capacity(bs.len() + 2u64)
+            qbuf.push_byte('"')
+            for qi in 0u64..bs.len() {
+                if qbuf.len() + 5u64 > MAX_LUA_STRING_BYTES {
+                    return .Err(vm_runtime_err("ERR string length exceeds maximum"))
+                }
+                let b = bs[qi]
+                if b == '"' || b == '\\' || b == '\n' {
+                    qbuf.push_byte('\\')
+                    qbuf.push_byte(b)
+                } else if b == '\r' {
+                    qbuf.push_str("\\r")
+                } else if b == 0u8 {
+                    qbuf.push_str("\\000")
+                } else {
+                    qbuf.push_byte(b)
+                }
+            }
+            qbuf.push_byte('"')
+            push_padded_bytes(mut out, qbuf.view_of(), width, left_align, ' ')?
+        } else if spec == 'd' || spec == 'i' {
+            let .Some(iv) = vm_val_to_i64_checked(arg) else {
+                return .Err(vm_runtime_err("ERR bad argument to '%d' in string.format"))
+            }
+            let tmp = std.bytes.Bytes.new()
+            if plus_sign && iv >= 0i64 {
+                tmp.push_byte('+')
+            }
+            tmp.push_i64(iv)
+            push_padded_bytes(mut out, tmp.view_of(), width, left_align, pad_byte)?
+        } else if spec == 'u' {
+            let uv: u64 = match vm_coerce_num(arg) {
+                .Int { v } => std.i64.cast_unsigned(v),
+                .Float { v } => {
+                    if lua_f64_to_u64_checked(v) is .Some(u) {
+                        u
+                    } else if lua_f64_to_i64_checked(v) is .Some(iv) {
+                        std.i64.cast_unsigned(iv)
+                    } else {
+                        return .Err(vm_runtime_err("ERR bad argument to '%u' in string.format"))
+                    }
+                },
+                .None => return .Err(vm_runtime_err("ERR bad argument to '%u' in string.format")),
+            }
+            let tmp = std.bytes.Bytes.new()
+            tmp.push_u64(uv)
+            push_padded_bytes(mut out, tmp.view_of(), width, left_align, pad_byte)?
+        } else if spec == 'x' || spec == 'X' {
+            let uv: u64 = match vm_coerce_num(arg) {
+                .Int { v } => std.i64.cast_unsigned(v),
+                .Float { v } => {
+                    if lua_f64_to_u64_checked(v) is .Some(u) {
+                        u
+                    } else if lua_f64_to_i64_checked(v) is .Some(iv) {
+                        std.i64.cast_unsigned(iv)
+                    } else {
+                        return .Err(vm_runtime_err("ERR bad argument to '%x' in string.format"))
+                    }
+                },
+                .None => return .Err(vm_runtime_err("ERR bad argument to '%x' in string.format")),
+            }
+            let case = if spec == 'x' { std.enc.Case.Lower } else { std.enc.Case.Upper }
+            let tmp = std.bytes.Bytes.new()
+            tmp.push_hex(uv, 1u64, case)
+            push_padded_bytes(mut out, tmp.view_of(), width, left_align, pad_byte)?
+        } else if spec == 'c' {
+            let .Some(iv) = vm_val_to_i64_checked(arg) else {
+                return .Err(vm_runtime_err("ERR bad argument to '%c' in string.format"))
+            }
+            if iv < 0i64 || iv > 255i64 {
+                return .Err(vm_runtime_err("ERR value out of range for '%c' in string.format"))
+            }
+            let tmp: [u8; 1] = [iv.to_u8()]
+            push_padded_bytes(mut out, tmp, width, left_align, ' ')?
+        } else if spec == 'f' || spec == 'g' || spec == 'G' || spec == 'e' || spec == 'E' {
+            let .Some(fv) = vm_to_f64(arg) else {
+                return .Err(vm_runtime_err("ERR bad argument to '%f' in string.format"))
+            }
+            let rendered = if spec == 'f' && has_prec {
+                format_f64_fixed(fv, prec)
+            } else {
+                format_lua_float(fv)
+            }
+            push_padded_bytes(mut out, rendered, width, left_align, pad_byte)?
+        } else {
+            return .Err(vm_runtime_err("ERR unsupported format specifier in string.format"))
+        }
+    }
+    vm_charge_bytes(mut vm, out.len() + 32u64)?
+    .Ok(std.bytes.Bytes.into_vec(move out))
+}
+
+// ============================================================================
+// Deterministic Seeded PRNG (`math.random` / `math.randomseed`)
+// ============================================================================
+
+@overflow(wrap)
+priv fn vm_rng_next_u64(mut vm: Vm) -> u64 {
+    vm.rng_state = vm.rng_state + 0x9E37_79B9_7F4A_7C15u64
+    let z = vm.rng_state
+    z = (z ^ (z >> 30u64)) * 0xBF58_476D_1CE4_E5B9u64
+    z = (z ^ (z >> 27u64)) * 0x94D0_49BB_1331_11EBu64
+    z ^ (z >> 31u64)
+}
+
+// ============================================================================
+// Lua BitOp Library (`bit.*`, 32-bit signed/unsigned wrapping semantics)
+// ============================================================================
+
+priv fn bit_to_u32(v: VmVal) -> Result<u32, VmErr> {
+    match vm_coerce_num(v) {
+        .Int { v: n } => .Ok((std.i64.cast_unsigned(n) & 0xFFFF_FFFFu64).to_u32()),
+        .Float { v: f } => {
+            if std.f64.is_nan(f) || std.f64.is_infinite(f) {
+                return .Ok(0u32)
+            }
+            let t = std.f64.trunc(f)
+            let m = t - std.f64.floor(t / 4294967296.0) * 4294967296.0
+            if std.f64.is_nan(m) || m < 0.0 || m >= 4294967296.0 {
+                return .Ok(0u32)
+            }
+            .Ok(m.to_u64().to_u32())
+        },
+        .None => .Err(vm_runtime_err("ERR bad argument to 'bit' function (number expected)")),
+    }
+}

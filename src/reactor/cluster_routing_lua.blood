@@ -1,0 +1,1665 @@
+namespace solen
+
+/// Resolves the current primary `node_id` for `group_id` from VSR group state or placement table.
+priv fn rx_cluster_primary_for_group(st: RxClusterState, group_id: u16) -> u16 {
+    let gidx = group_id.to_u64()
+    if gidx < st.node.vsr_node.groups.len()
+        && st.node.owns_group(gidx)
+        && !st.node.vsr_node.groups[gidx].retired
+    {
+        return st.node.vsr_node.groups[gidx].primary_node_id()
+    }
+    if gidx < st.node.placement.groups.len() {
+        return st.node.placement.groups[gidx].primary_node
+    }
+    st.self_node_id
+}
+
+/// Parses a `-MOVED <slot> <host>:<port>\r\n` RESP error and resolves the target peer's `node_id`
+/// matching BOTH host and port so it works identically on localhost and Kubernetes (shared `:6379`).
+priv fn rx_resolve_moved_node_id(pt: PlacementTable, resp: [u8]) -> Option<u16> {
+    if resp.len() < 11u64 || !std.bytes.eq(resp[0u64..7u64], b"-MOVED ") {
+        return .None
+    }
+    let end = resp.len()
+    while end > 0u64 && (resp[end - 1u64] == '\r' || resp[end - 1u64] == '\n') {
+        end -= 1u64
+    }
+    let space2_opt: Option<u64> = for i in 7u64..end {
+        if resp[i] == ' ' {
+            break .Some(i)
+        }
+    } else {
+        .None
+    }
+    let .Some(s2) = space2_opt else { return .None }
+    let colon_opt: Option<u64> = for i in 0u64..end {
+        let idx = end - 1u64 - i
+        if idx <= s2 {
+            break .None
+        }
+        if resp[idx] == ':' {
+            break .Some(idx)
+        }
+    } else {
+        .None
+    }
+    let .Some(cpos) = colon_opt else { return .None }
+    if cpos <= s2 + 1u64 || cpos + 1u64 >= end {
+        return .None
+    }
+    let host_bytes = resp[(s2 + 1u64)..cpos]
+    let .Ok(port_u64) = try parse_u64_bytes(resp[(cpos + 1u64)..end]) else { return .None }
+    if port_u64 == 0u64 || port_u64 > 65_535u64 {
+        return .None
+    }
+    let port = port_u64.to_u16()
+    for i in 0u64..pt.nodes.len() {
+        let sp = pt.nodes[i].spec
+        if sp.client_port == port && std.bytes.eq(std.bytes.of_str(sp.host).view_of(), host_bytes) {
+            return .Some(sp.node_id)
+        }
+    }
+    .None
+}
+
+/// Prepares disposable `"ASNP"` v3 snapshot temp files (`<dir>/s3-job-<job_id>-g<gid>.bin`) on
+/// the reactor thread (non-fsynced local staging, zero network I/O) for eligible primary groups.
+/// Local WAL snapshots and WAL GC run separately on the periodic snapshot / `BGSAVE` path.
+/// Returns `.Ok(.Some(job))` if >= 1 group is staged for off-thread upload, `.Ok(.None)` if 0
+/// groups need uploading, or `.Err(msg)` on error.
+priv fn rx_cluster_prepare_s3_job(
+    mut st: RxClusterState,
+    s3_cfg: S3Config,
+    force_all: bool,
+    is_periodic: bool,
+    is_canonical: bool,
+    now_ms: u64,
+) -> Result<Option<RxS3UploadJob>, str> needs { std.sys.Fs, std.sys.Stdio } {
+    if !s3_cfg.enabled {
+        return .Err("S3 backup is not configured")
+    }
+    let ng = st.node.vsr_node.groups.len()
+    let is_replicated = st.node.vsr_node.router.num_nodes > 1u8
+    let job_id = st.next_s3_job_id
+    st.next_s3_job_id += 1u64
+    let items: Vec<RxS3UploadJobItem> = []
+    let first_err: Option<str> = .None
+    let stage_dir: str = if st.wal.enabled {
+        st.wal.wal_dir.clone()
+    } else if !st.node.config.data_dir.is_empty() {
+        "${st.node.config.data_dir}/node-${st.node.config.node_id}/core-${st.core_id}"
+    } else {
+        "./solen-data/node-${st.node.config.node_id}/core-${st.core_id}"
+    }
+    if !st.wal.enabled {
+        let _ = try {
+            std.sys.Fs.make_dir_all(stage_dir)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+    }
+
+    for g in 0u64..ng {
+        if !st.node.owns_group(g) {
+            continue
+        }
+        let grp = st.node.vsr_node.groups[g]
+        if grp.retired {
+            continue
+        }
+        if is_replicated && !grp.is_primary() {
+            continue
+        }
+        let cop = grp.commit_op
+        let prev_s3 = if g < st.last_s3_snap_op.len() { st.last_s3_snap_op[g] } else { 0u64 }
+        if !force_all && cop <= prev_s3 {
+            continue
+        }
+        let gid = g.to_u16()
+        let tmp_path = "$stage_dir/s3-job-$job_id-g$gid.bin"
+        // Stage a disposable "ASNP" v3 temp file WITHOUT local fsync/dir-fsync so staging 8-12
+        // primary groups takes <1ms on the VSR reactor thread instead of stalling past
+        // election_timeout_ms (durability comes from the off-thread SHA-256-verified S3 object
+        // + manifest PUT; CRC32C is verified on download/restore).
+        let snap_meta_res = rx_write_group_snap_v3_direct(mut st.node, gid, tmp_path, now_ms, false)
+
+        let (cp_op, cp_view, cp_ck) = match snap_meta_res {
+            .Ok(triple) => triple,
+            .Err(msg) => {
+                st.s3_backup_errors += 1u64
+                std.sys.Stdio.eprintln("solen: S3 backup snapshot error: $msg")
+                if first_err.is_none() {
+                    first_err = .Some(msg)
+                }
+                continue
+            },
+        }
+        let eff_ep = st.node.vsr_node.groups[g].config_epoch
+        items.push(RxS3UploadJobItem {
+            group_id: gid,
+            local_path: move tmp_path,
+            config_epoch: eff_ep,
+            cp_op,
+            cp_view,
+            cp_checksum: cp_ck,
+            commit_op: cop,
+        })
+    }
+
+    if items.is_empty() {
+        if move first_err is .Some(err_msg) {
+            return .Err(err_msg)
+        }
+        return .Ok(.None)
+    }
+    .Ok(.Some(RxS3UploadJob {
+        job_id,
+        is_periodic,
+        is_canonical,
+        s3_cfg: s3_cfg.clone(),
+        cluster_id: st.limits.cluster_id,
+        node_id: st.self_node_id,
+        now_ms,
+        prep_err: move first_err,
+        items: move items,
+    }))
+}
+
+/// Starts an explicit asynchronous `BGSAVE S3` job for `waiter`:
+/// returns `.Some(immediate_resp)` on validation/prep error or 0 eligible primary groups, or `.None`
+/// when a background S3 upload job has been queued and `waiter` parked in `st.s3_pending_explicit`.
+priv fn rx_cluster_start_bgsave_s3_for_waiter(
+    mut st: RxClusterState,
+    cmd: RespCommand,
+    waiter: RxS3ExplicitWaiter,
+    now_ms: u64,
+) -> Option<Vec<u8>> needs { std.sys.Fs, std.sys.Stdio } {
+    let (eff_s3, is_canonical) = match rx_parse_bgsave_s3_cmd(cmd, st.limits.s3) {
+        .Ok(pair) => move pair,
+        .Err(err_wire) => return .Some(move err_wire),
+    }
+    match rx_cluster_prepare_s3_job(mut st, eff_s3, true, false, is_canonical, now_ms) {
+        .Err(msg) => {
+            let eb = std.bytes.Bytes.new()
+            resp_write_error(mut eb, "ERR S3 backup failed: $msg")
+            .Some(std.bytes.Bytes.into_vec(move eb))
+        },
+        .Ok(.None) => .Some(rx_format_bgsave_s3_reply([])),
+        .Ok(.Some(job)) => {
+            let jid = job.job_id
+            st.s3_pending_explicit.insert(jid, waiter)
+            st.s3_queued_jobs.push(move job)
+            .None
+        },
+    }
+}
+
+/// Submits any S3 jobs prepared during this poll batch to the off-thread S3 worker channel.
+priv fn rx_cluster_spawn_queued_s3_jobs(
+    mut st: RxClusterState,
+    s3_job_ch: std.sync.Channel<RxS3UploadJob>,
+    s3_result_ch: std.sync.Channel<RxS3UploadResult>,
+) needs { std.sys.Fs, std.sys.Stdio } {
+    if st.s3_queued_jobs.is_empty() {
+        return
+    }
+    let jobs = std.mem.take(mut st.s3_queued_jobs)
+    for job in move jobs {
+        rx_spawn_s3_upload_worker(move job, s3_job_ch, s3_result_ch)
+    }
+}
+
+/// Drains completed off-thread S3 upload results from `s3_result_ch`, updates backup telemetry and
+/// `last_s3_snap_op`, and delivers async `BGSAVE S3` replies to parked clients/proxies.
+priv fn rx_cluster_drain_s3_results(
+    mut st: RxClusterState,
+    mut poll: std.sys.Poller,
+    opt_tune_ring: Option<std.sys.Uring>,
+    client_listen_raw: i32,
+    s3_result_ch: std.sync.Channel<RxS3UploadResult>,
+    now_ms: u64,
+    mut vsr_effects: Vec<vsr.Effect>,
+) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Stdio, OpenSslTls } {
+    let dirty_clients: Vec<u64> = []
+    let need_peer_flush: bool = false
+    loop {
+        match std.sync.Channel.try_recv(s3_result_ch) {
+            .Ok(res) => {
+                if res.is_periodic {
+                    st.s3_periodic_in_flight = false
+                }
+                st.s3_backup_errors += res.error_count
+                let gids: Vec<u16> = Vec.with_capacity<u16>(res.uploaded_groups.len())
+                for i in 0u64..res.uploaded_groups.len() {
+                    let (gid, cop) = res.uploaded_groups[i]
+                    gids.push(gid)
+                    if res.is_canonical {
+                        let gidx = gid.to_u64()
+                        if gidx < st.last_s3_snap_op.len() && cop > st.last_s3_snap_op[gidx] {
+                            st.last_s3_snap_op[gidx] = cop
+                        }
+                        st.s3_last_backup_ts = res.now_ms / 1000u64
+                    }
+                }
+                if st.s3_pending_explicit.remove(res.job_id) is .Some(waiter) {
+                    let rep: Vec<u8> = match move res.first_err {
+                        .Some(err_msg) => {
+                            let eb = std.bytes.Bytes.new()
+                            resp_write_error(mut eb, "ERR S3 backup failed: $err_msg")
+                            std.bytes.Bytes.into_vec(move eb)
+                        },
+                        .None => rx_format_bgsave_s3_reply(gids.view_of()),
+                    }
+                    if waiter.is_proxy_req {
+                        rx_enqueue_inbound_frame(
+                            mut st,
+                            waiter.inbound_id_or_reply_core,
+                            BusFrame.ProxyResp { req_id: waiter.req_id_or_conn_id, raw_reply: move rep },
+                        )
+                        need_peer_flush = true
+                    } else {
+                        rx_cluster_deliver_waiter_reply(
+                            mut st,
+                            waiter.inbound_id_or_reply_core,
+                            waiter.req_id_or_conn_id,
+                            waiter.seq,
+                            waiter.part_idx,
+                            move rep,
+                            mut dirty_clients,
+                        )
+                    }
+                }
+            },
+            .Err(_) => break,
+        }
+    }
+    if !dirty_clients.is_empty() {
+        rx_cluster_flush_dirty_clients(
+            mut st,
+            mut poll,
+            opt_tune_ring,
+            client_listen_raw,
+            dirty_clients,
+            now_ms,
+            mut vsr_effects,
+        )
+    }
+    if need_peer_flush {
+        rx_cluster_flush_all_peers(mut st, mut poll, opt_tune_ring, client_listen_raw, now_ms, mut vsr_effects)
+    }
+}
+
+/// Executes a single-key/local command for slot `(reply_core, conn_id, seq, part_idx)` on this core's
+/// owned VSR groups (forwarding via this core's cluster bus on `.ProxyTo` or when `force_proxy` is set),
+/// delivering immediate replies via `rx_cluster_deliver_waiter_reply` or registering async VSR/proxy waiters.
+priv fn rx_cluster_exec_for_slot(
+    mut st: RxClusterState,
+    mut poll: std.sys.Poller,
+    opt_tune_ring: Option<std.sys.Uring>,
+    client_listen_raw: i32,
+    reply_core: u64,
+    conn_id: u64,
+    seq: u64,
+    part_idx: u64,
+    resp3: bool,
+    force_proxy: bool,
+    cmd: RespCommand,
+    now_ms: u64,
+    mut vsr_effects: Vec<vsr.Effect>,
+    mut dirty_clients: Vec<u64>,
+) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Stdio, OpenSslTls } {
+    if !cmd.args.is_empty() {
+        let op = cmd.args[0u64].view_of()
+        if rx_wal_check_io_err(mut st.wal, mut st.wal_io_failed) {
+            rx_cluster_sync_wal_io_failed(mut st, mut poll, opt_tune_ring, client_listen_raw, now_ms, mut vsr_effects)
+            if st.node.is_write_command(cmd) {
+                rx_cluster_deliver_waiter_reply(
+                    mut st,
+                    reply_core,
+                    conn_id,
+                    seq,
+                    part_idx,
+                    rx_vec_copy(b"-MISCONF Solen is configured to persist WAL but disk writes failed\r\n"),
+                    mut dirty_clients,
+                )
+                return
+            }
+        }
+        if cmd_eq_ascii(op, "CLUSTERSCAN") {
+            match rx_parse_clusterscan_opts(cmd) {
+                .Ok(opts) => {
+                    let gidx = opts.cursor >> 48u64
+                    let ng = st.node.stores.len()
+                    if gidx >= ng {
+                        rx_cluster_deliver_waiter_reply(
+                            mut st,
+                            reply_core,
+                            conn_id,
+                            seq,
+                            part_idx,
+                            rx_vec_copy(b"*2\r\n$1\r\n0\r\n*0\r\n"),
+                            mut dirty_clients,
+                        )
+                        return
+                    }
+                    let gid = gidx.to_u16()
+                    let is_local_prim = st.node.owns_group(gidx)
+                        && (st.node.vsr_node.router.num_nodes <= 1u8
+                            || (gidx < st.node.vsr_node.groups.len()
+                                && !st.node.vsr_node.groups[gidx].retired
+                                && st.node.vsr_node.groups[gidx].is_primary()))
+                    if is_local_prim {
+                        let rep = rx_exec_clusterscan_local_group(st.node, cmd, opts, now_ms, true)
+                        rx_cluster_deliver_waiter_reply(
+                            mut st,
+                            reply_core,
+                            conn_id,
+                            seq,
+                            part_idx,
+                            move rep,
+                            mut dirty_clients,
+                        )
+                        return
+                    }
+                    let prim_nid = rx_cluster_primary_for_group(st, gid)
+                    if prim_nid != st.self_node_id {
+                        let raw_buf = std.bytes.Bytes.new()
+                        encode_resp_command_raw(cmd, mut raw_buf)
+                        let req_id = st.next_proxy_req_id
+                        st.next_proxy_req_id += 1u64
+                        let frame = BusFrame.ProxyReq {
+                            req_id,
+                            resp3,
+                            raw_cmd: std.bytes.Bytes.into_vec(move raw_buf),
+                        }
+                        if rx_enqueue_peer_proxy_frame(mut st, mut poll, opt_tune_ring, prim_nid, frame, now_ms) {
+                            st.local_proxy_waiters.insert(req_id, RxLocalProxyWaiter {
+                                reply_core,
+                                conn_id,
+                                seq,
+                                part_idx,
+                                peer_node_id: prim_nid,
+                            })
+                            return
+                        }
+                    }
+                    rx_cluster_deliver_waiter_reply(
+                        mut st,
+                        reply_core,
+                        conn_id,
+                        seq,
+                        part_idx,
+                        rx_vec_copy(b"-TRYAGAIN CLUSTERSCAN primary unavailable\r\n"),
+                        mut dirty_clients,
+                    )
+                    return
+                },
+                .Err(msg) => {
+                    let eb = std.bytes.Bytes.new()
+                    resp_write_error(mut eb, msg)
+                    rx_cluster_deliver_waiter_reply(
+                        mut st,
+                        reply_core,
+                        conn_id,
+                        seq,
+                        part_idx,
+                        std.bytes.Bytes.into_vec(move eb),
+                        mut dirty_clients,
+                    )
+                    return
+                },
+            }
+        }
+        if st.core_id == 0u64 && rx_cluster_is_multigroup_lua(st.node, cmd) {
+            st.pending_multislot_lua.push((reply_core, conn_id, seq, part_idx, resp3, cmd.clone()))
+            return
+        }
+        if rx_cluster_unprotected_bus_blocks_auth(st, cmd) {
+            rx_cluster_deliver_waiter_reply(
+                mut st,
+                reply_core,
+                conn_id,
+                seq,
+                part_idx,
+                rx_vec_copy(b"-ERR refusing to enable authentication on cluster without --cluster-secret or --cluster-tls-require-client-cert\r\n"),
+                mut dirty_clients,
+            )
+            return
+        }
+        if rx_is_bgsave_s3_cmd(cmd) {
+            let waiter = RxS3ExplicitWaiter {
+                is_proxy_req: false,
+                inbound_id_or_reply_core: reply_core,
+                req_id_or_conn_id: conn_id,
+                seq,
+                part_idx,
+            }
+            if rx_cluster_start_bgsave_s3_for_waiter(mut st, cmd, waiter, now_ms) is .Some(imm_rep) {
+                rx_cluster_deliver_waiter_reply(
+                    mut st,
+                    reply_core,
+                    conn_id,
+                    seq,
+                    part_idx,
+                    move imm_rep,
+                    mut dirty_clients,
+                )
+            }
+            rx_cluster_sync_wal_io_failed(mut st, mut poll, opt_tune_ring, client_listen_raw, now_ms, mut vsr_effects)
+            return
+        }
+        if rx_cluster_try_handle_admin(mut st, mut poll, opt_tune_ring, cmd, now_ms, mut vsr_effects) is .Some(admin_rep) {
+            rx_cluster_deliver_waiter_reply(
+                mut st,
+                reply_core,
+                conn_id,
+                seq,
+                part_idx,
+                move admin_rep,
+                mut dirty_clients,
+            )
+            return
+        }
+        // When `force_proxy` is set (cross-slot MGET/MSET/DEL/UNLINK/EXISTS sub-command), proxy directly
+        // to the group's primary pod if this pod is not primary, even under `MovedRedirect` routing.
+        if force_proxy && cmd.args.len() >= 2u64 && st.node.vsr_node.router.num_nodes > 1u8 {
+            let gid = st.node.placement.group_for_slot(vsr.redis_hash_slot(cmd.args[1u64].view_of()))
+            let gidx = gid.to_u64()
+            let local_prim = gidx < st.node.vsr_node.groups.len()
+                && !st.node.vsr_node.groups[gidx].retired
+                && st.node.vsr_node.groups[gidx].is_primary()
+            if !local_prim {
+                let prim_nid = rx_cluster_primary_for_group(st, gid)
+                if prim_nid != st.self_node_id {
+                    let raw_buf = std.bytes.Bytes.new()
+                    encode_resp_command_raw(cmd, mut raw_buf)
+                    let req_id = st.next_proxy_req_id
+                    st.next_proxy_req_id += 1u64
+                    let frame = BusFrame.ProxyReq {
+                        req_id,
+                        resp3,
+                        raw_cmd: std.bytes.Bytes.into_vec(move raw_buf),
+                    }
+                    if rx_enqueue_peer_proxy_frame(mut st, mut poll, opt_tune_ring, prim_nid, frame, now_ms) {
+                        st.local_proxy_waiters.insert(req_id, RxLocalProxyWaiter {
+                            reply_core,
+                            conn_id,
+                            seq,
+                            part_idx,
+                            peer_node_id: prim_nid,
+                        })
+                    } else {
+                        rx_cluster_deliver_waiter_reply(
+                            mut st,
+                            reply_core,
+                            conn_id,
+                            seq,
+                            part_idx,
+                            rx_vec_copy(b"-TRYAGAIN proxy target node unavailable\r\n"),
+                            mut dirty_clients,
+                        )
+                    }
+                    return
+                }
+            }
+        }
+        if cmd_eq_ascii(op, "FLUSHDB") || cmd_eq_ascii(op, "FLUSHALL") {
+            let conn_pids: Vec<u16> = []
+            let all_pids = st.peers.keys()
+            for pi in 0u64..all_pids.len() {
+                let pid = all_pids[pi]
+                if st.peers.get_view(pid) is .Some(pv) {
+                    if pv.state == RxPeerState.Connected {
+                        conn_pids.push(pid)
+                    }
+                }
+            }
+            let cf_id = RX_CROSS_FANOUT_CONN_BIT | st.next_cross_fanout_id
+            st.next_cross_fanout_id += 1u64
+            st.cross_fanouts.insert(cf_id, RxClusterCrossFanOut {
+                reply_core,
+                conn_id,
+                seq,
+                part_idx,
+                expected: 1u64 + conn_pids.len(),
+                received: 0u64,
+                first_err: .None,
+            })
+            let wid = RX_WAIT_ID_BIT | st.next_wait_id
+            st.next_wait_id += 1u64
+            let tmp = std.bytes.Bytes.with_capacity(64u64)
+            let local_out = st.node.exec_command(wid, resp3, cmd, now_ms, mut tmp, mut vsr_effects)
+            match local_out {
+                .PendingReplication { group_id, .. } => {
+                    st.local_vsr_waiters.insert(wid, RxClusterWaiter {
+                        reply_core: st.core_id,
+                        conn_id: cf_id,
+                        seq: 0u64,
+                        part_idx: 0u64,
+                        group_id: .Some(group_id),
+                    })
+                },
+                _ => {
+                    let rep_bs = if tmp.is_empty() { rx_vec_copy(b"+OK\r\n") } else { std.bytes.Bytes.into_vec(move tmp) }
+                    rx_cluster_deliver_waiter_reply(mut st, st.core_id, cf_id, 0u64, 0u64, move rep_bs, mut dirty_clients)
+                },
+            }
+            for pi in 0u64..conn_pids.len() {
+                let pid = conn_pids[pi]
+                let raw_buf = std.bytes.Bytes.new()
+                encode_resp_command_raw(cmd, mut raw_buf)
+                let req_id = st.next_proxy_req_id
+                st.next_proxy_req_id += 1u64
+                let frame = BusFrame.ProxyReq {
+                    req_id,
+                    resp3,
+                    raw_cmd: std.bytes.Bytes.into_vec(move raw_buf),
+                }
+                if rx_enqueue_peer_proxy_frame(mut st, mut poll, opt_tune_ring, pid, frame, now_ms) {
+                    st.local_proxy_waiters.insert(req_id, RxLocalProxyWaiter {
+                        reply_core: st.core_id,
+                        conn_id: cf_id,
+                        seq: 0u64,
+                        part_idx: pi + 1u64,
+                        peer_node_id: pid,
+                    })
+                } else {
+                    rx_cluster_deliver_waiter_reply(
+                        mut st,
+                        st.core_id,
+                        cf_id,
+                        0u64,
+                        pi + 1u64,
+                        rx_vec_copy(b"-TRYAGAIN peer unavailable during FLUSHALL\r\n"),
+                        mut dirty_clients,
+                    )
+                }
+            }
+            return
+        }
+    }
+
+    let is_write = !cmd.args.is_empty() && st.node.is_write_command(cmd)
+    let use_real_cid = !cmd.args.is_empty()
+        && (rx_needs_real_cid(cmd.args[0u64].view_of())
+            || (st.node.tracking.enabled && (!is_write || !st.local_vsr_waiters.contains(conn_id))))
+    let exec_cid: u64 = if use_real_cid {
+        conn_id
+    } else {
+        let wid = RX_WAIT_ID_BIT | st.next_wait_id
+        st.next_wait_id += 1u64
+        wid
+    }
+    let tmp_reply = std.bytes.Bytes.with_capacity(256u64)
+    let outc = st.node.exec_command(exec_cid, resp3, cmd, now_ms, mut tmp_reply, mut vsr_effects)
+    match outc {
+        .Replied | .SwitchProtocol { .. } => {
+            rx_cluster_deliver_waiter_reply(
+                mut st,
+                reply_core,
+                conn_id,
+                seq,
+                part_idx,
+                std.bytes.Bytes.into_vec(move tmp_reply),
+                mut dirty_clients,
+            )
+        },
+        .StartDrain => {
+            let drain_comp: Vec<CompletedReply> = []
+            rx_cluster_start_drain(mut st, mut poll, client_listen_raw, now_ms, "drain initiated via CLUSTER DRAIN", mut vsr_effects, mut drain_comp)
+            rx_cluster_deliver_waiter_reply(
+                mut st,
+                reply_core,
+                conn_id,
+                seq,
+                part_idx,
+                std.bytes.Bytes.into_vec(move tmp_reply),
+                mut dirty_clients,
+            )
+        },
+        .PendingReplication { group_id, .. } => {
+            st.local_vsr_waiters.insert(exec_cid, RxClusterWaiter {
+                reply_core,
+                conn_id,
+                seq,
+                part_idx,
+                group_id: .Some(group_id),
+            })
+        },
+        .Blocked => {
+            st.local_vsr_waiters.insert(exec_cid, RxClusterWaiter {
+                reply_core,
+                conn_id,
+                seq,
+                part_idx,
+                group_id: .None,
+            })
+        },
+        .ProxyTo { node_id, slot: _ } => {
+            if st.node.tracking.enabled && !is_write && cmd.args.len() >= 2u64 {
+                st.node.tracking.on_key_read(cmd.args[1u64].view_of(), conn_id, mut st.node.out_pushes)
+            }
+            let raw_buf = std.bytes.Bytes.new()
+            encode_resp_command_raw(cmd, mut raw_buf)
+            let req_id = st.next_proxy_req_id
+            st.next_proxy_req_id += 1u64
+            let frame = BusFrame.ProxyReq {
+                req_id,
+                resp3,
+                raw_cmd: std.bytes.Bytes.into_vec(move raw_buf),
+            }
+            if rx_enqueue_peer_proxy_frame(mut st, mut poll, opt_tune_ring, node_id, frame, now_ms) {
+                st.local_proxy_waiters.insert(req_id, RxLocalProxyWaiter {
+                    reply_core,
+                    conn_id,
+                    seq,
+                    part_idx,
+                    peer_node_id: node_id,
+                })
+            } else {
+                rx_cluster_deliver_waiter_reply(
+                    mut st,
+                    reply_core,
+                    conn_id,
+                    seq,
+                    part_idx,
+                    rx_vec_copy(b"-TRYAGAIN proxy target node unavailable\r\n"),
+                    mut dirty_clients,
+                )
+            }
+        },
+    }
+}
+
+/// Cleans up all local VSR/proxy waiters and engine transaction/tracking/observe state for a disconnected cluster client.
+priv fn rx_cluster_cleanup_client(mut st: RxClusterState, cid: u64) {
+    st.node.on_client_disconnect(cid)
+    st.node.on_client_disconnect_state(cid)
+    let wids = st.local_vsr_waiters.keys()
+    for i in 0u64..wids.len() {
+        let wid = wids[i]
+        let matched = match st.local_vsr_waiters.get_view(wid) {
+            .Some(w) => w.reply_core == st.core_id && w.conn_id == cid,
+            .None => false,
+        }
+        if matched {
+            let _ = st.local_vsr_waiters.remove(wid)
+            st.node.on_client_disconnect(wid)
+            st.node.on_client_disconnect_state(wid)
+        }
+    }
+    let rids = st.local_proxy_waiters.keys()
+    for i in 0u64..rids.len() {
+        let rid = rids[i]
+        let matched = match st.local_proxy_waiters.get_view(rid) {
+            .Some(w) => w.reply_core == st.core_id && w.conn_id == cid,
+            .None => false,
+        }
+        if matched {
+            let _ = st.local_proxy_waiters.remove(rid)
+        }
+    }
+}
+
+/// Cleans up remote-core waiters and engine blocking/tracking/observe state when a client on a sibling core disconnects.
+priv fn rx_cluster_cleanup_remote_client(mut st: RxClusterState, cid: u64) {
+    st.node.on_client_disconnect(cid)
+    st.node.on_client_disconnect_state(cid)
+    let wids = st.local_vsr_waiters.keys()
+    for i in 0u64..wids.len() {
+        let wid = wids[i]
+        let matched = match st.local_vsr_waiters.get_view(wid) {
+            .Some(w) => w.conn_id == cid,
+            .None => false,
+        }
+        if matched {
+            let _ = st.local_vsr_waiters.remove(wid)
+            st.node.on_client_disconnect(wid)
+            st.node.on_client_disconnect_state(wid)
+        }
+    }
+    let rids = st.local_proxy_waiters.keys()
+    for i in 0u64..rids.len() {
+        let rid = rids[i]
+        let matched = match st.local_proxy_waiters.get_view(rid) {
+            .Some(w) => w.conn_id == cid,
+            .None => false,
+        }
+        if matched {
+            let _ = st.local_proxy_waiters.remove(rid)
+        }
+    }
+}
+
+/// Flushes one consensus group's accumulated pipelined writes from `st.write_batcher`.
+/// Single-op groups bypass the 8-byte `ENG_OP_BATCH` wrapper via normal `exec_command`;
+/// multi-op groups (>= 2) replicate together via one `propose_batched_group` call.
+priv fn rx_cluster_flush_batch_group(
+    mut st: RxClusterState,
+    mut poll: std.sys.Poller,
+    opt_tune_ring: Option<std.sys.Uring>,
+    client_listen_raw: i32,
+    mut c: RxClusterClientConn,
+    gid: u16,
+    mut first_op_cmds: Map<u16, (u64, RespCommand)>,
+    mut batch_seen_groups: Set<u16>,
+    now_ms: u64,
+    mut tmp_reply: std.bytes.Bytes,
+    mut vsr_effects: Vec<vsr.Effect>,
+) needs { std.sys.Poll, std.sys.Net, std.sys.Dns, std.sys.Stdio, OpenSslTls } {
+    let ops = st.write_batcher.take_group(gid)
+    let first_saved = first_op_cmds.remove(gid)
+    let _ = batch_seen_groups.remove(gid)
+    if ops.is_empty() {
+        return
+    }
+    let r3 = c.resp3
+    let cid = c.conn_id
+    if ops.len() == 1u64 {
+        if move first_saved is .Some(pair) {
+            let (wid, orig_cmd) = pair
+            tmp_reply.clear()
+            let outc = st.node.exec_command(wid, r3, orig_cmd, now_ms, mut tmp_reply, mut vsr_effects)
+            match outc {
+                .PendingReplication { .. } | .Blocked => {},
+                .Replied => {
+                    if st.local_vsr_waiters.remove(wid) is .Some(w) {
+                        rx_apply_reply_slot(mut c.pending_slots, mut c.pending_raw, mut c.write_buf, w.seq, w.part_idx, rx_vec_copy(tmp_reply.view_of()))
+                    }
+                },
+                .SwitchProtocol { resp3 } => {
+                    c.resp3 = resp3
+                    if st.local_vsr_waiters.remove(wid) is .Some(w) {
+                        rx_apply_reply_slot(mut c.pending_slots, mut c.pending_raw, mut c.write_buf, w.seq, w.part_idx, rx_vec_copy(tmp_reply.view_of()))
+                    }
+                },
+                .StartDrain => {
+                    let drain_comp: Vec<CompletedReply> = []
+                    rx_cluster_start_drain(mut st, mut poll, client_listen_raw, now_ms, "drain initiated via CLUSTER DRAIN", mut vsr_effects, mut drain_comp)
+                    if st.local_vsr_waiters.remove(wid) is .Some(w) {
+                        rx_apply_reply_slot(mut c.pending_slots, mut c.pending_raw, mut c.write_buf, w.seq, w.part_idx, rx_vec_copy(tmp_reply.view_of()))
+                    }
+                },
+                .ProxyTo { node_id, slot: _ } => {
+                    if st.local_vsr_waiters.remove(wid) is .Some(w) {
+                        let raw_buf = std.bytes.Bytes.new()
+                        encode_resp_command_raw(orig_cmd, mut raw_buf)
+                        let req_id = st.next_proxy_req_id
+                        st.next_proxy_req_id += 1u64
+                        let frame = BusFrame.ProxyReq {
+                            req_id,
+                            resp3: r3,
+                            raw_cmd: std.bytes.Bytes.into_vec(move raw_buf),
+                        }
+                        if rx_enqueue_peer_proxy_frame(mut st, mut poll, opt_tune_ring, node_id, frame, now_ms) {
+                            st.local_proxy_waiters.insert(req_id, RxLocalProxyWaiter {
+                                reply_core: st.core_id,
+                                conn_id: cid,
+                                seq: w.seq,
+                                part_idx: w.part_idx,
+                                peer_node_id: node_id,
+                            })
+                        } else {
+                            rx_apply_reply_slot(
+                                mut c.pending_slots,
+                                mut c.pending_raw,
+                                mut c.write_buf,
+                                w.seq,
+                                w.part_idx,
+                                rx_vec_copy(b"-TRYAGAIN proxy target node unavailable\r\n"),
+                            )
+                        }
+                    }
+                },
+            }
+            return
+        }
+    }
+    let proposed = st.node.propose_batched_group(gid, ops, r3, now_ms, mut vsr_effects)
+    if proposed.is_none() {
+        for i in 0u64..ops.len() {
+            let wid = ops[i].conn_id
+            if st.local_vsr_waiters.remove(wid) is .Some(w) {
+                rx_apply_reply_slot(
+                    mut c.pending_slots,
+                    mut c.pending_raw,
+                    mut c.write_buf,
+                    w.seq,
+                    w.part_idx,
+                    rx_vec_copy(b"-TRYAGAIN write batch proposal rejected\r\n"),
+                )
+            }
+        }
+    }
+}
+
+/// Flushes all pending groups in `st.write_batcher` in deterministic ascending group order.
+priv fn rx_cluster_flush_write_batcher(
+    mut st: RxClusterState,
+    mut poll: std.sys.Poller,
+    opt_tune_ring: Option<std.sys.Uring>,
+    client_listen_raw: i32,
+    mut c: RxClusterClientConn,
+    mut first_op_cmds: Map<u16, (u64, RespCommand)>,
+    mut batch_seen_groups: Set<u16>,
+    now_ms: u64,
+    mut tmp_reply: std.bytes.Bytes,
+    mut vsr_effects: Vec<vsr.Effect>,
+) needs { std.sys.Poll, std.sys.Net, std.sys.Dns, std.sys.Stdio, OpenSslTls } {
+    if !st.write_batcher.has_pending() {
+        return
+    }
+    let gids = st.write_batcher.pending_groups()
+    for i in 0u64..gids.len() {
+        rx_cluster_flush_batch_group(
+            mut st,
+            mut poll,
+            opt_tune_ring,
+            client_listen_raw,
+            mut c,
+            gids[i],
+            mut first_op_cmds,
+            mut batch_seen_groups,
+            now_ms,
+            mut tmp_reply,
+            mut vsr_effects,
+        )
+    }
+    first_op_cmds.clear()
+    batch_seen_groups.clear()
+}
+
+/// Returns `true` iff `cmd` is `EVAL`/`EVALSHA`/`EVAL_RO`/`EVALSHA_RO` with `numkeys >= 2`
+/// whose declared `KEYS[1..numkeys]` span at least 2 distinct VSR groups.
+/// Single-key and same-group Lua scripts return `false` immediately (0% hot-path cost!).
+priv fn rx_cluster_is_multigroup_lua(node: SolenNode, cmd: RespCommand) -> bool {
+    if cmd.args.len() < 5u64 {
+        return false
+    }
+    let op = cmd.args[0u64].view_of()
+    if !cmd_eq_ascii(op, "EVAL")
+        && !cmd_eq_ascii(op, "EVALSHA")
+        && !cmd_eq_ascii(op, "EVAL_RO")
+        && !cmd_eq_ascii(op, "EVALSHA_RO")
+    {
+        return false
+    }
+    let .Ok(nk_i) = try parse_i64_bytes(cmd.args[2u64].view_of()) else {
+        return false
+    }
+    if nk_i < 2i64 {
+        return false
+    }
+    let nk = nk_i.to_u64()
+    if cmd.args.len() < 3u64 + nk {
+        return false
+    }
+    let g0 = node.placement.group_for_slot(vsr.redis_hash_slot(cmd.args[3u64].view_of()))
+    for i in 1u64..nk {
+        if node.placement.group_for_slot(vsr.redis_hash_slot(cmd.args[3u64 + i].view_of())) != g0 {
+            return true
+        }
+    }
+    false
+}
+
+/// Executes one RESP command synchronously against remote cluster peer `target_node_id`'s client
+/// listener with a bounded 2-second deadline (used by multi-shard cluster Lua fallback).
+priv fn rx_cluster_sync_remote_exec(
+    st: RxClusterState,
+    target_node_id: u16,
+    cmd: RespCommand,
+) -> Vec<u8> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } {
+    let spec_opt: Option<PeerSpec> = for i in 0u64..st.node.placement.nodes.len() {
+        if st.node.placement.nodes[i].spec.node_id == target_node_id {
+            break .Some(st.node.placement.nodes[i].spec.clone())
+        }
+    } else {
+        match st.peers.get_view(target_node_id) {
+            .Some(pv) => .Some(pv.spec.clone()),
+            .None => .None,
+        }
+    }
+    let .Some(spec) = spec_opt else {
+        return rx_vec_copy(b"-TRYAGAIN unknown remote primary node for multi-shard Lua\r\n")
+    }
+    let .Some(addr) = rx_resolve_addr(spec.host, spec.client_port) else {
+        return rx_vec_copy(b"-TRYAGAIN failed to resolve remote primary for multi-shard Lua\r\n")
+    }
+    let conn_ts = std.os.Timespec { sec: 2i64, nsec: 0i64 }
+    let fd = try {
+        std.sys.Net.connect(addr, .Some(conn_ts))?
+    } catch {
+        std.sys.IoError { .. } => return rx_vec_copy(b"-TRYAGAIN remote primary connect failed during Lua\r\n"),
+    }
+    let nb_ok: bool = try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let raw_fd = std.os.into_raw(move fd)
+    defer rx_close_fd(raw_fd)
+    if !nb_ok {
+        return rx_vec_copy(b"-TRYAGAIN remote primary socket setup failed\r\n")
+    }
+    let poll = try {
+        std.sys.Poll.open()?
+    } catch {
+        std.sys.IoError { .. } => return rx_vec_copy(b"-TRYAGAIN poll open failed during Lua RPC\r\n"),
+    }
+    defer {
+        std.sys.Poll.deregister(mut poll, raw_fd) ?? ()
+        std.sys.Poll.close(mut poll) ?? ()
+    }
+    let tx = std.bytes.Bytes.with_capacity(128u64)
+    let skip_auth: bool = false
+    if !st.node.config.requirepass.is_empty() {
+        skip_auth = true
+        let auth_cmd = RespCommand {
+            args: [rx_vec_copy(b"AUTH"), std.bytes.of_str(st.node.config.requirepass)],
+        }
+        encode_resp_command_raw(auth_cmd, mut tx)
+    }
+    encode_resp_command_raw(cmd, mut tx)
+    let tx_off: u64 = 0u64
+    let rx = std.bytes.Bytes.with_capacity(256u64)
+    let deadline_ns = std.sys.Clock.now() + 2_000_000_000u64
+    let watched: u8 = RX_WATCH_NONE
+    let evs: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(4u64)
+
+    loop {
+        while tx_off < tx.len() {
+            match rx_write_some(raw_fd, tx, tx_off) {
+                .Moved { n } => {
+                    if n == 0u64 {
+                        return rx_vec_copy(b"-TRYAGAIN remote primary closed socket during Lua write\r\n")
+                    }
+                    tx_off += n
+                },
+                .Blocked => break,
+                .Ended | .Failed => {
+                    return rx_vec_copy(b"-TRYAGAIN remote primary write failed during Lua\r\n")
+                },
+            }
+        }
+        if tx_off >= tx.len() {
+            loop {
+                match rx_read_some(raw_fd, mut rx, 4096u64) {
+                    .Moved { n } => {
+                        if n == 0u64 {
+                            return rx_vec_copy(b"-TRYAGAIN remote primary closed socket during Lua read\r\n")
+                        }
+                        if rx.len() > 16_777_216u64 {
+                            return rx_vec_copy(b"-ERR remote primary Lua reply too large\r\n")
+                        }
+                    },
+                    .Blocked => break,
+                    .Ended | .Failed => {
+                        return rx_vec_copy(b"-TRYAGAIN remote primary read failed during Lua\r\n")
+                    },
+                }
+            }
+            if !rx.is_empty() {
+                let rv = rx.view_of()
+                if skip_auth {
+                    if rx_resp_frame_len_at(rv, 0u64, 0u64) is .Some(auth_len) {
+                        if auth_len < rv.len() {
+                            if rx_resp_frame_len_at(rv, auth_len, 0u64) is .Some(rep_len) {
+                                return rx_vec_copy(rv[auth_len..(auth_len + rep_len)])
+                            }
+                        }
+                    }
+                } else if rx_resp_frame_len_at(rv, 0u64, 0u64) is .Some(rep_len) {
+                    return rx_vec_copy(rv[0u64..rep_len])
+                }
+            }
+        }
+        let now_ns = std.sys.Clock.now()
+        if now_ns >= deadline_ns {
+            return rx_vec_copy(b"-TRYAGAIN remote primary timed out during multi-shard Lua\r\n")
+        }
+        let want: u8 = if tx_off < tx.len() { RX_WATCH_RW } else { RX_WATCH_READ }
+        let (ok_w, new_w) = rx_update_watch(mut poll, raw_fd, 1u64, watched, want)
+        if !ok_w {
+            return rx_vec_copy(b"-TRYAGAIN poll watch failed during Lua RPC\r\n")
+        }
+        watched = new_w
+        let rem_ns = deadline_ns - now_ns
+        let wait_ns = if rem_ns > 50_000_000u64 { 50_000_000u64 } else { rem_ns }
+        evs.clear()
+        match try std.sys.Poll.wait(mut poll, mut evs, .Some(wait_ns)) {
+            .Ok(_) => {},
+            .Err(_) => return rx_vec_copy(b"-TRYAGAIN poll wait failed during Lua RPC\r\n"),
+        }
+    }
+}
+
+/// Pure inner helper executing one single-group local-primary Lua subcommand (recording replicated
+/// `BatchedWriteOp`s into `group_ops` by `gid` without touching network I/O).
+priv fn rx_cluster_lua_exec_local_primary(
+    mut st: RxClusterState,
+    conn_id: u64,
+    gid: u16,
+    sub_cmd: RespCommand,
+    now_ms: u64,
+    mut group_ops: Map<u16, Vec<BatchedWriteOp>>,
+    mut mutated_gids: Vec<u16>,
+) -> Vec<u8> {
+    let sub_reply = std.bytes.Bytes.new()
+    let name = sub_cmd.args[0u64].view_of()
+    let gidx = gid.to_u64()
+    if eng_is_rf1_ephemeral(st.node) {
+        let dummy_fx: Vec<vsr.Effect> = []
+        let _ = eng_exec_single(mut st.node, conn_id, false, sub_cmd, now_ms, mut sub_reply, mut dummy_fx)
+        return std.bytes.Bytes.into_vec(move sub_reply)
+    }
+    if eng_is_single_key_read_cmd(name) || eng_ext_is_single_key_read_cmd(name) {
+        if sub_cmd.args.len() < 2u64 {
+            eng_write_arity_err(mut sub_reply, eng_cmd_lower_ascii(name))
+            return std.bytes.Bytes.into_vec(move sub_reply)
+        }
+        let _ = eng_exec_read_on_store(mut st.node.stores[gidx], sub_cmd, now_ms, false, mut sub_reply)
+        return std.bytes.Bytes.into_vec(move sub_reply)
+    }
+    if eng_ext_is_readonly_cmd(name) {
+        let dummy_fx: Vec<vsr.Effect> = []
+        let _ = eng_exec_single(mut st.node, conn_id, false, sub_cmd, now_ms, mut sub_reply, mut dummy_fx)
+        return std.bytes.Bytes.into_vec(move sub_reply)
+    }
+    if st.wal_io_failed {
+        return rx_vec_copy(b"-MISCONF Solen is configured to persist WAL but disk writes failed\r\n")
+    }
+    let encoded_opt = ext_encode_any_write_for_lua(st.node, sub_cmd, now_ms, false, 0u16, mut sub_reply)
+    let .Some(enc) = encoded_opt else {
+        if sub_reply.is_empty() {
+            let clean_u = eng_sanitize_resp_line(arg_to_upper_ascii(name))
+            resp_write_error(mut sub_reply, "ERR unknown command '$clean_u'")
+        }
+        return std.bytes.Bytes.into_vec(move sub_reply)
+    }
+    let (target_gid, op_payload, khs) = move enc
+    eng_apply_replicated_op(mut st.node, target_gid, op_payload.view_of(), now_ms, false, true, mut sub_reply)
+    let b_op = BatchedWriteOp {
+        sub_op_payload: move op_payload,
+        key_hashes: move khs,
+        conn_id: 0u64,
+    }
+    if group_ops.remove(target_gid) is .Some(vec_raw) {
+        let gvec = move vec_raw
+        gvec.push(move b_op)
+        group_ops.insert(target_gid, move gvec)
+    } else {
+        mutated_gids.push(target_gid)
+        let gvec: Vec<BatchedWriteOp> = [move b_op]
+        group_ops.insert(target_gid, move gvec)
+    }
+    std.bytes.Bytes.into_vec(move sub_reply)
+}
+
+/// Executes a multi-group `EVAL`/`EVALSHA`/`EVAL_RO`/`EVALSHA_RO` across local primary groups,
+/// sibling cores (`remote_core_exec`), and remote primary pods (effect-safe coroutine replay with
+/// `rx_cluster_sync_remote_exec`), committing all mutated local groups via per-group atomic VSR batches.
+/// Returns `.Some(reply_bytes)` when completed synchronously, or `.None` when an async `RxClusterCrossFanOut`
+/// waiter was registered to deliver the reply after VSR quorum commit.
+priv fn rx_cluster_exec_multislot_lua_routed(
+    mut st: RxClusterState,
+    reply_core: u64,
+    conn_id: u64,
+    seq: u64,
+    part_idx: u64,
+    resp3: bool,
+    cmd: RespCommand,
+    now_ms: u64,
+    mut vsr_effects: Vec<vsr.Effect>,
+    remote_core_exec: (u64, RespCommand) -> Vec<u8>,
+) -> Option<Vec<u8>> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } {
+    let op = cmd.args[0u64].view_of()
+    let is_sha = cmd_eq_ascii(op, "EVALSHA") || cmd_eq_ascii(op, "EVALSHA_RO")
+    let read_only = cmd_eq_ascii(op, "EVAL_RO") || cmd_eq_ascii(op, "EVALSHA_RO")
+    let .Ok(nk_i) = try parse_i64_bytes(cmd.args[2u64].view_of()) else {
+        return .Some(rx_vec_copy(b"-ERR value is not an integer or out of range\r\n"))
+    }
+    let numkeys = nk_i.to_u64()
+    let keys: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(numkeys)
+    for i in 0u64..numkeys {
+        keys.push(cmd.args[3u64 + i].clone())
+    }
+    let argc_rem = cmd.args.len() - (3u64 + numkeys)
+    let argv: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(argc_rem)
+    for i in (3u64 + numkeys)..cmd.args.len() {
+        argv.push(cmd.args[i].clone())
+    }
+
+    let base_prog: LuaProgram = if is_sha {
+        let sha_str = ext_bytes_to_str_lossy(cmd.args[1u64].view_of())
+        match st.node.scripts.get_program(sha_str) {
+            .Some(p) => move p,
+            .None => return .Some(rx_vec_copy(b"-NOSCRIPT No matching script. Please use EVAL.\r\n")),
+        }
+    } else {
+        match st.node.scripts.load_and_get_program(cmd.args[1u64].view_of()) {
+            .Ok(p) => move p,
+            .Err(msg) => {
+                let eb = std.bytes.Bytes.new()
+                resp_write_error(mut eb, eng_sanitize_resp_line(msg))
+                return .Some(std.bytes.Bytes.into_vec(move eb))
+            },
+        }
+    }
+
+    let group_ops: Map<u16, Vec<BatchedWriteOp>> = Map.new()
+    let mutated_gids: Vec<u16> = []
+    let cached_replies: Vec<Vec<u8>> = []
+    let remote_hops: u64 = 0u64
+    let final_reply = std.bytes.Bytes.new()
+
+    loop {
+        let call_idx: u64 = 0u64
+        let need_remote: Option<(u16, u16, RespCommand)> = .None
+        let prog_pass = base_prog.clone()
+        let eval_res = lua_eval_program(move prog_pass, keys.view_of(), argv.view_of()) { sub_cmd =>
+            if call_idx < cached_replies.len() {
+                let hit = cached_replies[call_idx].clone()
+                call_idx += 1u64
+                hit
+            } else if need_remote.is_some() {
+                rx_vec_copy(b"-ERR __SOLEN_YIELD_REMOTE__\r\n")
+            } else if sub_cmd.args.is_empty() {
+                let r = rx_vec_copy(b"-ERR Please specify at least one argument for this redis lib call\r\n")
+                cached_replies.push(r.clone())
+                call_idx += 1u64
+                r
+            } else {
+                let name = sub_cmd.args[0u64].view_of()
+                if ext_is_lua_disallowed_cmd(name) {
+                    let r = rx_vec_copy(b"-ERR This Redis command is not allowed from script\r\n")
+                    cached_replies.push(r.clone())
+                    call_idx += 1u64
+                    r
+                } else if read_only && !eng_ext_is_readonly_cmd(name) {
+                    let r = rx_vec_copy(b"-ERR Write commands are not allowed from read-only scripts.\r\n")
+                    cached_replies.push(r.clone())
+                    call_idx += 1u64
+                    r
+                } else {
+                    let (_, sub_keys) = ext_cmd_extract_keys_and_broadcast(sub_cmd)
+                    if sub_keys.is_empty() {
+                        let tmp = std.bytes.Bytes.new()
+                        let dummy_fx: Vec<vsr.Effect> = []
+                        let _ = eng_exec_single(mut st.node, conn_id, false, sub_cmd, now_ms, mut tmp, mut dummy_fx)
+                        let r = std.bytes.Bytes.into_vec(move tmp)
+                        cached_replies.push(r.clone())
+                        call_idx += 1u64
+                        r
+                    } else {
+                        let gid0 = st.node.placement.group_for_slot(vsr.redis_hash_slot(sub_keys[0u64].view_of()))
+                        let same_g = for ski in 1u64..sub_keys.len() {
+                            if st.node.placement.group_for_slot(vsr.redis_hash_slot(sub_keys[ski].view_of())) != gid0 {
+                                break false
+                            }
+                        } else {
+                            true
+                        }
+                        if !same_g {
+                            let r = rx_vec_copy(b"-CROSSSLOT Keys in lua subcommand don't hash to the same slot\r\n")
+                            cached_replies.push(r.clone())
+                            call_idx += 1u64
+                            r
+                        } else {
+                            let gidx = gid0.to_u64()
+                            let owner_core = if st.num_cores > 1u64 { gidx % st.num_cores } else { st.core_id }
+                            if owner_core != st.core_id {
+                                let prim_nid = rx_cluster_primary_for_group(st, gid0)
+                                if prim_nid != st.self_node_id {
+                                    need_remote = .Some((gid0, prim_nid, sub_cmd.clone()))
+                                    rx_vec_copy(b"-ERR __SOLEN_YIELD_REMOTE__\r\n")
+                                } else {
+                                    let r = remote_core_exec(owner_core, sub_cmd.clone())
+                                    if rx_resolve_moved_node_id(st.node.placement, r.view_of()) is .Some(moved_nid) {
+                                        if moved_nid != st.self_node_id {
+                                            need_remote = .Some((gid0, moved_nid, sub_cmd.clone()))
+                                            rx_vec_copy(b"-ERR __SOLEN_YIELD_REMOTE__\r\n")
+                                        } else {
+                                            cached_replies.push(r.clone())
+                                            call_idx += 1u64
+                                            r
+                                        }
+                                    } else {
+                                        cached_replies.push(r.clone())
+                                        call_idx += 1u64
+                                        r
+                                    }
+                                }
+                            } else {
+                                let is_local_prim = st.node.vsr_node.router.num_nodes <= 1u8
+                                    || (gidx < st.node.vsr_node.groups.len()
+                                        && !st.node.vsr_node.groups[gidx].retired
+                                        && st.node.vsr_node.groups[gidx].is_primary())
+                                if is_local_prim {
+                                    let r = rx_cluster_lua_exec_local_primary(
+                                        mut st,
+                                        conn_id,
+                                        gid0,
+                                        sub_cmd,
+                                        now_ms,
+                                        mut group_ops,
+                                        mut mutated_gids,
+                                    )
+                                    cached_replies.push(r.clone())
+                                    call_idx += 1u64
+                                    r
+                                } else {
+                                    let prim_nid = rx_cluster_primary_for_group(st, gid0)
+                                    if prim_nid != st.self_node_id {
+                                        need_remote = .Some((gid0, prim_nid, sub_cmd.clone()))
+                                        rx_vec_copy(b"-ERR __SOLEN_YIELD_REMOTE__\r\n")
+                                    } else {
+                                        let r = rx_vec_copy(b"-TRYAGAIN group primary unavailable during Lua\r\n")
+                                        cached_replies.push(r.clone())
+                                        call_idx += 1u64
+                                        r
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if move need_remote is .Some(rem_triple) {
+            let (rem_gid, prim_nid, rcmd) = move rem_triple
+            if remote_hops >= 64u64 {
+                final_reply.clear()
+                resp_write_error(mut final_reply, "ERR multi-shard Lua exceeded max remote calls (64)")
+                break
+            }
+            remote_hops += 1u64
+            let target_nid = prim_nid
+            let remote_rep = rx_cluster_sync_remote_exec(st, target_nid, rcmd)
+            let retry_local = false
+            for _redir in 0u64..2u64 {
+                if rx_resolve_moved_node_id(st.node.placement, remote_rep.view_of()) is .Some(redir_nid) {
+                    let rg = rem_gid.to_u64()
+                    if !st.node.owns_group(rg) && rg < st.node.placement.groups.len() {
+                        st.node.placement.groups[rg].primary_node = redir_nid
+                    }
+                    if redir_nid == st.self_node_id {
+                        if !st.node.owns_group(rg) {
+                            retry_local = true
+                        }
+                        break
+                    }
+                    if redir_nid != target_nid {
+                        target_nid = redir_nid
+                        remote_rep = rx_cluster_sync_remote_exec(st, target_nid, rcmd)
+                        continue
+                    }
+                }
+                break
+            }
+            if retry_local {
+                continue
+            }
+            cached_replies.push(move remote_rep)
+            continue
+        }
+
+        final_reply.clear()
+        match move eval_res {
+            .Ok(val) => lua_val_to_resp(val, resp3, mut final_reply),
+            .Err(msg) => resp_write_error(mut final_reply, eng_sanitize_resp_line(msg)),
+        }
+        break
+    }
+
+    let final_bytes = std.bytes.Bytes.into_vec(move final_reply)
+    if mutated_gids.is_empty() || eng_is_rf1_ephemeral(st.node) {
+        return .Some(move final_bytes)
+    }
+
+    let cf_id = RX_CROSS_FANOUT_CONN_BIT | st.next_cross_fanout_id
+    st.next_cross_fanout_id += 1u64
+    let expected = mutated_gids.len()
+    let done: u64 = 0u64
+    let first_err: Option<Vec<u8>> = .None
+
+    for gi in 0u64..mutated_gids.len() {
+        let gid = mutated_gids[gi]
+        let .Some(ops_vec) = group_ops.remove(gid) else {
+            done += 1u64
+            continue
+        }
+        let total_ops = ops_vec.len()
+        if total_ops == 0u64 {
+            done += 1u64
+            continue
+        }
+        let wid = RX_WAIT_ID_BIT | st.next_wait_id
+        st.next_wait_id += 1u64
+        let offset: u64 = 0u64
+        let proposed_ok = true
+        while offset < total_ops {
+            let end = if offset + CLUSTER_MAX_BATCH_OPS < total_ops {
+                offset + CLUSTER_MAX_BATCH_OPS
+            } else {
+                total_ops
+            }
+            let is_last = end >= total_ops
+            let waiters: Vec<(u64, bool)> = if is_last { [(wid, false)] } else { [] }
+            let chunk_reply: Vec<u8> = if is_last { rx_vec_copy(b"+OK\r\n") } else { [] }
+            let res_op = eng_ext_propose_batch_internal(
+                mut st.node,
+                gid,
+                ops_vec.view_of()[offset..end],
+                move waiters,
+                true,
+                move chunk_reply,
+                now_ms,
+                mut vsr_effects,
+            )
+            if res_op.is_none() {
+                proposed_ok = false
+                break
+            }
+            offset = end
+        }
+        if !proposed_ok {
+            done += 1u64
+            if first_err.is_none() {
+                first_err = .Some(rx_vec_copy(b"-TRYAGAIN Failed to replicate multi-shard Lua batch\r\n"))
+            }
+        } else {
+            st.local_vsr_waiters.insert(wid, RxClusterWaiter {
+                reply_core: st.core_id,
+                conn_id: cf_id,
+                seq: 0u64,
+                part_idx: gi,
+                group_id: .Some(gid),
+            })
+        }
+    }
+
+    if done >= expected {
+        let out_bs = match move first_err {
+            .Some(eb) => eb,
+            .None => final_bytes,
+        }
+        return .Some(move out_bs)
+    }
+    st.cross_fanouts.insert(cf_id, RxClusterCrossFanOut {
+        reply_core,
+        conn_id,
+        seq,
+        part_idx,
+        expected,
+        received: done,
+        first_err: move first_err,
+        ok_reply: .Some(move final_bytes),
+    })
+    .None
+}
+
+/// Intercepts cross-group `MGET`, `MSET`, `DEL`, `UNLINK`, and `EXISTS` in cluster mode BEFORE
+/// the engine rejects with `-CROSSSLOT`. Single-group requests return `false` immediately (0% overhead!).
+/// Multi-group requests split by target VSR group (1 op/group), execute local primaries directly,
+/// route sibling cores via `out_reqs` with `force_proxy: true`, proxy remote primaries via `BusFrame.ProxyReq`,
+/// and aggregate exact Redis replies (`MGET` order-preserving array, `MSET` `+OK`, `DEL`/`UNLINK`/`EXISTS` sum).
+priv fn rx_cluster_try_cross_group_multikey(
+    mut st: RxClusterState,
+    mut poll: std.sys.Poller,
+    opt_tune_ring: Option<std.sys.Uring>,
+    client_listen_raw: i32,
+    mut c: RxClusterClientConn,
+    cmd: RespCommand,
+    mut first_op_cmds: Map<u16, (u64, RespCommand)>,
+    mut batch_seen_groups: Set<u16>,
+    now_ms: u64,
+    mut tmp_reply: std.bytes.Bytes,
+    mut vsr_effects: Vec<vsr.Effect>,
+) -> bool needs { std.sys.Poll, std.sys.Net, std.sys.Dns, std.sys.Stdio, OpenSslTls } {
+    let op = cmd.args[0u64].view_of()
+    let is_mget = op.len() == 4u64 && cmd_eq_ascii(op, "MGET")
+    let is_mset = op.len() == 4u64 && cmd_eq_ascii(op, "MSET")
+    let is_int_agg = (op.len() == 3u64 && cmd_eq_ascii(op, "DEL"))
+        || (op.len() == 6u64 && (cmd_eq_ascii(op, "UNLINK") || cmd_eq_ascii(op, "EXISTS")))
+    if !is_mget && !is_mset && !is_int_agg {
+        return false
+    }
+    if is_mset {
+        if cmd.args.len() < 5u64 || (cmd.args.len() % 2u64) != 1u64 {
+            return false
+        }
+    } else if cmd.args.len() < 3u64 {
+        return false
+    }
+
+    let n_items: u64 = if is_mset { (cmd.args.len() - 1u64) / 2u64 } else { cmd.args.len() - 1u64 }
+    let g0 = st.node.placement.group_for_slot(vsr.redis_hash_slot(cmd.args[1u64].view_of()))
+    let is_cross: bool = for idx in 1u64..n_items {
+        let k_arg_idx = if is_mset { 1u64 + idx * 2u64 } else { 1u64 + idx }
+        if st.node.placement.group_for_slot(vsr.redis_hash_slot(cmd.args[k_arg_idx].view_of())) != g0 {
+            break true
+        }
+    } else {
+        false
+    }
+    if !is_cross {
+        return false
+    }
+
+    rx_cluster_flush_write_batcher(
+        mut st,
+        mut poll,
+        opt_tune_ring,
+        client_listen_raw,
+        mut c,
+        mut first_op_cmds,
+        mut batch_seen_groups,
+        now_ms,
+        mut tmp_reply,
+        mut vsr_effects,
+    )
+
+    let gids: Vec<u16> = []
+    let sub_cmds: Vec<RespCommand> = []
+    let group_key_indices: Vec<Vec<u64>> = []
+    for idx in 0u64..n_items {
+        let k_arg_idx = if is_mset { 1u64 + idx * 2u64 } else { 1u64 + idx }
+        let gid = st.node.placement.group_for_slot(vsr.redis_hash_slot(cmd.args[k_arg_idx].view_of()))
+        let b_opt: Option<u64> = for bi in 0u64..gids.len() {
+            if gids[bi] == gid {
+                break .Some(bi)
+            }
+        } else {
+            .None
+        }
+        let b_idx: u64 = match b_opt {
+            .Some(bi) => bi,
+            .None => {
+                let ni = gids.len()
+                gids.push(gid)
+                sub_cmds.push(RespCommand { args: [cmd.args[0u64].clone()] })
+                if is_mget {
+                    group_key_indices.push([])
+                }
+                ni
+            },
+        }
+        sub_cmds[b_idx].args.push(cmd.args[k_arg_idx].clone())
+        if is_mset {
+            sub_cmds[b_idx].args.push(cmd.args[k_arg_idx + 1u64].clone())
+        } else if is_mget {
+            group_key_indices[b_idx].push(idx)
+        }
+    }
+
+    let cid = c.conn_id
+    let r3 = c.resp3
+    let seq = c.next_seq
+    c.next_seq += 1u64
+    let n_groups = gids.len()
+    if is_mget {
+        c.pending_slots.push(RxReplySlot.ClusterMGetFanOut {
+            seq,
+            resp3: r3,
+            total_keys: n_items,
+            expected: n_groups,
+            received: 0u64,
+            first_err: .None,
+            group_key_indices: move group_key_indices,
+            elem_replies: Vec.filled<Option<Vec<u8>>>(n_items, .None),
+        })
+    } else if is_mset {
+        c.pending_slots.push(RxReplySlot.FanOut {
+            seq,
+            kind: RxFanOutKind.MSet,
+            expected: n_groups,
+            received: 0u64,
+            int_sum: 0i64,
+            first_err: .None,
+            parts: [],
+        })
+    } else {
+        c.pending_slots.push(RxReplySlot.FanOut {
+            seq,
+            kind: RxFanOutKind.IntSum,
+            expected: n_groups,
+            received: 0u64,
+            int_sum: 0i64,
+            first_err: .None,
+            parts: [],
+        })
+    }
+
+    for bi in 0u64..n_groups {
+        let gid = gids[bi]
+        let gidx = gid.to_u64()
+        let sub_cmd = std.mem.replace(mut sub_cmds[bi], RespCommand { args: [] })
+        let owner_core = if st.num_cores > 1u64 { gidx % st.num_cores } else { st.core_id }
+        if owner_core != st.core_id && owner_core < st.out_reqs.len() {
+            st.out_reqs[owner_core].push(RxCrossReq {
+                conn_id: cid,
+                seq,
+                part_idx: bi,
+                resp3: r3,
+                cmd: move sub_cmd,
+                force_proxy: true,
+            })
+            continue
+        }
+        let local_prim = st.node.vsr_node.router.num_nodes <= 1u8
+            || (gidx < st.node.vsr_node.groups.len()
+                && !st.node.vsr_node.groups[gidx].retired
+                && st.node.vsr_node.groups[gidx].is_primary())
+        if local_prim {
+            let wid = RX_WAIT_ID_BIT | st.next_wait_id
+            st.next_wait_id += 1u64
+            tmp_reply.clear()
+            let out_k = st.node.exec_command(wid, r3, sub_cmd, now_ms, mut tmp_reply, mut vsr_effects)
+            match out_k {
+                .PendingReplication { group_id, .. } => {
+                    st.local_vsr_waiters.insert(wid, RxClusterWaiter {
+                        reply_core: st.core_id,
+                        conn_id: cid,
+                        seq,
+                        part_idx: bi,
+                        group_id: .Some(group_id),
+                    })
+                },
+                .Blocked => {
+                    st.local_vsr_waiters.insert(wid, RxClusterWaiter {
+                        reply_core: st.core_id,
+                        conn_id: cid,
+                        seq,
+                        part_idx: bi,
+                        group_id: .None,
+                    })
+                },
+                .ProxyTo { node_id, .. } => {
+                    let raw_buf = std.bytes.Bytes.new()
+                    encode_resp_command_raw(sub_cmd, mut raw_buf)
+                    let req_id = st.next_proxy_req_id
+                    st.next_proxy_req_id += 1u64
+                    let frame = BusFrame.ProxyReq {
+                        req_id,
+                        resp3: r3,
+                        raw_cmd: std.bytes.Bytes.into_vec(move raw_buf),
+                    }
+                    if rx_enqueue_peer_proxy_frame(mut st, mut poll, opt_tune_ring, node_id, frame, now_ms) {
+                        st.local_proxy_waiters.insert(req_id, RxLocalProxyWaiter {
+                            reply_core: st.core_id,
+                            conn_id: cid,
+                            seq,
+                            part_idx: bi,
+                            peer_node_id: node_id,
+                        })
+                    } else {
+                        rx_apply_reply_slot(
+                            mut c.pending_slots,
+                            mut c.pending_raw,
+                            mut c.write_buf,
+                            seq,
+                            bi,
+                            rx_vec_copy(b"-TRYAGAIN proxy target node unavailable\r\n"),
+                        )
+                    }
+                },
+                _ => {
+                    rx_apply_reply_slot(
+                        mut c.pending_slots,
+                        mut c.pending_raw,
+                        mut c.write_buf,
+                        seq,
+                        bi,
+                        rx_vec_copy(tmp_reply.view_of()),
+                    )
+                },
+            }
+        } else {
+            let prim_nid = rx_cluster_primary_for_group(st, gid)
+            if prim_nid != st.self_node_id {
+                let raw_buf = std.bytes.Bytes.new()
+                encode_resp_command_raw(sub_cmd, mut raw_buf)
+                let req_id = st.next_proxy_req_id
+                st.next_proxy_req_id += 1u64
+                let frame = BusFrame.ProxyReq {
+                    req_id,
+                    resp3: r3,
+                    raw_cmd: std.bytes.Bytes.into_vec(move raw_buf),
+                }
+                if rx_enqueue_peer_proxy_frame(mut st, mut poll, opt_tune_ring, prim_nid, frame, now_ms) {
+                    st.local_proxy_waiters.insert(req_id, RxLocalProxyWaiter {
+                        reply_core: st.core_id,
+                        conn_id: cid,
+                        seq,
+                        part_idx: bi,
+                        peer_node_id: prim_nid,
+                    })
+                } else {
+                    rx_apply_reply_slot(
+                        mut c.pending_slots,
+                        mut c.pending_raw,
+                        mut c.write_buf,
+                        seq,
+                        bi,
+                        rx_vec_copy(b"-TRYAGAIN proxy target node unavailable\r\n"),
+                    )
+                }
+            } else {
+                rx_apply_reply_slot(
+                    mut c.pending_slots,
+                    mut c.pending_raw,
+                    mut c.write_buf,
+                    seq,
+                    bi,
+                    rx_vec_copy(b"-TRYAGAIN group primary unavailable\r\n"),
+                )
+            }
+        }
+    }
+    true
+}

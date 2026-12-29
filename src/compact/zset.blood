@@ -1,0 +1,1530 @@
+namespace solen
+
+/// Two-tier Redis/Valkey Sorted Set representation:
+/// - `Packed`: contiguous sorted blob (`score_bits(u64 LE) || mlen(u16 LE) || member`) within T1 bounds.
+/// - `Tree`: cache-aligned `BTreeZSet` replacing pointer-chasing skiplists.
+pub enum ZSetVal {
+    Packed { count: u64, blob: Vec<u8> }
+    Tree { tree: BTreeZSet }
+}
+
+/// Scans a sorted packed ZSET blob for `member`, returning `(rank_idx, rec_start, rec_end, score)`.
+priv fn zv_packed_find(blob: [u8], member: [u8]) -> Option<(u64, u64, u64, f64)> {
+    let n = blob.len()
+    let off: u64 = 0u64
+    let rank: u64 = 0u64
+    while off + 10u64 <= n {
+        let bits = std.bytes.load_u64_le(blob, off)
+        let mlen = std.bytes.load_u16_le(blob, off + 8u64).to_u64()
+        let m_start = off + 10u64
+        let m_end = m_start + mlen
+        if m_end > n {
+            break
+        }
+        if std.bytes.eq(blob[m_start..m_end], member) {
+            return .Some((rank, off, m_end, std.f64.from_bits(bits)))
+        }
+        rank += 1u64
+        off = m_end
+    }
+    .None
+}
+
+priv fn zv_packed_push_record(mut dst: Vec<u8>, score: f64, member: [u8]) {
+    dst.push_u64_le(std.f64.to_bits(score))
+    dst.push_u16_le(member.len().to_u16())
+    dst.push_bytes(member)
+}
+
+/// Creates an empty T1 packed `ZSetVal`.
+pub fn ZSetVal.new() -> ZSetVal {
+    ZSetVal.Packed { count: 0u64, blob: [] }
+}
+
+/// Returns `true` if `z` is still in the T1 small packed representation (before B+Tree upgrade).
+priv fn zset_val_is_small(z: ZSetVal) -> bool {
+    z is .Packed { .. }
+}
+
+/// Number of members in `z`.
+@inline
+pub fn ZSetVal.len(z: ZSetVal) -> u64 {
+    match z {
+        .Packed { count, .. } => count,
+        .Tree { tree } => BTreeZSet.len(tree),
+    }
+}
+
+/// Returns the score for `member`, or `.None` if absent.
+pub fn ZSetVal.score(z: ZSetVal, member: [u8]) -> Option<f64> {
+    match z {
+        .Packed { blob, .. } => {
+            let .Some(found) = zv_packed_find(blob.view_of(), member) else { return .None }
+            .Some(found.3)
+        },
+        .Tree { tree } => BTreeZSet.score(tree, member),
+    }
+}
+
+/// Adds or updates `member` with `score`, returning `true` if newly added or `false` if updated.
+/// Upgrades atomically from `Packed` to `Tree(BTreeZSet)` when crossing T1 bounds.
+pub fn ZSetVal.add(mut z: ZSetVal, score: f64, move member: Vec<u8>) -> bool {
+    let norm_s = btree_normalize_score(score)
+    let cur = std.mem.replace(mut z, ZSetVal.Packed { count: 0u64, blob: [] })
+    match move cur {
+        .Packed { count, blob } => {
+            let found_opt = zv_packed_find(blob.view_of(), member.view_of())
+            let found = false
+            let old_start: u64 = 0u64
+            if found_opt is .Some(info) {
+                if info.3 == norm_s && std.f64.to_bits(info.3) == std.f64.to_bits(norm_s) {
+                    z = ZSetVal.Packed { count, blob: move blob }
+                    return false
+                }
+                found = true
+                old_start = info.1
+            }
+
+            let b = blob.view_of()
+            let n = b.len()
+            let mlen = member.len()
+            let new_count = if found { count } else { count + 1u64 }
+            let new_bytes = if found { n } else { n + 10u64 + mlen }
+            let fits_t1 = (new_count <= T1_MAX_ELEMS)
+                && (new_bytes <= T1_MAX_BLOB_BYTES)
+                && (mlen <= CV_MAX_PACKED_ITEM_LEN)
+
+            if fits_t1 {
+                let new_blob: Vec<u8> = Vec.with_capacity_u8(new_bytes)
+                let inserted = false
+                let off: u64 = 0u64
+                while off + 10u64 <= n {
+                    let bits = std.bytes.load_u64_le(b, off)
+                    let rlen = std.bytes.load_u16_le(b, off + 8u64).to_u64()
+                    let m_start = off + 10u64
+                    let m_end = m_start + rlen
+                    if m_end > n {
+                        break
+                    }
+                    if !(found && off == old_start) {
+                        let r_score = std.f64.from_bits(bits)
+                        if !inserted && (zentry_cmp(norm_s, member.view_of(), r_score, b[m_start..m_end]) is .Less) {
+                            zv_packed_push_record(mut new_blob, norm_s, member.view_of())
+                            inserted = true
+                        }
+                        new_blob.push_bytes(b[off..m_end])
+                    }
+                    off = m_end
+                }
+                if !inserted {
+                    zv_packed_push_record(mut new_blob, norm_s, member.view_of())
+                }
+                z = ZSetVal.Packed { count: new_count, blob: move new_blob }
+                return !found
+            }
+
+            // Upgrade atomically to `BTreeZSet`.
+            let tree = BTreeZSet.new()
+            let off: u64 = 0u64
+            while off + 10u64 <= n {
+                let bits = std.bytes.load_u64_le(b, off)
+                let rlen = std.bytes.load_u16_le(b, off + 8u64).to_u64()
+                let m_start = off + 10u64
+                let m_end = m_start + rlen
+                if m_end > n {
+                    break
+                }
+                let _ = tree.add(std.f64.from_bits(bits), std.slice.to_vec(b[m_start..m_end]))
+                off = m_end
+            }
+            let added = tree.add(norm_s, move member)
+            z = ZSetVal.Tree { tree: move tree }
+            added
+        },
+        .Tree { tree } => {
+            let t = move tree
+            let added = t.add(norm_s, move member)
+            z = ZSetVal.Tree { tree: move t }
+            added
+        },
+    }
+}
+
+/// Increments `member`'s score by `delta` (defaulting from `0.0` if absent) and returns the new score.
+pub fn ZSetVal.incr_by(mut z: ZSetVal, delta: f64, move member: Vec<u8>) -> f64 {
+    let old = ZSetVal.score(z, member.view_of()) ?? 0.0f64
+    let next = btree_normalize_score(old + delta)
+    let _ = ZSetVal.add(mut z, next, move member)
+    next
+}
+
+/// Removes `member` from `z`, returning `true` if removed or `false` if absent.
+/// Shifts `Packed` entries in place via byte shift (zero allocation).
+pub fn ZSetVal.remove(mut z: ZSetVal, member: [u8]) -> bool {
+    let cur = std.mem.replace(mut z, ZSetVal.Packed { count: 0u64, blob: [] })
+    match move cur {
+        .Packed { count, blob } => {
+            let buf = move blob
+            let found_opt = zv_packed_find(buf.view_of(), member)
+            let .Some(found) = found_opt else {
+                z = ZSetVal.Packed { count, blob: move buf }
+                return false
+            }
+            cv_packed_erase_range(mut buf, found.1, found.2)
+            let next_count = if count > 0u64 { count - 1u64 } else { 0u64 }
+            z = ZSetVal.Packed { count: next_count, blob: move buf }
+            true
+        },
+        .Tree { tree } => {
+            let t = move tree
+            let removed = t.remove(member)
+            z = ZSetVal.Tree { tree: move t }
+            removed
+        },
+    }
+}
+
+/// Returns the 0-based ascending rank of `member`, or `.None` if absent.
+pub fn ZSetVal.rank(z: ZSetVal, member: [u8]) -> Option<u64> {
+    match z {
+        .Packed { blob, .. } => {
+            let .Some(found) = zv_packed_find(blob.view_of(), member) else { return .None }
+            .Some(found.0)
+        },
+        .Tree { tree } => BTreeZSet.rank(tree, member),
+    }
+}
+
+/// Returns inclusive `[start..=stop]` range of `(member, score)` pairs (supporting negative indices and `rev`).
+pub fn ZSetVal.range(z: ZSetVal, start: i64, stop: i64, rev: bool) -> Vec<(Vec<u8>, f64)> {
+    match z {
+        .Packed { count, blob } => {
+            let .Some(bounds) = btree_normalize_range(count, start, stop) else { return [] }
+            let lo = bounds.0
+            let hi = bounds.1
+            let asc_lo = if rev { (count - 1u64) - hi } else { lo }
+            let asc_hi = if rev { (count - 1u64) - lo } else { hi }
+            let out: Vec<(Vec<u8>, f64)> = Vec.with_capacity<(Vec<u8>, f64)>(hi - lo + 1u64)
+            let b = blob.view_of()
+            let n = b.len()
+            let off: u64 = 0u64
+            let idx: u64 = 0u64
+            while off + 10u64 <= n && idx <= asc_hi {
+                let bits = std.bytes.load_u64_le(b, off)
+                let mlen = std.bytes.load_u16_le(b, off + 8u64).to_u64()
+                let m_start = off + 10u64
+                let m_end = m_start + mlen
+                if m_end > n {
+                    break
+                }
+                if idx >= asc_lo {
+                    out.push((std.slice.to_vec(b[m_start..m_end]), std.f64.from_bits(bits)))
+                }
+                idx += 1u64
+                off = m_end
+            }
+            if rev {
+                out.reverse()
+            }
+            out
+        },
+        .Tree { tree } => BTreeZSet.range(tree, start, stop, rev),
+    }
+}
+
+/// Writes inclusive `[start..=stop]` ZSet range directly into `out` with zero intermediate allocations (ascending or Tree).
+priv fn zset_write_range_resp(
+    z: ZSetVal,
+    start: i64,
+    stop: i64,
+    rev: bool,
+    withscores: bool,
+    resp3: bool,
+    mut out: std.bytes.Bytes,
+) {
+    match z {
+        .Packed { count, blob } => {
+            let .Some(bounds) = btree_normalize_range(count, start, stop) else {
+                resp_write_array_header(mut out, 0u64)
+                return
+            }
+            let lo = bounds.0
+            let hi = bounds.1
+            let want = hi - lo + 1u64
+            if !rev {
+                let b = blob.view_of()
+                let n = b.len()
+                if !withscores {
+                    if want == count {
+                        out.reserve(n + want * 10u64 + 32u64)
+                        resp_write_array_header(mut out, want)
+                        let off: u64 = 0u64
+                        let idx: u64 = 0u64
+                        while off + 10u64 <= n && idx < want {
+                            let mlen = std.bytes.load_u16_le(b, off + 8u64).to_u64()
+                            let m_start = off + 10u64
+                            let m_end = m_start + mlen
+                            if m_end > n {
+                                break
+                            }
+                            resp_write_bulk_prealloc(mut out, b[m_start..m_end])
+                            idx += 1u64
+                            off = m_end
+                        }
+                        return
+                    }
+                    let start_off: u64 = 0u64
+                    let idx: u64 = 0u64
+                    while start_off + 10u64 <= n && idx < lo {
+                        let mlen = std.bytes.load_u16_le(b, start_off + 8u64).to_u64()
+                        let m_end = start_off + 10u64 + mlen
+                        if m_end > n {
+                            break
+                        }
+                        idx += 1u64
+                        start_off = m_end
+                    }
+                    let scan_off = start_off
+                    let scan_idx = idx
+                    let elem_bytes: u64 = 0u64
+                    while scan_off + 10u64 <= n && scan_idx <= hi {
+                        let mlen = std.bytes.load_u16_le(b, scan_off + 8u64).to_u64()
+                        let m_end = scan_off + 10u64 + mlen
+                        if m_end > n {
+                            break
+                        }
+                        elem_bytes += mlen
+                        scan_idx += 1u64
+                        scan_off = m_end
+                    }
+                    out.reserve(elem_bytes + want * 10u64 + 32u64)
+                    resp_write_array_header(mut out, want)
+                    let off = start_off
+                    let cur = idx
+                    while off + 10u64 <= n && cur <= hi {
+                        let mlen = std.bytes.load_u16_le(b, off + 8u64).to_u64()
+                        let m_start = off + 10u64
+                        let m_end = m_start + mlen
+                        if m_end > n {
+                            break
+                        }
+                        resp_write_bulk_prealloc(mut out, b[m_start..m_end])
+                        cur += 1u64
+                        off = m_end
+                    }
+                    return
+                }
+                if !resp3 {
+                    resp_write_array_header(mut out, want * 2u64)
+                } else {
+                    resp_write_array_header(mut out, want)
+                }
+                let off: u64 = 0u64
+                let idx: u64 = 0u64
+                while off + 10u64 <= n && idx <= hi {
+                    let bits = std.bytes.load_u64_le(b, off)
+                    let mlen = std.bytes.load_u16_le(b, off + 8u64).to_u64()
+                    let m_start = off + 10u64
+                    let m_end = m_start + mlen
+                    if m_end > n {
+                        break
+                    }
+                    if idx >= lo {
+                        if resp3 {
+                            resp_write_array_header(mut out, 2u64)
+                        }
+                        resp_write_bulk(mut out, b[m_start..m_end])
+                        resp_write_double(mut out, std.f64.from_bits(bits), resp3)
+                    }
+                    idx += 1u64
+                    off = m_end
+                }
+            } else {
+                let pairs = ZSetVal.range(z, start, stop, true)
+                if withscores && !resp3 {
+                    resp_write_array_header(mut out, pairs.len() * 2u64)
+                } else {
+                    resp_write_array_header(mut out, pairs.len())
+                }
+                for i in 0u64..pairs.len() {
+                    if withscores {
+                        if resp3 {
+                            resp_write_array_header(mut out, 2u64)
+                        }
+                        resp_write_bulk(mut out, pairs[i].0.view_of())
+                        resp_write_double(mut out, pairs[i].1, resp3)
+                    } else {
+                        resp_write_bulk(mut out, pairs[i].0.view_of())
+                    }
+                }
+            }
+        },
+        .Tree { tree } => btree_zset_write_range_resp(tree, start, stop, rev, withscores, resp3, mut out),
+    }
+}
+
+/// Reads up to `want` leading records from a packed sorted ZSET blob, returning `(entries, bytes_consumed)`.
+priv fn zv_packed_take_front(b: [u8], want: u64) -> (Vec<(Vec<u8>, f64)>, u64) {
+    let out: Vec<(Vec<u8>, f64)> = Vec.with_capacity<(Vec<u8>, f64)>(want)
+    let n = b.len()
+    let off: u64 = 0u64
+    let taken: u64 = 0u64
+    while off + 10u64 <= n && taken < want {
+        let bits = std.bytes.load_u64_le(b, off)
+        let mlen = std.bytes.load_u16_le(b, off + 8u64).to_u64()
+        let m_start = off + 10u64
+        let m_end = m_start + mlen
+        if m_end > n {
+            break
+        }
+        out.push((std.slice.to_vec(b[m_start..m_end]), std.f64.from_bits(bits)))
+        off = m_end
+        taken += 1u64
+    }
+    (move out, off)
+}
+
+/// Reads trailing records past index `keep` from a packed sorted ZSET blob in descending order,
+/// returning `(entries_desc, truncate_offset)`.
+priv fn zv_packed_take_back(b: [u8], keep: u64) -> (Vec<(Vec<u8>, f64)>, u64) {
+    let out: Vec<(Vec<u8>, f64)> = []
+    let n = b.len()
+    let off: u64 = 0u64
+    let idx: u64 = 0u64
+    let cut_off: u64 = 0u64
+    while off + 10u64 <= n {
+        let bits = std.bytes.load_u64_le(b, off)
+        let mlen = std.bytes.load_u16_le(b, off + 8u64).to_u64()
+        let m_start = off + 10u64
+        let m_end = m_start + mlen
+        if m_end > n {
+            break
+        }
+        if idx < keep {
+            cut_off = m_end
+        } else {
+            out.push((std.slice.to_vec(b[m_start..m_end]), std.f64.from_bits(bits)))
+        }
+        idx += 1u64
+        off = m_end
+    }
+    out.reverse()
+    (move out, cut_off)
+}
+
+/// Removes and returns up to `count` lowest-scoring `(member, score)` entries in ascending order.
+pub fn ZSetVal.zpopmin(mut z: ZSetVal, count: u64) -> Vec<(Vec<u8>, f64)> {
+    let cur = std.mem.replace(mut z, ZSetVal.Packed { count: 0u64, blob: [] })
+    match move cur {
+        .Packed { count: cnt, blob } => {
+            let buf = move blob
+            if count == 0u64 || cnt == 0u64 {
+                z = ZSetVal.Packed { count: cnt, blob: move buf }
+                return []
+            }
+            let want = if count < cnt { count } else { cnt }
+            let (out, consumed) = zv_packed_take_front(buf.view_of(), want)
+            let taken = out.len()
+            if consumed >= buf.len() {
+                buf.clear()
+            } else {
+                buf.consume(consumed)
+            }
+            z = ZSetVal.Packed { count: cv_sub_u64(cnt, taken), blob: move buf }
+            out
+        },
+        .Tree { tree } => {
+            let t = move tree
+            let out = BTreeZSet.zpopmin(mut t, count)
+            z = ZSetVal.Tree { tree: move t }
+            out
+        },
+    }
+}
+
+/// Removes and returns up to `count` highest-scoring `(member, score)` entries in descending order.
+pub fn ZSetVal.zpopmax(mut z: ZSetVal, count: u64) -> Vec<(Vec<u8>, f64)> {
+    let cur = std.mem.replace(mut z, ZSetVal.Packed { count: 0u64, blob: [] })
+    match move cur {
+        .Packed { count: cnt, blob } => {
+            let buf = move blob
+            if count == 0u64 || cnt == 0u64 {
+                z = ZSetVal.Packed { count: cnt, blob: move buf }
+                return []
+            }
+            let want = if count < cnt { count } else { cnt }
+            let keep = cnt - want
+            let (out, cut_off) = zv_packed_take_back(buf.view_of(), keep)
+            buf.truncate(cut_off)
+            z = ZSetVal.Packed { count: keep, blob: move buf }
+            out
+        },
+        .Tree { tree } => {
+            let t = move tree
+            let out = BTreeZSet.zpopmax(mut t, count)
+            z = ZSetVal.Tree { tree: move t }
+            out
+        },
+    }
+}
+
+/// Removes all members within inclusive rank range `[start..=stop]` (supporting negative indices),
+/// returning the number removed.
+pub fn ZSetVal.zremrangebyrank(mut z: ZSetVal, start: i64, stop: i64) -> u64 {
+    let cur = std.mem.replace(mut z, ZSetVal.Packed { count: 0u64, blob: [] })
+    match move cur {
+        .Packed { count: cnt, blob } => {
+            let .Some(bounds) = btree_normalize_range(cnt, start, stop) else {
+                z = ZSetVal.Packed { count: cnt, blob: move blob }
+                return 0u64
+            }
+            let lo = bounds.0
+            let hi = bounds.1
+            let b = blob.view_of()
+            let n = b.len()
+            let new_blob: Vec<u8> = Vec.with_capacity_u8(n)
+            let removed: u64 = 0u64
+            let kept: u64 = 0u64
+            let idx: u64 = 0u64
+            let off: u64 = 0u64
+            while off + 10u64 <= n {
+                let mlen = std.bytes.load_u16_le(b, off + 8u64).to_u64()
+                let m_end = off + 10u64 + mlen
+                if m_end > n {
+                    break
+                }
+                if idx >= lo && idx <= hi {
+                    removed += 1u64
+                } else {
+                    new_blob.push_bytes(b[off..m_end])
+                    kept += 1u64
+                }
+                idx += 1u64
+                off = m_end
+            }
+            z = ZSetVal.Packed { count: kept, blob: move new_blob }
+            removed
+        },
+        .Tree { tree } => {
+            let t = move tree
+            let removed = BTreeZSet.zremrangebyrank(mut t, start, stop)
+            z = ZSetVal.Tree { tree: move t }
+            removed
+        },
+    }
+}
+
+/// Cursor-paginated scan returning `(next_cursor, batch)` of `(member, score)` pairs (`0` terminates).
+pub fn ZSetVal.zscan(z: ZSetVal, cursor: u64, count: u64) -> (u64, Vec<(Vec<u8>, f64)>) {
+    let total = ZSetVal.len(z)
+    let step = if count == 0u64 { 10u64 } else { count }
+    if cursor >= total {
+        return (0u64, [])
+    }
+    let rem = total - cursor
+    let take = if step < rem { step } else { rem }
+    let end = cursor + take
+    let batch = ZSetVal.range(z, cursor.to_i64(), (end - 1u64).to_i64(), false)
+    let next_cursor = if end >= total { 0u64 } else { end }
+    (next_cursor, move batch)
+}
+
+/// Returns the 0-based descending rank (`ZREVRANK`) of `member`, or `.None` if absent.
+pub fn ZSetVal.rev_rank(z: ZSetVal, member: [u8]) -> Option<u64> {
+    match z {
+        .Packed { count, blob } => {
+            let .Some(found) = zv_packed_find(blob.view_of(), member) else { return .None }
+            .Some((count - 1u64) - found.0)
+        },
+        .Tree { tree } => BTreeZSet.rev_rank(tree, member),
+    }
+}
+
+/// Returns `(member, score)` pairs within `[min_b, max_b]` in `dir` order with `LIMIT offset count`.
+/// Supports inclusive, exclusive `(score`, `-inf`, and `+inf` bounds.
+/// `count == .None` returns all remaining matches; `count == .Some(0)` returns empty.
+pub fn ZSetVal.range_by_score_ext(
+    z: ZSetVal,
+    min_b: ScoreBound,
+    max_b: ScoreBound,
+    dir: ZRangeDir,
+    offset: u64,
+    count: Option<u64>,
+) -> Vec<(Vec<u8>, f64)> {
+    match z {
+        .Packed { count: cnt, blob } => {
+            if cnt == 0u64 || zset_score_bounds_empty(min_b, max_b) {
+                return []
+            }
+            let has_limit = false
+            let limit: u64 = 0u64
+            if count is .Some(lim) {
+                if lim == 0u64 {
+                    return []
+                }
+                has_limit = true
+                limit = lim
+            }
+            let b = blob.view_of()
+            let n = b.len()
+            if dir is .Asc {
+                let out: Vec<(Vec<u8>, f64)> = []
+                let skipped: u64 = 0u64
+                let off: u64 = 0u64
+                while off + 10u64 <= n {
+                    let bits = std.bytes.load_u64_le(b, off)
+                    let sc = std.f64.from_bits(bits)
+                    let mlen = std.bytes.load_u16_le(b, off + 8u64).to_u64()
+                    let m_start = off + 10u64
+                    let m_end = m_start + mlen
+                    if m_end > n {
+                        break
+                    }
+                    if !zset_score_meets_max(sc, max_b) {
+                        break
+                    }
+                    if zset_score_meets_min(sc, min_b) {
+                        if skipped < offset {
+                            skipped += 1u64
+                        } else {
+                            out.push((std.slice.to_vec(b[m_start..m_end]), sc))
+                            if has_limit && out.len() >= limit {
+                                break
+                            }
+                        }
+                    }
+                    off = m_end
+                }
+                return out
+            }
+
+            let spans: Vec<(u64, u64, f64)> = []
+            let off: u64 = 0u64
+            while off + 10u64 <= n {
+                let bits = std.bytes.load_u64_le(b, off)
+                let sc = std.f64.from_bits(bits)
+                let mlen = std.bytes.load_u16_le(b, off + 8u64).to_u64()
+                let m_start = off + 10u64
+                let m_end = m_start + mlen
+                if m_end > n {
+                    break
+                }
+                if !zset_score_meets_max(sc, max_b) {
+                    break
+                }
+                if zset_score_meets_min(sc, min_b) {
+                    spans.push((m_start, m_end, sc))
+                }
+                off = m_end
+            }
+            let out: Vec<(Vec<u8>, f64)> = []
+            if spans.is_empty() || offset >= spans.len() {
+                return out
+            }
+            let idx = (spans.len() - 1u64) - offset
+            loop {
+                let sp = spans[idx]
+                out.push((std.slice.to_vec(b[sp.0..sp.1]), sp.2))
+                if has_limit && out.len() >= limit {
+                    break
+                }
+                if idx == 0u64 {
+                    break
+                }
+                idx -= 1u64
+            }
+            out
+        },
+        .Tree { tree } => BTreeZSet.range_by_score_ext(tree, min_b, max_b, dir, offset, count),
+    }
+}
+
+/// Counts members whose score satisfies both `min_b` and `max_b` (inclusive/exclusive/`-inf`/`+inf`).
+pub fn ZSetVal.zcount_bounds(z: ZSetVal, min_b: ScoreBound, max_b: ScoreBound) -> u64 {
+    match z {
+        .Packed { count: cnt, blob } => {
+            if cnt == 0u64 || zset_score_bounds_empty(min_b, max_b) {
+                return 0u64
+            }
+            let total: u64 = 0u64
+            let b = blob.view_of()
+            let n = b.len()
+            let off: u64 = 0u64
+            while off + 10u64 <= n {
+                let bits = std.bytes.load_u64_le(b, off)
+                let sc = std.f64.from_bits(bits)
+                let mlen = std.bytes.load_u16_le(b, off + 8u64).to_u64()
+                let m_end = off + 10u64 + mlen
+                if m_end > n {
+                    break
+                }
+                if !zset_score_meets_max(sc, max_b) {
+                    break
+                }
+                if zset_score_meets_min(sc, min_b) {
+                    total += 1u64
+                }
+                off = m_end
+            }
+            total
+        },
+        .Tree { tree } => BTreeZSet.zcount_bounds(tree, min_b, max_b),
+    }
+}
+
+/// Removes all members whose score satisfies both `min_b` and `max_b`, returning the count removed.
+pub fn ZSetVal.zremrangebyscore_bounds(
+    mut z: ZSetVal,
+    min_b: ScoreBound,
+    max_b: ScoreBound,
+) -> u64 {
+    if zset_score_bounds_empty(min_b, max_b) {
+        return 0u64
+    }
+    let cur = std.mem.replace(mut z, ZSetVal.Packed { count: 0u64, blob: [] })
+    match move cur {
+        .Packed { count: cnt, blob } => {
+            let b = blob.view_of()
+            let n = b.len()
+            let new_blob: Vec<u8> = Vec.with_capacity_u8(n)
+            let removed: u64 = 0u64
+            let kept: u64 = 0u64
+            let off: u64 = 0u64
+            while off + 10u64 <= n {
+                let bits = std.bytes.load_u64_le(b, off)
+                let sc = std.f64.from_bits(bits)
+                let mlen = std.bytes.load_u16_le(b, off + 8u64).to_u64()
+                let m_end = off + 10u64 + mlen
+                if m_end > n {
+                    break
+                }
+                if zset_score_meets_min(sc, min_b) && zset_score_meets_max(sc, max_b) {
+                    removed += 1u64
+                } else {
+                    new_blob.push_bytes(b[off..m_end])
+                    kept += 1u64
+                }
+                off = m_end
+            }
+            if removed == 0u64 {
+                z = ZSetVal.Packed { count: cnt, blob: move blob }
+            } else {
+                z = ZSetVal.Packed { count: kept, blob: move new_blob }
+            }
+            removed
+        },
+        .Tree { tree } => {
+            let t = move tree
+            let removed = BTreeZSet.zremrangebyscore_bounds(mut t, min_b, max_b)
+            z = ZSetVal.Tree { tree: move t }
+            removed
+        },
+    }
+}
+
+/// Returns members matching lexicographical range `[min_b, max_b]` in `dir` order with `LIMIT offset count`.
+pub fn ZSetVal.range_by_lex(
+    z: ZSetVal,
+    min_b: LexBound,
+    max_b: LexBound,
+    dir: ZRangeDir,
+    offset: u64,
+    count: Option<u64>,
+) -> Vec<Vec<u8>> {
+    match z {
+        .Packed { count: cnt, blob } => {
+            if cnt == 0u64 || zset_lex_bounds_empty(min_b, max_b) {
+                return []
+            }
+            let has_limit = false
+            let limit: u64 = 0u64
+            if count is .Some(lim) {
+                if lim == 0u64 {
+                    return []
+                }
+                has_limit = true
+                limit = lim
+            }
+            let b = blob.view_of()
+            let n = b.len()
+            if dir is .Asc {
+                let out: Vec<Vec<u8>> = []
+                let skipped: u64 = 0u64
+                let off: u64 = 0u64
+                while off + 10u64 <= n {
+                    let mlen = std.bytes.load_u16_le(b, off + 8u64).to_u64()
+                    let m_start = off + 10u64
+                    let m_end = m_start + mlen
+                    if m_end > n {
+                        break
+                    }
+                    let mem = b[m_start..m_end]
+                    if zset_lex_meets_min(mem, min_b) && zset_lex_meets_max(mem, max_b) {
+                        if skipped < offset {
+                            skipped += 1u64
+                        } else {
+                            out.push(std.slice.to_vec(mem))
+                            if has_limit && out.len() >= limit {
+                                break
+                            }
+                        }
+                    }
+                    off = m_end
+                }
+                return out
+            }
+
+            let spans: Vec<(u64, u64)> = []
+            let off: u64 = 0u64
+            while off + 10u64 <= n {
+                let mlen = std.bytes.load_u16_le(b, off + 8u64).to_u64()
+                let m_start = off + 10u64
+                let m_end = m_start + mlen
+                if m_end > n {
+                    break
+                }
+                let mem = b[m_start..m_end]
+                if zset_lex_meets_min(mem, min_b) && zset_lex_meets_max(mem, max_b) {
+                    spans.push((m_start, m_end))
+                }
+                off = m_end
+            }
+            let out: Vec<Vec<u8>> = []
+            if spans.is_empty() || offset >= spans.len() {
+                return out
+            }
+            let idx = (spans.len() - 1u64) - offset
+            loop {
+                let sp = spans[idx]
+                out.push(std.slice.to_vec(b[sp.0..sp.1]))
+                if has_limit && out.len() >= limit {
+                    break
+                }
+                if idx == 0u64 {
+                    break
+                }
+                idx -= 1u64
+            }
+            out
+        },
+        .Tree { tree } => BTreeZSet.range_by_lex(tree, min_b, max_b, dir, offset, count),
+    }
+}
+
+/// Counts members matching lexicographical range `[min_b, max_b]` (`ZLEXCOUNT`).
+pub fn ZSetVal.lex_count(z: ZSetVal, min_b: LexBound, max_b: LexBound) -> u64 {
+    match z {
+        .Packed { count: cnt, blob } => {
+            if cnt == 0u64 || zset_lex_bounds_empty(min_b, max_b) {
+                return 0u64
+            }
+            let total: u64 = 0u64
+            let b = blob.view_of()
+            let n = b.len()
+            let off: u64 = 0u64
+            while off + 10u64 <= n {
+                let mlen = std.bytes.load_u16_le(b, off + 8u64).to_u64()
+                let m_start = off + 10u64
+                let m_end = m_start + mlen
+                if m_end > n {
+                    break
+                }
+                let mem = b[m_start..m_end]
+                if zset_lex_meets_min(mem, min_b) && zset_lex_meets_max(mem, max_b) {
+                    total += 1u64
+                }
+                off = m_end
+            }
+            total
+        },
+        .Tree { tree } => BTreeZSet.lex_count(tree, min_b, max_b),
+    }
+}
+
+/// Removes all members matching lexicographical range `[min_b, max_b]` (`ZREMRANGEBYLEX`),
+/// returning the count removed.
+pub fn ZSetVal.rem_range_by_lex(mut z: ZSetVal, min_b: LexBound, max_b: LexBound) -> u64 {
+    if zset_lex_bounds_empty(min_b, max_b) {
+        return 0u64
+    }
+    let cur = std.mem.replace(mut z, ZSetVal.Packed { count: 0u64, blob: [] })
+    match move cur {
+        .Packed { count: cnt, blob } => {
+            let b = blob.view_of()
+            let n = b.len()
+            let new_blob: Vec<u8> = Vec.with_capacity_u8(n)
+            let removed: u64 = 0u64
+            let kept: u64 = 0u64
+            let off: u64 = 0u64
+            while off + 10u64 <= n {
+                let mlen = std.bytes.load_u16_le(b, off + 8u64).to_u64()
+                let m_start = off + 10u64
+                let m_end = m_start + mlen
+                if m_end > n {
+                    break
+                }
+                let mem = b[m_start..m_end]
+                if zset_lex_meets_min(mem, min_b) && zset_lex_meets_max(mem, max_b) {
+                    removed += 1u64
+                } else {
+                    new_blob.push_bytes(b[off..m_end])
+                    kept += 1u64
+                }
+                off = m_end
+            }
+            if removed == 0u64 {
+                z = ZSetVal.Packed { count: cnt, blob: move blob }
+            } else {
+                z = ZSetVal.Packed { count: kept, blob: move new_blob }
+            }
+            removed
+        },
+        .Tree { tree } => {
+            let t = move tree
+            let removed = BTreeZSet.rem_range_by_lex(mut t, min_b, max_b)
+            z = ZSetVal.Tree { tree: move t }
+            removed
+        },
+    }
+}
+
+/// Multiplies `score * weight` following Redis/Valkey rules (`0.0 * inf` -> `0.0`, `-0.0` -> `+0.0`).
+priv fn zv_weighted_score(score: f64, weight: f64) -> f64 {
+    let prod = score * weight
+    if std.f64.is_nan(prod) {
+        0.0f64
+    } else {
+        btree_normalize_score(prod)
+    }
+}
+
+/// Aggregates two weighted scores following Redis/Valkey rules (`+inf + (-inf)` -> `0.0`).
+priv fn zv_agg_score(acc: f64, val: f64, agg: ZAggregate) -> f64 {
+    match agg {
+        .Sum => {
+            let s = acc + val
+            if std.f64.is_nan(s) { 0.0f64 } else { btree_normalize_score(s) }
+        },
+        .Min => btree_normalize_score(if val < acc { val } else { acc }),
+        .Max => btree_normalize_score(if val > acc { val } else { acc }),
+    }
+}
+
+/// Computes the weighted union of `sets` (`ZUNION` / `ZUNIONSTORE`) with `SUM`/`MIN`/`MAX` aggregation.
+/// Missing entries in `weights` default to `1.0`. Normalizes `0.0 * inf` and `NaN` sums to `0.0`.
+pub fn zset_union(sets: [ZSetVal], weights: [f64], agg: ZAggregate) -> ZSetVal {
+    if sets.is_empty() {
+        return ZSetVal.new()
+    }
+    let acc: Map<Vec<u8>, f64> = Map.new()
+    for i in 0u64..sets.len() {
+        let w = if i < weights.len() { weights[i] } else { 1.0f64 }
+        match sets[i] {
+            .Packed { blob, .. } => {
+                let b = blob.view_of()
+                let n = b.len()
+                let off: u64 = 0u64
+                while off + 10u64 <= n {
+                    let bits = std.bytes.load_u64_le(b, off)
+                    let sc = std.f64.from_bits(bits)
+                    let mlen = std.bytes.load_u16_le(b, off + 8u64).to_u64()
+                    let m_start = off + 10u64
+                    let m_end = m_start + mlen
+                    if m_end > n {
+                        break
+                    }
+                    let mem = b[m_start..m_end]
+                    let ws = zv_weighted_score(sc, w)
+                    if acc.index_of_slice_opt(mem) is .Some(idx) {
+                        let next = zv_agg_score(acc.values_view()[idx], ws, agg)
+                        acc.with_value_mut(idx) { mut v => v = next }
+                    } else {
+                        acc.insert(std.slice.to_vec(mem), ws)
+                    }
+                    off = m_end
+                }
+            },
+            .Tree { tree } => {
+                let leaves = btree_leaves_view(tree)
+                for li in 0u64..leaves.len() {
+                    let entries = leaves[li].entries.view_of()
+                    for ei in 0u64..entries.len() {
+                        let mem = entries[ei].member.view_of()
+                        let ws = zv_weighted_score(entries[ei].score, w)
+                        if acc.index_of_slice_opt(mem) is .Some(idx) {
+                            let next = zv_agg_score(acc.values_view()[idx], ws, agg)
+                            acc.with_value_mut(idx) { mut v => v = next }
+                        } else {
+                            acc.insert(std.slice.to_vec(mem), ws)
+                        }
+                    }
+                }
+            },
+        }
+    }
+
+    let out = ZSetVal.new()
+    let keys = acc.keys_view()
+    let vals = acc.values_view()
+    for i in 0u64..keys.len() {
+        let _ = out.add(vals[i], keys[i].clone())
+    }
+    out
+}
+
+priv fn zv_inter_aggregate_member(
+    sets: [ZSetVal],
+    weights: [f64],
+    agg: ZAggregate,
+    min_idx: u64,
+    member: [u8],
+) -> Option<f64> {
+    for k in 0u64..sets.len() {
+        if k != min_idx && !(ZSetVal.score(sets[k], member) is .Some(_)) {
+            return .None
+        }
+    }
+    let s0 = ZSetVal.score(sets[0u64], member) ?? 0.0f64
+    let w0 = if 0u64 < weights.len() { weights[0u64] } else { 1.0f64 }
+    let acc = zv_weighted_score(s0, w0)
+    for k in 1u64..sets.len() {
+        let sk = ZSetVal.score(sets[k], member) ?? 0.0f64
+        let wk = if k < weights.len() { weights[k] } else { 1.0f64 }
+        acc = zv_agg_score(acc, zv_weighted_score(sk, wk), agg)
+    }
+    .Some(acc)
+}
+
+/// Computes the weighted intersection of `sets` (`ZINTER` / `ZINTERSTORE`) with `SUM`/`MIN`/`MAX` aggregation.
+/// Missing entries in `weights` default to `1.0`. Normalizes `0.0 * inf` and `NaN` sums to `0.0`.
+pub fn zset_inter(sets: [ZSetVal], weights: [f64], agg: ZAggregate) -> ZSetVal {
+    if sets.is_empty() {
+        return ZSetVal.new()
+    }
+    let min_idx: u64 = 0u64
+    let min_len = ZSetVal.len(sets[0u64])
+    if min_len == 0u64 {
+        return ZSetVal.new()
+    }
+    for i in 1u64..sets.len() {
+        let slen = ZSetVal.len(sets[i])
+        if slen == 0u64 {
+            return ZSetVal.new()
+        }
+        if slen < min_len {
+            min_len = slen
+            min_idx = i
+        }
+    }
+
+    let out = ZSetVal.new()
+    match sets[min_idx] {
+        .Packed { blob, .. } => {
+            let b = blob.view_of()
+            let n = b.len()
+            let off: u64 = 0u64
+            while off + 10u64 <= n {
+                let mlen = std.bytes.load_u16_le(b, off + 8u64).to_u64()
+                let m_start = off + 10u64
+                let m_end = m_start + mlen
+                if m_end > n {
+                    break
+                }
+                let mem = b[m_start..m_end]
+                if zv_inter_aggregate_member(sets, weights, agg, min_idx, mem) is .Some(sc) {
+                    let _ = out.add(sc, std.slice.to_vec(mem))
+                }
+                off = m_end
+            }
+        },
+        .Tree { tree } => {
+            let members = btree_members_view(tree)
+            for i in 0u64..members.len() {
+                let mem = members[i].view_of()
+                if zv_inter_aggregate_member(sets, weights, agg, min_idx, mem) is .Some(sc) {
+                    let _ = out.add(sc, members[i].clone())
+                }
+            }
+        },
+    }
+    out
+}
+
+/// Counts intersection cardinality across `sets` (`ZINTERCARD`), stopping early once
+/// `limit > 0 && count >= limit`, without cloning output members.
+pub fn zset_inter_card(sets: [ZSetVal], limit: u64) -> u64 {
+    if sets.is_empty() {
+        return 0u64
+    }
+    let min_idx: u64 = 0u64
+    let min_len = ZSetVal.len(sets[0u64])
+    if min_len == 0u64 {
+        return 0u64
+    }
+    for i in 1u64..sets.len() {
+        let slen = ZSetVal.len(sets[i])
+        if slen == 0u64 {
+            return 0u64
+        }
+        if slen < min_len {
+            min_len = slen
+            min_idx = i
+        }
+    }
+    if sets.len() == 1u64 {
+        return if limit > 0u64 && min_len > limit { limit } else { min_len }
+    }
+
+    let matched: u64 = 0u64
+    match sets[min_idx] {
+        .Packed { blob, .. } => {
+            let b = blob.view_of()
+            let n = b.len()
+            let off: u64 = 0u64
+            while off + 10u64 <= n {
+                let mlen = std.bytes.load_u16_le(b, off + 8u64).to_u64()
+                let m_start = off + 10u64
+                let m_end = m_start + mlen
+                if m_end > n {
+                    break
+                }
+                let mem = b[m_start..m_end]
+                let in_all = for k in 0u64..sets.len() {
+                    if k != min_idx && !(ZSetVal.score(sets[k], mem) is .Some(_)) {
+                        break false
+                    }
+                } else {
+                    true
+                }
+                if in_all {
+                    matched += 1u64
+                    if limit > 0u64 && matched >= limit {
+                        return matched
+                    }
+                }
+                off = m_end
+            }
+        },
+        .Tree { tree } => {
+            let members = btree_members_view(tree)
+            for i in 0u64..members.len() {
+                let mem = members[i].view_of()
+                let in_all = for k in 0u64..sets.len() {
+                    if k != min_idx && !(ZSetVal.score(sets[k], mem) is .Some(_)) {
+                        break false
+                    }
+                } else {
+                    true
+                }
+                if in_all {
+                    matched += 1u64
+                    if limit > 0u64 && matched >= limit {
+                        return matched
+                    }
+                }
+            }
+        },
+    }
+    matched
+}
+
+/// Computes the set difference `first \ union(others)` (`ZDIFF` / `ZDIFFSTORE`), preserving scores from `first`.
+pub fn zset_diff(first: ZSetVal, others: [ZSetVal]) -> ZSetVal {
+    if ZSetVal.len(first) == 0u64 {
+        return ZSetVal.new()
+    }
+    let out = ZSetVal.new()
+    match first {
+        .Packed { blob, .. } => {
+            let b = blob.view_of()
+            let n = b.len()
+            let off: u64 = 0u64
+            while off + 10u64 <= n {
+                let bits = std.bytes.load_u64_le(b, off)
+                let sc = std.f64.from_bits(bits)
+                let mlen = std.bytes.load_u16_le(b, off + 8u64).to_u64()
+                let m_start = off + 10u64
+                let m_end = m_start + mlen
+                if m_end > n {
+                    break
+                }
+                let mem = b[m_start..m_end]
+                let excluded = for k in 0u64..others.len() {
+                    if ZSetVal.score(others[k], mem) is .Some(_) {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if !excluded {
+                    let _ = out.add(sc, std.slice.to_vec(mem))
+                }
+                off = m_end
+            }
+        },
+        .Tree { tree } => {
+            let leaves = btree_leaves_view(tree)
+            for li in 0u64..leaves.len() {
+                let entries = leaves[li].entries.view_of()
+                for ei in 0u64..entries.len() {
+                    let mem = entries[ei].member.view_of()
+                    let excluded = for k in 0u64..others.len() {
+                        if ZSetVal.score(others[k], mem) is .Some(_) {
+                            break true
+                        }
+                    } else {
+                        false
+                    }
+                    if !excluded {
+                        let _ = out.add(entries[ei].score, entries[ei].member.clone())
+                    }
+                }
+            }
+        },
+    }
+    out
+}
+
+/// Approximate memory usage in bytes.
+pub fn ZSetVal.approx_bytes(z: ZSetVal) -> u64 {
+    match z {
+        .Packed { blob, .. } => 48u64 + blob.len(),
+        .Tree { tree } => BTreeZSet.approx_bytes(tree),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ZSetVal Per-Member TTL Operations (0% hot-path overhead when `!has_ttl`)
+// ---------------------------------------------------------------------------
+
+/// Returns `true` if `z` currently tracks any per-member TTL entries.
+priv fn zset_val_has_ttl(z: ZSetVal) -> bool {
+    match z {
+        .Tree { tree } => tree.has_ttl,
+        _ => false,
+    }
+}
+
+/// Upgrades a `Packed` ZSetVal to `Tree(BTreeZSet)` (only called when setting a future per-member TTL).
+priv fn zset_val_upgrade_to_tree(mut z: ZSetVal) {
+    if z is .Tree { .. } {
+        return
+    }
+    let cur = std.mem.replace(mut z, ZSetVal.Packed { count: 0u64, blob: [] })
+    match move cur {
+        .Packed { blob, .. } => {
+            let tree = BTreeZSet.new()
+            let b = blob.view_of()
+            let n = b.len()
+            let off: u64 = 0u64
+            while off + 10u64 <= n {
+                let bits = std.bytes.load_u64_le(b, off)
+                let mlen = std.bytes.load_u16_le(b, off + 8u64).to_u64()
+                let m_start = off + 10u64
+                let m_end = m_start + mlen
+                if m_end > n {
+                    break
+                }
+                let _ = tree.add(std.f64.from_bits(bits), std.slice.to_vec(b[m_start..m_end]))
+                off = m_end
+            }
+            z = ZSetVal.Tree { tree: move tree }
+        },
+        other => {
+            z = move other
+        },
+    }
+}
+
+/// Attaches a raw per-member expiry timestamp during snapshot decoding.
+priv fn zset_val_set_raw_expiry(mut z: ZSetVal, move member: Vec<u8>, expire_at_ms: u64) {
+    if expire_at_ms == NO_EXPIRE {
+        return
+    }
+    zset_val_upgrade_to_tree(mut z)
+    let cur = std.mem.replace(mut z, ZSetVal.Packed { count: 0u64, blob: [] })
+    match move cur {
+        .Tree { tree } => {
+            let t = move tree
+            btree_set_raw_expiry(mut t, move member, expire_at_ms)
+            z = ZSetVal.Tree { tree: move t }
+        },
+        other => {
+            z = move other
+        },
+    }
+}
+
+/// Live member count of `z` at `now_ms` (O(1) when `!has_ttl`).
+@inline
+priv fn zset_val_len_at(z: ZSetVal, now_ms: u64) -> u64 {
+    match z {
+        .Packed { count, .. } => count,
+        .Tree { tree } => btree_len_at(tree, now_ms),
+    }
+}
+
+/// Live score lookup at `now_ms`.
+priv fn zset_val_score_at(z: ZSetVal, member: [u8], now_ms: u64) -> Option<f64> {
+    match z {
+        .Packed { .. } => ZSetVal.score(z, member),
+        .Tree { tree } => btree_score_at(tree, member, now_ms),
+    }
+}
+
+/// Adds or updates `member` at `now_ms` (clearing any stale expired TTL).
+priv fn zset_val_add_at(mut z: ZSetVal, score: f64, move member: Vec<u8>, now_ms: u64) -> bool {
+    if !zset_val_has_ttl(z) {
+        return ZSetVal.add(mut z, score, move member)
+    }
+    let cur = std.mem.replace(mut z, ZSetVal.Packed { count: 0u64, blob: [] })
+    match move cur {
+        .Tree { tree } => {
+            let t = move tree
+            let added = btree_add_at(mut t, score, move member, now_ms)
+            z = ZSetVal.Tree { tree: move t }
+            added
+        },
+        other => {
+            z = move other
+            ZSetVal.add(mut z, score, move member)
+        },
+    }
+}
+
+/// Removes `member` at `now_ms`, returning `true` only if a live member was removed.
+priv fn zset_val_remove_at(mut z: ZSetVal, member: [u8], now_ms: u64) -> bool {
+    if !zset_val_has_ttl(z) {
+        return ZSetVal.remove(mut z, member)
+    }
+    let cur = std.mem.replace(mut z, ZSetVal.Packed { count: 0u64, blob: [] })
+    match move cur {
+        .Tree { tree } => {
+            let t = move tree
+            let removed = btree_remove_at(mut t, member, now_ms)
+            z = ZSetVal.Tree { tree: move t }
+            removed
+        },
+        other => {
+            z = move other
+            ZSetVal.remove(mut z, member)
+        },
+    }
+}
+
+/// Ascending 0-based live rank at `now_ms`.
+priv fn zset_val_rank_at(z: ZSetVal, member: [u8], now_ms: u64) -> Option<u64> {
+    match z {
+        .Packed { .. } => ZSetVal.rank(z, member),
+        .Tree { tree } => btree_rank_at(tree, member, now_ms),
+    }
+}
+
+/// Descending 0-based live rank at `now_ms`.
+priv fn zset_val_rev_rank_at(z: ZSetVal, member: [u8], now_ms: u64) -> Option<u64> {
+    match z {
+        .Packed { .. } => ZSetVal.rev_rank(z, member),
+        .Tree { tree } => btree_rev_rank_at(tree, member, now_ms),
+    }
+}
+
+/// Live `[start..=stop]` range at `now_ms`.
+priv fn zset_val_range_at(
+    z: ZSetVal,
+    start: i64,
+    stop: i64,
+    rev: bool,
+    now_ms: u64,
+) -> Vec<(Vec<u8>, f64)> {
+    match z {
+        .Packed { .. } => ZSetVal.range(z, start, stop, rev),
+        .Tree { tree } => btree_range_at(tree, start, stop, rev, now_ms),
+    }
+}
+
+/// Writes live `[start..=stop]` range directly into `out` (zero overhead when `!has_ttl`).
+priv fn zset_write_range_resp_at(
+    z: ZSetVal,
+    start: i64,
+    stop: i64,
+    rev: bool,
+    withscores: bool,
+    resp3: bool,
+    now_ms: u64,
+    mut out: std.bytes.Bytes,
+) {
+    match z {
+        .Packed { .. } => zset_write_range_resp(z, start, stop, rev, withscores, resp3, mut out),
+        .Tree { tree } => btree_zset_write_range_resp_at(tree, start, stop, rev, withscores, resp3, now_ms, mut out),
+    }
+}
+
+/// Live score-bounded range at `now_ms`.
+priv fn zset_val_range_by_score_ext_at(
+    z: ZSetVal,
+    min_b: ScoreBound,
+    max_b: ScoreBound,
+    dir: ZRangeDir,
+    offset: u64,
+    count: Option<u64>,
+    now_ms: u64,
+) -> Vec<(Vec<u8>, f64)> {
+    match z {
+        .Packed { .. } => ZSetVal.range_by_score_ext(z, min_b, max_b, dir, offset, count),
+        .Tree { tree } => btree_range_by_score_ext_at(tree, min_b, max_b, dir, offset, count, now_ms),
+    }
+}
+
+/// Live score-bounded count at `now_ms`.
+priv fn zset_val_zcount_bounds_at(
+    z: ZSetVal,
+    min_b: ScoreBound,
+    max_b: ScoreBound,
+    now_ms: u64,
+) -> u64 {
+    match z {
+        .Packed { .. } => ZSetVal.zcount_bounds(z, min_b, max_b),
+        .Tree { tree } => btree_zcount_bounds_at(tree, min_b, max_b, now_ms),
+    }
+}
+
+/// Live lex-bounded range at `now_ms`.
+priv fn zset_val_range_by_lex_at(
+    z: ZSetVal,
+    min_b: LexBound,
+    max_b: LexBound,
+    dir: ZRangeDir,
+    offset: u64,
+    count: Option<u64>,
+    now_ms: u64,
+) -> Vec<Vec<u8>> {
+    match z {
+        .Packed { .. } => ZSetVal.range_by_lex(z, min_b, max_b, dir, offset, count),
+        .Tree { tree } => btree_range_by_lex_at(tree, min_b, max_b, dir, offset, count, now_ms),
+    }
+}
+
+/// Live lex-bounded count at `now_ms`.
+priv fn zset_val_lex_count_at(z: ZSetVal, min_b: LexBound, max_b: LexBound, now_ms: u64) -> u64 {
+    match z {
+        .Packed { .. } => ZSetVal.lex_count(z, min_b, max_b),
+        .Tree { tree } => btree_lex_count_at(tree, min_b, max_b, now_ms),
+    }
+}
+
+/// Live `ZSCAN` cursor iteration at `now_ms`.
+priv fn zset_val_zscan_at(
+    z: ZSetVal,
+    cursor: u64,
+    count: u64,
+    now_ms: u64,
+) -> (u64, Vec<(Vec<u8>, f64)>) {
+    if !zset_val_has_ttl(z) {
+        return ZSetVal.zscan(z, cursor, count)
+    }
+    let total = zset_val_len_at(z, now_ms)
+    let step = if count == 0u64 { 10u64 } else { count }
+    if cursor >= total {
+        return (0u64, [])
+    }
+    let rem = total - cursor
+    let take = if step < rem { step } else { rem }
+    let end = cursor + take
+    let batch = zset_val_range_at(z, cursor.to_i64(), (end - 1u64).to_i64(), false, now_ms)
+    let next_cursor = if end >= total { 0u64 } else { end }
+    (next_cursor, move batch)
+}
+
+/// Sets per-member expiration (`ZEXPIRE`/`ZPEXPIRE`/`ZEXPIREAT`/`ZPEXPIREAT`) with `NX`/`XX`/`GT`/`LT`.
+priv fn zset_val_zexpire_member(
+    mut z: ZSetVal,
+    member: [u8],
+    expire_at_ms: u64,
+    cond: HExpireCond,
+    now_ms: u64,
+) -> i64 {
+    if ZSetVal.score(z, member).is_none() {
+        return -2i64
+    }
+    if !(z is .Tree { .. }) {
+        if !hv_expire_cond_allows(cond, NO_EXPIRE, expire_at_ms) {
+            return 0i64
+        }
+        if expire_at_ms <= now_ms {
+            let _ = ZSetVal.remove(mut z, member)
+            return 2i64
+        }
+        zset_val_upgrade_to_tree(mut z)
+    }
+    let cur = std.mem.replace(mut z, ZSetVal.Packed { count: 0u64, blob: [] })
+    match move cur {
+        .Tree { tree } => {
+            let t = move tree
+            let code = btree_expire_member(mut t, member, expire_at_ms, cond, now_ms)
+            z = ZSetVal.Tree { tree: move t }
+            code
+        },
+        other => {
+            z = move other
+            -2i64
+        },
+    }
+}
+
+/// Returns remaining millisecond TTL for sorted-set `member` (`-2` missing/expired, `-1` persistent, `>= 0` ms).
+priv fn zset_val_zpttl_member(z: ZSetVal, member: [u8], now_ms: u64) -> i64 {
+    match z {
+        .Packed { .. } => if ZSetVal.score(z, member).is_some() { -1i64 } else { -2i64 },
+        .Tree { tree } => btree_pttl_member(tree, member, now_ms),
+    }
+}
+
+/// Removes per-member TTL (`ZPERSIST`): returns `-2` missing/expired, `-1` persistent, `1` cleared.
+priv fn zset_val_zpersist_member(mut z: ZSetVal, member: [u8], now_ms: u64) -> i64 {
+    match z {
+        .Packed { .. } => return if ZSetVal.score(z, member).is_some() { -1i64 } else { -2i64 },
+        .Tree { .. } => {},
+    }
+    let cur = std.mem.replace(mut z, ZSetVal.Packed { count: 0u64, blob: [] })
+    match move cur {
+        .Tree { tree } => {
+            let t = move tree
+            let code = btree_persist_member(mut t, member, now_ms)
+            z = ZSetVal.Tree { tree: move t }
+            code
+        },
+        other => {
+            z = move other
+            -2i64
+        },
+    }
+}
+
+/// Purges all expired members from `z` at `now_ms`, returning the count removed.
+priv fn zset_val_prune_expired(mut z: ZSetVal, now_ms: u64) -> u64 {
+    if !zset_val_has_ttl(z) {
+        return 0u64
+    }
+    let cur = std.mem.replace(mut z, ZSetVal.Packed { count: 0u64, blob: [] })
+    match move cur {
+        .Tree { tree } => {
+            let t = move tree
+            let removed = btree_prune_expired(mut t, now_ms)
+            z = ZSetVal.Tree { tree: move t }
+            removed
+        },
+        other => {
+            z = move other
+            0u64
+        },
+    }
+}
+
+/// Returns `true` if `z` has zero live members at `now_ms`.
+priv fn zset_val_is_effectively_empty(z: ZSetVal, now_ms: u64) -> bool {
+    zset_val_len_at(z, now_ms) == 0u64
+}
+
+// ---------------------------------------------------------------------------
+// CompactVal + Binary Snapshot Serialization
+// ---------------------------------------------------------------------------

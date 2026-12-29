@@ -1,0 +1,1735 @@
+namespace solen
+
+/// Maximum per-item byte length representable in a T1 `u16` length header.
+priv const CV_MAX_PACKED_ITEM_LEN: u64 = 65535u64
+
+/// Never-OOM cap on random samples returned by negative-count `SRANDMEMBER` / `HRANDFIELD` (`CVE-2026-111279`).
+pub const MAX_RAND_SAMPLES: u64 = 65_536u64
+
+priv fn cv_sub_u64(a: u64, b: u64) -> u64 {
+    if a >= b { a - b } else { 0u64 }
+}
+
+priv const CV_TAG_INT: u8 = 1u8
+priv const CV_TAG_STR: u8 = 2u8
+priv const CV_TAG_HASH: u8 = 3u8
+priv const CV_TAG_SET: u8 = 4u8
+priv const CV_TAG_LIST: u8 = 5u8
+priv const CV_TAG_ZSET: u8 = 6u8
+priv const CV_TAG_STREAM: u8 = 7u8
+priv const CV_TAG_JSON: u8 = 8u8
+priv const CV_TAG_BLOOM: u8 = 9u8
+priv const CV_TAG_CUCKOO: u8 = 10u8
+priv const CV_TAG_VECTOR: u8 = 11u8
+priv const CV_TAG_SET_TTL: u8 = 12u8
+priv const CV_TAG_ZSET_TTL: u8 = 13u8
+
+// ---------------------------------------------------------------------------
+// Shared internal helpers
+// ---------------------------------------------------------------------------
+
+/// Parses `bytes` as a canonical decimal `i64` (no whitespace, no `+`, no `-0`, no leading zeros)
+/// so formatting the parsed `i64` back to ASCII reproduces `bytes` byte-for-byte.
+priv fn cv_parse_canonical_i64(bytes: [u8]) -> Option<i64> {
+    let n = bytes.len()
+    if n == 0u64 || n > 20u64 {
+        return .None
+    }
+    if n == 1u64 {
+        let c = bytes[0u64]
+        if c >= '0' && c <= '9' {
+            return .Some((c - '0').to_i64())
+        }
+        return .None
+    }
+    let start: u64 = 0u64
+    if bytes[0u64] == '-' {
+        if bytes[1u64] < '1' || bytes[1u64] > '9' {
+            return .None
+        }
+        start = 2u64
+    } else {
+        if bytes[0u64] < '1' || bytes[0u64] > '9' {
+            return .None
+        }
+        start = 1u64
+    }
+    for i in start..n {
+        let c = bytes[i]
+        if c < '0' || c > '9' {
+            return .None
+        }
+    }
+    try {
+        .Some(std.num.parse_i64_bytes(bytes)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow {} => .None,
+    }
+}
+
+/// Exact decimal ASCII byte length of `x` without heap allocation.
+priv fn cv_i64_decimal_len(x: i64) -> u64 {
+    if x == 0i64 {
+        return 1u64
+    }
+    if x == std.i64.MIN {
+        return 20u64
+    }
+    let neg = x < 0i64
+    let mag: u64 = if neg { (-x).to_u64() } else { x.to_u64() }
+    let digits: u64 = 0u64
+    while mag > 0u64 {
+        digits += 1u64
+        mag = mag / 10u64
+    }
+    if neg { digits + 1u64 } else { digits }
+}
+
+/// Formats `x` as canonical ASCII decimal bytes.
+priv fn cv_i64_to_vec(x: i64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity_u8(20u64)
+    out.push_i64(x)
+    out
+}
+
+priv fn cv_is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 11u8 || b == 12u8
+}
+
+/// Strictly parses a finite Redis float (rejecting leading/trailing whitespace, NaN, and Inf).
+priv fn cv_parse_redis_f64(bytes: [u8]) -> Option<f64> {
+    let n = bytes.len()
+    if n == 0u64 || cv_is_ascii_ws(bytes[0u64]) || cv_is_ascii_ws(bytes[n - 1u64]) {
+        return .None
+    }
+    let parsed = try {
+        std.num.parse_f64_bytes(bytes)?
+    } catch {
+        std.Malformed { .. } => return .None,
+    }
+    if !std.f64.is_finite(parsed) {
+        return .None
+    }
+    .Some(parsed)
+}
+
+/// Formats a finite `f64` using shortest compact decimal notation (omitting trailing `.0`).
+priv fn cv_f64_to_vec(x: f64) -> Vec<u8> {
+    let s: str = ""
+    std.text.push_f64_shortest_compact(mut s, x)
+    std.bytes.of_str(s)
+}
+
+// ---------------------------------------------------------------------------
+// HashVal (T1 Packed Blob + T2 Map with Valkey 9 per-field HEXPIRE / HPTTL)
+// ---------------------------------------------------------------------------
+
+/// Per-field hash value carrying an optional millisecond expiration timestamp (`NO_EXPIRE` = 0).
+@derive(Eq, Show)
+pub struct HashFieldVal {
+    pub val: Vec<u8>
+    pub expire_at_ms: u64
+}
+
+/// Two-tier Redis/Valkey Hash representation.
+/// - `Packed`: contiguous length-framed blob (`expire_at_ms(u64 LE) || flen(u16 LE) || field || vlen(u16 LE) || val`)
+///   while `count <= T1_MAX_ELEMS` and `blob.len() <= T1_MAX_BLOB_BYTES`.
+/// - `Full`: hash map for larger hashes.
+pub enum HashVal {
+    Packed { count: u64, blob: Vec<u8>, has_ttl: bool }
+    Full { entries: Map<Vec<u8>, HashFieldVal>, payload_bytes: u64, has_ttl: bool }
+}
+
+priv fn hv_is_expired(expire_at_ms: u64, now_ms: u64) -> bool {
+    expire_at_ms != NO_EXPIRE && now_ms >= expire_at_ms
+}
+
+/// Locates `field` inside a packed `HashVal` blob, returning `(rec_start, rec_end, expire_at_ms, v_start, v_end)`.
+priv fn hv_packed_find(blob: [u8], field: [u8]) -> Option<(u64, u64, u64, u64, u64)> {
+    let n = blob.len()
+    let off: u64 = 0u64
+    while off + 10u64 <= n {
+        let exp = std.bytes.load_u64_le(blob, off)
+        let flen = std.bytes.load_u16_le(blob, off + 8u64).to_u64()
+        let f_start = off + 10u64
+        let f_end = f_start + flen
+        if f_end + 2u64 > n {
+            break
+        }
+        let vlen = std.bytes.load_u16_le(blob, f_end).to_u64()
+        let v_start = f_end + 2u64
+        let v_end = v_start + vlen
+        if v_end > n {
+            break
+        }
+        if flen == field.len() && std.bytes.eq(blob[f_start..f_end], field) {
+            return .Some((off, v_end, exp, v_start, v_end))
+        }
+        off = v_end
+    }
+    .None
+}
+
+/// Appends one packed hash record to `dst`.
+priv fn hv_packed_push_record(mut dst: Vec<u8>, expire_at_ms: u64, field: [u8], val: [u8]) {
+    dst.push_u64_le(expire_at_ms)
+    dst.push_u16_le(field.len().to_u16())
+    dst.push_bytes(field)
+    dst.push_u16_le(val.len().to_u16())
+    dst.push_bytes(val)
+}
+
+/// Removes `[rec_start..rec_end)` from `buf` in place via byte shift + `truncate` (zero allocation).
+@inline
+priv fn cv_packed_erase_range(mut buf: Vec<u8>, rec_start: u64, rec_end: u64) {
+    let old_len = buf.len()
+    if rec_end > rec_start && rec_end <= old_len {
+        let dst: u64 = rec_start
+        let src: u64 = rec_end
+        while src < old_len {
+            buf[dst] = buf[src]
+            dst += 1u64
+            src += 1u64
+        }
+        buf.truncate(old_len - (rec_end - rec_start))
+    }
+}
+
+/// Returns `true` if `field` is physically present in `h` (even if expired) without allocating.
+/// Allows `HDEL` hot path to skip `take_at_val`/`put_at_val` completely on misses.
+priv fn hash_val_contains_raw(h: HashVal, field: [u8]) -> bool {
+    match h {
+        .Packed { blob, .. } => hv_packed_find(blob.view_of(), field) is .Some(_),
+        .Full { entries, .. } => entries.index_of_slice_opt(field).is_some(),
+    }
+}
+
+/// Returns `true` if `h` currently tracks any per-field TTL.
+priv fn hash_val_has_ttl(h: HashVal) -> bool {
+    match h {
+        .Packed { has_ttl, .. } => has_ttl,
+        .Full { has_ttl, .. } => has_ttl,
+    }
+}
+
+/// Inserts a raw `(field, val, expire_at_ms)` entry without expiry filtering (used for snapshot decode).
+priv fn hv_insert_raw(mut h: HashVal, move field: Vec<u8>, move val: Vec<u8>, expire_at_ms: u64) {
+    let cur = std.mem.replace(mut h, HashVal.Packed { count: 0u64, blob: [], has_ttl: false })
+    match move cur {
+        .Packed { count, blob, has_ttl } => {
+            let next_ttl = has_ttl || expire_at_ms != NO_EXPIRE
+            let buf = move blob
+            let flen = field.len()
+            let vlen = val.len()
+            let rec_bytes = 12u64 + flen + vlen
+            let dup_opt = hv_packed_find(buf.view_of(), field.view_of())
+            if dup_opt is .Some(dup) {
+                let rec_start = dup.0
+                let rec_end = dup.1
+                let old_len = buf.len()
+                let new_bytes = old_len - (rec_end - rec_start) + rec_bytes
+                let fits = (count <= T1_MAX_ELEMS)
+                    && (new_bytes <= T1_MAX_BLOB_BYTES)
+                    && (flen <= CV_MAX_PACKED_ITEM_LEN)
+                    && (vlen <= CV_MAX_PACKED_ITEM_LEN)
+                if fits {
+                    let new_blob: Vec<u8> = Vec.with_capacity_u8(new_bytes)
+                    if rec_start > 0u64 {
+                        new_blob.push_bytes(buf.view_of()[0u64..rec_start])
+                    }
+                    if rec_end < old_len {
+                        new_blob.push_bytes(buf.view_of()[rec_end..old_len])
+                    }
+                    hv_packed_push_record(mut new_blob, expire_at_ms, field.view_of(), val.view_of())
+                    h = HashVal.Packed { count, blob: move new_blob, has_ttl: next_ttl }
+                    return
+                }
+            } else {
+                let fits = (count + 1u64 <= T1_MAX_ELEMS)
+                    && (buf.len() + rec_bytes <= T1_MAX_BLOB_BYTES)
+                    && (flen <= CV_MAX_PACKED_ITEM_LEN)
+                    && (vlen <= CV_MAX_PACKED_ITEM_LEN)
+                if fits {
+                    hv_packed_push_record(mut buf, expire_at_ms, field.view_of(), val.view_of())
+                    h = HashVal.Packed { count: count + 1u64, blob: move buf, has_ttl: next_ttl }
+                    return
+                }
+            }
+            let entries: Map<Vec<u8>, HashFieldVal> = Map.with_capacity<Vec<u8>, HashFieldVal>(count + 1u64)
+            let pb: u64 = 0u64
+            let b = buf.view_of()
+            let n = b.len()
+            let off: u64 = 0u64
+            while off + 10u64 <= n {
+                let exp = std.bytes.load_u64_le(b, off)
+                let rf_len = std.bytes.load_u16_le(b, off + 8u64).to_u64()
+                let rf_start = off + 10u64
+                let rf_end = rf_start + rf_len
+                if rf_end + 2u64 > n {
+                    break
+                }
+                let rv_len = std.bytes.load_u16_le(b, rf_end).to_u64()
+                let rv_start = rf_end + 2u64
+                let rv_end = rv_start + rv_len
+                if rv_end > n {
+                    break
+                }
+                let prev = entries.replace(
+                    std.slice.to_vec(b[rf_start..rf_end]),
+                    HashFieldVal { val: std.slice.to_vec(b[rv_start..rv_end]), expire_at_ms: exp },
+                )
+                match prev {
+                    .None => { pb += rf_len + rv_len },
+                    .Some(old) => { pb = cv_sub_u64(pb, old.val.len()) + rv_len },
+                }
+                off = rv_end
+            }
+            let prev_new = entries.replace(move field, HashFieldVal { val: move val, expire_at_ms })
+            match prev_new {
+                .None => { pb += flen + vlen },
+                .Some(old) => { pb = cv_sub_u64(pb, old.val.len()) + vlen },
+            }
+            h = HashVal.Full { entries: move entries, payload_bytes: pb, has_ttl: next_ttl }
+        },
+        .Full { entries, payload_bytes, has_ttl } => {
+            let next_ttl = has_ttl || expire_at_ms != NO_EXPIRE
+            let m = move entries
+            let flen = field.len()
+            let vlen = val.len()
+            let pb = payload_bytes
+            let prev = m.replace(move field, HashFieldVal { val: move val, expire_at_ms })
+            match prev {
+                .None => { pb += flen + vlen },
+                .Some(old) => { pb = cv_sub_u64(pb, old.val.len()) + vlen },
+            }
+            h = HashVal.Full { entries: move m, payload_bytes: pb, has_ttl: next_ttl }
+        },
+    }
+}
+
+/// Creates an empty T1 packed `HashVal`.
+pub fn HashVal.new() -> HashVal {
+    HashVal.Packed { count: 0u64, blob: [], has_ttl: false }
+}
+
+/// Returns `true` if `h` currently resides in the T1 packed blob tier.
+priv fn hash_val_is_packed(h: HashVal) -> bool {
+    h is .Packed { .. }
+}
+
+/// Number of live (non-expired) fields in `h` at `now_ms`.
+/// O(1) when no per-field TTL (`HEXPIRE`/`HSETEX`) is active on `h`.
+pub fn HashVal.len(h: HashVal, now_ms: u64) -> u64 {
+    match h {
+        .Packed { count, blob, has_ttl } => {
+            if count == 0u64 || !has_ttl {
+                return count
+            }
+            let b = blob.view_of()
+            let n = b.len()
+            let off: u64 = 0u64
+            let live: u64 = 0u64
+            while off + 10u64 <= n {
+                let exp = std.bytes.load_u64_le(b, off)
+                let flen = std.bytes.load_u16_le(b, off + 8u64).to_u64()
+                let f_end = off + 10u64 + flen
+                if f_end + 2u64 > n {
+                    break
+                }
+                let vlen = std.bytes.load_u16_le(b, f_end).to_u64()
+                let v_end = f_end + 2u64 + vlen
+                if v_end > n {
+                    break
+                }
+                if !hv_is_expired(exp, now_ms) {
+                    live += 1u64
+                }
+                off = v_end
+            }
+            live
+        },
+        .Full { entries, has_ttl, .. } => {
+            if !has_ttl {
+                return entries.len()
+            }
+            let vals = entries.values_view()
+            let live: u64 = 0u64
+            for i in 0u64..vals.len() {
+                if !hv_is_expired(vals[i].expire_at_ms, now_ms) {
+                    live += 1u64
+                }
+            }
+            live
+        },
+    }
+}
+
+/// Looks up `field` in `h` at `now_ms`, returning `.None` if absent or expired.
+pub fn HashVal.get(h: HashVal, field: [u8], now_ms: u64) -> Option<Vec<u8>> {
+    match h {
+        .Packed { blob, .. } => {
+            let b = blob.view_of()
+            let .Some(found) = hv_packed_find(b, field) else { return .None }
+            if hv_is_expired(found.2, now_ms) {
+                return .None
+            }
+            .Some(std.slice.to_vec(b[found.3..found.4]))
+        },
+        .Full { entries, .. } => {
+            let .Some(idx) = entries.index_of_slice_opt(field) else { return .None }
+            let vals = entries.values_view()
+            if hv_is_expired(vals[idx].expire_at_ms, now_ms) {
+                return .None
+            }
+            .Some(vals[idx].val.clone())
+        },
+    }
+}
+
+/// Writes the value of `field` (or RESP null if absent/expired) directly into `out` with zero heap allocation.
+pub fn HashVal.write_get_resp(
+    h: HashVal,
+    field: [u8],
+    now_ms: u64,
+    resp3: bool,
+    mut out: std.bytes.Bytes,
+) {
+    match h {
+        .Packed { blob, .. } => {
+            let b = blob.view_of()
+            if hv_packed_find(b, field) is .Some(found) {
+                if !hv_is_expired(found.2, now_ms) {
+                    resp_write_bulk(mut out, b[found.3..found.4])
+                    return
+                }
+            }
+            resp_write_null(mut out, resp3)
+        },
+        .Full { entries, .. } => {
+            if entries.index_of_slice_opt(field) is .Some(idx) {
+                let vals = entries.values_view()
+                if !hv_is_expired(vals[idx].expire_at_ms, now_ms) {
+                    resp_write_bulk(mut out, vals[idx].val.view_of())
+                    return
+                }
+            }
+            resp_write_null(mut out, resp3)
+        },
+    }
+}
+
+/// Writes `HGETALL`, `HKEYS`, or `HVALS` directly into `out` with zero intermediate `Vec` allocations,
+/// single-match dispatch, hoisted `!has_ttl` + mode fast paths, and single upfront reservation.
+priv fn hash_write_all_resp(
+    h: HashVal,
+    now_ms: u64,
+    resp3: bool,
+    is_all: bool,
+    is_keys: bool,
+    mut out: std.bytes.Bytes,
+) {
+    match h {
+        .Packed { count, blob, has_ttl } => {
+            if count == 0u64 {
+                if is_all {
+                    resp_write_map_header(mut out, 0u64, resp3)
+                } else {
+                    resp_write_array_header(mut out, 0u64)
+                }
+                return
+            }
+            let b = blob.view_of()
+            let n = b.len()
+            if !has_ttl {
+                let extra = if is_all { count * 20u64 } else { count * 10u64 }
+                out.reserve(n + extra + 32u64)
+                let off: u64 = 0u64
+                if is_all {
+                    resp_write_map_header(mut out, count, resp3)
+                    while off + 10u64 <= n {
+                        let flen = std.bytes.load_u16_le(b, off + 8u64).to_u64()
+                        let f_start = off + 10u64
+                        let f_end = f_start + flen
+                        if f_end + 2u64 > n {
+                            break
+                        }
+                        let vlen = std.bytes.load_u16_le(b, f_end).to_u64()
+                        let v_start = f_end + 2u64
+                        let v_end = v_start + vlen
+                        if v_end > n {
+                            break
+                        }
+                        resp_write_bulk_prealloc(mut out, b[f_start..f_end])
+                        resp_write_bulk_prealloc(mut out, b[v_start..v_end])
+                        off = v_end
+                    }
+                } else if is_keys {
+                    resp_write_array_header(mut out, count)
+                    while off + 10u64 <= n {
+                        let flen = std.bytes.load_u16_le(b, off + 8u64).to_u64()
+                        let f_start = off + 10u64
+                        let f_end = f_start + flen
+                        if f_end + 2u64 > n {
+                            break
+                        }
+                        let vlen = std.bytes.load_u16_le(b, f_end).to_u64()
+                        let v_end = f_end + 2u64 + vlen
+                        if v_end > n {
+                            break
+                        }
+                        resp_write_bulk_prealloc(mut out, b[f_start..f_end])
+                        off = v_end
+                    }
+                } else {
+                    resp_write_array_header(mut out, count)
+                    while off + 10u64 <= n {
+                        let flen = std.bytes.load_u16_le(b, off + 8u64).to_u64()
+                        let f_end = off + 10u64 + flen
+                        if f_end + 2u64 > n {
+                            break
+                        }
+                        let vlen = std.bytes.load_u16_le(b, f_end).to_u64()
+                        let v_start = f_end + 2u64
+                        let v_end = v_start + vlen
+                        if v_end > n {
+                            break
+                        }
+                        resp_write_bulk_prealloc(mut out, b[v_start..v_end])
+                        off = v_end
+                    }
+                }
+                return
+            }
+            let live: u64 = 0u64
+            let scan_off: u64 = 0u64
+            while scan_off + 10u64 <= n {
+                let exp = std.bytes.load_u64_le(b, scan_off)
+                let flen = std.bytes.load_u16_le(b, scan_off + 8u64).to_u64()
+                let f_end = scan_off + 10u64 + flen
+                if f_end + 2u64 > n {
+                    break
+                }
+                let vlen = std.bytes.load_u16_le(b, f_end).to_u64()
+                let v_end = f_end + 2u64 + vlen
+                if v_end > n {
+                    break
+                }
+                if !hv_is_expired(exp, now_ms) {
+                    live += 1u64
+                }
+                scan_off = v_end
+            }
+            if live == 0u64 {
+                if is_all {
+                    resp_write_map_header(mut out, 0u64, resp3)
+                } else {
+                    resp_write_array_header(mut out, 0u64)
+                }
+                return
+            }
+            let extra = if is_all { live * 20u64 } else { live * 10u64 }
+            out.reserve(n + extra + 32u64)
+            if is_all {
+                resp_write_map_header(mut out, live, resp3)
+            } else {
+                resp_write_array_header(mut out, live)
+            }
+            let off: u64 = 0u64
+            while off + 10u64 <= n {
+                let flen = std.bytes.load_u16_le(b, off + 8u64).to_u64()
+                let f_start = off + 10u64
+                let f_end = f_start + flen
+                if f_end + 2u64 > n {
+                    break
+                }
+                let vlen = std.bytes.load_u16_le(b, f_end).to_u64()
+                let v_start = f_end + 2u64
+                let v_end = v_start + vlen
+                if v_end > n {
+                    break
+                }
+                if !hv_is_expired(std.bytes.load_u64_le(b, off), now_ms) {
+                    if is_all {
+                        resp_write_bulk_prealloc(mut out, b[f_start..f_end])
+                        resp_write_bulk_prealloc(mut out, b[v_start..v_end])
+                    } else if is_keys {
+                        resp_write_bulk_prealloc(mut out, b[f_start..f_end])
+                    } else {
+                        resp_write_bulk_prealloc(mut out, b[v_start..v_end])
+                    }
+                }
+                off = v_end
+            }
+        },
+        .Full { entries, payload_bytes, has_ttl } => {
+            let keys = entries.keys_view()
+            let vals = entries.values_view()
+            let n = keys.len()
+            if n == 0u64 {
+                if is_all {
+                    resp_write_map_header(mut out, 0u64, resp3)
+                } else {
+                    resp_write_array_header(mut out, 0u64)
+                }
+                return
+            }
+            if !has_ttl {
+                out.reserve(payload_bytes + n * 24u64 + 32u64)
+                if is_all {
+                    resp_write_map_header(mut out, n, resp3)
+                    for i in 0u64..n {
+                        resp_write_bulk_prealloc(mut out, keys[i].view_of())
+                        resp_write_bulk_prealloc(mut out, vals[i].val.view_of())
+                    }
+                } else if is_keys {
+                    resp_write_array_header(mut out, n)
+                    for i in 0u64..n {
+                        resp_write_bulk_prealloc(mut out, keys[i].view_of())
+                    }
+                } else {
+                    resp_write_array_header(mut out, n)
+                    for i in 0u64..n {
+                        resp_write_bulk_prealloc(mut out, vals[i].val.view_of())
+                    }
+                }
+                return
+            }
+            let live: u64 = 0u64
+            for i in 0u64..n {
+                if !hv_is_expired(vals[i].expire_at_ms, now_ms) {
+                    live += 1u64
+                }
+            }
+            if live == 0u64 {
+                if is_all {
+                    resp_write_map_header(mut out, 0u64, resp3)
+                } else {
+                    resp_write_array_header(mut out, 0u64)
+                }
+                return
+            }
+            out.reserve(payload_bytes + live * 24u64 + 32u64)
+            if is_all {
+                resp_write_map_header(mut out, live, resp3)
+            } else {
+                resp_write_array_header(mut out, live)
+            }
+            for i in 0u64..n {
+                if !hv_is_expired(vals[i].expire_at_ms, now_ms) {
+                    if is_all {
+                        resp_write_bulk_prealloc(mut out, keys[i].view_of())
+                        resp_write_bulk_prealloc(mut out, vals[i].val.view_of())
+                    } else if is_keys {
+                        resp_write_bulk_prealloc(mut out, keys[i].view_of())
+                    } else {
+                        resp_write_bulk_prealloc(mut out, vals[i].val.view_of())
+                    }
+                }
+            }
+        },
+    }
+}
+
+/// Sets `field = val` at `now_ms` (clearing any prior per-field TTL).
+/// Returns `true` if newly added (or overwriting an expired field), `false` if updating a live field.
+/// Atomically upgrades from T1 `Packed` to T2 `Full` when exceeding `T1_MAX_ELEMS` or `T1_MAX_BLOB_BYTES`.
+pub fn HashVal.set_at(
+    mut h: HashVal,
+    move field: Vec<u8>,
+    move val: Vec<u8>,
+    now_ms: u64,
+) -> bool {
+    let cur = std.mem.replace(mut h, HashVal.Packed { count: 0u64, blob: [], has_ttl: false })
+    match move cur {
+        .Packed { count, blob, has_ttl } => {
+            let _ = count
+            let b = blob.view_of()
+            let n = b.len()
+            let found_live = false
+            let live_count: u64 = 0u64
+            let kept_bytes: u64 = 0u64
+            let off: u64 = 0u64
+            while off + 10u64 <= n {
+                let exp = std.bytes.load_u64_le(b, off)
+                let flen = std.bytes.load_u16_le(b, off + 8u64).to_u64()
+                let f_start = off + 10u64
+                let f_end = f_start + flen
+                if f_end + 2u64 > n {
+                    break
+                }
+                let vlen = std.bytes.load_u16_le(b, f_end).to_u64()
+                let v_end = f_end + 2u64 + vlen
+                if v_end > n {
+                    break
+                }
+                if !hv_is_expired(exp, now_ms) {
+                    if std.bytes.eq(b[f_start..f_end], field.view_of()) {
+                        found_live = true
+                    } else {
+                        live_count += 1u64
+                        kept_bytes += v_end - off
+                    }
+                }
+                off = v_end
+            }
+
+            let flen = field.len()
+            let vlen = val.len()
+            let new_count = live_count + 1u64
+            let new_blob_bytes = kept_bytes + 12u64 + flen + vlen
+            let fits_t1 = (new_count <= T1_MAX_ELEMS)
+                && (new_blob_bytes <= T1_MAX_BLOB_BYTES)
+                && (flen <= CV_MAX_PACKED_ITEM_LEN)
+                && (vlen <= CV_MAX_PACKED_ITEM_LEN)
+
+            if fits_t1 {
+                let new_blob: Vec<u8> = Vec.with_capacity_u8(new_blob_bytes)
+                let pos: u64 = 0u64
+                while pos + 10u64 <= n {
+                    let exp = std.bytes.load_u64_le(b, pos)
+                    let rf_len = std.bytes.load_u16_le(b, pos + 8u64).to_u64()
+                    let rf_start = pos + 10u64
+                    let rf_end = rf_start + rf_len
+                    if rf_end + 2u64 > n {
+                        break
+                    }
+                    let rv_len = std.bytes.load_u16_le(b, rf_end).to_u64()
+                    let rv_end = rf_end + 2u64 + rv_len
+                    if rv_end > n {
+                        break
+                    }
+                    if !hv_is_expired(exp, now_ms) && !std.bytes.eq(b[rf_start..rf_end], field.view_of()) {
+                        new_blob.push_bytes(b[pos..rv_end])
+                    }
+                    pos = rv_end
+                }
+                hv_packed_push_record(mut new_blob, NO_EXPIRE, field.view_of(), val.view_of())
+                h = HashVal.Packed { count: new_count, blob: move new_blob, has_ttl }
+                return !found_live
+            }
+
+            // Exceeded T1 bounds: atomically upgrade to T2 `Map`.
+            let entries: Map<Vec<u8>, HashFieldVal> = Map.with_capacity<Vec<u8>, HashFieldVal>(new_count)
+            let pb: u64 = 0u64
+            let pos: u64 = 0u64
+            while pos + 10u64 <= n {
+                let exp = std.bytes.load_u64_le(b, pos)
+                let rf_len = std.bytes.load_u16_le(b, pos + 8u64).to_u64()
+                let rf_start = pos + 10u64
+                let rf_end = rf_start + rf_len
+                if rf_end + 2u64 > n {
+                    break
+                }
+                let rv_len = std.bytes.load_u16_le(b, rf_end).to_u64()
+                let rv_start = rf_end + 2u64
+                let rv_end = rv_start + rv_len
+                if rv_end > n {
+                    break
+                }
+                if !hv_is_expired(exp, now_ms) && !std.bytes.eq(b[rf_start..rf_end], field.view_of()) {
+                    entries.insert(
+                        std.slice.to_vec(b[rf_start..rf_end]),
+                        HashFieldVal { val: std.slice.to_vec(b[rv_start..rv_end]), expire_at_ms: exp },
+                    )
+                    pb += rf_len + rv_len
+                }
+                pos = rv_end
+            }
+            entries.insert(move field, HashFieldVal { val: move val, expire_at_ms: NO_EXPIRE })
+            pb += flen + vlen
+            h = HashVal.Full { entries: move entries, payload_bytes: pb, has_ttl }
+            !found_live
+        },
+        .Full { entries, payload_bytes, has_ttl } => {
+            let m = move entries
+            let flen = field.len()
+            let vlen = val.len()
+            let pb = payload_bytes
+            let prev = m.replace(move field, HashFieldVal { val: move val, expire_at_ms: NO_EXPIRE })
+            let added = match prev {
+                .None => {
+                    pb += flen + vlen
+                    true
+                },
+                .Some(old) => {
+                    pb = cv_sub_u64(pb, old.val.len()) + vlen
+                    hv_is_expired(old.expire_at_ms, now_ms)
+                },
+            }
+            h = HashVal.Full { entries: move m, payload_bytes: pb, has_ttl }
+            added
+        },
+    }
+}
+
+/// Sets `field = val` from borrowed slices (clearing any prior per-field TTL) with zero heap
+/// allocation when overwriting an existing field in `HashVal.Full`.
+/// Returns `true` if newly added (or overwriting an expired field), `false` if updating a live field.
+pub fn HashVal.set_slice(
+    mut h: HashVal,
+    field: [u8],
+    val: [u8],
+    now_ms: u64,
+) -> bool {
+    if h is .Full { .. } {
+        let cur = std.mem.replace(mut h, HashVal.Packed { count: 0u64, blob: [], has_ttl: false })
+        match move cur {
+            .Full { entries, payload_bytes, has_ttl } => {
+                let m = move entries
+                let pb = payload_bytes
+                let vlen = val.len()
+                if m.index_of_slice_opt(field) is .Some(idx) {
+                    let old_exp = m.values_view()[idx].expire_at_ms
+                    let old_vlen = m.values_view()[idx].val.len()
+                    m.with_value_mut(idx) { mut fv =>
+                        fv.val.clear()
+                        fv.val.push_bytes(val)
+                        fv.expire_at_ms = NO_EXPIRE
+                    }
+                    pb = cv_sub_u64(pb, old_vlen) + vlen
+                    h = HashVal.Full { entries: move m, payload_bytes: pb, has_ttl }
+                    return hv_is_expired(old_exp, now_ms)
+                }
+                let flen = field.len()
+                m.insert(
+                    std.slice.to_vec(field),
+                    HashFieldVal { val: std.slice.to_vec(val), expire_at_ms: NO_EXPIRE },
+                )
+                pb += flen + vlen
+                h = HashVal.Full { entries: move m, payload_bytes: pb, has_ttl }
+                return true
+            },
+            other => {
+                h = move other
+            },
+        }
+    }
+    HashVal.set(mut h, std.slice.to_vec(field), std.slice.to_vec(val), now_ms)
+}
+
+/// Removes `field` from `h` at `now_ms`. Returns `true` if a live field was removed.
+/// Shifts `Packed` entries in place via byte shift (zero allocation on both hits and misses).
+pub fn HashVal.del(mut h: HashVal, field: [u8], now_ms: u64) -> bool {
+    let cur = std.mem.replace(mut h, HashVal.Packed { count: 0u64, blob: [], has_ttl: false })
+    match move cur {
+        .Packed { count, blob, has_ttl } => {
+            let buf = move blob
+            let found_opt = hv_packed_find(buf.view_of(), field)
+            let .Some(found) = found_opt else {
+                h = HashVal.Packed { count, blob: move buf, has_ttl }
+                return false
+            }
+            let was_live = !hv_is_expired(found.2, now_ms)
+            cv_packed_erase_range(mut buf, found.0, found.1)
+            let next_count = if count > 0u64 { count - 1u64 } else { 0u64 }
+            h = HashVal.Packed { count: next_count, blob: move buf, has_ttl }
+            was_live
+        },
+        .Full { entries, payload_bytes, has_ttl } => {
+            let m = move entries
+            let pb = payload_bytes
+            let exists = m.index_of_slice_opt(field) is .Some(_)
+            if !exists {
+                h = HashVal.Full { entries: move m, payload_bytes: pb, has_ttl }
+                return false
+            }
+            let flen = field.len()
+            let k = std.slice.to_vec(field)
+            let removed = m.remove(k)
+            let was_live = match removed {
+                .Some(fv) => {
+                    pb = cv_sub_u64(pb, flen + fv.val.len())
+                    !hv_is_expired(fv.expire_at_ms, now_ms)
+                },
+                .None => false,
+            }
+            h = HashVal.Full { entries: move m, payload_bytes: pb, has_ttl }
+            was_live
+        },
+    }
+}
+
+/// Optional condition modifier for `HEXPIRE` / `HPEXPIRE` / `HEXPIREAT` / `HPEXPIREAT`.
+@derive(Copy, Eq, Show)
+pub enum HExpireCond {
+    None,
+    Nx,
+    Xx,
+    Gt,
+    Lt,
+}
+
+/// Expiration directive for `HashVal.set_ex` (`HSETEX`).
+@derive(Copy, Eq, Show)
+pub enum HSetTtl {
+    Clear,
+    SetAt { expire_at_ms: u64 },
+    Keep,
+}
+
+/// Expiration directive for `HashVal.hgetex_field` / `HashVal.hgetex_fields` (`HGETEX`).
+@derive(Copy, Eq, Show)
+pub enum HGetExTtl {
+    Keep,
+    Persist,
+    SetAt { expire_at_ms: u64 },
+}
+
+priv fn hv_expire_cond_allows(cond: HExpireCond, cur_exp_ms: u64, new_exp_ms: u64) -> bool {
+    match cond {
+        .None => true,
+        .Nx => cur_exp_ms == NO_EXPIRE,
+        .Xx => cur_exp_ms != NO_EXPIRE,
+        .Gt => cur_exp_ms != NO_EXPIRE && new_exp_ms > cur_exp_ms,
+        .Lt => cur_exp_ms == NO_EXPIRE || new_exp_ms < cur_exp_ms,
+    }
+}
+
+/// Returns the active `expire_at_ms` of `field` if it is live and has a TTL, else `NO_EXPIRE`.
+priv fn hv_live_expire_at(h: HashVal, field: [u8], now_ms: u64) -> u64 {
+    match h {
+        .Packed { blob, .. } => {
+            let .Some(found) = hv_packed_find(blob.view_of(), field) else { return NO_EXPIRE }
+            let exp = found.2
+            if exp == NO_EXPIRE || now_ms >= exp { NO_EXPIRE } else { exp }
+        },
+        .Full { entries, .. } => {
+            let .Some(idx) = entries.index_of_slice_opt(field) else { return NO_EXPIRE }
+            let exp = entries.values_view()[idx].expire_at_ms
+            if exp == NO_EXPIRE || now_ms >= exp { NO_EXPIRE } else { exp }
+        },
+    }
+}
+
+/// Returns `true` if `field` exists in `h` and has not expired at `now_ms`.
+pub fn HashVal.exists_live(h: HashVal, field: [u8], now_ms: u64) -> bool {
+    match h {
+        .Packed { blob, .. } => {
+            let .Some(found) = hv_packed_find(blob.view_of(), field) else { return false }
+            !hv_is_expired(found.2, now_ms)
+        },
+        .Full { entries, .. } => {
+            let .Some(idx) = entries.index_of_slice_opt(field) else { return false }
+            !hv_is_expired(entries.values_view()[idx].expire_at_ms, now_ms)
+        },
+    }
+}
+
+/// Sets `field = val` (clearing any prior per-field TTL).
+/// Returns `true` if newly added (or overwriting an expired field), `false` if updating a live field.
+pub fn HashVal.set(
+    mut h: HashVal,
+    move field: Vec<u8>,
+    move val: Vec<u8>,
+    now_ms: u64,
+) -> bool {
+    HashVal.set_at(mut h, move field, move val, now_ms)
+}
+
+/// Sets `field = val` only if `field` is absent or expired at `now_ms` (`HSETNX` semantics).
+/// Inserts with `expire_at_ms = NO_EXPIRE` and returns `true`; otherwise leaves `h` unchanged and returns `false`.
+pub fn HashVal.set_nx_at(
+    mut h: HashVal,
+    move field: Vec<u8>,
+    move val: Vec<u8>,
+    now_ms: u64,
+) -> bool {
+    if HashVal.exists_live(h, field.view_of(), now_ms) {
+        return false
+    }
+    let _ = HashVal.set(mut h, move field, move val, now_ms)
+    true
+}
+
+/// Sets `field = val` with an explicit `HSetTtl` directive (`HSETEX` semantics: `Clear`, `SetAt`, or `Keep`).
+/// Returns `true` if `field` was absent or expired before this call, `false` if updating a live field.
+pub fn HashVal.set_ex(
+    mut h: HashVal,
+    move field: Vec<u8>,
+    move val: Vec<u8>,
+    ttl: HSetTtl,
+    now_ms: u64,
+) -> bool {
+    match ttl {
+        .Clear => HashVal.set(mut h, move field, move val, now_ms),
+        .Keep => {
+            let keep_exp = hv_live_expire_at(h, field.view_of(), now_ms)
+            if keep_exp == NO_EXPIRE {
+                return HashVal.set(mut h, move field, move val, now_ms)
+            }
+            let added = HashVal.set_slice(mut h, field.view_of(), val.view_of(), now_ms)
+            let _ = HashVal.hexpire_field(mut h, field.view_of(), keep_exp, HExpireCond.None, now_ms)
+            added
+        },
+        .SetAt { expire_at_ms } => {
+            if expire_at_ms <= now_ms {
+                let was_live = HashVal.del(mut h, field.view_of(), now_ms)
+                return !was_live
+            }
+            let added = HashVal.set_slice(mut h, field.view_of(), val.view_of(), now_ms)
+            let _ = HashVal.hexpire_field(mut h, field.view_of(), expire_at_ms, HExpireCond.None, now_ms)
+            added
+        },
+    }
+}
+
+/// Valkey 9 / Redis 7.4 `HEXPIRE` / `HPEXPIRE` / `HEXPIREAT` / `HPEXPIREAT` with condition support.
+/// Return codes:
+/// - `-2`: field does not exist (or was already expired at `now_ms`).
+/// - `0`: condition (`NX`/`XX`/`GT`/`LT`) was not met.
+/// - `1`: expiration updated to `expire_at_ms`.
+/// - `2`: field deleted immediately because `expire_at_ms <= now_ms` (e.g. `HEXPIRE key 0` or past timestamp).
+pub fn HashVal.hexpire_field(
+    mut h: HashVal,
+    field: [u8],
+    expire_at_ms: u64,
+    cond: HExpireCond,
+    now_ms: u64,
+) -> i64 {
+    let cur = std.mem.replace(mut h, HashVal.Packed { count: 0u64, blob: [], has_ttl: false })
+    match move cur {
+        .Packed { count, blob, has_ttl } => {
+            let buf = move blob
+            let found_opt = hv_packed_find(buf.view_of(), field)
+            let .Some(found) = found_opt else {
+                h = HashVal.Packed { count, blob: move buf, has_ttl }
+                return -2i64
+            }
+            let rec_start = found.0
+            let rec_end = found.1
+            let cur_exp = found.2
+            let already_expired = hv_is_expired(cur_exp, now_ms)
+            if already_expired {
+                cv_packed_erase_range(mut buf, rec_start, rec_end)
+                let next_count = if count > 0u64 { count - 1u64 } else { 0u64 }
+                h = HashVal.Packed { count: next_count, blob: move buf, has_ttl }
+                return -2i64
+            }
+            if !hv_expire_cond_allows(cond, cur_exp, expire_at_ms) {
+                h = HashVal.Packed { count, blob: move buf, has_ttl }
+                return 0i64
+            }
+            if expire_at_ms <= now_ms {
+                cv_packed_erase_range(mut buf, rec_start, rec_end)
+                let next_count = if count > 0u64 { count - 1u64 } else { 0u64 }
+                h = HashVal.Packed { count: next_count, blob: move buf, has_ttl }
+                return 2i64
+            }
+            buf.put_u64_le(rec_start, expire_at_ms)
+            h = HashVal.Packed { count, blob: move buf, has_ttl: true }
+            1i64
+        },
+        .Full { entries, payload_bytes, has_ttl } => {
+            let m = move entries
+            let pb = payload_bytes
+            let idx_opt = m.index_of_slice_opt(field)
+            let .Some(idx) = idx_opt else {
+                h = HashVal.Full { entries: move m, payload_bytes: pb, has_ttl }
+                return -2i64
+            }
+            let cur_exp = m.values_view()[idx].expire_at_ms
+            if hv_is_expired(cur_exp, now_ms) {
+                let flen = field.len()
+                let k = std.slice.to_vec(field)
+                if m.remove(k) is .Some(fv) {
+                    pb = cv_sub_u64(pb, flen + fv.val.len())
+                }
+                h = HashVal.Full { entries: move m, payload_bytes: pb, has_ttl }
+                return -2i64
+            }
+            if !hv_expire_cond_allows(cond, cur_exp, expire_at_ms) {
+                h = HashVal.Full { entries: move m, payload_bytes: pb, has_ttl }
+                return 0i64
+            }
+            if expire_at_ms <= now_ms {
+                let flen = field.len()
+                let k = std.slice.to_vec(field)
+                if m.remove(k) is .Some(fv) {
+                    pb = cv_sub_u64(pb, flen + fv.val.len())
+                }
+                h = HashVal.Full { entries: move m, payload_bytes: pb, has_ttl }
+                return 2i64
+            }
+            m.with_value_mut(idx) { mut fv => fv.expire_at_ms = expire_at_ms }
+            h = HashVal.Full { entries: move m, payload_bytes: pb, has_ttl: true }
+            1i64
+        },
+    }
+}
+
+/// Alias for `HashVal.hexpire_field` with explicit condition (`HExpireCond`).
+pub fn HashVal.hexpire_at(
+    mut h: HashVal,
+    field: [u8],
+    expire_at_ms: u64,
+    cond: HExpireCond,
+    now_ms: u64,
+) -> i64 {
+    HashVal.hexpire_field(mut h, field, expire_at_ms, cond, now_ms)
+}
+
+/// Valkey 9 `HEXPIRE`: sets absolute millisecond expiry `expire_at_ms` on `field` unconditionally.
+/// Returns `1` if expiry was set, `2` if `expire_at_ms <= now_ms` immediately deleted the field,
+/// or `-2` if `field` does not exist (or was already expired at `now_ms`).
+pub fn HashVal.hexpire(mut h: HashVal, field: [u8], expire_at_ms: u64, now_ms: u64) -> i64 {
+    HashVal.hexpire_at(mut h, field, expire_at_ms, HExpireCond.None, now_ms)
+}
+
+/// Valkey 9 `HPERSIST`: removes any expiration on `field`.
+/// Returns `-2` if missing/expired, `-1` if persistent (no TTL), or `1` if TTL was removed.
+pub fn HashVal.hpersist_field(mut h: HashVal, field: [u8], now_ms: u64) -> i64 {
+    let cur = std.mem.replace(mut h, HashVal.Packed { count: 0u64, blob: [], has_ttl: false })
+    match move cur {
+        .Packed { count, blob, has_ttl } => {
+            let buf = move blob
+            let found_opt = hv_packed_find(buf.view_of(), field)
+            let .Some(found) = found_opt else {
+                h = HashVal.Packed { count, blob: move buf, has_ttl }
+                return -2i64
+            }
+            let rec_start = found.0
+            let rec_end = found.1
+            let cur_exp = found.2
+            if hv_is_expired(cur_exp, now_ms) {
+                cv_packed_erase_range(mut buf, rec_start, rec_end)
+                let next_count = if count > 0u64 { count - 1u64 } else { 0u64 }
+                h = HashVal.Packed { count: next_count, blob: move buf, has_ttl }
+                return -2i64
+            }
+            if cur_exp == NO_EXPIRE {
+                h = HashVal.Packed { count, blob: move buf, has_ttl }
+                return -1i64
+            }
+            buf.put_u64_le(rec_start, NO_EXPIRE)
+            h = HashVal.Packed { count, blob: move buf, has_ttl }
+            1i64
+        },
+        .Full { entries, payload_bytes, has_ttl } => {
+            let m = move entries
+            let pb = payload_bytes
+            let idx_opt = m.index_of_slice_opt(field)
+            let .Some(idx) = idx_opt else {
+                h = HashVal.Full { entries: move m, payload_bytes: pb, has_ttl }
+                return -2i64
+            }
+            let cur_exp = m.values_view()[idx].expire_at_ms
+            if hv_is_expired(cur_exp, now_ms) {
+                let flen = field.len()
+                let k = std.slice.to_vec(field)
+                if m.remove(k) is .Some(fv) {
+                    pb = cv_sub_u64(pb, flen + fv.val.len())
+                }
+                h = HashVal.Full { entries: move m, payload_bytes: pb, has_ttl }
+                return -2i64
+            }
+            if cur_exp == NO_EXPIRE {
+                h = HashVal.Full { entries: move m, payload_bytes: pb, has_ttl }
+                return -1i64
+            }
+            m.with_value_mut(idx) { mut fv => fv.expire_at_ms = NO_EXPIRE }
+            h = HashVal.Full { entries: move m, payload_bytes: pb, has_ttl }
+            1i64
+        },
+    }
+}
+
+/// Valkey 9 `HPTTL`: returns `-2` if missing/expired, `-1` if no expiry, or `>= 0` ms remaining.
+pub fn HashVal.hpttl_field(h: HashVal, field: [u8], now_ms: u64) -> i64 {
+    HashVal.hpttl(h, field, now_ms)
+}
+
+/// Valkey 9 `HPTTL`: returns `-2` if missing/expired, `-1` if no expiry, or `>= 0` ms remaining.
+pub fn HashVal.hpttl(h: HashVal, field: [u8], now_ms: u64) -> i64 {
+    let max_i64_u = (std.i64.MAX).to_u64()
+    match h {
+        .Packed { blob, .. } => {
+            let .Some(found) = hv_packed_find(blob.view_of(), field) else { return -2i64 }
+            let exp = found.2
+            if exp == NO_EXPIRE {
+                return -1i64
+            }
+            if now_ms >= exp {
+                return -2i64
+            }
+            let rem = exp - now_ms
+            if rem > max_i64_u { std.i64.MAX } else { rem.to_i64() }
+        },
+        .Full { entries, .. } => {
+            let .Some(idx) = entries.index_of_slice_opt(field) else { return -2i64 }
+            let exp = entries.values_view()[idx].expire_at_ms
+            if exp == NO_EXPIRE {
+                return -1i64
+            }
+            if now_ms >= exp {
+                return -2i64
+            }
+            let rem = exp - now_ms
+            if rem > max_i64_u { std.i64.MAX } else { rem.to_i64() }
+        },
+    }
+}
+
+/// Atomically reads and removes a single live `field` from `h` (returning `.None` if missing or expired).
+pub fn HashVal.hgetdel_field(mut h: HashVal, field: [u8], now_ms: u64) -> Option<Vec<u8>> {
+    let cur = std.mem.replace(mut h, HashVal.Packed { count: 0u64, blob: [], has_ttl: false })
+    match move cur {
+        .Packed { count, blob, has_ttl } => {
+            let buf = move blob
+            let found_opt = hv_packed_find(buf.view_of(), field)
+            let .Some(found) = found_opt else {
+                h = HashVal.Packed { count, blob: move buf, has_ttl }
+                return .None
+            }
+            let rec_start = found.0
+            let rec_end = found.1
+            let was_live = !hv_is_expired(found.2, now_ms)
+            let val_opt: Option<Vec<u8>> = if was_live {
+                .Some(std.slice.to_vec(buf.view_of()[found.3..found.4]))
+            } else {
+                .None
+            }
+            cv_packed_erase_range(mut buf, rec_start, rec_end)
+            let next_count = if count > 0u64 { count - 1u64 } else { 0u64 }
+            h = HashVal.Packed { count: next_count, blob: move buf, has_ttl }
+            val_opt
+        },
+        .Full { entries, payload_bytes, has_ttl } => {
+            let m = move entries
+            let pb = payload_bytes
+            if !(m.index_of_slice_opt(field) is .Some(_)) {
+                h = HashVal.Full { entries: move m, payload_bytes: pb, has_ttl }
+                return .None
+            }
+            let flen = field.len()
+            let k = std.slice.to_vec(field)
+            let removed = m.remove(k)
+            let val_opt: Option<Vec<u8>> = match move removed {
+                .Some(fv) => {
+                    pb = cv_sub_u64(pb, flen + fv.val.len())
+                    if hv_is_expired(fv.expire_at_ms, now_ms) {
+                        .None
+                    } else {
+                        .Some(move fv.val)
+                    }
+                },
+                .None => .None,
+            }
+            h = HashVal.Full { entries: move m, payload_bytes: pb, has_ttl }
+            val_opt
+        },
+    }
+}
+
+/// Redis 8 / Valkey 9 `HGETDEL`: atomically reads & removes each live field in `fields`.
+pub fn HashVal.hgetdel_fields(
+    mut h: HashVal,
+    fields: [Vec<u8>],
+    now_ms: u64,
+) -> Vec<Option<Vec<u8>>> {
+    let out: Vec<Option<Vec<u8>>> = Vec.with_capacity<Option<Vec<u8>>>(fields.len())
+    for i in 0u64..fields.len() {
+        out.push(HashVal.hgetdel_field(mut h, fields[i].view_of(), now_ms))
+    }
+    out
+}
+
+/// Redis 8 / Valkey 9 `HGETEX` for a single field: reads its live value and applies `ttl`.
+pub fn HashVal.hgetex_field(
+    mut h: HashVal,
+    field: [u8],
+    ttl: HGetExTtl,
+    now_ms: u64,
+) -> Option<Vec<u8>> {
+    let .Some(val) = HashVal.get(h, field, now_ms) else { return .None }
+    match ttl {
+        .Keep => {},
+        .Persist => {
+            let _ = HashVal.hpersist_field(mut h, field, now_ms)
+        },
+        .SetAt { expire_at_ms } => {
+            let _ = HashVal.hexpire_field(mut h, field, expire_at_ms, HExpireCond.None, now_ms)
+        },
+    }
+    .Some(move val)
+}
+
+/// Redis 8 / Valkey 9 `HGETEX`: reads live values for `fields` and applies `ttl` to each live field.
+pub fn HashVal.hgetex_fields(
+    mut h: HashVal,
+    fields: [Vec<u8>],
+    ttl: HGetExTtl,
+    now_ms: u64,
+) -> Vec<Option<Vec<u8>>> {
+    let out: Vec<Option<Vec<u8>>> = Vec.with_capacity<Option<Vec<u8>>>(fields.len())
+    for i in 0u64..fields.len() {
+        out.push(HashVal.hgetex_field(mut h, fields[i].view_of(), ttl, now_ms))
+    }
+    out
+}
+
+/// Removes all expired fields at `now_ms`, returning the number of expired fields purged.
+pub fn HashVal.prune_expired(mut h: HashVal, now_ms: u64) -> u64 {
+    let cur = std.mem.replace(mut h, HashVal.Packed { count: 0u64, blob: [], has_ttl: false })
+    match move cur {
+        .Packed { count, blob, has_ttl } => {
+            if count == 0u64 {
+                h = HashVal.Packed { count: 0u64, blob: move blob, has_ttl: false }
+                return 0u64
+            }
+            let b = blob.view_of()
+            let n = b.len()
+            let expired: u64 = 0u64
+            let kept_bytes: u64 = 0u64
+            let off: u64 = 0u64
+            while off + 10u64 <= n {
+                let exp = std.bytes.load_u64_le(b, off)
+                let flen = std.bytes.load_u16_le(b, off + 8u64).to_u64()
+                let f_end = off + 10u64 + flen
+                if f_end + 2u64 > n {
+                    break
+                }
+                let vlen = std.bytes.load_u16_le(b, f_end).to_u64()
+                let v_end = f_end + 2u64 + vlen
+                if v_end > n {
+                    break
+                }
+                if hv_is_expired(exp, now_ms) {
+                    expired += 1u64
+                } else {
+                    kept_bytes += v_end - off
+                }
+                off = v_end
+            }
+            if expired == 0u64 {
+                h = HashVal.Packed { count, blob: move blob, has_ttl }
+                return 0u64
+            }
+            let new_blob: Vec<u8> = Vec.with_capacity_u8(kept_bytes)
+            let kept: u64 = 0u64
+            let pos: u64 = 0u64
+            while pos + 10u64 <= n {
+                let exp = std.bytes.load_u64_le(b, pos)
+                let flen = std.bytes.load_u16_le(b, pos + 8u64).to_u64()
+                let f_end = pos + 10u64 + flen
+                if f_end + 2u64 > n {
+                    break
+                }
+                let vlen = std.bytes.load_u16_le(b, f_end).to_u64()
+                let v_end = f_end + 2u64 + vlen
+                if v_end > n {
+                    break
+                }
+                if !hv_is_expired(exp, now_ms) {
+                    new_blob.push_bytes(b[pos..v_end])
+                    kept += 1u64
+                }
+                pos = v_end
+            }
+            h = HashVal.Packed { count: kept, blob: move new_blob, has_ttl }
+            expired
+        },
+        .Full { entries, payload_bytes, has_ttl } => {
+            let m = move entries
+            let pb = payload_bytes
+            let stale: Vec<Vec<u8>> = []
+            let keys = m.keys_view()
+            let vals = m.values_view()
+            for i in 0u64..keys.len() {
+                if hv_is_expired(vals[i].expire_at_ms, now_ms) {
+                    stale.push(keys[i].clone())
+                }
+            }
+            if stale.is_empty() {
+                h = HashVal.Full { entries: move m, payload_bytes: pb, has_ttl }
+                return 0u64
+            }
+            let removed: u64 = 0u64
+            for i in 0u64..stale.len() {
+                let flen = stale[i].len()
+                if m.remove(stale[i]) is .Some(fv) {
+                    pb = cv_sub_u64(pb, flen + fv.val.len())
+                    removed += 1u64
+                }
+            }
+            h = HashVal.Full { entries: move m, payload_bytes: pb, has_ttl }
+            removed
+        },
+    }
+}
+
+/// Returns `true` if `h` has zero live (non-expired) fields at `now_ms` (short-circuits on first live field).
+pub fn HashVal.is_effectively_empty(h: HashVal, now_ms: u64) -> bool {
+    match h {
+        .Packed { count, blob, has_ttl } => {
+            if count == 0u64 {
+                return true
+            }
+            if !has_ttl {
+                return false
+            }
+            let b = blob.view_of()
+            let n = b.len()
+            let off: u64 = 0u64
+            while off + 10u64 <= n {
+                let exp = std.bytes.load_u64_le(b, off)
+                let flen = std.bytes.load_u16_le(b, off + 8u64).to_u64()
+                let f_end = off + 10u64 + flen
+                if f_end + 2u64 > n {
+                    break
+                }
+                let vlen = std.bytes.load_u16_le(b, f_end).to_u64()
+                let v_end = f_end + 2u64 + vlen
+                if v_end > n {
+                    break
+                }
+                if !hv_is_expired(exp, now_ms) {
+                    return false
+                }
+                off = v_end
+            }
+            true
+        },
+        .Full { entries, has_ttl, .. } => {
+            if entries.is_empty() {
+                return true
+            }
+            if !has_ttl {
+                return false
+            }
+            let vals = entries.values_view()
+            for i in 0u64..vals.len() {
+                if !hv_is_expired(vals[i].expire_at_ms, now_ms) {
+                    return false
+                }
+            }
+            true
+        },
+    }
+}
+
+/// Redis `HRANDFIELD`: samples live `(field, val)` pairs deterministically using `seed`.
+/// - `count == 0`: returns empty.
+/// - `count > 0`: up to `min(count, live_len)` distinct pairs.
+/// - `count < 0`: `|count|` pairs sampled with replacement, safely capped by `MAX_RAND_SAMPLES` and `MAX_RESP_BULK_BYTES`.
+pub fn HashVal.hrandfield(
+    h: HashVal,
+    count: i64,
+    now_ms: u64,
+    seed: u64,
+) -> Vec<(Vec<u8>, Vec<u8>)> {
+    if count == 0i64 {
+        return []
+    }
+    let pairs = HashVal.get_all(h, now_ms)
+    let n = pairs.len()
+    if n == 0u64 {
+        return []
+    }
+    let rng = seed
+    if count > 0i64 {
+        let want_raw = count.to_u64()
+        let want = if want_raw < n { want_raw } else { n }
+        for i in 0u64..want {
+            let r = sv_prng_next(mut rng)
+            let j = i + (r % (n - i))
+            if i != j {
+                pairs.swap(i, j)
+            }
+        }
+        while pairs.len() > want {
+            let _ = pairs.try_pop()
+        }
+        return pairs
+    }
+
+    let abs_want = if count == std.i64.MIN {
+        MAX_RAND_SAMPLES
+    } else {
+        (-count).to_u64()
+    }
+    let want = if abs_want > MAX_RAND_SAMPLES { MAX_RAND_SAMPLES } else { abs_want }
+    let out: Vec<(Vec<u8>, Vec<u8>)> = Vec.with_capacity<(Vec<u8>, Vec<u8>)>(want)
+    let copied_bytes: u64 = 0u64
+    for _ in 0u64..want {
+        let idx = sv_prng_next(mut rng) % n
+        let pair_bytes = pairs[idx].0.len() + pairs[idx].1.len()
+        if !out.is_empty() && copied_bytes + pair_bytes > MAX_RESP_BULK_BYTES {
+            break
+        }
+        copied_bytes += pair_bytes
+        out.push((pairs[idx].0.clone(), pairs[idx].1.clone()))
+    }
+    out
+}
+
+/// Returns all live `(field, val)` pairs at `now_ms` with hoisted `!has_ttl` fast path.
+pub fn HashVal.get_all(h: HashVal, now_ms: u64) -> Vec<(Vec<u8>, Vec<u8>)> {
+    match h {
+        .Packed { count, blob, has_ttl } => {
+            let out: Vec<(Vec<u8>, Vec<u8>)> = Vec.with_capacity<(Vec<u8>, Vec<u8>)>(count)
+            let b = blob.view_of()
+            let n = b.len()
+            let off: u64 = 0u64
+            if !has_ttl {
+                while off + 10u64 <= n {
+                    let flen = std.bytes.load_u16_le(b, off + 8u64).to_u64()
+                    let f_start = off + 10u64
+                    let f_end = f_start + flen
+                    if f_end + 2u64 > n {
+                        break
+                    }
+                    let vlen = std.bytes.load_u16_le(b, f_end).to_u64()
+                    let v_start = f_end + 2u64
+                    let v_end = v_start + vlen
+                    if v_end > n {
+                        break
+                    }
+                    out.push((std.slice.to_vec(b[f_start..f_end]), std.slice.to_vec(b[v_start..v_end])))
+                    off = v_end
+                }
+                return out
+            }
+            while off + 10u64 <= n {
+                let exp = std.bytes.load_u64_le(b, off)
+                let flen = std.bytes.load_u16_le(b, off + 8u64).to_u64()
+                let f_start = off + 10u64
+                let f_end = f_start + flen
+                if f_end + 2u64 > n {
+                    break
+                }
+                let vlen = std.bytes.load_u16_le(b, f_end).to_u64()
+                let v_start = f_end + 2u64
+                let v_end = v_start + vlen
+                if v_end > n {
+                    break
+                }
+                if !hv_is_expired(exp, now_ms) {
+                    out.push((std.slice.to_vec(b[f_start..f_end]), std.slice.to_vec(b[v_start..v_end])))
+                }
+                off = v_end
+            }
+            out
+        },
+        .Full { entries, has_ttl, .. } => {
+            let keys = entries.keys_view()
+            let vals = entries.values_view()
+            let out: Vec<(Vec<u8>, Vec<u8>)> = Vec.with_capacity<(Vec<u8>, Vec<u8>)>(keys.len())
+            if !has_ttl {
+                for i in 0u64..keys.len() {
+                    out.push((keys[i].clone(), vals[i].val.clone()))
+                }
+                return out
+            }
+            for i in 0u64..keys.len() {
+                if !hv_is_expired(vals[i].expire_at_ms, now_ms) {
+                    out.push((keys[i].clone(), vals[i].val.clone()))
+                }
+            }
+            out
+        },
+    }
+}
+
+/// Redis `HINCRBY`: increments integer value stored at `field` by `delta` (starting from 0 if missing/expired),
+/// preserving any live per-field TTL. Fails closed on non-integer or `i64` overflow without mutating `h`.
+pub fn HashVal.hincrby_at(mut h: HashVal, field: [u8], delta: i64, now_ms: u64) -> Result<i64, str> {
+    let cur = std.mem.replace(mut h, HashVal.Packed { count: 0u64, blob: [], has_ttl: false })
+    match move cur {
+        .Packed { count, blob, has_ttl } => {
+            let buf = move blob
+            if hv_packed_find(buf.view_of(), field) is .Some(found) {
+                let exp = found.2
+                let v_start = found.3
+                let v_end = found.4
+                let old_exp = if !hv_is_expired(exp, now_ms) { exp } else { NO_EXPIRE }
+                let next = if !hv_is_expired(exp, now_ms) {
+                    let .Some(parsed) = cv_parse_canonical_i64(buf.view_of()[v_start..v_end]) else {
+                        h = HashVal.Packed { count, blob: move buf, has_ttl }
+                        return .Err("ERR hash value is not an integer")
+                    }
+                    try {
+                        std.i64.checked_add(parsed, delta)?
+                    } catch {
+                        std.Overflow {} => {
+                            h = HashVal.Packed { count, blob: move buf, has_ttl }
+                            return .Err("ERR increment or decrement would overflow")
+                        },
+                    }
+                } else {
+                    delta
+                }
+                let encoded = cv_i64_to_vec(next)
+                if encoded.len() == v_end - v_start && old_exp == exp {
+                    for bi in 0u64..encoded.len() {
+                        std.bytes.set_byte(mut buf, v_start + bi, encoded[bi])
+                    }
+                    h = HashVal.Packed { count, blob: move buf, has_ttl }
+                    return .Ok(next)
+                }
+                h = HashVal.Packed { count, blob: move buf, has_ttl }
+                let _ = HashVal.set_slice(mut h, field, encoded.view_of(), now_ms)
+                if old_exp != NO_EXPIRE {
+                    let _ = HashVal.hexpire(mut h, field, old_exp, now_ms)
+                }
+                return .Ok(next)
+            }
+            h = HashVal.Packed { count, blob: move buf, has_ttl }
+            let encoded = cv_i64_to_vec(delta)
+            let _ = HashVal.set_slice(mut h, field, encoded.view_of(), now_ms)
+            .Ok(delta)
+        },
+        .Full { entries, payload_bytes, has_ttl } => {
+            let m = move entries
+            let pb = payload_bytes
+            if m.index_of_slice_opt(field) is .Some(idx) {
+                let old_exp = m.values_view()[idx].expire_at_ms
+                let is_live = !hv_is_expired(old_exp, now_ms)
+                let next = if is_live {
+                    let .Some(parsed) = cv_parse_canonical_i64(m.values_view()[idx].val.view_of()) else {
+                        h = HashVal.Full { entries: move m, payload_bytes: pb, has_ttl }
+                        return .Err("ERR hash value is not an integer")
+                    }
+                    try {
+                        std.i64.checked_add(parsed, delta)?
+                    } catch {
+                        std.Overflow {} => {
+                            h = HashVal.Full { entries: move m, payload_bytes: pb, has_ttl }
+                            return .Err("ERR increment or decrement would overflow")
+                        },
+                    }
+                } else {
+                    delta
+                }
+                let old_vlen = m.values_view()[idx].val.len()
+                let encoded = cv_i64_to_vec(next)
+                let new_vlen = encoded.len()
+                let keep_exp = if is_live { old_exp } else { NO_EXPIRE }
+                m.with_value_mut(idx) { mut fv =>
+                    fv.val.clear()
+                    fv.val.push_bytes(encoded.view_of())
+                    fv.expire_at_ms = keep_exp
+                }
+                pb = cv_sub_u64(pb, old_vlen) + new_vlen
+                h = HashVal.Full { entries: move m, payload_bytes: pb, has_ttl }
+                return .Ok(next)
+            }
+            let encoded = cv_i64_to_vec(delta)
+            pb += field.len() + encoded.len()
+            m.insert(std.slice.to_vec(field), HashFieldVal { val: move encoded, expire_at_ms: NO_EXPIRE })
+            h = HashVal.Full { entries: move m, payload_bytes: pb, has_ttl }
+            .Ok(delta)
+        },
+    }
+}
+
+/// Redis `HINCRBY`: increments integer value stored at `field` by `delta` at `now_ms`.
+pub fn HashVal.hincrby(mut h: HashVal, field: [u8], delta: i64, now_ms: u64) -> Result<i64, str> {
+    HashVal.hincrby_at(mut h, field, delta, now_ms)
+}
+
+/// Redis `HINCRBYFLOAT`: increments float value stored at `field` by `delta` (starting from 0.0 if missing/expired),
+/// preserving any live per-field TTL. Fails closed on non-float, NaN, or Infinity without mutating `h`.
+pub fn HashVal.hincrbyfloat_at(mut h: HashVal, field: [u8], delta: f64, now_ms: u64) -> Result<f64, str> {
+    if !std.f64.is_finite(delta) {
+        return .Err("ERR increment would produce NaN or Infinity")
+    }
+    let old_exp = hv_live_expire_at(h, field, now_ms)
+    let cur = match HashVal.get(h, field, now_ms) {
+        .None => 0.0f64,
+        .Some(raw) => {
+            let .Some(parsed) = cv_parse_redis_f64(raw.view_of()) else {
+                return .Err("ERR hash value is not a float")
+            }
+            parsed
+        },
+    }
+    let raw_next = cur + delta
+    if !std.f64.is_finite(raw_next) {
+        return .Err("ERR increment would produce NaN or Infinity")
+    }
+    let next = if raw_next == 0.0f64 { 0.0f64 } else { raw_next }
+    let encoded = cv_f64_to_vec(next)
+    let _ = HashVal.set_slice(mut h, field, encoded.view_of(), now_ms)
+    if old_exp != NO_EXPIRE {
+        let _ = HashVal.hexpire_field(mut h, field, old_exp, HExpireCond.None, now_ms)
+    }
+    .Ok(next)
+}
+
+/// Cursor-paginated scan returning `(next_cursor, pairs)` of live `(field, val)` pairs (`0` terminates).
+/// Scans directly from `cursor` without cloning the whole table.
+pub fn HashVal.hscan(
+    h: HashVal,
+    cursor: u64,
+    count: u64,
+    now_ms: u64,
+) -> (u64, Vec<(Vec<u8>, Vec<u8>)>) {
+    let step = if count == 0u64 { 10u64 } else { count }
+    match h {
+        .Packed { count: cnt, blob, .. } => {
+            if cursor >= cnt {
+                return (0u64, [])
+            }
+            let out: Vec<(Vec<u8>, Vec<u8>)> = Vec.with_capacity<(Vec<u8>, Vec<u8>)>(if step < cnt { step } else { cnt })
+            let b = blob.view_of()
+            let n = b.len()
+            let off: u64 = 0u64
+            let idx: u64 = 0u64
+            while off + 10u64 <= n && out.len() < step {
+                let exp = std.bytes.load_u64_le(b, off)
+                let flen = std.bytes.load_u16_le(b, off + 8u64).to_u64()
+                let f_start = off + 10u64
+                let f_end = f_start + flen
+                if f_end + 2u64 > n {
+                    break
+                }
+                let vlen = std.bytes.load_u16_le(b, f_end).to_u64()
+                let v_start = f_end + 2u64
+                let v_end = v_start + vlen
+                if v_end > n {
+                    break
+                }
+                if idx >= cursor && !hv_is_expired(exp, now_ms) {
+                    out.push((std.slice.to_vec(b[f_start..f_end]), std.slice.to_vec(b[v_start..v_end])))
+                }
+                idx += 1u64
+                off = v_end
+            }
+            let next_cursor = if idx >= cnt || off + 10u64 > n { 0u64 } else { idx }
+            (next_cursor, move out)
+        },
+        .Full { entries, .. } => {
+            let keys = entries.keys_view()
+            let vals = entries.values_view()
+            let total = keys.len()
+            if cursor >= total {
+                return (0u64, [])
+            }
+            let rem = total - cursor
+            let cap = if step < rem { step } else { rem }
+            let out: Vec<(Vec<u8>, Vec<u8>)> = Vec.with_capacity<(Vec<u8>, Vec<u8>)>(cap)
+            let pos = cursor
+            while pos < total && out.len() < step {
+                if !hv_is_expired(vals[pos].expire_at_ms, now_ms) {
+                    out.push((keys[pos].clone(), vals[pos].val.clone()))
+                }
+                pos += 1u64
+            }
+            let next_cursor = if pos >= total { 0u64 } else { pos }
+            (next_cursor, move out)
+        },
+    }
+}
+
+/// Approximate memory usage in bytes (O(1)).
+pub fn HashVal.approx_bytes(h: HashVal) -> u64 {
+    match h {
+        .Packed { blob, .. } => 48u64 + blob.len(),
+        .Full { entries, payload_bytes, .. } => 96u64 + entries.len() * 64u64 + payload_bytes,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SetVal (IntSet -> T1 Packed Blob -> T2 Map<Vec<u8>, u8> + Cold Per-Member TTL)
+// ---------------------------------------------------------------------------

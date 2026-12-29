@@ -1,0 +1,1797 @@
+namespace solen
+
+/// Applies a replicated `ENG_OP_TX_BATCH` (atomic co-located `MULTI/EXEC`) on `store`,
+/// returning all mutated sub-op payloads so `WATCH` versions are bumped only for actual writes.
+priv fn eng_apply_tx_batch(
+    mut store: GroupStore,
+    payload: [u8],
+    ts_ms: u64,
+    resp3: bool,
+    want_reply: bool,
+    mut out: std.bytes.Bytes,
+    mut mutated_subs: Vec<Vec<u8>>,
+) {
+    let r = std.bytes.Reader.new(payload)
+    let .Some(magic) = r.u8() else { return }
+    if magic != ENG_OP_MAGIC {
+        return
+    }
+    let .Some(_) = r.u16_le() else { return }
+    let .Some(opcode) = r.u8() else { return }
+    if opcode != ENG_OP_TX_BATCH {
+        return
+    }
+    let .Some(sub_cnt_u32) = r.u32_le() else { return }
+    let sub_cnt = sub_cnt_u32.to_u64()
+    if sub_cnt > MAX_RESP_ARRAY_LEN {
+        return
+    }
+    if want_reply {
+        resp_write_array_header(mut out, sub_cnt)
+    }
+    for _ in 0u64..sub_cnt {
+        let .Some(kind) = r.u8() else { break }
+        if kind == ENG_TX_SUB_OP {
+            let .Some(sub_op) = eng_read_len_vec(mut r) else { break }
+            if eng_apply_non_tx_op(mut store, sub_op.view_of(), ts_ms, resp3, want_reply, mut out) {
+                mutated_subs.push(move sub_op)
+            }
+        } else if kind == ENG_TX_SUB_READ_CMD {
+            let .Some(argc_u32) = r.u32_le() else { break }
+            let argc = argc_u32.to_u64()
+            if argc > MAX_RESP_ARRAY_LEN {
+                break
+            }
+            let args: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(argc)
+            for _ in 0u64..argc {
+                let .Some(a) = eng_read_len_vec(mut r) else { break }
+                args.push(move a)
+            }
+            if want_reply {
+                let rcmd = RespCommand { args: move args }
+                if !eng_exec_read_on_store(mut store, rcmd, ts_ms, resp3, mut out) {
+                    eng_write_kv_err(mut out, KvError.InternalError)
+                }
+            }
+        } else if kind == ENG_TX_SUB_RAW_REPLY {
+            let .Some(raw) = eng_read_len_vec(mut r) else { break }
+            if want_reply {
+                out.push_bytes(raw.view_of())
+            }
+        } else {
+            break
+        }
+    }
+}
+
+/// Top-level replicated op applier dispatching single ops and atomic transaction batches.
+priv fn eng_apply_replicated_op(
+    mut node: SolenNode,
+    group_id: u16,
+    payload: [u8],
+    ts_ms: u64,
+    resp3: bool,
+    want_reply: bool,
+    mut out: std.bytes.Bytes,
+) {
+    let gidx = group_id.to_u64()
+    if gidx >= node.stores.len() || payload.len() < 4u64 || payload[0u64] != ENG_OP_MAGIC {
+        return
+    }
+    let opcode = payload[3u64]
+    if opcode == ENG_OP_BATCH {
+        if decode_batched_ops(payload) is .Some((_, sub_ops)) {
+            let dummy = std.bytes.Bytes.new()
+            for i in 0u64..sub_ops.len() {
+                eng_apply_replicated_op(
+                    mut node,
+                    group_id,
+                    sub_ops[i].view_of(),
+                    ts_ms,
+                    false,
+                    false,
+                    mut dummy,
+                )
+            }
+        }
+        return
+    }
+    if opcode == ENG_OP_ADMIN_CMD {
+        eng_ext_apply_admin_op(mut node, payload, want_reply, mut out)
+        if node.shard_cores > 1u64 {
+            node.out_admin_ops.push(std.slice.to_vec(payload))
+        }
+        return
+    }
+    if opcode == ENG_OP_EVICT_DEL {
+        eng_apply_evict_del_node(mut node, group_id, payload)
+        return
+    }
+    if opcode == ENG_OP_EXPIRE_DEL {
+        eng_apply_expire_del_node(mut node, group_id, payload, ts_ms)
+        return
+    }
+    if opcode == ENG_OP_PRUNE_FIELD_TTL {
+        eng_apply_prune_field_ttl_node(mut node, group_id, payload, ts_ms)
+        return
+    }
+    if opcode == ENG_OP_TX_BATCH {
+        let mutated_subs: Vec<Vec<u8>> = []
+        eng_apply_tx_batch(mut node.stores[gidx], payload, ts_ms, resp3, want_reply, mut out, mut mutated_subs)
+        for si in 0u64..mutated_subs.len() {
+            eng_ext_post_apply_hooks(mut node, group_id, mutated_subs[si].view_of(), ts_ms, 0u64, 0u64, false)
+        }
+        if node.vsr_node.router.num_nodes <= 1u8
+            && (!node.blocking.is_empty() || !node.xread_waiters.is_empty() || !node.mpop_waiters.is_empty())
+        {
+            for si in 0u64..mutated_subs.len() {
+                eng_ext_wake_after_op_standalone(mut node, group_id, mutated_subs[si].view_of(), ts_ms)
+            }
+        }
+        return
+    }
+    let prev_len = node.stores[gidx].table.len()
+    let prev_mem = node.stores[gidx].table.memory_bytes()
+    let mutated = eng_apply_non_tx_op(mut node.stores[gidx], payload, ts_ms, resp3, want_reply, mut out)
+    if opcode == ENG_OP_FLUSHDB {
+        eng_notify_flushdb_cold(mut node)
+        if !node.watched_keys.is_empty() {
+            eng_touch_all_watched_keys(mut node)
+        }
+        return
+    }
+    if mutated {
+        eng_ext_post_apply_hooks(mut node, group_id, payload, ts_ms, prev_len, prev_mem, true)
+    }
+    if mutated
+        && node.vsr_node.router.num_nodes <= 1u8
+        && (!node.blocking.is_empty() || !node.xread_waiters.is_empty() || !node.mpop_waiters.is_empty())
+    {
+        eng_ext_wake_after_op_standalone(mut node, group_id, payload, ts_ms)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Write Command Encoders (canonicalize relative TTLs BEFORE VSR proposal)
+// ---------------------------------------------------------------------------
+
+/// Computes an absolute millisecond expiration timestamp with overflow checking.
+priv fn eng_calc_abs_expire(now_ms: u64, val: u64, scale_ms: u64, is_rel: bool) -> u64 fails { std.Overflow } {
+    let scaled = if scale_ms == 1u64 {
+        val
+    } else {
+        std.u64.checked_mul(val, scale_ms)?
+    }
+    if is_rel {
+        std.u64.checked_add(now_ms, scaled)?
+    } else {
+        scaled
+    }
+}
+
+/// Encodes a write command targeting `gid` into a deterministic `ReplicatedOp` payload.
+/// Returns `(payload, extra_incoming_bytes)` or fails `EngEncodeErr` on parse/syntax errors.
+priv fn eng_encode_single_key_write(
+    gid: u16,
+    cmd: RespCommand,
+    now_ms: u64,
+) -> (Vec<u8>, u64) fails { EngEncodeErr } {
+    let name = cmd.args[0u64].view_of()
+
+    if cmd_eq_ascii(name, "SET") {
+        if cmd.args.len() < 3u64 {
+            fail EngEncodeErr.Msg { text: eng_arity_err_str("set") }
+        }
+        let flags: u8 = 0u8
+        let ttl_mode: u8 = ENG_TTL_CLEAR
+        let has_ttl_opt = false
+        let abs_exp: u64 = NO_EXPIRE
+        let cond_kind: u8 = 0u8
+        let cond_idx: u64 = 0u64
+        let i: u64 = 3u64
+        while i < cmd.args.len() {
+            let opt = cmd.args[i].view_of()
+            if cmd_eq_ascii(opt, "NX") {
+                if (flags & ENG_SET_XX) != 0u8 || cond_kind != 0u8 {
+                    fail EngEncodeErr.Msg { text: kv_error_message(KvError.SyntaxError) }
+                }
+                flags = flags | ENG_SET_NX
+                i += 1u64
+            } else if cmd_eq_ascii(opt, "XX") {
+                if (flags & ENG_SET_NX) != 0u8 || cond_kind != 0u8 {
+                    fail EngEncodeErr.Msg { text: kv_error_message(KvError.SyntaxError) }
+                }
+                flags = flags | ENG_SET_XX
+                i += 1u64
+            } else if cmd_eq_ascii(opt, "IFEQ")
+                || cmd_eq_ascii(opt, "IFNE")
+                || cmd_eq_ascii(opt, "IFDEQ")
+                || cmd_eq_ascii(opt, "IFDNE")
+            {
+                if cond_kind != 0u8 || (flags & (ENG_SET_NX | ENG_SET_XX)) != 0u8 || i + 1u64 >= cmd.args.len() {
+                    fail EngEncodeErr.Msg { text: kv_error_message(KvError.SyntaxError) }
+                }
+                cond_kind = if cmd_eq_ascii(opt, "IFEQ") {
+                    1u8
+                } else if cmd_eq_ascii(opt, "IFNE") {
+                    2u8
+                } else if cmd_eq_ascii(opt, "IFDEQ") {
+                    3u8
+                } else {
+                    4u8
+                }
+                cond_idx = i + 1u64
+                i += 2u64
+            } else if cmd_eq_ascii(opt, "GET") {
+                flags = flags | ENG_SET_GET
+                i += 1u64
+            } else if cmd_eq_ascii(opt, "KEEPTTL") {
+                if has_ttl_opt {
+                    fail EngEncodeErr.Msg { text: kv_error_message(KvError.SyntaxError) }
+                }
+                has_ttl_opt = true
+                ttl_mode = ENG_TTL_KEEP
+                i += 1u64
+            } else if cmd_eq_ascii(opt, "EX")
+                || cmd_eq_ascii(opt, "PX")
+                || cmd_eq_ascii(opt, "EXAT")
+                || cmd_eq_ascii(opt, "PXAT")
+            {
+                if has_ttl_opt || i + 1u64 >= cmd.args.len() {
+                    fail EngEncodeErr.Msg { text: kv_error_message(KvError.SyntaxError) }
+                }
+                has_ttl_opt = true
+                let val_res = try parse_i64_bytes(cmd.args[i + 1u64].view_of())
+                let .Ok(raw_t) = val_res else {
+                    fail EngEncodeErr.Msg { text: kv_error_message(KvError.NotInteger) }
+                }
+                let unit = if cmd_eq_ascii(opt, "EX") || cmd_eq_ascii(opt, "EXAT") { TtlUnit.Sec } else { TtlUnit.Ms }
+                let kind = if cmd_eq_ascii(opt, "EX") || cmd_eq_ascii(opt, "PX") { TtlKind.Rel } else { TtlKind.Abs }
+                match eng_validate_ttl(raw_t, unit, kind, now_ms, "set", TtlNonPos.Reject) {
+                    .Ok(.Some(exp)) => {
+                        ttl_mode = ENG_TTL_ABS
+                        abs_exp = exp
+                    },
+                    .Ok(.None) => {
+                        ttl_mode = ENG_TTL_IMMEDIATE
+                        abs_exp = 0u64
+                    },
+                    .Err(msg) => fail EngEncodeErr.Msg { text: msg.clone() },
+                }
+                i += 2u64
+            } else {
+                fail EngEncodeErr.Msg { text: kv_error_message(KvError.SyntaxError) }
+            }
+        }
+        let est = 80u64 + cmd.args[1u64].len() + cmd.args[2u64].len()
+        if cond_kind != 0u8 {
+            let b = std.bytes.Bytes.with_capacity(42u64 + cmd.args[1u64].len() + cmd.args[2u64].len() + cmd.args[cond_idx].len())
+            eng_push_op_header(mut b, gid, ENG_OP_SET_COND)
+            b.push_byte(flags)
+            b.push_byte(ttl_mode)
+            b.push_u64_le(abs_exp)
+            b.push_byte(cond_kind)
+            eng_push_len_bytes(mut b, cmd.args[cond_idx].view_of())
+            eng_push_len_bytes(mut b, cmd.args[1u64].view_of())
+            eng_push_len_bytes(mut b, cmd.args[2u64].view_of())
+            return (std.bytes.Bytes.into_vec(move b), est)
+        }
+        let b = std.bytes.Bytes.with_capacity(32u64 + cmd.args[1u64].len() + cmd.args[2u64].len())
+        eng_push_op_header(mut b, gid, ENG_OP_SET)
+        b.push_byte(flags)
+        b.push_byte(ttl_mode)
+        b.push_u64_le(abs_exp)
+        eng_push_len_bytes(mut b, cmd.args[1u64].view_of())
+        eng_push_len_bytes(mut b, cmd.args[2u64].view_of())
+        return (std.bytes.Bytes.into_vec(move b), est)
+    }
+
+    if cmd_eq_ascii(name, "GETSET") {
+        if cmd.args.len() != 3u64 {
+            fail EngEncodeErr.Msg { text: eng_arity_err_str("getset") }
+        }
+        let b = std.bytes.Bytes.with_capacity(32u64 + cmd.args[1u64].len() + cmd.args[2u64].len())
+        eng_push_op_header(mut b, gid, ENG_OP_SET)
+        b.push_byte(ENG_SET_GET)
+        b.push_byte(ENG_TTL_CLEAR)
+        b.push_u64_le(NO_EXPIRE)
+        eng_push_len_bytes(mut b, cmd.args[1u64].view_of())
+        eng_push_len_bytes(mut b, cmd.args[2u64].view_of())
+        let est = 80u64 + cmd.args[1u64].len() + cmd.args[2u64].len()
+        return (std.bytes.Bytes.into_vec(move b), est)
+    }
+
+    if cmd_eq_ascii(name, "DELEX") {
+        if cmd.args.len() != 2u64 && cmd.args.len() != 4u64 {
+            fail EngEncodeErr.Msg { text: eng_arity_err_str("delex") }
+        }
+        let cond_kind: u8 = 0u8
+        let cond_slice: [u8] = b""
+        if cmd.args.len() == 4u64 {
+            let co = cmd.args[2u64].view_of()
+            cond_slice = cmd.args[3u64].view_of()
+            if cmd_eq_ascii(co, "IFEQ") {
+                cond_kind = 1u8
+            } else if cmd_eq_ascii(co, "IFNE") {
+                cond_kind = 2u8
+            } else if cmd_eq_ascii(co, "IFDEQ") {
+                cond_kind = 3u8
+            } else if cmd_eq_ascii(co, "IFDNE") {
+                cond_kind = 4u8
+            } else {
+                fail EngEncodeErr.Msg { text: kv_error_message(KvError.SyntaxError) }
+            }
+        }
+        let b = std.bytes.Bytes.with_capacity(20u64 + cmd.args[1u64].len() + cond_slice.len())
+        eng_push_op_header(mut b, gid, ENG_OP_DELEX)
+        b.push_byte(cond_kind)
+        eng_push_len_bytes(mut b, cond_slice)
+        eng_push_len_bytes(mut b, cmd.args[1u64].view_of())
+        return (std.bytes.Bytes.into_vec(move b), 0u64)
+    }
+
+    if cmd_eq_ascii(name, "SETNX") {
+        if cmd.args.len() != 3u64 {
+            fail EngEncodeErr.Msg { text: eng_arity_err_str("setnx") }
+        }
+        let b = std.bytes.Bytes.with_capacity(32u64 + cmd.args[1u64].len() + cmd.args[2u64].len())
+        eng_push_op_header(mut b, gid, ENG_OP_SET)
+        b.push_byte(ENG_SET_NX | ENG_SET_INT_REPLY)
+        b.push_byte(ENG_TTL_CLEAR)
+        b.push_u64_le(NO_EXPIRE)
+        eng_push_len_bytes(mut b, cmd.args[1u64].view_of())
+        eng_push_len_bytes(mut b, cmd.args[2u64].view_of())
+        let est = 80u64 + cmd.args[1u64].len() + cmd.args[2u64].len()
+        return (std.bytes.Bytes.into_vec(move b), est)
+    }
+
+    if cmd_eq_ascii(name, "SETEX") || cmd_eq_ascii(name, "PSETEX") {
+        let is_ms = cmd_eq_ascii(name, "PSETEX")
+        let cmd_l = if is_ms { "psetex" } else { "setex" }
+        if cmd.args.len() != 4u64 {
+            fail EngEncodeErr.Msg { text: eng_arity_err_str(cmd_l) }
+        }
+        let val_res = try parse_i64_bytes(cmd.args[2u64].view_of())
+        let .Ok(raw_t) = val_res else {
+            fail EngEncodeErr.Msg { text: kv_error_message(KvError.NotInteger) }
+        }
+        let unit = if is_ms { TtlUnit.Ms } else { TtlUnit.Sec }
+        let abs_exp: u64 = match eng_validate_ttl(raw_t, unit, TtlKind.Rel, now_ms, cmd_l, TtlNonPos.Reject) {
+            .Ok(.Some(exp)) => exp,
+            .Ok(.None) => fail EngEncodeErr.Msg { text: "ERR invalid expire time in '$cmd_l' command" },
+            .Err(msg) => fail EngEncodeErr.Msg { text: msg.clone() },
+        }
+        let b = std.bytes.Bytes.with_capacity(32u64 + cmd.args[1u64].len() + cmd.args[3u64].len())
+        eng_push_op_header(mut b, gid, ENG_OP_SET)
+        b.push_byte(0u8)
+        b.push_byte(ENG_TTL_ABS)
+        b.push_u64_le(abs_exp)
+        eng_push_len_bytes(mut b, cmd.args[1u64].view_of())
+        eng_push_len_bytes(mut b, cmd.args[3u64].view_of())
+        let est = 80u64 + cmd.args[1u64].len() + cmd.args[3u64].len()
+        return (std.bytes.Bytes.into_vec(move b), est)
+    }
+
+    if cmd_eq_ascii(name, "INCR") || cmd_eq_ascii(name, "DECR") {
+        let is_incr = cmd_eq_ascii(name, "INCR")
+        let cmd_l = if is_incr { "incr" } else { "decr" }
+        if cmd.args.len() < 2u64 || (!is_incr && cmd.args.len() != 2u64) {
+            fail EngEncodeErr.Msg { text: eng_arity_err_str(cmd_l) }
+        }
+        let delta = if is_incr { 1i64 } else { -1i64 }
+        if cmd.args.len() == 2u64 {
+            let b = std.bytes.Bytes.with_capacity(20u64 + cmd.args[1u64].len())
+            eng_push_op_header(mut b, gid, ENG_OP_INCRBY)
+            b.push_u64_le(delta.to_u64())
+            eng_push_len_bytes(mut b, cmd.args[1u64].view_of())
+            return (std.bytes.Bytes.into_vec(move b), 72u64 + cmd.args[1u64].len())
+        }
+        let ttl_mode: u8 = ENG_TTL_KEEP
+        let abs_exp: u64 = NO_EXPIRE
+        let opt = cmd.args[2u64].view_of()
+        if cmd_eq_ascii(opt, "KEEPTTL") {
+            if cmd.args.len() != 3u64 {
+                fail EngEncodeErr.Msg { text: kv_error_message(KvError.SyntaxError) }
+            }
+            ttl_mode = ENG_TTL_KEEP
+        } else if cmd_eq_ascii(opt, "EX")
+            || cmd_eq_ascii(opt, "PX")
+            || cmd_eq_ascii(opt, "EXAT")
+            || cmd_eq_ascii(opt, "PXAT")
+        {
+            if cmd.args.len() != 4u64 {
+                fail EngEncodeErr.Msg { text: kv_error_message(KvError.SyntaxError) }
+            }
+            let val_res = try parse_i64_bytes(cmd.args[3u64].view_of())
+            let .Ok(raw_t) = val_res else {
+                fail EngEncodeErr.Msg { text: kv_error_message(KvError.NotInteger) }
+            }
+            let unit = if cmd_eq_ascii(opt, "EX") || cmd_eq_ascii(opt, "EXAT") { TtlUnit.Sec } else { TtlUnit.Ms }
+            let kind = if cmd_eq_ascii(opt, "EX") || cmd_eq_ascii(opt, "PX") { TtlKind.Rel } else { TtlKind.Abs }
+            match eng_validate_ttl(raw_t, unit, kind, now_ms, cmd_l, TtlNonPos.Reject) {
+                .Ok(.Some(exp)) => {
+                    ttl_mode = ENG_TTL_ABS
+                    abs_exp = exp
+                },
+                .Ok(.None) => {
+                    ttl_mode = ENG_TTL_IMMEDIATE
+                    abs_exp = 0u64
+                },
+                .Err(msg) => fail EngEncodeErr.Msg { text: msg.clone() },
+            }
+        } else {
+            fail EngEncodeErr.Msg { text: kv_error_message(KvError.SyntaxError) }
+        }
+        let b = std.bytes.Bytes.with_capacity(32u64 + cmd.args[1u64].len())
+        eng_push_op_header(mut b, gid, ENG_OP_INCRBY_EX)
+        b.push_u64_le(delta.to_u64())
+        b.push_byte(ttl_mode)
+        b.push_u64_le(abs_exp)
+        eng_push_len_bytes(mut b, cmd.args[1u64].view_of())
+        return (std.bytes.Bytes.into_vec(move b), 72u64 + cmd.args[1u64].len())
+    }
+
+    if cmd_eq_ascii(name, "INCRBY") || cmd_eq_ascii(name, "DECRBY") {
+        let is_decr = cmd_eq_ascii(name, "DECRBY")
+        let cmd_l = if is_decr { "decrby" } else { "incrby" }
+        if cmd.args.len() < 3u64 || (is_decr && cmd.args.len() != 3u64) {
+            fail EngEncodeErr.Msg { text: eng_arity_err_str(cmd_l) }
+        }
+        let d_res = try parse_i64_bytes(cmd.args[2u64].view_of())
+        let .Ok(raw_d) = d_res else {
+            fail EngEncodeErr.Msg { text: kv_error_message(KvError.NotInteger) }
+        }
+        let delta: i64 = if is_decr {
+            match try std.i64.checked_neg(raw_d) {
+                .Ok(nd) => nd,
+                .Err(_) => fail EngEncodeErr.Msg { text: kv_error_message(KvError.NotInteger) },
+            }
+        } else {
+            raw_d
+        }
+        if cmd.args.len() == 3u64 {
+            let b = std.bytes.Bytes.with_capacity(20u64 + cmd.args[1u64].len())
+            eng_push_op_header(mut b, gid, ENG_OP_INCRBY)
+            b.push_u64_le(delta.to_u64())
+            eng_push_len_bytes(mut b, cmd.args[1u64].view_of())
+            return (std.bytes.Bytes.into_vec(move b), 72u64 + cmd.args[1u64].len())
+        }
+        let ttl_mode: u8 = ENG_TTL_KEEP
+        let abs_exp: u64 = NO_EXPIRE
+        let opt = cmd.args[3u64].view_of()
+        if cmd_eq_ascii(opt, "KEEPTTL") {
+            if cmd.args.len() != 4u64 {
+                fail EngEncodeErr.Msg { text: kv_error_message(KvError.SyntaxError) }
+            }
+            ttl_mode = ENG_TTL_KEEP
+        } else if cmd_eq_ascii(opt, "EX")
+            || cmd_eq_ascii(opt, "PX")
+            || cmd_eq_ascii(opt, "EXAT")
+            || cmd_eq_ascii(opt, "PXAT")
+        {
+            if cmd.args.len() != 5u64 {
+                fail EngEncodeErr.Msg { text: kv_error_message(KvError.SyntaxError) }
+            }
+            let val_res = try parse_i64_bytes(cmd.args[4u64].view_of())
+            let .Ok(raw_t) = val_res else {
+                fail EngEncodeErr.Msg { text: kv_error_message(KvError.NotInteger) }
+            }
+            let unit = if cmd_eq_ascii(opt, "EX") || cmd_eq_ascii(opt, "EXAT") { TtlUnit.Sec } else { TtlUnit.Ms }
+            let kind = if cmd_eq_ascii(opt, "EX") || cmd_eq_ascii(opt, "PX") { TtlKind.Rel } else { TtlKind.Abs }
+            match eng_validate_ttl(raw_t, unit, kind, now_ms, cmd_l, TtlNonPos.Reject) {
+                .Ok(.Some(exp)) => {
+                    ttl_mode = ENG_TTL_ABS
+                    abs_exp = exp
+                },
+                .Ok(.None) => {
+                    ttl_mode = ENG_TTL_IMMEDIATE
+                    abs_exp = 0u64
+                },
+                .Err(msg) => fail EngEncodeErr.Msg { text: msg.clone() },
+            }
+        } else {
+            fail EngEncodeErr.Msg { text: kv_error_message(KvError.SyntaxError) }
+        }
+        let b = std.bytes.Bytes.with_capacity(32u64 + cmd.args[1u64].len())
+        eng_push_op_header(mut b, gid, ENG_OP_INCRBY_EX)
+        b.push_u64_le(delta.to_u64())
+        b.push_byte(ttl_mode)
+        b.push_u64_le(abs_exp)
+        eng_push_len_bytes(mut b, cmd.args[1u64].view_of())
+        return (std.bytes.Bytes.into_vec(move b), 72u64 + cmd.args[1u64].len())
+    }
+
+    if cmd_eq_ascii(name, "APPEND") {
+        if cmd.args.len() != 3u64 {
+            fail EngEncodeErr.Msg { text: eng_arity_err_str("append") }
+        }
+        let b = std.bytes.Bytes.with_capacity(16u64 + cmd.args[1u64].len() + cmd.args[2u64].len())
+        eng_push_op_header(mut b, gid, ENG_OP_APPEND)
+        eng_push_len_bytes(mut b, cmd.args[1u64].view_of())
+        eng_push_len_bytes(mut b, cmd.args[2u64].view_of())
+        return (std.bytes.Bytes.into_vec(move b), 80u64 + cmd.args[1u64].len() + cmd.args[2u64].len())
+    }
+
+    if cmd_eq_ascii(name, "SETRANGE") {
+        if cmd.args.len() != 4u64 {
+            fail EngEncodeErr.Msg { text: eng_arity_err_str("setrange") }
+        }
+        let .Ok(off_i) = try parse_i64_bytes(cmd.args[2u64].view_of()) else {
+            fail EngEncodeErr.Msg { text: kv_error_message(KvError.NotInteger) }
+        }
+        if off_i < 0i64 {
+            fail EngEncodeErr.Msg { text: "ERR offset is out of range" }
+        }
+        let off = off_i.to_u64()
+        let vlen = cmd.args[3u64].len()
+        if off > MAX_BITMAP_BYTES || vlen > MAX_BITMAP_BYTES - off {
+            fail EngEncodeErr.Msg { text: "ERR string exceeds maximum allowed size" }
+        }
+        let b = std.bytes.Bytes.with_capacity(24u64 + cmd.args[1u64].len() + vlen)
+        eng_push_op_header(mut b, gid, ENG_OP_SETRANGE)
+        b.push_u64_le(off)
+        eng_push_len_bytes(mut b, cmd.args[1u64].view_of())
+        eng_push_len_bytes(mut b, cmd.args[3u64].view_of())
+        return (std.bytes.Bytes.into_vec(move b), 64u64 + cmd.args[1u64].len() + off + vlen)
+    }
+
+    if cmd_eq_ascii(name, "GETDEL") {
+        if cmd.args.len() != 2u64 {
+            fail EngEncodeErr.Msg { text: eng_arity_err_str("getdel") }
+        }
+        let b = std.bytes.Bytes.with_capacity(12u64 + cmd.args[1u64].len())
+        eng_push_op_header(mut b, gid, ENG_OP_GETDEL)
+        eng_push_len_bytes(mut b, cmd.args[1u64].view_of())
+        return (std.bytes.Bytes.into_vec(move b), 0u64)
+    }
+
+    if cmd_eq_ascii(name, "GETEX") {
+        if cmd.args.len() < 2u64 {
+            fail EngEncodeErr.Msg { text: eng_arity_err_str("getex") }
+        }
+        let ttl_mode = ENG_TTL_KEEP
+        let abs_exp = NO_EXPIRE
+        if cmd.args.len() == 3u64 {
+            if cmd_eq_ascii(cmd.args[2u64].view_of(), "PERSIST") {
+                ttl_mode = ENG_TTL_CLEAR
+            } else {
+                fail EngEncodeErr.Msg { text: kv_error_message(KvError.SyntaxError) }
+            }
+        } else if cmd.args.len() == 4u64 {
+            let opt = cmd.args[2u64].view_of()
+            if !cmd_eq_ascii(opt, "EX") && !cmd_eq_ascii(opt, "PX") && !cmd_eq_ascii(opt, "EXAT") && !cmd_eq_ascii(opt, "PXAT") {
+                fail EngEncodeErr.Msg { text: kv_error_message(KvError.SyntaxError) }
+            }
+            let val_res = try parse_i64_bytes(cmd.args[3u64].view_of())
+            let .Ok(raw_t) = val_res else {
+                fail EngEncodeErr.Msg { text: kv_error_message(KvError.NotInteger) }
+            }
+            let unit = if cmd_eq_ascii(opt, "EX") || cmd_eq_ascii(opt, "EXAT") { TtlUnit.Sec } else { TtlUnit.Ms }
+            let kind = if cmd_eq_ascii(opt, "EX") || cmd_eq_ascii(opt, "PX") { TtlKind.Rel } else { TtlKind.Abs }
+            match eng_validate_ttl(raw_t, unit, kind, now_ms, "getex", TtlNonPos.Reject) {
+                .Ok(.Some(exp)) => {
+                    ttl_mode = ENG_TTL_ABS
+                    abs_exp = exp
+                },
+                .Ok(.None) => {
+                    ttl_mode = ENG_TTL_IMMEDIATE
+                    abs_exp = 0u64
+                },
+                .Err(msg) => fail EngEncodeErr.Msg { text: msg.clone() },
+            }
+        } else if cmd.args.len() > 4u64 {
+            fail EngEncodeErr.Msg { text: kv_error_message(KvError.SyntaxError) }
+        }
+        let b = std.bytes.Bytes.with_capacity(20u64 + cmd.args[1u64].len())
+        eng_push_op_header(mut b, gid, ENG_OP_GETEX)
+        b.push_byte(ttl_mode)
+        b.push_u64_le(abs_exp)
+        eng_push_len_bytes(mut b, cmd.args[1u64].view_of())
+        return (std.bytes.Bytes.into_vec(move b), 0u64)
+    }
+
+    if cmd_eq_ascii(name, "EXPIRE")
+        || cmd_eq_ascii(name, "PEXPIRE")
+        || cmd_eq_ascii(name, "EXPIREAT")
+        || cmd_eq_ascii(name, "PEXPIREAT")
+    {
+        let cmd_l = eng_cmd_lower_ascii(name)
+        if cmd.args.len() < 3u64 || cmd.args.len() > 4u64 {
+            fail EngEncodeErr.Msg { text: eng_arity_err_str(cmd_l) }
+        }
+        let val_res = try parse_i64_bytes(cmd.args[2u64].view_of())
+        let .Ok(raw_t) = val_res else {
+            fail EngEncodeErr.Msg { text: kv_error_message(KvError.NotInteger) }
+        }
+        let cond = ENG_COND_NONE
+        if cmd.args.len() == 4u64 {
+            let co = cmd.args[3u64].view_of()
+            if cmd_eq_ascii(co, "NX") {
+                cond = ENG_COND_NX
+            } else if cmd_eq_ascii(co, "XX") {
+                cond = ENG_COND_XX
+            } else if cmd_eq_ascii(co, "GT") {
+                cond = ENG_COND_GT
+            } else if cmd_eq_ascii(co, "LT") {
+                cond = ENG_COND_LT
+            } else {
+                fail EngEncodeErr.Msg { text: kv_error_message(KvError.SyntaxError) }
+            }
+        }
+        let unit = if cmd_eq_ascii(name, "EXPIRE") || cmd_eq_ascii(name, "EXPIREAT") { TtlUnit.Sec } else { TtlUnit.Ms }
+        let kind = if cmd_eq_ascii(name, "EXPIRE") || cmd_eq_ascii(name, "PEXPIRE") { TtlKind.Rel } else { TtlKind.Abs }
+        let immediate: u8 = 0u8
+        let abs_exp: u64 = 0u64
+        match eng_validate_ttl(raw_t, unit, kind, now_ms, cmd_l, TtlNonPos.Delete) {
+            .Ok(.Some(exp)) => {
+                abs_exp = exp
+            },
+            .Ok(.None) => {
+                immediate = 1u8
+            },
+            .Err(msg) => fail EngEncodeErr.Msg { text: msg.clone() },
+        }
+        let b = std.bytes.Bytes.with_capacity(20u64 + cmd.args[1u64].len())
+        eng_push_op_header(mut b, gid, ENG_OP_EXPIRE)
+        b.push_byte(cond)
+        b.push_byte(immediate)
+        b.push_u64_le(abs_exp)
+        eng_push_len_bytes(mut b, cmd.args[1u64].view_of())
+        return (std.bytes.Bytes.into_vec(move b), 0u64)
+    }
+
+    if cmd_eq_ascii(name, "PERSIST") {
+        if cmd.args.len() != 2u64 {
+            fail EngEncodeErr.Msg { text: eng_arity_err_str("persist") }
+        }
+        let b = std.bytes.Bytes.with_capacity(12u64 + cmd.args[1u64].len())
+        eng_push_op_header(mut b, gid, ENG_OP_PERSIST)
+        eng_push_len_bytes(mut b, cmd.args[1u64].view_of())
+        return (std.bytes.Bytes.into_vec(move b), 0u64)
+    }
+
+    if cmd_eq_ascii(name, "HSET") {
+        if cmd.args.len() < 4u64 || ((cmd.args.len() - 2u64) % 2u64) != 0u64 {
+            fail EngEncodeErr.Msg { text: eng_arity_err_str("hset") }
+        }
+        let pair_cnt = (cmd.args.len() - 2u64) / 2u64
+        let b = std.bytes.Bytes.with_capacity(32u64 + cmd.args[1u64].len())
+        eng_push_op_header(mut b, gid, ENG_OP_HSET)
+        eng_push_len_bytes(mut b, cmd.args[1u64].view_of())
+        b.push_u32_le(pair_cnt.to_u32())
+        let est: u64 = 64u64 + cmd.args[1u64].len()
+        let idx: u64 = 2u64
+        while idx + 1u64 < cmd.args.len() {
+            eng_push_len_bytes(mut b, cmd.args[idx].view_of())
+            eng_push_len_bytes(mut b, cmd.args[idx + 1u64].view_of())
+            est += 16u64 + cmd.args[idx].len() + cmd.args[idx + 1u64].len()
+            idx += 2u64
+        }
+        return (std.bytes.Bytes.into_vec(move b), est)
+    }
+
+    if cmd_eq_ascii(name, "HDEL") {
+        if cmd.args.len() < 3u64 {
+            fail EngEncodeErr.Msg { text: eng_arity_err_str("hdel") }
+        }
+        let cnt = cmd.args.len() - 2u64
+        let b = std.bytes.Bytes.with_capacity(24u64 + cmd.args[1u64].len())
+        eng_push_op_header(mut b, gid, ENG_OP_HDEL)
+        eng_push_len_bytes(mut b, cmd.args[1u64].view_of())
+        b.push_u32_le(cnt.to_u32())
+        for i in 2u64..cmd.args.len() {
+            eng_push_len_bytes(mut b, cmd.args[i].view_of())
+        }
+        return (std.bytes.Bytes.into_vec(move b), 0u64)
+    }
+
+    if cmd_eq_ascii(name, "HEXPIRE")
+        || cmd_eq_ascii(name, "HPEXPIRE")
+        || cmd_eq_ascii(name, "HEXPIREAT")
+        || cmd_eq_ascii(name, "HPEXPIREAT")
+    {
+        // HEXPIRE/HPEXPIRE/HEXPIREAT/HPEXPIREAT key ttl [NX|XX|GT|LT] FIELDS numfields field [field ...]
+        let cmd_l = eng_cmd_lower_ascii(name)
+        if cmd.args.len() < 6u64 {
+            fail EngEncodeErr.Msg { text: eng_arity_err_str(cmd_l) }
+        }
+        let sec_res = try parse_i64_bytes(cmd.args[2u64].view_of())
+        let .Ok(raw_t) = sec_res else {
+            fail EngEncodeErr.Msg { text: kv_error_message(KvError.NotInteger) }
+        }
+        let cond = ENG_COND_NONE
+        let pos: u64 = 3u64
+        if !cmd_eq_ascii(cmd.args[pos].view_of(), "FIELDS") {
+            let co = cmd.args[pos].view_of()
+            if cmd_eq_ascii(co, "NX") {
+                cond = ENG_COND_NX
+            } else if cmd_eq_ascii(co, "XX") {
+                cond = ENG_COND_XX
+            } else if cmd_eq_ascii(co, "GT") {
+                cond = ENG_COND_GT
+            } else if cmd_eq_ascii(co, "LT") {
+                cond = ENG_COND_LT
+            } else {
+                fail EngEncodeErr.Msg { text: kv_error_message(KvError.SyntaxError) }
+            }
+            pos += 1u64
+        }
+        if pos + 2u64 >= cmd.args.len() || !cmd_eq_ascii(cmd.args[pos].view_of(), "FIELDS") {
+            fail EngEncodeErr.Msg { text: kv_error_message(KvError.SyntaxError) }
+        }
+        let nf_res = try parse_u64_bytes(cmd.args[pos + 1u64].view_of())
+        let .Ok(nfields) = nf_res else {
+            fail EngEncodeErr.Msg { text: kv_error_message(KvError.NotInteger) }
+        }
+        let fields_start = pos + 2u64
+        if nfields == 0u64 || cmd.args.len() != fields_start + nfields {
+            fail EngEncodeErr.Msg { text: "ERR The `numfields` parameter must match the number of arguments" }
+        }
+        let unit = if cmd_eq_ascii(name, "HEXPIRE") || cmd_eq_ascii(name, "HEXPIREAT") { TtlUnit.Sec } else { TtlUnit.Ms }
+        let kind = if cmd_eq_ascii(name, "HEXPIRE") || cmd_eq_ascii(name, "HPEXPIRE") { TtlKind.Rel } else { TtlKind.Abs }
+        let immediate: u8 = 0u8
+        let abs_exp: u64 = 0u64
+        match eng_validate_ttl(raw_t, unit, kind, now_ms, cmd_l, TtlNonPos.Delete) {
+            .Ok(.Some(exp)) => {
+                abs_exp = exp
+            },
+            .Ok(.None) => {
+                immediate = 1u8
+            },
+            .Err(msg) => fail EngEncodeErr.Msg { text: msg.clone() },
+        }
+        let b = std.bytes.Bytes.with_capacity(32u64 + cmd.args[1u64].len())
+        eng_push_op_header(mut b, gid, ENG_OP_HEXPIRE)
+        b.push_byte(cond)
+        b.push_byte(immediate)
+        b.push_u64_le(abs_exp)
+        eng_push_len_bytes(mut b, cmd.args[1u64].view_of())
+        b.push_u32_le(nfields.to_u32())
+        for i in fields_start..cmd.args.len() {
+            eng_push_len_bytes(mut b, cmd.args[i].view_of())
+        }
+        return (std.bytes.Bytes.into_vec(move b), 0u64)
+    }
+
+    if cmd_eq_ascii(name, "SADD") || cmd_eq_ascii(name, "SREM") {
+        let is_add = cmd_eq_ascii(name, "SADD")
+        if cmd.args.len() < 3u64 {
+            fail EngEncodeErr.Msg { text: eng_arity_err_str(if is_add { "sadd" } else { "srem" }) }
+        }
+        let cnt = cmd.args.len() - 2u64
+        let b = std.bytes.Bytes.with_capacity(24u64 + cmd.args[1u64].len())
+        eng_push_op_header(mut b, gid, if is_add { ENG_OP_SADD } else { ENG_OP_SREM })
+        eng_push_len_bytes(mut b, cmd.args[1u64].view_of())
+        b.push_u32_le(cnt.to_u32())
+        let est: u64 = if is_add { 64u64 + cmd.args[1u64].len() } else { 0u64 }
+        for i in 2u64..cmd.args.len() {
+            eng_push_len_bytes(mut b, cmd.args[i].view_of())
+            if is_add {
+                est += 16u64 + cmd.args[i].len()
+            }
+        }
+        return (std.bytes.Bytes.into_vec(move b), est)
+    }
+
+    if cmd_eq_ascii(name, "LPUSH") || cmd_eq_ascii(name, "RPUSH") {
+        let is_left = cmd_eq_ascii(name, "LPUSH")
+        if cmd.args.len() < 3u64 {
+            fail EngEncodeErr.Msg { text: eng_arity_err_str(if is_left { "lpush" } else { "rpush" }) }
+        }
+        let cnt = cmd.args.len() - 2u64
+        let b = std.bytes.Bytes.with_capacity(24u64 + cmd.args[1u64].len())
+        eng_push_op_header(mut b, gid, if is_left { ENG_OP_LPUSH } else { ENG_OP_RPUSH })
+        eng_push_len_bytes(mut b, cmd.args[1u64].view_of())
+        b.push_u32_le(cnt.to_u32())
+        let est: u64 = 64u64 + cmd.args[1u64].len()
+        for i in 2u64..cmd.args.len() {
+            eng_push_len_bytes(mut b, cmd.args[i].view_of())
+            est += 16u64 + cmd.args[i].len()
+        }
+        return (std.bytes.Bytes.into_vec(move b), est)
+    }
+
+    if cmd_eq_ascii(name, "LPOP") || cmd_eq_ascii(name, "RPOP") {
+        let is_left = cmd_eq_ascii(name, "LPOP")
+        if cmd.args.len() < 2u64 || cmd.args.len() > 3u64 {
+            fail EngEncodeErr.Msg { text: eng_arity_err_str(if is_left { "lpop" } else { "rpop" }) }
+        }
+        let has_count: u8 = 0u8
+        let count: u64 = 1u64
+        if cmd.args.len() == 3u64 {
+            let c_res = try parse_u64_bytes(cmd.args[2u64].view_of())
+            let .Ok(c) = c_res else {
+                fail EngEncodeErr.Msg { text: "ERR value is out of range, must be positive" }
+            }
+            has_count = 1u8
+            count = c
+        }
+        let b = std.bytes.Bytes.with_capacity(20u64 + cmd.args[1u64].len())
+        eng_push_op_header(mut b, gid, if is_left { ENG_OP_LPOP } else { ENG_OP_RPOP })
+        b.push_byte(has_count)
+        b.push_u64_le(count)
+        eng_push_len_bytes(mut b, cmd.args[1u64].view_of())
+        return (std.bytes.Bytes.into_vec(move b), 0u64)
+    }
+
+    if cmd_eq_ascii(name, "ZADD") {
+        if cmd.args.len() < 4u64 {
+            fail EngEncodeErr.Msg { text: eng_arity_err_str("zadd") }
+        }
+        let flags: u8 = 0u8
+        let pos: u64 = 2u64
+        while pos < cmd.args.len() {
+            let tok = cmd.args[pos].view_of()
+            if cmd_eq_ascii(tok, "NX") {
+                flags = flags | ENG_ZADD_NX
+                pos += 1u64
+            } else if cmd_eq_ascii(tok, "XX") {
+                flags = flags | ENG_ZADD_XX
+                pos += 1u64
+            } else if cmd_eq_ascii(tok, "GT") {
+                flags = flags | ENG_ZADD_GT
+                pos += 1u64
+            } else if cmd_eq_ascii(tok, "LT") {
+                flags = flags | ENG_ZADD_LT
+                pos += 1u64
+            } else if cmd_eq_ascii(tok, "CH") {
+                flags = flags | ENG_ZADD_CH
+                pos += 1u64
+            } else {
+                break
+            }
+        }
+        if ((flags & ENG_ZADD_NX) != 0u8 && (flags & ENG_ZADD_XX) != 0u8)
+            || ((flags & ENG_ZADD_GT) != 0u8 && (flags & ENG_ZADD_LT) != 0u8)
+            || ((flags & ENG_ZADD_NX) != 0u8 && ((flags & ENG_ZADD_GT) != 0u8 || (flags & ENG_ZADD_LT) != 0u8))
+        {
+            fail EngEncodeErr.Msg { text: kv_error_message(KvError.SyntaxError) }
+        }
+        let rem = cmd.args.len() - pos
+        if rem < 2u64 || (rem % 2u64) != 0u64 {
+            fail EngEncodeErr.Msg { text: kv_error_message(KvError.SyntaxError) }
+        }
+        let pair_cnt = rem / 2u64
+        let b = std.bytes.Bytes.with_capacity(32u64 + cmd.args[1u64].len())
+        eng_push_op_header(mut b, gid, ENG_OP_ZADD)
+        b.push_byte(flags)
+        eng_push_len_bytes(mut b, cmd.args[1u64].view_of())
+        b.push_u32_le(pair_cnt.to_u32())
+        let est: u64 = 64u64 + cmd.args[1u64].len()
+        let idx = pos
+        while idx + 1u64 < cmd.args.len() {
+            let sc_res = try parse_f64_bytes(cmd.args[idx].view_of())
+            let .Ok(sc) = sc_res else {
+                fail EngEncodeErr.Msg { text: kv_error_message(KvError.NotFloat) }
+            }
+            b.push_u64_le(std.f64.to_bits(sc))
+            eng_push_len_bytes(mut b, cmd.args[idx + 1u64].view_of())
+            est += 24u64 + cmd.args[idx + 1u64].len()
+            idx += 2u64
+        }
+        return (std.bytes.Bytes.into_vec(move b), est)
+    }
+
+    if cmd_eq_ascii(name, "ZREM") {
+        if cmd.args.len() < 3u64 {
+            fail EngEncodeErr.Msg { text: eng_arity_err_str("zrem") }
+        }
+        let cnt = cmd.args.len() - 2u64
+        let b = std.bytes.Bytes.with_capacity(24u64 + cmd.args[1u64].len())
+        eng_push_op_header(mut b, gid, ENG_OP_ZREM)
+        eng_push_len_bytes(mut b, cmd.args[1u64].view_of())
+        b.push_u32_le(cnt.to_u32())
+        for i in 2u64..cmd.args.len() {
+            eng_push_len_bytes(mut b, cmd.args[i].view_of())
+        }
+        return (std.bytes.Bytes.into_vec(move b), 0u64)
+    }
+
+    if cmd_eq_ascii(name, "ZINCRBY") {
+        if cmd.args.len() != 4u64 {
+            fail EngEncodeErr.Msg { text: eng_arity_err_str("zincrby") }
+        }
+        let d_res = try parse_f64_bytes(cmd.args[2u64].view_of())
+        let .Ok(delta) = d_res else {
+            fail EngEncodeErr.Msg { text: kv_error_message(KvError.NotFloat) }
+        }
+        let b = std.bytes.Bytes.with_capacity(24u64 + cmd.args[1u64].len() + cmd.args[3u64].len())
+        eng_push_op_header(mut b, gid, ENG_OP_ZINCRBY)
+        b.push_u64_le(std.f64.to_bits(delta))
+        eng_push_len_bytes(mut b, cmd.args[1u64].view_of())
+        eng_push_len_bytes(mut b, cmd.args[3u64].view_of())
+        return (std.bytes.Bytes.into_vec(move b), 80u64 + cmd.args[1u64].len() + cmd.args[3u64].len())
+    }
+
+    fail EngEncodeErr.Msg { text: kv_error_message(KvError.InternalError) }
+}
+
+/// Returns `true` if `name` is a single-key replicated write command handled by `eng_encode_single_key_write`.
+priv fn eng_is_single_key_write_cmd(name: [u8]) -> bool {
+    cmd_eq_ascii(name, "SET")
+        || cmd_eq_ascii(name, "GETSET")
+        || cmd_eq_ascii(name, "DELEX")
+        || cmd_eq_ascii(name, "SETNX")
+        || cmd_eq_ascii(name, "SETEX")
+        || cmd_eq_ascii(name, "PSETEX")
+        || cmd_eq_ascii(name, "INCR")
+        || cmd_eq_ascii(name, "DECR")
+        || cmd_eq_ascii(name, "INCRBY")
+        || cmd_eq_ascii(name, "DECRBY")
+        || cmd_eq_ascii(name, "APPEND")
+        || cmd_eq_ascii(name, "SETRANGE")
+        || cmd_eq_ascii(name, "GETDEL")
+        || cmd_eq_ascii(name, "GETEX")
+        || cmd_eq_ascii(name, "EXPIRE")
+        || cmd_eq_ascii(name, "PEXPIRE")
+        || cmd_eq_ascii(name, "EXPIREAT")
+        || cmd_eq_ascii(name, "PEXPIREAT")
+        || cmd_eq_ascii(name, "PERSIST")
+        || cmd_eq_ascii(name, "HSET")
+        || cmd_eq_ascii(name, "HDEL")
+        || cmd_eq_ascii(name, "HEXPIRE")
+        || cmd_eq_ascii(name, "HPEXPIRE")
+        || cmd_eq_ascii(name, "HEXPIREAT")
+        || cmd_eq_ascii(name, "HPEXPIREAT")
+        || cmd_eq_ascii(name, "SADD")
+        || cmd_eq_ascii(name, "SREM")
+        || cmd_eq_ascii(name, "LPUSH")
+        || cmd_eq_ascii(name, "RPUSH")
+        || cmd_eq_ascii(name, "LPOP")
+        || cmd_eq_ascii(name, "RPOP")
+        || cmd_eq_ascii(name, "ZADD")
+        || cmd_eq_ascii(name, "ZREM")
+        || cmd_eq_ascii(name, "ZINCRBY")
+}
+
+/// Returns `true` if `name` is a single-key read command handled by `eng_exec_read_on_store`.
+priv fn eng_is_single_key_read_cmd(name: [u8]) -> bool {
+    cmd_eq_ascii(name, "GET")
+        || cmd_eq_ascii(name, "STRLEN")
+        || cmd_eq_ascii(name, "GETRANGE")
+        || cmd_eq_ascii(name, "TTL")
+        || cmd_eq_ascii(name, "PTTL")
+        || cmd_eq_ascii(name, "EXPIRETIME")
+        || cmd_eq_ascii(name, "PEXPIRETIME")
+        || cmd_eq_ascii(name, "TYPE")
+        || cmd_eq_ascii(name, "HGET")
+        || cmd_eq_ascii(name, "HLEN")
+        || cmd_eq_ascii(name, "HEXISTS")
+        || cmd_eq_ascii(name, "HGETALL")
+        || cmd_eq_ascii(name, "HMGET")
+        || cmd_eq_ascii(name, "HKEYS")
+        || cmd_eq_ascii(name, "HVALS")
+        || cmd_eq_ascii(name, "HTTL")
+        || cmd_eq_ascii(name, "HPTTL")
+        || cmd_eq_ascii(name, "SISMEMBER")
+        || cmd_eq_ascii(name, "SCARD")
+        || cmd_eq_ascii(name, "SMEMBERS")
+        || cmd_eq_ascii(name, "LLEN")
+        || cmd_eq_ascii(name, "LRANGE")
+        || cmd_eq_ascii(name, "LINDEX")
+        || cmd_eq_ascii(name, "ZSCORE")
+        || cmd_eq_ascii(name, "ZMSCORE")
+        || cmd_eq_ascii(name, "ZRANK")
+        || cmd_eq_ascii(name, "ZREVRANK")
+        || cmd_eq_ascii(name, "ZCARD")
+        || cmd_eq_ascii(name, "ZRANGE")
+        || cmd_eq_ascii(name, "ZREVRANGE")
+        || cmd_eq_ascii(name, "ZRANGEBYSCORE")
+        || cmd_eq_ascii(name, "ZREVRANGEBYSCORE")
+        || cmd_eq_ascii(name, "ZRANGEBYLEX")
+        || cmd_eq_ascii(name, "ZREVRANGEBYLEX")
+        || cmd_eq_ascii(name, "ZLEXCOUNT")
+}
+
+// ---------------------------------------------------------------------------
+// VSR Effect Draining & Replication Helpers
+// ---------------------------------------------------------------------------
+
+/// Removes and returns the `PendingWaiter` matching `(group_id, op)`, if any.
+priv fn eng_take_waiter(mut node: SolenNode, group_id: u16, op: u64) -> Option<PendingWaiter> {
+    for i in 0u64..node.pending.len() {
+        if node.pending[i].group_id == group_id && node.pending[i].op == op {
+            let w = node.pending[i]
+            let last = node.pending.len() - 1u64
+            if i != last {
+                node.pending.swap(i, last)
+            }
+            let _ = node.pending.try_pop()
+            return .Some(w)
+        }
+    }
+    .None
+}
+
+/// Advances the VSR checkpoint anchor for `group_id` every `ENG_CHECKPOINT_INTERVAL_OPS` commits
+/// or when buffered `QuorumRam` ring payload bytes reach `ENG_CHECKPOINT_INTERVAL_BYTES`, ALWAYS
+/// preserving `ENG_CHECKPOINT_MIN_REPAIR_OPS` (`16`) trailing committed ops in the ring so lagging
+/// backups can use lightweight log repair instead of full-group checkpoint serialization.
+priv fn eng_maybe_checkpoint_group(mut node: SolenNode, group_id: u16, committed_op: u64, payload_bytes: u64) {
+    // When disk WAL is enabled, `WalStore.persist_group_snapshot` owns checkpoint advancement
+    // alongside durable `snap-g<g>.bin` writes so RAM and disk checkpoint anchors never diverge.
+    if node.config.durability != DurabilityMode.QuorumRam {
+        return
+    }
+    let gidx = group_id.to_u64()
+    if gidx >= node.vsr_node.groups.len() {
+        return
+    }
+    if gidx < node.group_ring_bytes.len() && gidx < node.group_ring_op_bytes.len() {
+        node.group_ring_bytes[gidx] += payload_bytes
+        node.group_ring_op_bytes[gidx].push_back((committed_op, payload_bytes))
+    }
+    let commit = node.vsr_node.groups[gidx].commit_op
+    let cp = node.vsr_node.groups[gidx].checkpoint_op
+    if commit <= ENG_CHECKPOINT_MIN_REPAIR_OPS {
+        return
+    }
+    let target_cp = commit - ENG_CHECKPOINT_MIN_REPAIR_OPS
+    if target_cp <= cp {
+        return
+    }
+    let ring_bytes = if gidx < node.group_ring_bytes.len() { node.group_ring_bytes[gidx] } else { 0u64 }
+    let by_ops = commit >= cp + ENG_CHECKPOINT_INTERVAL_OPS
+    let by_bytes = ring_bytes >= ENG_CHECKPOINT_INTERVAL_BYTES
+    if by_ops || by_bytes {
+        if node.vsr_node.groups[gidx].take_checkpoint(target_cp) {
+            eng_drain_ring_op_bytes(mut node, gidx, target_cp)
+        }
+    }
+}
+
+/// Drains parked linearizable reads on `group_id` whose `fence_op` has now committed.
+priv fn eng_drain_pending_reads(
+    mut node: SolenNode,
+    group_id: u16,
+    now_ms: u64,
+    mut completed: Vec<CompletedReply>,
+) {
+    if node.pending_reads.is_empty() {
+        return
+    }
+    let gidx = group_id.to_u64()
+    if gidx >= node.vsr_node.groups.len() || gidx >= node.stores.len() {
+        return
+    }
+    let cur_commit = node.vsr_node.groups[gidx].commit_op
+    let remaining: Vec<PendingReadWaiter> = []
+    let ready: Vec<PendingReadWaiter> = []
+    let all = std.mem.take(mut node.pending_reads)
+    for w in move all {
+        if w.group_id == group_id && w.fence_op <= cur_commit {
+            ready.push(move w)
+        } else {
+            remaining.push(move w)
+        }
+    }
+    node.pending_reads = move remaining
+    for w in move ready {
+        let rbuf = std.bytes.Bytes.with_capacity(128u64)
+        let _ = eng_exec_read_on_store(mut node.stores[gidx], w.cmd, now_ms, w.resp3, mut rbuf)
+        completed.push(CompletedReply {
+            conn_id: w.conn_id,
+            bytes: std.bytes.Bytes.into_vec(move rbuf),
+        })
+    }
+}
+
+/// Fails all in-flight write and read waiters on `group_id` when leadership changes so clients never hang.
+priv fn eng_fail_group_waiters(
+    mut node: SolenNode,
+    group_id: u16,
+    mut completed: Vec<CompletedReply>,
+) {
+    let i: u64 = 0u64
+    while i < node.pending.len() {
+        if node.pending[i].group_id == group_id {
+            let w = node.pending[i]
+            let last = node.pending.len() - 1u64
+            if i != last {
+                node.pending.swap(i, last)
+            }
+            let _ = node.pending.try_pop()
+            let eb = std.bytes.Bytes.new()
+            resp_write_error(mut eb, "TRYAGAIN Leadership changed before commit")
+            completed.push(CompletedReply {
+                conn_id: w.conn_id,
+                bytes: std.bytes.Bytes.into_vec(move eb),
+            })
+        } else {
+            i += 1u64
+        }
+    }
+    if !node.pending_reads.is_empty() {
+        let kept: Vec<PendingReadWaiter> = []
+        let all = std.mem.take(mut node.pending_reads)
+        for w in move all {
+            if w.group_id == group_id {
+                let eb = std.bytes.Bytes.new()
+                resp_write_error(mut eb, "TRYAGAIN Leadership changed before read fence")
+                completed.push(CompletedReply {
+                    conn_id: w.conn_id,
+                    bytes: std.bytes.Bytes.into_vec(move eb),
+                })
+            } else {
+                kept.push(move w)
+            }
+        }
+        node.pending_reads = move kept
+    }
+    eng_ext_fail_group_batches(mut node, group_id, mut completed)
+}
+
+/// Parks a linearizable read on `group_id` until `fence_op` commits instead of failing with `-TRYAGAIN`.
+priv fn eng_park_fenced_read(
+    mut node: SolenNode,
+    gid: u16,
+    fence_op: u64,
+    conn_id: u64,
+    resp3: bool,
+    move cmd: RespCommand,
+    mut reply_buf: std.bytes.Bytes,
+) -> ExecOutcome {
+    if node.pending_reads.len() >= ENG_MAX_PENDING_WAITERS {
+        resp_write_error(mut reply_buf, "TRYAGAIN Too many pending fenced reads")
+        return ExecOutcome.Replied
+    }
+    node.pending_reads.push(PendingReadWaiter {
+        group_id: gid,
+        fence_op,
+        conn_id,
+        resp3,
+        cmd: move cmd,
+    })
+    ExecOutcome.PendingReplication { group_id: gid, op: fence_op }
+}
+
+/// Processes a batch of `vsr.Effect`s emitted by `on_message`, `on_tick`, or `install_checkpoint`.
+priv fn eng_process_effects(
+    mut node: SolenNode,
+    move raw_effects: Vec<vsr.Effect>,
+    mut vsr_effects: Vec<vsr.Effect>,
+    mut completed: Vec<CompletedReply>,
+) {
+    for eff in move raw_effects {
+        match move eff {
+            vsr.Effect.Commit { entry } => {
+                let .Some(gid) = eng_peek_op_group_id(entry.payload.view_of()) else { continue }
+                let e_op = entry.op
+                let e_ts = entry.leader_ts_ms
+                let e_req = entry.client_req_id
+                if eng_ext_take_batch_waiter(mut node, gid, e_op) is .Some(bw) {
+                    eng_ext_finish_batch_commit(
+                        mut node,
+                        gid,
+                        move bw,
+                        e_req,
+                        entry.payload.view_of(),
+                        e_ts,
+                        mut vsr_effects,
+                        mut completed,
+                    )
+                } else {
+                    match eng_take_waiter(mut node, gid, e_op) {
+                        .Some(w) => {
+                            if e_req == w.req_id {
+                                let prev_wc = node.active_writer_conn
+                                node.active_writer_conn = w.conn_id
+                                let rbuf = std.bytes.Bytes.new()
+                                eng_apply_replicated_op(
+                                    mut node,
+                                    gid,
+                                    entry.payload.view_of(),
+                                    e_ts,
+                                    w.resp3,
+                                    w.conn_id != 0u64,
+                                    mut rbuf,
+                                )
+                                node.active_writer_conn = prev_wc
+                                if w.conn_id != 0u64 {
+                                    completed.push(CompletedReply {
+                                        conn_id: w.conn_id,
+                                        bytes: std.bytes.Bytes.into_vec(move rbuf),
+                                    })
+                                }
+                            } else {
+                                let prev_wc = node.active_writer_conn
+                                node.active_writer_conn = 0u64
+                                let dummy = std.bytes.Bytes.new()
+                                eng_apply_replicated_op(
+                                    mut node,
+                                    gid,
+                                    entry.payload.view_of(),
+                                    e_ts,
+                                    false,
+                                    false,
+                                    mut dummy,
+                                )
+                                node.active_writer_conn = prev_wc
+                                let err_buf = std.bytes.Bytes.new()
+                                resp_write_error(mut err_buf, "TRYAGAIN Leadership changed before commit")
+                                completed.push(CompletedReply {
+                                    conn_id: w.conn_id,
+                                    bytes: std.bytes.Bytes.into_vec(move err_buf),
+                                })
+                            }
+                        },
+                        .None => {
+                            let prev_wc = node.active_writer_conn
+                            node.active_writer_conn = 0u64
+                            let dummy = std.bytes.Bytes.new()
+                            eng_apply_replicated_op(
+                                mut node,
+                                gid,
+                                entry.payload.view_of(),
+                                e_ts,
+                                false,
+                                false,
+                                mut dummy,
+                            )
+                            node.active_writer_conn = prev_wc
+                        },
+                    }
+                    if node.vsr_node.router.num_nodes > 1u8
+                        && !node.blocking.is_empty()
+                        && gid.to_u64() < node.vsr_node.groups.len()
+                        && node.vsr_node.groups[gid.to_u64()].is_primary()
+                    {
+                        eng_ext_wake_after_op_cluster(mut node, gid, entry.payload.view_of(), e_ts, mut vsr_effects)
+                    }
+                }
+                eng_release_committed_resv(mut node, gid, e_op)
+                eng_drain_pending_reads(mut node, gid, e_ts, mut completed)
+                eng_maybe_checkpoint_group(mut node, gid, e_op, entry.payload.len())
+                // Immediately notify backups on replicated FLUSHDB commit so secondary copies
+                // clear without waiting for the 50ms periodic heartbeat tick.
+                let is_flush_op = entry.payload.len() >= 4u64
+                    && entry.payload[0u64] == ENG_OP_MAGIC
+                    && entry.payload[3u64] == ENG_OP_FLUSHDB
+                let gidx_f = gid.to_u64()
+                if is_flush_op && gidx_f < node.vsr_node.groups.len() && node.vsr_node.groups[gidx_f].is_primary() {
+                    let grp = node.vsr_node.groups[gidx_f]
+                    let self_rep = grp.config.replica_id
+                    let n_rep = grp.config.cluster_size
+                    for peer in 0u8..n_rep {
+                        if peer != self_rep {
+                            vsr_effects.push(vsr.Effect.Send {
+                                to: peer,
+                                msg: vsr.Message.Commit {
+                                    group_id: gid,
+                                    view: grp.view,
+                                    commit_op: grp.commit_op,
+                                    from: self_rep,
+                                    alive_mask: grp.alive_mask(e_ts),
+                                    sent_at_ms: 0u64,
+                                },
+                            })
+                        }
+                    }
+                }
+            },
+            vsr.Effect.LeaderChanged { group_id, view, primary } => {
+                let gidx_l = group_id.to_u64()
+                let prim_node = if gidx_l < node.vsr_node.groups.len() {
+                    node.vsr_node.groups[gidx_l].node_id_for_replica(primary) ?? primary.to_u16()
+                } else {
+                    primary.to_u16()
+                }
+                let no_acts: Vec<PlacementAction> = []
+                let _ = node.placement.on_leader_transferred(group_id, prim_node, mut no_acts)
+                if gidx_l < node.placement.groups.len() {
+                    node.placement.groups[gidx_l].primary_node = prim_node
+                }
+                eng_clear_group_resv(mut node, group_id)
+                eng_fail_group_waiters(mut node, group_id, mut completed)
+                vsr_effects.push(vsr.Effect.LeaderChanged { group_id, view, primary })
+            },
+            vsr.Effect.ConfigChanged { group_id, config_epoch, voters, retired } => {
+                let gidx_c = group_id.to_u64()
+                if gidx_c < node.placement.groups.len() {
+                    node.placement.groups[gidx_c].voters = voters.clone()
+                    if gidx_c < node.vsr_node.groups.len() {
+                        node.placement.groups[gidx_c].primary_node = node.vsr_node.groups[gidx_c].primary_node_id()
+                    }
+                    node.placement.epoch += 1u64
+                }
+                if retired {
+                    if gidx_c < node.stores.len() {
+                        node.stores[gidx_c].table.clear()
+                        node.stores[gidx_c].ttl.clear()
+                    }
+                    if gidx_c < node.vsr_node.groups.len() {
+                        node.vsr_node.groups[gidx_c].ring.clear_all()
+                    }
+                    if gidx_c < node.group_ring_bytes.len() {
+                        node.group_ring_bytes[gidx_c] = 0u64
+                    }
+                    if gidx_c < node.group_ring_op_bytes.len() {
+                        node.group_ring_op_bytes[gidx_c].clear()
+                    }
+                    eng_clear_group_resv(mut node, group_id)
+                }
+                vsr_effects.push(vsr.Effect.ConfigChanged {
+                    group_id,
+                    config_epoch,
+                    voters: move voters,
+                    retired,
+                })
+            },
+            vsr.Effect.NeedConfig { group_id, from_replica, target_epoch } => {
+                vsr_effects.push(vsr.Effect.NeedConfig { group_id, from_replica, target_epoch })
+            },
+            vsr.Effect.Send { to, msg } => {
+                vsr_effects.push(vsr.Effect.Send { to, msg: move msg })
+            },
+            vsr.Effect.Persist { entry } => {
+                vsr_effects.push(vsr.Effect.Persist { entry: move entry })
+            },
+            vsr.Effect.PersistView { group_id, view } => {
+                vsr_effects.push(vsr.Effect.PersistView { group_id, view })
+            },
+            vsr.Effect.RepairPersist { entry } => {
+                vsr_effects.push(vsr.Effect.RepairPersist { entry: move entry })
+            },
+            vsr.Effect.NeedCheckpoint {
+                group_id,
+                from,
+                checkpoint_op,
+                checkpoint_view,
+                checkpoint_checksum,
+            } => {
+                vsr_effects.push(vsr.Effect.NeedCheckpoint {
+                    group_id,
+                    from,
+                    checkpoint_op,
+                    checkpoint_view,
+                    checkpoint_checksum,
+                })
+            },
+        }
+    }
+}
+
+/// Finishes a freshly proposed `(proposed_gid, proposed_op)` on `exec_command`, handling both
+/// the RF=1 immediate 0-RTT commit fast path and the RF > 1 asynchronous `PendingReplication` path.
+priv fn eng_finish_proposal(
+    mut node: SolenNode,
+    conn_id: u64,
+    resp3: bool,
+    proposed_gid: u16,
+    proposed_op: u64,
+    req_id: u64,
+    move raw_effects: Vec<vsr.Effect>,
+    mut reply_buf: std.bytes.Bytes,
+    mut vsr_effects: Vec<vsr.Effect>,
+) -> ExecOutcome {
+    let committed_here = false
+    for eff in move raw_effects {
+        match move eff {
+            vsr.Effect.Commit { entry } => {
+                let .Some(gid) = eng_peek_op_group_id(entry.payload.view_of()) else { continue }
+                let e_op = entry.op
+                let e_ts = entry.leader_ts_ms
+                if gid == proposed_gid && e_op == proposed_op {
+                    let prev_wc = node.active_writer_conn
+                    node.active_writer_conn = conn_id
+                    eng_apply_replicated_op(
+                        mut node,
+                        gid,
+                        entry.payload.view_of(),
+                        e_ts,
+                        resp3,
+                        true,
+                        mut reply_buf,
+                    )
+                    node.active_writer_conn = prev_wc
+                    committed_here = true
+                } else {
+                    let prev_wc = node.active_writer_conn
+                    node.active_writer_conn = 0u64
+                    let dummy = std.bytes.Bytes.new()
+                    eng_apply_replicated_op(
+                        mut node,
+                        gid,
+                        entry.payload.view_of(),
+                        e_ts,
+                        false,
+                        false,
+                        mut dummy,
+                    )
+                    node.active_writer_conn = prev_wc
+                }
+                eng_release_committed_resv(mut node, gid, e_op)
+                eng_maybe_checkpoint_group(mut node, gid, e_op, entry.payload.len())
+            },
+            vsr.Effect.LeaderChanged { group_id, view, primary } => {
+                let gidx_l = group_id.to_u64()
+                let prim_node = if gidx_l < node.vsr_node.groups.len() {
+                    node.vsr_node.groups[gidx_l].node_id_for_replica(primary) ?? primary.to_u16()
+                } else {
+                    primary.to_u16()
+                }
+                let no_acts: Vec<PlacementAction> = []
+                let _ = node.placement.on_leader_transferred(group_id, prim_node, mut no_acts)
+                if gidx_l < node.placement.groups.len() {
+                    node.placement.groups[gidx_l].primary_node = prim_node
+                }
+                eng_clear_group_resv(mut node, group_id)
+                vsr_effects.push(vsr.Effect.LeaderChanged { group_id, view, primary })
+            },
+            vsr.Effect.ConfigChanged { group_id, config_epoch, voters, retired } => {
+                let gidx_c = group_id.to_u64()
+                if gidx_c < node.placement.groups.len() {
+                    node.placement.groups[gidx_c].voters = voters.clone()
+                    if gidx_c < node.vsr_node.groups.len() {
+                        node.placement.groups[gidx_c].primary_node = node.vsr_node.groups[gidx_c].primary_node_id()
+                    }
+                    node.placement.epoch += 1u64
+                }
+                if retired {
+                    if gidx_c < node.stores.len() {
+                        node.stores[gidx_c].table.clear()
+                        node.stores[gidx_c].ttl.clear()
+                    }
+                    if gidx_c < node.vsr_node.groups.len() {
+                        node.vsr_node.groups[gidx_c].ring.clear_all()
+                    }
+                    if gidx_c < node.group_ring_bytes.len() {
+                        node.group_ring_bytes[gidx_c] = 0u64
+                    }
+                    if gidx_c < node.group_ring_op_bytes.len() {
+                        node.group_ring_op_bytes[gidx_c].clear()
+                    }
+                    eng_clear_group_resv(mut node, group_id)
+                }
+                vsr_effects.push(vsr.Effect.ConfigChanged {
+                    group_id,
+                    config_epoch,
+                    voters: move voters,
+                    retired,
+                })
+            },
+            vsr.Effect.NeedConfig { group_id, from_replica, target_epoch } => {
+                vsr_effects.push(vsr.Effect.NeedConfig { group_id, from_replica, target_epoch })
+            },
+            vsr.Effect.Send { to, msg } => {
+                vsr_effects.push(vsr.Effect.Send { to, msg: move msg })
+            },
+            vsr.Effect.Persist { entry } => {
+                vsr_effects.push(vsr.Effect.Persist { entry: move entry })
+            },
+            vsr.Effect.PersistView { group_id, view } => {
+                vsr_effects.push(vsr.Effect.PersistView { group_id, view })
+            },
+            vsr.Effect.RepairPersist { entry } => {
+                vsr_effects.push(vsr.Effect.RepairPersist { entry: move entry })
+            },
+            vsr.Effect.NeedCheckpoint {
+                group_id,
+                from,
+                checkpoint_op,
+                checkpoint_view,
+                checkpoint_checksum,
+            } => {
+                vsr_effects.push(vsr.Effect.NeedCheckpoint {
+                    group_id,
+                    from,
+                    checkpoint_op,
+                    checkpoint_view,
+                    checkpoint_checksum,
+                })
+            },
+        }
+    }
+    if committed_here {
+        eng_clear_staged_write_resv(mut node)
+        return ExecOutcome.Replied
+    }
+    eng_record_write_reservation(mut node, proposed_gid, proposed_op)
+    node.pending.push(PendingWaiter {
+        group_id: proposed_gid,
+        op: proposed_op,
+        req_id,
+        conn_id,
+        resp3,
+    })
+    ExecOutcome.PendingReplication { group_id: proposed_gid, op: proposed_op }
+}
+
+priv fn eng_handle_propose_error(
+    node: SolenNode,
+    slot: u16,
+    err: vsr.ProposeError,
+    mut reply_buf: std.bytes.Bytes,
+) -> ExecOutcome {
+    match err {
+        .NotPrimary { primary_hint } => {
+            let gidx = node.placement.group_for_slot(slot).to_u64()
+            let hint_node = if gidx < node.vsr_node.groups.len() && !node.vsr_node.groups[gidx].retired {
+                node.vsr_node.groups[gidx].node_id_for_replica(primary_hint) ?? node.placement.route_slot(slot).1
+            } else {
+                node.placement.route_slot(slot).1
+            }
+            eng_redirect_or_proxy(node, slot, hint_node, mut reply_buf)
+        },
+        .NotNormal => {
+            let gidx = node.placement.group_for_slot(slot).to_u64()
+            if gidx < node.vsr_node.groups.len() && node.vsr_node.groups[gidx].retired {
+                eng_redirect_or_proxy(node, slot, node.placement.route_slot(slot).1, mut reply_buf)
+            } else {
+                resp_write_error(mut reply_buf, "TRYAGAIN Group is in view change or recovering")
+                ExecOutcome.Replied
+            }
+        },
+        .RingFull => {
+            resp_write_error(mut reply_buf, "TRYAGAIN Replication ring full")
+            ExecOutcome.Replied
+        },
+        .DirtyTableFull => {
+            resp_write_error(mut reply_buf, "TRYAGAIN Dirty key tracker full")
+            ExecOutcome.Replied
+        },
+        .PayloadTooLarge => {
+            resp_write_error(mut reply_buf, "ERR command payload exceeds cluster frame limit")
+            ExecOutcome.Replied
+        },
+        .StaleRequest => {
+            resp_write_error(mut reply_buf, "ERR stale client request")
+            ExecOutcome.Replied
+        },
+        .ReconfigInFlight => {
+            resp_write_error(mut reply_buf, "TRYAGAIN Group reconfiguration already in flight")
+            ExecOutcome.Replied
+        },
+        .InvalidReconfig => {
+            resp_write_error(mut reply_buf, "ERR invalid group reconfiguration")
+            ExecOutcome.Replied
+        },
+    }
+}
+
+priv fn eng_propose_single_key(
+    mut node: SolenNode,
+    conn_id: u64,
+    resp3: bool,
+    slot: u16,
+    key: [u8],
+    move payload: Vec<u8>,
+    now_ms: u64,
+    mut reply_buf: std.bytes.Bytes,
+    mut vsr_effects: Vec<vsr.Effect>,
+) -> ExecOutcome {
+    if node.vsr_node.router.num_nodes > 1u8 && node.pending.len() >= ENG_MAX_PENDING_WAITERS {
+        eng_clear_staged_write_resv(mut node)
+        resp_write_error(mut reply_buf, "TRYAGAIN Too many pending replicated writes")
+        return ExecOutcome.Replied
+    }
+    if !node.pending_replicated_evicts.is_empty() {
+        let _ = node.drain_replicated_evictions(now_ms, mut vsr_effects)
+    }
+    let req_id = node.next_req_id
+    node.next_req_id += 1u64
+    let raw_effects: Vec<vsr.Effect> = []
+    let prop = try node.vsr_node.propose_key(key, move payload, req_id, now_ms, mut raw_effects)
+    match prop {
+        .Ok(pair) => {
+            eng_finish_proposal(
+                mut node,
+                conn_id,
+                resp3,
+                pair.0,
+                pair.1,
+                req_id,
+                move raw_effects,
+                mut reply_buf,
+                mut vsr_effects,
+            )
+        },
+        .Err(err) => {
+            eng_clear_staged_write_resv(mut node)
+            eng_handle_propose_error(node, slot, err, mut reply_buf)
+        },
+    }
+}
+
+priv fn eng_propose_multi_key(
+    mut node: SolenNode,
+    conn_id: u64,
+    resp3: bool,
+    gid: u16,
+    slot: u16,
+    key_hashes: [u64],
+    move payload: Vec<u8>,
+    now_ms: u64,
+    mut reply_buf: std.bytes.Bytes,
+    mut vsr_effects: Vec<vsr.Effect>,
+) -> ExecOutcome {
+    let gidx = gid.to_u64()
+    if gidx >= node.vsr_node.groups.len() {
+        eng_clear_staged_write_resv(mut node)
+        eng_write_kv_err(mut reply_buf, KvError.InternalError)
+        return ExecOutcome.Replied
+    }
+    if node.vsr_node.router.num_nodes > 1u8 && node.pending.len() >= ENG_MAX_PENDING_WAITERS {
+        eng_clear_staged_write_resv(mut node)
+        resp_write_error(mut reply_buf, "TRYAGAIN Too many pending replicated writes")
+        return ExecOutcome.Replied
+    }
+    if !node.pending_replicated_evicts.is_empty() {
+        let _ = node.drain_replicated_evictions(now_ms, mut vsr_effects)
+    }
+    let req_id = node.next_req_id
+    node.next_req_id += 1u64
+    let raw_effects: Vec<vsr.Effect> = []
+    let prop = try node.vsr_node.groups[gidx].propose(
+        move payload,
+        key_hashes,
+        req_id,
+        now_ms,
+        mut raw_effects,
+    )
+    match prop {
+        .Ok(op) => {
+            eng_finish_proposal(
+                mut node,
+                conn_id,
+                resp3,
+                gid,
+                op,
+                req_id,
+                move raw_effects,
+                mut reply_buf,
+                mut vsr_effects,
+            )
+        },
+        .Err(err) => {
+            eng_clear_staged_write_resv(mut node)
+            eng_handle_propose_error(node, slot, err, mut reply_buf)
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Single Command Execution (Server, Cluster, Read, Multi-Key, Write)
+// ---------------------------------------------------------------------------
+
+priv fn eng_exec_scan(
+    node: SolenNode,
+    cmd: RespCommand,
+    now_ms: u64,
+    mut reply_buf: std.bytes.Bytes,
+) {
+    if cmd.args.len() < 2u64 {
+        eng_write_arity_err(mut reply_buf, "scan")
+        return
+    }
+    let cur_res = try parse_u64_bytes(cmd.args[1u64].view_of())
+    let .Ok(cursor) = cur_res else {
+        resp_write_error(mut reply_buf, "ERR invalid cursor")
+        return
+    }
+    let has_pattern = false
+    let pat_idx: u64 = 0u64
+    let count: u64 = 10u64
+    let has_type = false
+    let want_type = ValueType.String
+
+    let i: u64 = 2u64
+    while i < cmd.args.len() {
+        let opt = cmd.args[i].view_of()
+        if cmd_eq_ascii(opt, "MATCH") && i + 1u64 < cmd.args.len() {
+            has_pattern = true
+            pat_idx = i + 1u64
+            i += 2u64
+        } else if cmd_eq_ascii(opt, "COUNT") && i + 1u64 < cmd.args.len() {
+            let c_res = try parse_i64_bytes(cmd.args[i + 1u64].view_of())
+            let .Ok(c_i) = c_res else {
+                eng_write_kv_err(mut reply_buf, KvError.NotInteger)
+                return
+            }
+            if c_i < 1i64 {
+                eng_write_kv_err(mut reply_buf, KvError.SyntaxError)
+                return
+            }
+            count = c_i.to_u64()
+            i += 2u64
+        } else if cmd_eq_ascii(opt, "TYPE") && i + 1u64 < cmd.args.len() {
+            let tn = cmd.args[i + 1u64].view_of()
+            has_type = true
+            if cmd_eq_ascii(tn, "STRING") {
+                want_type = ValueType.String
+            } else if cmd_eq_ascii(tn, "HASH") {
+                want_type = ValueType.Hash
+            } else if cmd_eq_ascii(tn, "SET") {
+                want_type = ValueType.Set
+            } else if cmd_eq_ascii(tn, "LIST") {
+                want_type = ValueType.List
+            } else if cmd_eq_ascii(tn, "ZSET") {
+                want_type = ValueType.ZSet
+            } else if cmd_eq_ascii(tn, "STREAM") {
+                want_type = ValueType.Stream
+            } else if cmd_eq_ascii(tn, "REJSON-RL") || cmd_eq_ascii(tn, "JSON") {
+                want_type = ValueType.Json
+            } else if cmd_eq_ascii(tn, "MBBLOOM--") || cmd_eq_ascii(tn, "BLOOM") {
+                want_type = ValueType.Bloom
+            } else if cmd_eq_ascii(tn, "MBBLOOMCF") || cmd_eq_ascii(tn, "CUCKOO") {
+                want_type = ValueType.Cuckoo
+            } else if cmd_eq_ascii(tn, "VECTORSET") || cmd_eq_ascii(tn, "VECTOR") {
+                want_type = ValueType.Vector
+            } else {
+                eng_write_kv_err(mut reply_buf, KvError.SyntaxError)
+                return
+            }
+            i += 2u64
+        } else {
+            eng_write_kv_err(mut reply_buf, KvError.SyntaxError)
+            return
+        }
+    }
+
+    let gidx = cursor >> 48u64
+    let local_cur = cursor & 0x0000_ffff_ffff_ffffu64
+    let n_stores = node.stores.len()
+    let is_cluster = node.vsr_node.router.num_nodes > 1u8
+    let keys_out: Vec<Vec<u8>> = []
+    let steps: u64 = 0u64
+
+    while gidx < n_stores && keys_out.len() < count && steps < n_stores + 4u64 {
+        steps += 1u64
+        if !node.owns_group(gidx)
+            || (is_cluster && gidx < node.vsr_node.groups.len() && !node.vsr_node.groups[gidx].is_primary())
+        {
+            gidx += 1u64
+            local_cur = 0u64
+            continue
+        }
+        let rem = count - keys_out.len()
+        let (next_local, batch) = node.stores[gidx].table.scan_keys(local_cur, rem, now_ms)
+        for k in move batch {
+            let kh = hash_key(k.view_of())
+            let ok = match node.stores[gidx].table.locate(k.view_of(), kh) {
+                .Some(loc) => {
+                    if eng_is_entry_dead(node.stores[gidx], loc, now_ms) {
+                        false
+                    } else if has_type {
+                        node.stores[gidx].table.get_at_meta(loc.0, loc.1, loc.2).val_type == want_type
+                    } else {
+                        true
+                    }
+                },
+                .None => false,
+            }
+            if ok && has_pattern && !eng_glob_match(cmd.args[pat_idx].view_of(), k.view_of()) {
+                ok = false
+            }
+            if ok {
+                keys_out.push(move k)
+            }
+        }
+        if next_local == 0u64 {
+            gidx += 1u64
+            local_cur = 0u64
+        } else {
+            local_cur = next_local
+            break
+        }
+    }
+
+    let next_cursor: u64 = if gidx >= n_stores {
+        0u64
+    } else {
+        (gidx << 48u64) | (local_cur & 0x0000_ffff_ffff_ffffu64)
+    }
+
+    let cur_str: str = ""
+    std.text.push_u64(mut cur_str, next_cursor)
+    resp_write_array_header(mut reply_buf, 2u64)
+    resp_write_bulk_str(mut reply_buf, cur_str)
+    resp_write_array_header(mut reply_buf, keys_out.len())
+    for k in keys_out {
+        resp_write_bulk(mut reply_buf, k.view_of())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Direct RF=1 Ephemeral Fast Paths & Zero-Copy Hot-Path Helpers
+// ---------------------------------------------------------------------------

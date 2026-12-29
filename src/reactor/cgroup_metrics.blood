@@ -1,0 +1,1717 @@
+namespace solen
+
+/// Per-core pod-wide telemetry snapshot published lock-lightly every 100ms so `/metrics` on Core 0
+/// reports exact pod-wide totals across all reactor cores instead of only Core 0's shard.
+@derive(Eq, Show)
+priv struct RxCoreMetrics {
+    pub memory_bytes: u64 = 0u64
+    pub maxmemory_bytes: u64 = 0u64
+    pub keys: u64 = 0u64
+    pub evictions: u64 = 0u64
+    pub expired: u64 = 0u64
+    pub total_commands: u64 = 0u64
+    pub groups_total: u64 = 0u64
+    pub groups_ready: u64 = 0u64
+    pub wal_synced_ops: u64 = 0u64
+    pub wal_io_failed: bool = false
+    pub wal_disk_stalled: bool = false
+    pub tick_lag_ms: u64 = 0u64
+}
+
+/// Shared cgroup v2 working-set and adaptive background `malloc_trim` tracker.
+/// Used identically by single-core and multi-core reactors so trim rate-limiting,
+/// post-trim sample epoch tracking, and low-gain backoff stay in one place.
+priv const RX_TELEMETRY_INTERVAL_MS: u64 = 100u64
+priv const RX_MALLOC_TRIM_BASE_MS: u64 = 2_000u64
+priv const RX_MALLOC_TRIM_BACKOFF_MS: u64 = 10_000u64
+priv const RX_MALLOC_TRIM_MIN_GAIN_BYTES: u64 = 4u64 * 1024u64 * 1024u64
+
+@derive(Copy)
+priv struct RxCgroupTrimTracker {
+    pub working_set: u64 = 0u64
+    pub limit: u64 = 0u64
+    pub last_trim_ms: u64 = 0u64
+    pub cooldown_ms: u64 = RX_MALLOC_TRIM_BASE_MS
+    pub pre_trim_ws: u64 = 0u64
+    pub observed_trim_done: u64 = 0u64
+    pub sample_after_trim_epoch: u64 = 0u64
+    pub trim_in_flight: bool = false
+}
+
+priv struct RxPodTelemetry {
+    pub cores: Vec<RxCoreMetrics>
+    pub cgroup: RxCgroupTrimTracker
+}
+
+/// Off-reactor-thread memory trim worker so `malloc_trim(0)` heap walks run off event-loop
+/// polling threads. Spawned only when bounded by a Linux cgroup v2 `memory.max`.
+priv fn rx_malloc_trim_worker_loop(
+    trim_ch: std.sync.Channel<u64>,
+    trim_done: Shared<Atomic<u64>>,
+    trim_stop: Shared<Atomic<u32>>,
+) needs { OpenSslTls } {
+    loop {
+        let .Ok(cmd) = try std.sync.Channel.recv(trim_ch) else { break }
+        if cmd == 0u64 || rx_flag_load(trim_stop) {
+            break
+        }
+        let _ = fs_malloc_trim()
+        trim_done.with { a =>
+            let _ = a.fetch_add(1u64, std.sync.Ordering.Release)
+        }
+    }
+}
+
+/// Advances `tr` with an optional fresh working-set sample (`Option.None` preserves prior state),
+/// updates `sample_after_trim_epoch` + adaptive cooldown when a background trim completed before
+/// this sample, and returns `true` when a rate-limited background trim should be dispatched.
+priv fn rx_cgroup_tracker_step(
+    mut tr: RxCgroupTrimTracker,
+    sample_opt: Option<u64>,
+    done_now: u64,
+    now_ms: u64,
+    force_hint: bool,
+) -> bool {
+    if tr.limit == 0u64 {
+        return false
+    }
+    if sample_opt is .Some(fresh_ws) {
+        if done_now > tr.observed_trim_done {
+            tr.observed_trim_done = done_now
+            tr.trim_in_flight = false
+            tr.sample_after_trim_epoch += 1u64
+            if tr.pre_trim_ws > fresh_ws && (tr.pre_trim_ws - fresh_ws) >= RX_MALLOC_TRIM_MIN_GAIN_BYTES {
+                tr.cooldown_ms = RX_MALLOC_TRIM_BASE_MS
+            } else {
+                tr.cooldown_ms = RX_MALLOC_TRIM_BACKOFF_MS
+            }
+        }
+        tr.working_set = fresh_ws
+    } else if done_now > tr.observed_trim_done {
+        // Wait for a fresh sample before advancing `sample_after_trim_epoch`, but allow future dispatches.
+        tr.trim_in_flight = false
+    }
+    if force_hint {
+        tr.cooldown_ms = RX_MALLOC_TRIM_BASE_MS
+    }
+    let high_water = (tr.limit / 100u64) * 80u64 + ((tr.limit % 100u64) * 80u64) / 100u64
+    let cooldown_ok = tr.last_trim_ms == 0u64 || now_ms >= tr.last_trim_ms + tr.cooldown_ms
+    if !tr.trim_in_flight && (force_hint || tr.working_set >= high_water) && cooldown_ok {
+        tr.trim_in_flight = true
+        tr.last_trim_ms = now_ms
+        tr.pre_trim_ws = tr.working_set
+        return true
+    }
+    false
+}
+
+priv fn rx_try_dispatch_bg_trim(trim_ch: std.sync.Channel<u64>) -> bool {
+    std.Result.is_ok(std.sync.Channel.try_send(trim_ch, 1u64))
+}
+
+priv fn rx_pod_telemetry_new(num_cores: u64, cgroup_limit: u64) -> Shared<Mutex<RxPodTelemetry>> {
+    let n = if num_cores == 0u64 { 1u64 } else { num_cores }
+    let cores: Vec<RxCoreMetrics> = Vec.with_capacity<RxCoreMetrics>(n)
+    for _ in 0u64..n {
+        cores.push(RxCoreMetrics {})
+    }
+    Shared.new_mutex(RxPodTelemetry {
+        cores: move cores,
+        cgroup: RxCgroupTrimTracker { limit: cgroup_limit },
+    })
+}
+
+priv fn rx_build_core_metrics(node: SolenNode, wal_io_failed: bool) -> RxCoreMetrics {
+    let keys: u64 = 0u64
+    let groups_total: u64 = 0u64
+    let groups_ready: u64 = 0u64
+    let wal_synced_ops: u64 = 0u64
+    let wal_enabled = !(node.config.durability is .QuorumRam) && !node.config.data_dir.is_empty()
+    let is_cluster = node.vsr_node.router.num_nodes > 1u8
+    for g in 0u64..node.stores.len() {
+        if !node.owns_group(g) {
+            continue
+        }
+        if is_cluster && g < node.vsr_node.groups.len() && node.vsr_node.groups[g].retired {
+            continue
+        }
+        keys += node.stores[g].table.len()
+        groups_total += 1u64
+        if !is_cluster || (g < node.vsr_node.groups.len() && (node.vsr_node.groups[g].status is .Normal)) {
+            groups_ready += 1u64
+        }
+        if wal_enabled && g < node.vsr_node.groups.len() {
+            wal_synced_ops += node.vsr_node.groups[g].commit_op
+        }
+    }
+    RxCoreMetrics {
+        memory_bytes: node.total_memory_bytes(),
+        maxmemory_bytes: node.config.maxmemory_bytes,
+        keys,
+        evictions: node.total_evictions,
+        expired: node.total_expired,
+        total_commands: node.total_commands,
+        groups_total,
+        groups_ready,
+        wal_synced_ops,
+        wal_io_failed,
+        wal_disk_stalled: node.disk_stalled,
+        tick_lag_ms: node.reactor_tick_lag_ms,
+    }
+}
+
+priv fn rx_pod_telemetry_init_core(
+    core_id: u64,
+    node: SolenNode,
+    pod_tel: Shared<Mutex<RxPodTelemetry>>,
+) {
+    let slot = rx_build_core_metrics(node, false)
+    pod_tel.with_mutex { mut pt =>
+        if core_id < pt.cores.len() {
+            pt.cores[core_id] = move slot
+        }
+    }
+}
+
+priv fn rx_pod_telemetry_collect_others(
+    pod_tel: Shared<Mutex<RxPodTelemetry>>,
+    self_core: u64,
+) -> (RxCoreMetrics, u64, u64) {
+    let acc = RxCoreMetrics {}
+    let cg_ws: u64 = 0u64
+    let cg_lim: u64 = 0u64
+    pod_tel.with_mutex { mut pt =>
+        cg_ws = pt.cgroup.working_set
+        cg_lim = pt.cgroup.limit
+        for ci in 0u64..pt.cores.len() {
+            if ci == self_core {
+                continue
+            }
+            let ci_m = pt.cores[ci].memory_bytes
+            acc.memory_bytes += ci_m
+            acc.maxmemory_bytes += pt.cores[ci].maxmemory_bytes
+            acc.keys += pt.cores[ci].keys
+            acc.evictions += pt.cores[ci].evictions
+            acc.expired += pt.cores[ci].expired
+            acc.total_commands += pt.cores[ci].total_commands
+            acc.groups_total += pt.cores[ci].groups_total
+            acc.groups_ready += pt.cores[ci].groups_ready
+            acc.wal_synced_ops += pt.cores[ci].wal_synced_ops
+            if pt.cores[ci].wal_io_failed {
+                acc.wal_io_failed = true
+            }
+            if pt.cores[ci].wal_disk_stalled {
+                acc.wal_disk_stalled = true
+            }
+            if pt.cores[ci].tick_lag_ms > acc.tick_lag_ms {
+                acc.tick_lag_ms = pt.cores[ci].tick_lag_ms
+            }
+        }
+    }
+    (acc, cg_ws, cg_lim)
+}
+
+priv fn rx_pod_telemetry_publish_and_guard(
+    core_id: u64,
+    mut node: SolenNode,
+    wal_io_failed: bool,
+    cgroup_limit: u64,
+    cp_reassembly_active: bool,
+    force_trim_hint: bool,
+    now_ms: u64,
+    pod_tel: Shared<Mutex<RxPodTelemetry>>,
+    trim_ch: std.sync.Channel<u64>,
+    trim_done: Shared<Atomic<u64>>,
+) needs { std.sys.Fs } {
+    let slot = rx_build_core_metrics(node, wal_io_failed)
+    // Load `trim_done` strictly BEFORE sampling `memory.{current,stat}` so a trim completing
+    // during the sysfs read can never attribute a pre-trim sample as post-trim.
+    let done_now: u64 = if cgroup_limit > 0u64 {
+        trim_done.with { a => a.load(std.sync.Ordering.Acquire) }
+    } else {
+        0u64
+    }
+    let sample_opt: Option<u64> = if core_id == 0u64 && cgroup_limit > 0u64 {
+        cfg_read_cgroup_working_set()
+    } else {
+        .None
+    }
+    let cur_ws: u64 = 0u64
+    let cur_lim: u64 = 0u64
+    let pod_data_mem: u64 = 0u64
+    let post_trim_epoch: u64 = 0u64
+    let do_trim: bool = false
+    pod_tel.with_mutex { mut pt =>
+        if core_id < pt.cores.len() {
+            pt.cores[core_id] = move slot
+        }
+        for ci in 0u64..pt.cores.len() {
+            pod_data_mem += pt.cores[ci].memory_bytes
+        }
+        if core_id == 0u64 || force_trim_hint {
+            do_trim = rx_cgroup_tracker_step(mut pt.cgroup, sample_opt, done_now, now_ms, force_trim_hint)
+        }
+        cur_ws = pt.cgroup.working_set
+        cur_lim = pt.cgroup.limit
+        post_trim_epoch = pt.cgroup.sample_after_trim_epoch
+    }
+    if cur_lim > 0u64 {
+        if node.update_cgroup_pressure(cur_ws, cur_lim, pod_data_mem, post_trim_epoch, cp_reassembly_active) {
+            let _ = node.compact_ram_rings_under_pressure()
+        }
+        if do_trim && !rx_try_dispatch_bg_trim(trim_ch) {
+            pod_tel.with_mutex { mut pt => pt.cgroup.trim_in_flight = false }
+        }
+    }
+}
+
+priv fn rx_single_cgroup_guard(
+    mut node: SolenNode,
+    mut tracker: RxCgroupTrimTracker,
+    cp_reassembly_active: bool,
+    force_trim_hint: bool,
+    now_ms: u64,
+    trim_ch: std.sync.Channel<u64>,
+    trim_done: Shared<Atomic<u64>>,
+) needs { std.sys.Fs } {
+    if tracker.limit == 0u64 {
+        return
+    }
+    // Load `trim_done` strictly BEFORE sampling `memory.{current,stat}` so a pre-trim sample is
+    // never counted as post-trim.
+    let done_now = trim_done.with { a => a.load(std.sync.Ordering.Acquire) }
+    let sample_opt = cfg_read_cgroup_working_set()
+    let do_trim = rx_cgroup_tracker_step(mut tracker, sample_opt, done_now, now_ms, force_trim_hint)
+    let cur_mem = node.total_memory_bytes()
+    if node.update_cgroup_pressure(
+        tracker.working_set,
+        tracker.limit,
+        cur_mem,
+        tracker.sample_after_trim_epoch,
+        cp_reassembly_active,
+    ) {
+        let _ = node.compact_ram_rings_under_pressure()
+    }
+    if do_trim && !rx_try_dispatch_bg_trim(trim_ch) {
+        tracker.trim_in_flight = false
+    }
+}
+
+/// Advances one non-blocking `/metrics` connection without ever blocking the main Redis reactor.
+/// Returns `true` if the connection needs further non-blocking I/O, or `false` when ready to close.
+priv fn rx_metrics_step_conn(
+    mut mc: RxMetricsConn,
+    node: SolenNode,
+    boot_ms: u64,
+    connected_clients: u64,
+    wal_io_failed: bool,
+    disk_free_bytes: u64,
+    s3_last_backup_ts: u64,
+    s3_backup_errors: u64,
+    pod_extra: RxCoreMetrics,
+    cgroup_ws: u64,
+    cgroup_limit: u64,
+    now_ms: u64,
+) -> bool needs { std.sys.Net } {
+    if now_ms >= mc.deadline_ms {
+        return false
+    }
+    let cfd = mc.fd
+    if !mc.sending {
+        let eof_seen: bool = false
+        let iters: u64 = 0u64
+        while iters < 2u64 && mc.req_buf.len() < RX_METRICS_MAX_REQ_BYTES && !rx_metrics_has_newline(mc.req_buf.view_of()) {
+            iters += 1u64
+            let rem = RX_METRICS_MAX_REQ_BYTES - mc.req_buf.len()
+            match rx_read_some(cfd, mut mc.req_buf, rem) {
+                .Moved { n } => {
+                    if n == 0u64 {
+                        break
+                    }
+                },
+                .Blocked => break,
+                .Ended => {
+                    eof_seen = true
+                    break
+                },
+                .Failed => return false,
+            }
+        }
+        if eof_seen && mc.req_buf.is_empty() {
+            return false
+        }
+        if rx_metrics_has_newline(mc.req_buf.view_of()) || mc.req_buf.len() >= RX_METRICS_MAX_REQ_BYTES || eof_seen {
+            let uptime_s: u64 = if now_ms >= boot_ms { (now_ms - boot_ms) / 1000u64 } else { 0u64 }
+            let resp_vec: Vec<u8> = if is_http_metrics_get(mc.req_buf.view_of()) {
+                let snap = node.metrics_snapshot(uptime_s, connected_clients, now_ms)
+                snap.memory_bytes += pod_extra.memory_bytes
+                snap.maxmemory_bytes += pod_extra.maxmemory_bytes
+                snap.keys += pod_extra.keys
+                snap.evictions += pod_extra.evictions
+                snap.expired += pod_extra.expired
+                snap.total_commands += pod_extra.total_commands
+                snap.groups_total += pod_extra.groups_total
+                snap.groups_ready += pod_extra.groups_ready
+                snap.wal_synced_ops += pod_extra.wal_synced_ops
+                let tel = node.build_telemetry_snapshot(
+                    wal_io_failed || pod_extra.wal_io_failed,
+                    disk_free_bytes,
+                    s3_last_backup_ts,
+                    s3_backup_errors,
+                )
+                if pod_extra.wal_disk_stalled {
+                    tel.wal_disk_stalled = true
+                }
+                if pod_extra.tick_lag_ms > tel.reactor_tick_lag_ms {
+                    tel.reactor_tick_lag_ms = pod_extra.tick_lag_ms
+                }
+                tel.cgroup_memory_current_bytes = cgroup_ws
+                tel.cgroup_memory_limit_bytes = cgroup_limit
+                format_prometheus_metrics_extended(snap, node.metrics, tel)
+            } else {
+                format_http_404()
+            }
+            mc.resp_buf = std.bytes.Bytes.with_capacity(resp_vec.len())
+            mc.resp_buf.push_bytes(resp_vec.view_of())
+            mc.write_off = 0u64
+            mc.sending = true
+        }
+    }
+    if mc.sending {
+        let off = mc.write_off
+        let (ok_w, new_off) = rx_flush_buf(cfd, mut mc.resp_buf, off)
+        mc.write_off = new_off
+        if !ok_w || mc.write_off >= mc.resp_buf.len() {
+            return false
+        }
+    }
+    now_ms < mc.deadline_ms
+}
+
+priv fn rx_metrics_poll_accept(
+    mut poll: std.sys.Poller,
+    listen_raw: i32,
+    mut conns: Map<u64, RxMetricsConn>,
+    mut next_id: u64,
+    node: SolenNode,
+    boot_ms: u64,
+    connected_clients: u64,
+    wal_io_failed: bool,
+    disk_free_bytes: u64,
+    s3_last_backup_ts: u64,
+    s3_backup_errors: u64,
+    pod_extra: RxCoreMetrics,
+    cgroup_ws: u64,
+    cgroup_limit: u64,
+    now_ms: u64,
+) needs { std.sys.Net, std.sys.Poll } {
+    if listen_raw < 0i32 {
+        return
+    }
+    let accepted: u64 = 0u64
+    while accepted < 16u64 {
+        let .Some(cfd) = rx_accept_one(listen_raw) else { break }
+        accepted += 1u64
+        if conns.len() >= RX_MAX_METRICS_CONNS {
+            rx_close_fd(cfd)
+            continue
+        }
+        let mc = rx_metrics_conn_new(cfd, now_ms)
+        if !rx_metrics_step_conn(
+            mut mc,
+            node,
+            boot_ms,
+            connected_clients,
+            wal_io_failed,
+            disk_free_bytes,
+            s3_last_backup_ts,
+            s3_backup_errors,
+            pod_extra,
+            cgroup_ws,
+            cgroup_limit,
+            now_ms,
+        ) {
+            rx_close_fd(cfd)
+            continue
+        }
+        let mid = next_id
+        next_id += 1u64
+        let want: u8 = if mc.sending { RX_WATCH_WRITE } else { RX_WATCH_READ }
+        let (ok, wm) = rx_update_watch(mut poll, cfd, RX_TOK_METRICS_CONN | mid, RX_WATCH_NONE, want)
+        if ok {
+            mc.watched_mask = wm
+            conns.insert(mid, move mc)
+        } else {
+            rx_close_fd(cfd)
+        }
+    }
+}
+
+priv fn rx_metrics_poll_event(
+    mut poll: std.sys.Poller,
+    mut conns: Map<u64, RxMetricsConn>,
+    mid: u64,
+    ev: std.sys.PollEvent,
+    node: SolenNode,
+    boot_ms: u64,
+    connected_clients: u64,
+    wal_io_failed: bool,
+    disk_free_bytes: u64,
+    s3_last_backup_ts: u64,
+    s3_backup_errors: u64,
+    pod_extra: RxCoreMetrics,
+    cgroup_ws: u64,
+    cgroup_limit: u64,
+    now_ms: u64,
+) needs { std.sys.Net, std.sys.Poll } {
+    let .Some(mc) = conns.remove(mid) else { return }
+    let cfd = mc.fd
+    let keep = !(ev.error || (ev.hangup && !ev.readable && !mc.sending))
+        && rx_metrics_step_conn(
+            mut mc,
+            node,
+            boot_ms,
+            connected_clients,
+            wal_io_failed,
+            disk_free_bytes,
+            s3_last_backup_ts,
+            s3_backup_errors,
+            pod_extra,
+            cgroup_ws,
+            cgroup_limit,
+            now_ms,
+        )
+    if keep {
+        let want: u8 = if mc.sending { RX_WATCH_WRITE } else { RX_WATCH_READ }
+        let cur_wm = mc.watched_mask
+        let (ok, wm) = rx_update_watch(mut poll, cfd, RX_TOK_METRICS_CONN | mid, cur_wm, want)
+        if ok {
+            mc.watched_mask = wm
+            conns.insert(mid, move mc)
+            return
+        }
+    }
+    std.sys.Poll.deregister(mut poll, cfd) ?? ()
+    rx_close_fd(cfd)
+}
+
+priv fn rx_metrics_poll_sweep(
+    mut poll: std.sys.Poller,
+    mut conns: Map<u64, RxMetricsConn>,
+    now_ms: u64,
+) needs { std.sys.Net, std.sys.Poll } {
+    if conns.is_empty() {
+        return
+    }
+    let mids = conns.keys()
+    for i in 0u64..mids.len() {
+        let mid = mids[i]
+        let expired = match conns.get_view(mid) {
+            .Some(mc) => now_ms >= mc.deadline_ms,
+            .None => false,
+        }
+        if expired {
+            if conns.remove(mid) is .Some(mc) {
+                std.sys.Poll.deregister(mut poll, mc.fd) ?? ()
+                rx_close_fd(mc.fd)
+            }
+        }
+    }
+}
+
+priv fn rx_metrics_uring_accept(
+    cfd: i32,
+    mut conns: Vec<RxMetricsConn>,
+    node: SolenNode,
+    boot_ms: u64,
+    connected_clients: u64,
+    wal_io_failed: bool,
+    disk_free_bytes: u64,
+    s3_last_backup_ts: u64,
+    s3_backup_errors: u64,
+    pod_extra: RxCoreMetrics,
+    cgroup_ws: u64,
+    cgroup_limit: u64,
+    now_ms: u64,
+) needs { std.sys.Net } {
+    let f_nb = std.os.from_raw(cfd)
+    let nb_ok: bool = try {
+        std.sys.Net.set_nonblocking(f_nb, true)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let _ = std.os.into_raw(move f_nb)
+    if !nb_ok || conns.len() >= RX_MAX_METRICS_CONNS {
+        rx_close_fd(cfd)
+        return
+    }
+    let mc = rx_metrics_conn_new(cfd, now_ms)
+    if rx_metrics_step_conn(
+        mut mc,
+        node,
+        boot_ms,
+        connected_clients,
+        wal_io_failed,
+        disk_free_bytes,
+        s3_last_backup_ts,
+        s3_backup_errors,
+        pod_extra,
+        cgroup_ws,
+        cgroup_limit,
+        now_ms,
+    ) {
+        conns.push(move mc)
+    } else {
+        rx_close_fd(cfd)
+    }
+}
+
+priv fn rx_metrics_uring_tick(
+    mut conns: Vec<RxMetricsConn>,
+    node: SolenNode,
+    boot_ms: u64,
+    connected_clients: u64,
+    wal_io_failed: bool,
+    disk_free_bytes: u64,
+    s3_last_backup_ts: u64,
+    s3_backup_errors: u64,
+    pod_extra: RxCoreMetrics,
+    cgroup_ws: u64,
+    cgroup_limit: u64,
+    now_ms: u64,
+) needs { std.sys.Net } {
+    if conns.is_empty() {
+        return
+    }
+    let prev = std.mem.take(mut conns)
+    for mc_raw in move prev {
+        let mc = move mc_raw
+        if rx_metrics_step_conn(
+            mut mc,
+            node,
+            boot_ms,
+            connected_clients,
+            wal_io_failed,
+            disk_free_bytes,
+            s3_last_backup_ts,
+            s3_backup_errors,
+            pod_extra,
+            cgroup_ws,
+            cgroup_limit,
+            now_ms,
+        ) {
+            conns.push(move mc)
+        } else {
+            rx_close_fd(mc.fd)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Signal helpers (non-shareable `std.sys.Signals`, single-core & cluster)
+// ---------------------------------------------------------------------------
+
+priv fn rx_open_signals() -> Option<std.sys.SignalWatcher> needs { std.sys.Signals } {
+    try {
+        .Some(std.sys.Signals.open([std.sys.Signal.Term, std.sys.Signal.Int])?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+priv fn rx_register_signal_fd(
+    mut poll: std.sys.Poller,
+    sig: Option<std.sys.SignalWatcher>,
+) needs { std.sys.Signals, std.sys.Poll } {
+    if sig is .Some(w) {
+        if std.sys.Signals.poll_fd(w) is .Some(bfd) {
+            let _ = rx_watch_fd(mut poll, bfd.raw_fd(), RX_TOK_SIGNAL, std.sys.Interest.of(.Readable))
+        }
+    }
+}
+
+priv fn rx_poll_signal(sig: Option<std.sys.SignalWatcher>) -> bool needs { std.sys.Signals } {
+    match sig {
+        .Some(w) => {
+            let got = try {
+                std.sys.Signals.try_recv(w)?
+            } catch {
+                std.sys.IoError { .. } => .None,
+            }
+            got.is_some()
+        },
+        .None => false,
+    }
+}
+
+priv fn rx_close_signal_opt(move sig: Option<std.sys.SignalWatcher>) needs { std.sys.Signals } {
+    match move sig {
+        .Some(w) => {
+            std.sys.Signals.close(move w) ?? ()
+        },
+        .None => {},
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Linux `std.sys.Uring` thin safe wrappers (zero FFI, pure `std.sys.Net`)
+// ---------------------------------------------------------------------------
+
+priv fn rx_try_open_uring(listen_raw: i32) -> Option<std.sys.Uring> needs { std.sys.Net } {
+    if !std.os.linux() {
+        return .None
+    }
+    let f = std.os.from_raw(listen_raw)
+    let ring: Option<std.sys.Uring> = match std.sys.Net.native_fd(f) {
+        .Some(nfd) => std.sys.Uring.open(nfd),
+        .None => Option.None,
+    }
+    let _ = std.os.into_raw(move f)
+    ring
+}
+
+priv fn rx_try_open_uring_wake(listen_raw: i32) -> Option<std.sys.UringWake> needs { std.sys.Net } {
+    if !std.os.linux() {
+        return .None
+    }
+    let f = std.os.from_raw(listen_raw)
+    let wake: Option<std.sys.UringWake> = match std.sys.Net.native_fd(f) {
+        .Some(nfd) => std.sys.UringWake.open(nfd),
+        .None => Option.None,
+    }
+    let _ = std.os.into_raw(move f)
+    wake
+}
+
+priv fn rx_uring_tune_tcp(ring: std.sys.Uring, raw_fd: i32) needs { std.sys.Net } {
+    let f = std.os.from_raw(raw_fd)
+    if std.sys.Net.native_fd(f) is .Some(nfd) {
+        std.sys.Uring.tune_tcp(ring, nfd)
+    }
+    let _ = std.os.into_raw(move f)
+}
+
+priv fn rx_maybe_tune_tcp(opt_ring: Option<std.sys.Uring>, raw_fd: i32) needs { std.sys.Net } {
+    if opt_ring is .Some(ring) {
+        rx_uring_tune_tcp(ring, raw_fd)
+    }
+}
+
+priv fn rx_close_opt_uring(move opt_ring: Option<std.sys.Uring>) {
+    match move opt_ring {
+        .Some(ring) => rx_uring_drain_and_close(move ring),
+        .None => {},
+    }
+}
+
+priv fn rx_uring_push_accept(mut ring: std.sys.Uring, listen_raw: i32, ud: u64) -> bool needs { std.sys.Net } {
+    let f = std.os.from_raw(listen_raw)
+    let ok = match std.sys.Net.native_fd(f) {
+        .Some(nfd) => std.sys.Uring.push_accept(mut ring, nfd, ud),
+        .None => false,
+    }
+    let _ = std.os.into_raw(move f)
+    ok
+}
+
+priv fn rx_uring_push_recv(mut ring: std.sys.Uring, raw_fd: i32, ud: u64) -> bool needs { std.sys.Net } {
+    let f = std.os.from_raw(raw_fd)
+    let ok = match std.sys.Net.native_fd(f) {
+        .Some(nfd) => std.sys.Uring.push_recv_mshot(mut ring, nfd, ud),
+        .None => false,
+    }
+    let _ = std.os.into_raw(move f)
+    ok
+}
+
+priv fn rx_uring_push_send(
+    mut ring: std.sys.Uring,
+    raw_fd: i32,
+    move tx: std.bytes.Bytes,
+    from: u64,
+    ud: u64,
+) -> std.sys.UringSendPush needs { std.sys.Net } {
+    let f = std.os.from_raw(raw_fd)
+    let res = match std.sys.Net.native_fd(f) {
+        .Some(nfd) => std.sys.Uring.push_send(mut ring, nfd, move tx, from, ud),
+        .None => std.sys.UringSendPush.Full { buf: move tx },
+    }
+    let _ = std.os.into_raw(move f)
+    res
+}
+
+priv fn rx_uring_drain_and_close(move ring: std.sys.Uring) {
+    let r = move ring
+    let _ = r.push_cancel_any(RX_UD_CANCEL)
+    let _ = r.submit_and_wait(0u32)
+    loop {
+        let cqe = r.pop_cqe()
+        if !cqe.ok {
+            break
+        }
+        if cqe.has_send_buf {
+            let _ = r.take_send_buf()
+        }
+        if (cqe.flags & std.sys.URING_CQE_F_BUFFER) != 0u32 {
+            let bid = (cqe.flags >> 16u32).to_u16()
+            r.recycle_buf(bid)
+        }
+    }
+    r.commit_cq()
+    std.sys.Uring.close(move r)
+}
+
+// ---------------------------------------------------------------------------
+// RESP helper predicates, per-connection AUTH enforcement & error formatting
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+priv enum RxAuthAction {
+    Allow,
+    Handled,
+}
+
+/// Extracts the key argument slice(s) accessed by `cmd` for single-chokepoint `AclRegistry.can_exec` enforcement.
+priv fn rx_extract_acl_keys(cmd: RespCommand) -> Vec<Vec<u8>> {
+    let argc = cmd.args.len()
+    if argc <= 1u64 {
+        return []
+    }
+    let op = cmd.args[0u64].view_of()
+    if cmd_eq_ascii(op, "PING")
+        || cmd_eq_ascii(op, "ECHO")
+        || cmd_eq_ascii(op, "INFO")
+        || cmd_eq_ascii(op, "DBSIZE")
+        || cmd_eq_ascii(op, "KEYS")
+        || cmd_eq_ascii(op, "SCAN")
+        || cmd_eq_ascii(op, "FLUSHDB")
+        || cmd_eq_ascii(op, "FLUSHALL")
+        || cmd_eq_ascii(op, "CONFIG")
+        || cmd_eq_ascii(op, "ACL")
+        || cmd_eq_ascii(op, "CLUSTER")
+        || cmd_eq_ascii(op, "CLIENT")
+        || cmd_eq_ascii(op, "COMMAND")
+        || cmd_eq_ascii(op, "TIME")
+        || cmd_eq_ascii(op, "SAVE")
+        || cmd_eq_ascii(op, "BGSAVE")
+        || cmd_eq_ascii(op, "SLOWLOG")
+        || cmd_eq_ascii(op, "MULTI")
+        || cmd_eq_ascii(op, "EXEC")
+        || cmd_eq_ascii(op, "DISCARD")
+        || cmd_eq_ascii(op, "UNWATCH")
+        || cmd_eq_ascii(op, "QUIT")
+        || cmd_eq_ascii(op, "RESET")
+        || cmd_eq_ascii(op, "AUTH")
+        || cmd_eq_ascii(op, "HELLO")
+        || cmd_eq_ascii(op, "SELECT")
+        || cmd_eq_ascii(op, "READONLY")
+        || cmd_eq_ascii(op, "READWRITE")
+        || cmd_eq_ascii(op, "SCRIPT")
+        || cmd_eq_ascii(op, "PUBSUB")
+        || cmd_eq_ascii(op, "SUBSCRIBE")
+        || cmd_eq_ascii(op, "UNSUBSCRIBE")
+        || cmd_eq_ascii(op, "PSUBSCRIBE")
+        || cmd_eq_ascii(op, "PUNSUBSCRIBE")
+        || cmd_eq_ascii(op, "SSUBSCRIBE")
+        || cmd_eq_ascii(op, "SUNSUBSCRIBE")
+        || cmd_eq_ascii(op, "PUBLISH")
+        || cmd_eq_ascii(op, "SPUBLISH")
+        || cmd_eq_ascii(op, "WAIT")
+    {
+        return []
+    }
+    let keys: Vec<Vec<u8>> = []
+    if cmd_eq_ascii(op, "MGET")
+        || cmd_eq_ascii(op, "DEL")
+        || cmd_eq_ascii(op, "UNLINK")
+        || cmd_eq_ascii(op, "EXISTS")
+        || cmd_eq_ascii(op, "TOUCH")
+        || cmd_eq_ascii(op, "WATCH")
+        || cmd_eq_ascii(op, "PFCOUNT")
+        || cmd_eq_ascii(op, "PFMERGE")
+        || cmd_eq_ascii(op, "SUNION")
+        || cmd_eq_ascii(op, "SINTER")
+        || cmd_eq_ascii(op, "SDIFF")
+        || cmd_eq_ascii(op, "SUNIONSTORE")
+        || cmd_eq_ascii(op, "SINTERSTORE")
+        || cmd_eq_ascii(op, "SDIFFSTORE")
+    {
+        for i in 1u64..argc {
+            keys.push(cmd.args[i].clone())
+        }
+        return keys
+    }
+    if cmd_eq_ascii(op, "MSET") || cmd_eq_ascii(op, "MSETNX") {
+        let i: u64 = 1u64
+        while i < argc {
+            keys.push(cmd.args[i].clone())
+            i += 2u64
+        }
+        return keys
+    }
+    if cmd_eq_ascii(op, "MSETEX") && argc >= 3u64 {
+        if (try parse_u64_bytes(cmd.args[1u64].view_of())) is .Ok(nk) {
+            for ki in 0u64..nk {
+                let pos = 2u64 + ki * 2u64
+                if pos < argc {
+                    keys.push(cmd.args[pos].clone())
+                }
+            }
+        }
+        return keys
+    }
+    if cmd_eq_ascii(op, "EVAL")
+        || cmd_eq_ascii(op, "EVALSHA")
+        || cmd_eq_ascii(op, "EVAL_RO")
+        || cmd_eq_ascii(op, "EVALSHA_RO")
+        || cmd_eq_ascii(op, "FCALL")
+        || cmd_eq_ascii(op, "FCALL_RO")
+    {
+        if argc >= 3u64 {
+            if (try parse_u64_bytes(cmd.args[2u64].view_of())) is .Ok(nk) {
+                for ki in 0u64..nk {
+                    if 3u64 + ki < argc {
+                        keys.push(cmd.args[3u64 + ki].clone())
+                    }
+                }
+            }
+        }
+        return keys
+    }
+    if cmd_eq_ascii(op, "LMPOP")
+        || cmd_eq_ascii(op, "ZMPOP")
+        || cmd_eq_ascii(op, "SINTERCARD")
+        || cmd_eq_ascii(op, "ZUNION")
+        || cmd_eq_ascii(op, "ZINTER")
+        || cmd_eq_ascii(op, "ZINTERCARD")
+        || cmd_eq_ascii(op, "ZDIFF")
+    {
+        if (try parse_u64_bytes(cmd.args[1u64].view_of())) is .Ok(nk) {
+            for ki in 0u64..nk {
+                if 2u64 + ki < argc {
+                    keys.push(cmd.args[2u64 + ki].clone())
+                }
+            }
+        }
+        return keys
+    }
+    if cmd_eq_ascii(op, "BLMPOP") || cmd_eq_ascii(op, "BZMPOP") {
+        if argc >= 4u64 {
+            if (try parse_u64_bytes(cmd.args[2u64].view_of())) is .Ok(nk) {
+                for ki in 0u64..nk {
+                    if 3u64 + ki < argc {
+                        keys.push(cmd.args[3u64 + ki].clone())
+                    }
+                }
+            }
+        }
+        return keys
+    }
+    if cmd_eq_ascii(op, "ZUNIONSTORE")
+        || cmd_eq_ascii(op, "ZINTERSTORE")
+        || cmd_eq_ascii(op, "ZDIFFSTORE")
+    {
+        keys.push(cmd.args[1u64].clone())
+        if argc >= 4u64 {
+            if (try parse_u64_bytes(cmd.args[2u64].view_of())) is .Ok(nk) {
+                for ki in 0u64..nk {
+                    if 3u64 + ki < argc {
+                        keys.push(cmd.args[3u64 + ki].clone())
+                    }
+                }
+            }
+        }
+        return keys
+    }
+    if cmd_eq_ascii(op, "BLPOP")
+        || cmd_eq_ascii(op, "BRPOP")
+        || cmd_eq_ascii(op, "BZPOPMIN")
+        || cmd_eq_ascii(op, "BZPOPMAX")
+    {
+        if argc >= 3u64 {
+            for i in 1u64..(argc - 1u64) {
+                keys.push(cmd.args[i].clone())
+            }
+        }
+        return keys
+    }
+    if cmd_eq_ascii(op, "RENAME")
+        || cmd_eq_ascii(op, "RENAMENX")
+        || cmd_eq_ascii(op, "COPY")
+        || cmd_eq_ascii(op, "LMOVE")
+        || cmd_eq_ascii(op, "RPOPLPUSH")
+        || cmd_eq_ascii(op, "BLMOVE")
+        || cmd_eq_ascii(op, "BRPOPLPUSH")
+        || cmd_eq_ascii(op, "SMOVE")
+    {
+        keys.push(cmd.args[1u64].clone())
+        if argc >= 3u64 {
+            keys.push(cmd.args[2u64].clone())
+        }
+        return keys
+    }
+    if cmd_eq_ascii(op, "BITOP") {
+        for i in 2u64..argc {
+            keys.push(cmd.args[i].clone())
+        }
+        return keys
+    }
+    if cmd_eq_ascii(op, "MEMORY")
+        || cmd_eq_ascii(op, "OBJECT")
+        || cmd_eq_ascii(op, "XGROUP")
+        || cmd_eq_ascii(op, "XINFO")
+    {
+        if argc >= 3u64 {
+            keys.push(cmd.args[2u64].clone())
+        }
+        return keys
+    }
+    if cmd_eq_ascii(op, "XREAD") || cmd_eq_ascii(op, "XREADGROUP") {
+        for i in 1u64..argc {
+            if cmd_eq_ascii(cmd.args[i].view_of(), "STREAMS") {
+                let rem = argc - (i + 1u64)
+                let nk = rem / 2u64
+                for ki in 0u64..nk {
+                    keys.push(cmd.args[i + 1u64 + ki].clone())
+                }
+                break
+            }
+        }
+        return keys
+    }
+    keys.push(cmd.args[1u64].clone())
+    keys
+}
+
+priv fn rx_check_auth_cmd(
+    mut node: SolenNode,
+    mut authed: bool,
+    mut authed_user: str,
+    mut acl_epoch: u64,
+    mut resp3: bool,
+    cmd: RespCommand,
+    mut reply_out: std.bytes.Bytes,
+) -> RxAuthAction {
+    if cmd.args.is_empty() {
+        return RxAuthAction.Allow
+    }
+    let op = cmd.args[0u64].view_of()
+    if cmd_eq_ascii(op, "RESET") {
+        authed = false
+        authed_user = "default"
+        acl_epoch = 0u64
+        resp3 = false
+        return RxAuthAction.Allow
+    }
+    let req_auth = node.acl_is_auth_required()
+    let cur_ep = node.acl_epoch()
+
+    if cmd_eq_ascii(op, "AUTH") {
+        if cmd.args.len() < 2u64 || cmd.args.len() > 3u64 {
+            resp_write_error(mut reply_out, "ERR wrong number of arguments for 'auth' command")
+            return RxAuthAction.Handled
+        }
+        if !req_auth && cur_ep <= 1u64 {
+            resp_write_error(mut reply_out, "ERR Client sent AUTH, but no password is set")
+            return RxAuthAction.Handled
+        }
+        let user_bytes: [u8] = if cmd.args.len() == 2u64 { b"default" } else { cmd.args[1u64].view_of() }
+        let pass_bytes: [u8] = if cmd.args.len() == 2u64 { cmd.args[1u64].view_of() } else { cmd.args[2u64].view_of() }
+        let user_str = try {
+            std.text.from_utf8_slice(user_bytes)?
+        } catch {
+            std.Malformed { .. } => {
+                resp_write_error(mut reply_out, "WRONGPASS invalid username-password pair or user is disabled.")
+                return RxAuthAction.Handled
+            },
+        }
+        if node.acl_authenticate(user_bytes, pass_bytes) {
+            authed = true
+            authed_user = user_str
+            acl_epoch = node.acl_epoch()
+            resp_write_ok(mut reply_out)
+        } else {
+            let _backoff = node.acl_backoff_ms_for(user_str)
+            resp_write_error(mut reply_out, "WRONGPASS invalid username-password pair or user is disabled.")
+        }
+        return RxAuthAction.Handled
+    }
+
+    if cmd_eq_ascii(op, "HELLO") {
+        let argc = cmd.args.len()
+        if argc == 1u64 {
+            if req_auth && !authed {
+                resp_write_error(mut reply_out, "NOAUTH Authentication required.")
+                return RxAuthAction.Handled
+            }
+            return RxAuthAction.Allow
+        }
+        let ver_opt: Option<u64> = match try parse_u64_bytes(cmd.args[1u64].view_of()) {
+            .Ok(v) => .Some(v),
+            .Err(_) => .None,
+        }
+        let saw_auth: bool = false
+        let new_user: str = authed_user.clone()
+        let i: u64 = 2u64
+        while i < argc {
+            if cmd_eq_ascii(cmd.args[i].view_of(), "AUTH") {
+                if i + 2u64 >= argc {
+                    resp_write_error(mut reply_out, "ERR syntax error")
+                    return RxAuthAction.Handled
+                }
+                if !req_auth && cur_ep <= 1u64 {
+                    resp_write_error(mut reply_out, "ERR Client sent AUTH, but no password is set")
+                    return RxAuthAction.Handled
+                }
+                let u_bytes = cmd.args[i + 1u64].view_of()
+                let p_bytes = cmd.args[i + 2u64].view_of()
+                let u_str = try {
+                    std.text.from_utf8_slice(u_bytes)?
+                } catch {
+                    std.Malformed { .. } => {
+                        resp_write_error(mut reply_out, "WRONGPASS invalid username-password pair or user is disabled.")
+                        return RxAuthAction.Handled
+                    },
+                }
+                if !node.acl_authenticate(u_bytes, p_bytes) {
+                    let _backoff = node.acl_backoff_ms_for(u_str)
+                    resp_write_error(mut reply_out, "WRONGPASS invalid username-password pair or user is disabled.")
+                    return RxAuthAction.Handled
+                }
+                saw_auth = true
+                new_user = u_str
+                i += 3u64
+            } else if cmd_eq_ascii(cmd.args[i].view_of(), "SETNAME") {
+                if i + 1u64 >= argc {
+                    resp_write_error(mut reply_out, "ERR syntax error")
+                    return RxAuthAction.Handled
+                }
+                i += 2u64
+            } else {
+                resp_write_error(mut reply_out, "ERR syntax error")
+                return RxAuthAction.Handled
+            }
+        }
+        if req_auth && !authed && !saw_auth {
+            resp_write_error(mut reply_out, "NOAUTH Authentication required.")
+            return RxAuthAction.Handled
+        }
+        if saw_auth {
+            let .Some(ver) = ver_opt else {
+                resp_write_error(mut reply_out, "NOPROTO unsupported protocol version")
+                return RxAuthAction.Handled
+            }
+            if ver != 2u64 && ver != 3u64 {
+                resp_write_error(mut reply_out, "NOPROTO unsupported protocol version")
+                return RxAuthAction.Handled
+            }
+            authed = true
+            authed_user = move new_user
+            acl_epoch = node.acl_epoch()
+            resp3 = ver == 3u64
+        }
+        return RxAuthAction.Allow
+    }
+
+    if req_auth && !authed {
+        if auth_is_unauthed_exempt(op) {
+            return RxAuthAction.Allow
+        }
+        resp_write_error(mut reply_out, "NOAUTH Authentication required.")
+        return RxAuthAction.Handled
+    }
+
+    // Fast path: default single-user unrestricted ACLs (`epoch <= 1`, no custom users/rules).
+    if cur_ep <= 1u64 && !req_auth && authed_user == "default" {
+        acl_epoch = cur_ep
+        return RxAuthAction.Allow
+    }
+
+    // Live-session ACL enforcement (`GHSA-hhq2` / `garnet#2406`): re-check immediately on epoch bump or non-default user.
+    if !auth_is_unauthed_exempt(op) && !authed_user.is_empty() {
+        let cmd_upper = arg_to_upper_ascii(op)
+        let keys = rx_extract_acl_keys(cmd)
+        if !node.acl_can_exec(authed_user, cmd_upper, keys.view_of()) {
+            acl_epoch = cur_ep
+            resp_write_error(
+                mut reply_out,
+                "NOPERM this user has no permissions to run the '$cmd_upper' command or access the requested keys",
+            )
+            return RxAuthAction.Handled
+        }
+        acl_epoch = cur_ep
+    }
+    RxAuthAction.Allow
+}
+
+priv fn rx_check_auth_slice(
+    mut node: SolenNode,
+    mut authed: bool,
+    mut authed_user: str,
+    mut acl_epoch: u64,
+    mut resp3: bool,
+    raw_buf: [u8],
+    spans: [RespSpan],
+    sc: RespSliceCmd,
+    mut reply_out: std.bytes.Bytes,
+) -> RxAuthAction {
+    let .Some(s0) = resp_span_cmd_arg(spans, sc, 0u64) else {
+        return RxAuthAction.Allow
+    }
+    let op = raw_buf[s0.start..s0.end]
+    let req_auth = node.acl_is_auth_required()
+    let cur_ep = node.acl_epoch()
+    // Zero-alloc hot bypass when default unrestricted ACLs are active and connection is authenticated.
+    if cur_ep <= 1u64 && (!req_auth || authed) && authed_user == "default" {
+        if !op.is_empty() {
+            let b0 = op[0u64] | 32u8
+            if b0 != 'a' && b0 != 'r' && b0 != 'h' {
+                acl_epoch = cur_ep
+                return RxAuthAction.Allow
+            }
+            if op.len() == 4u64 && b0 == 'a' && cmd_eq_ascii(op, "AUTH") {
+                let owned = resp_span_cmd_materialize(raw_buf, spans, sc)
+                return rx_check_auth_cmd(mut node, mut authed, mut authed_user, mut acl_epoch, mut resp3, owned, mut reply_out)
+            }
+            if op.len() == 5u64 && b0 == 'r' && cmd_eq_ascii(op, "RESET") {
+                authed = false
+                authed_user = "default"
+                acl_epoch = 0u64
+                resp3 = false
+                return RxAuthAction.Allow
+            }
+            if op.len() == 5u64 && b0 == 'h' && cmd_eq_ascii(op, "HELLO") {
+                let owned = resp_span_cmd_materialize(raw_buf, spans, sc)
+                return rx_check_auth_cmd(mut node, mut authed, mut authed_user, mut acl_epoch, mut resp3, owned, mut reply_out)
+            }
+        }
+        acl_epoch = cur_ep
+        return RxAuthAction.Allow
+    }
+    let owned = resp_span_cmd_materialize(raw_buf, spans, sc)
+    rx_check_auth_cmd(mut node, mut authed, mut authed_user, mut acl_epoch, mut resp3, owned, mut reply_out)
+}
+
+/// Handles RESP2 `PING [msg]` on a subscribed connection (`["pong", ""]` / `["pong", msg]`).
+/// Fast O(1) guard (`!node.pubsub.has_subscribers()`) adds zero overhead on non-Pub/Sub hot paths.
+priv fn rx_try_subscribed_ping(
+    mut node: SolenNode,
+    conn_id: u64,
+    resp3: bool,
+    argc: u64,
+    arg1_opt: Option<[u8]>,
+    mut out: std.bytes.Bytes,
+) -> bool {
+    if resp3 || !node.pubsub.has_subscribers() || !node.pubsub.is_subscribed(conn_id) {
+        return false
+    }
+    node.total_commands += 1u64
+    node.metrics.record_hot_idx(MET_HOT_PING)
+    if argc == 1u64 {
+        out.push_str("*2\r\n$4\r\npong\r\n$0\r\n\r\n")
+    } else if argc == 2u64 {
+        let msg = arg1_opt ?? b""
+        resp_write_array_header(mut out, 2u64)
+        resp_write_bulk(mut out, b"pong")
+        resp_write_bulk(mut out, msg)
+    } else {
+        resp_write_error(mut out, "ERR wrong number of arguments for 'ping' command")
+    }
+    true
+}
+
+priv fn rx_is_blocking_cmd(op: [u8]) -> bool {
+    cmd_eq_ascii(op, "BLPOP")
+        || cmd_eq_ascii(op, "BRPOP")
+        || cmd_eq_ascii(op, "BLMOVE")
+        || cmd_eq_ascii(op, "BRPOPLPUSH")
+        || cmd_eq_ascii(op, "BLMPOP")
+        || cmd_eq_ascii(op, "BZPOPMIN")
+        || cmd_eq_ascii(op, "BZPOPMAX")
+        || cmd_eq_ascii(op, "BZMPOP")
+}
+
+priv fn rx_cmd_is_blocking(cmd: RespCommand) -> bool {
+    if cmd.args.is_empty() {
+        return false
+    }
+    let op = cmd.args[0u64].view_of()
+    if rx_is_blocking_cmd(op) {
+        return true
+    }
+    if cmd_eq_ascii(op, "XREAD") || cmd_eq_ascii(op, "XREADGROUP") {
+        for i in 1u64..cmd.args.len() {
+            if cmd_eq_ascii(cmd.args[i].view_of(), "BLOCK") {
+                return true
+            }
+            if cmd_eq_ascii(cmd.args[i].view_of(), "STREAMS") {
+                break
+            }
+        }
+    }
+    false
+}
+
+priv fn rx_needs_real_cid(op: [u8]) -> bool {
+    cmd_eq_ascii(op, "MULTI")
+        || cmd_eq_ascii(op, "EXEC")
+        || cmd_eq_ascii(op, "DISCARD")
+        || cmd_eq_ascii(op, "WATCH")
+        || cmd_eq_ascii(op, "UNWATCH")
+        || cmd_eq_ascii(op, "SUBSCRIBE")
+        || cmd_eq_ascii(op, "UNSUBSCRIBE")
+        || cmd_eq_ascii(op, "PSUBSCRIBE")
+        || cmd_eq_ascii(op, "PUNSUBSCRIBE")
+        || cmd_eq_ascii(op, "SSUBSCRIBE")
+        || cmd_eq_ascii(op, "SUNSUBSCRIBE")
+        || rx_is_blocking_cmd(op)
+        || cmd_eq_ascii(op, "HELLO")
+        || cmd_eq_ascii(op, "RESET")
+        || cmd_eq_ascii(op, "CLIENT")
+        || cmd_eq_ascii(op, "OBSERVE")
+        || cmd_eq_ascii(op, "UNOBSERVE")
+}
+
+priv fn rx_is_quit_cmd(cmd: RespCommand) -> bool {
+    cmd.args.len() >= 1u64 && cmd_eq_ascii(cmd.args[0u64].view_of(), "QUIT")
+}
+
+priv fn rx_vec_copy(src: [u8]) -> Vec<u8> {
+    if src.len() == 0u64 {
+        return []
+    }
+    let out: Vec<u8> = Vec.with_capacity<u8>(src.len())
+    out.push_bytes(src)
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Standalone Single-Core Poll Reactor (macOS kqueue / Linux epoll fallback)
+// ---------------------------------------------------------------------------
+
+priv struct RxClientConn {
+    fd: i32
+    conn_id: u64
+    resp3: bool
+    authed: bool
+    authed_user: str
+    acl_epoch: u64
+    tls: Option<TlsConn>
+    tls_ready: bool
+    tls_want_write: bool
+    tls_want_read: bool
+    read_buf: std.bytes.Bytes
+    write_buf: std.bytes.Bytes
+    write_off: u64
+    watched_mask: u8
+    closing: bool
+    is_blocked: bool
+    last_active_ms: u64
+    queued_cmds: std.VecDeque<RespCommand>
+}
+
+priv fn rx_client_conn_new(fd: i32, conn_id: u64, now_ms: u64) -> RxClientConn {
+    RxClientConn {
+        fd,
+        conn_id,
+        resp3: false,
+        authed: false,
+        authed_user: "default",
+        acl_epoch: 0u64,
+        tls: .None,
+        tls_ready: true,
+        tls_want_write: false,
+        tls_want_read: false,
+        read_buf: std.bytes.Bytes.with_capacity(4096u64),
+        write_buf: std.bytes.Bytes.with_capacity(4096u64),
+        write_off: 0u64,
+        watched_mask: RX_WATCH_NONE,
+        closing: false,
+        is_blocked: false,
+        last_active_ms: now_ms,
+        queued_cmds: std.VecDeque.new<RespCommand>(),
+    }
+}
+
+/// Per-group WAL segment GC safe for multi-core (`cores > 1`) and scaled (`replicas > RF`) clusters:
+/// marks unowned/retired groups as `WAL_GROUP_RETIRED_CP` and active owned groups with their durable
+/// disk checkpoint op from `wal.disk_checkpoint_ops()`.
+priv fn rx_wal_gc_for_node(
+    mut wal: WalStore,
+    node: SolenNode,
+) needs { std.sys.Fs, std.sys.Stdio } {
+    if !wal.enabled {
+        return
+    }
+    let disk_cps = wal.disk_checkpoint_ops()
+    let ng = node.vsr_node.groups.len()
+    let min_cp_by_group: Vec<u64> = Vec.with_capacity<u64>(ng)
+    for g in 0u64..ng {
+        if !node.owns_group(g) || node.vsr_node.groups[g].retired {
+            min_cp_by_group.push(WAL_GROUP_RETIRED_CP)
+        } else if g < disk_cps.len() {
+            min_cp_by_group.push(disk_cps[g])
+        } else {
+            min_cp_by_group.push(0u64)
+        }
+    }
+    match try wal.gc_segments_for_groups(min_cp_by_group.view_of()) {
+        .Ok(del) => {
+            if del > 0u64 {
+                std.sys.Stdio.eprintln("solen: WAL GC removed $del obsolete segments")
+            }
+        },
+        .Err(e) => std.sys.Stdio.eprintln("solen: WAL segment GC failed: $e"),
+    }
+}
+
+/// Persists an `"ASNP"` v3 WAL snapshot for `group_id`, embedding the reserved Group 0
+/// cluster-wide admin-state sentinel (`eng_admin_meta_key()`) when `group_id == 0` so ACL/CONFIG/FUNCTION
+/// state survives WAL compaction and S3 cold-start restores without leaking into live `DashTable`.
+priv fn rx_wal_persist_group_snapshot_v3_inner(
+    mut wal: WalStore,
+    mut node: SolenNode,
+    group_id: u16,
+    now_ms: u64,
+    write_meta: bool,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let injected_admin = group_id == 0u16
+        && 0u64 < node.stores.len()
+        && node.admin_epoch > 0u64
+    let sentinel: Vec<u8> = if injected_admin { eng_admin_meta_key() } else { [] }
+    let sh: u64 = 0u64
+    if injected_admin {
+        let admin_blob = node.encode_admin_state()
+        let admin_val = CompactVal.from_string_bytes(move admin_blob)
+        let vb = admin_val.approx_bytes()
+        sh = hash_key(sentinel.view_of())
+        let meta = EntryMeta { expire_at_ms: NO_EXPIRE, slot: 0u16, val_type: ValueType.String }
+        if node.stores[0u64].table.put(sentinel.clone(), sh, meta, move admin_val, vb) is .Some(old_v) {
+            node.stores[0u64].table.sub_bytes(old_v.approx_bytes())
+        }
+    }
+    let res = if write_meta {
+        try wal.persist_group_snapshot_v3(mut node, group_id, now_ms)
+    } else {
+        try wal.persist_group_snapshot_v3_no_meta(mut node, group_id, now_ms)
+    }
+    if injected_admin {
+        if node.stores[0u64].table.locate(sentinel.view_of(), sh) is .Some(loc) {
+            if node.stores[0u64].table.remove_at(loc.0, loc.1, loc.2, 0u64) is .Some(rm) {
+                node.stores[0u64].table.sub_bytes(rm.2.approx_bytes())
+            }
+        }
+    }
+    match res {
+        .Ok(_) => {},
+        .Err(e) => fail e,
+    }
+}
+
+priv fn rx_wal_persist_group_snapshot_v3(
+    mut wal: WalStore,
+    mut node: SolenNode,
+    group_id: u16,
+    now_ms: u64,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    rx_wal_persist_group_snapshot_v3_inner(mut wal, mut node, group_id, now_ms, true)?
+}
+
+priv fn rx_wal_persist_group_snapshot_v3_no_meta(
+    mut wal: WalStore,
+    mut node: SolenNode,
+    group_id: u16,
+    now_ms: u64,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    rx_wal_persist_group_snapshot_v3_inner(mut wal, mut node, group_id, now_ms, false)?
+}
+
+/// Flushes owned-group `"ASNP"` v3 streaming snapshots, persists ping-pong superblocks ONCE for
+/// the batch, and runs per-group WAL GC whenever `SAVE`/`BGSAVE` requested a snapshot.
+priv fn rx_wal_flush_save_and_gc(
+    mut wal: WalStore,
+    mut node: SolenNode,
+    now_ms: u64,
+) needs { std.sys.Fs, std.sys.Stdio } {
+    if !node.take_save_requested() {
+        return
+    }
+    if !wal.enabled {
+        return
+    }
+    let ng = node.vsr_node.groups.len()
+    let any_ok: bool = false
+    for g in 0u64..ng {
+        if node.owns_group(g) && !node.vsr_node.groups[g].retired {
+            match try rx_wal_persist_group_snapshot_v3_no_meta(mut wal, mut node, g.to_u16(), now_ms) {
+                .Ok(_) => { any_ok = true },
+                .Err(e) => std.sys.Stdio.eprintln("solen: SAVE snapshot persist failed for group $g: $e"),
+            }
+        }
+    }
+    if any_ok {
+        match try wal.persist_meta(node) {
+            .Ok(_) => rx_wal_gc_for_node(mut wal, node),
+            .Err(e) => std.sys.Stdio.eprintln("solen: SAVE superblock persist failed: $e"),
+        }
+    }
+}
+
+/// Checks `wal.has_io_err()` / `wal.is_io_failed()`, logs any newly latched error via
+/// `wal.take_last_err()`, and latches `wal_io_failed`.
+priv fn rx_wal_check_io_err(
+    mut wal: WalStore,
+    mut wal_io_failed: bool,
+) -> bool needs { std.sys.Stdio } {
+    if wal.enabled && (wal.is_io_failed() || wal.has_io_err()) {
+        if wal.take_last_err() is .Some(msg) {
+            std.sys.Stdio.eprintln("solen: WAL I/O failure latched: $msg")
+        }
+        wal_io_failed = true
+    }
+    wal.enabled && wal_io_failed
+}
+
+priv fn rx_u64_atomic_load(handle: Shared<Atomic<u64>>) -> u64 {
+    handle.with { a => a.load(std.sync.Ordering.Acquire) }
+}
+
+priv fn rx_u64_atomic_store(handle: Shared<Atomic<u64>>, val: u64) {
+    handle.with { a => a.store(val, std.sync.Ordering.Release) }
+}
+
+/// Lightweight 1s background watchdog monitoring blocking `Fs.sync` duration on `sync_watch`.
+/// Sleeps in 200ms slices so shutdown exits promptly without stalling container termination.
+/// - On `DiskStallState.Stalled`: latches `stall_state = 1` and logs a loud error.
+/// - On `DiskStallState.Fatal`: latches `stall_state = 2`, logs fatal error, and calls
+///   `std.sys.Process.exit(2u8)` so Kubernetes fails over immediately.
+priv fn rx_disk_stall_watchdog_loop(
+    sync_watch: Shared<Atomic<u64>>,
+    stall_state: Shared<Atomic<u64>>,
+    stop_flag: Shared<Atomic<u32>>,
+    warn_ms: u64,
+    fatal_ms: u64,
+) needs { std.sys.Clock, std.tasks.Tasks, std.sys.Stdio, std.sys.Process } {
+    if warn_ms == 0u64 && fatal_ms == 0u64 {
+        return
+    }
+    let logged_stalled: bool = false
+    let tick_acc: u64 = 0u64
+    while !rx_flag_load(stop_flag) {
+        let sleep_ok: bool = try {
+            std.tasks.sleep(std.time.millis(200i64))?
+            true
+        } catch {
+            std.tasks.Cancelled {} => false,
+        }
+        if !sleep_ok || rx_flag_load(stop_flag) {
+            break
+        }
+        tick_acc += 1u64
+        if tick_acc < 5u64 {
+            continue
+        }
+        tick_acc = 0u64
+        let start_ns = wal_sync_watch_load(sync_watch)
+        if start_ns == 0u64 {
+            logged_stalled = false
+            continue
+        }
+        let now_ns = std.sys.Clock.now()
+        match wal_evaluate_disk_stall(start_ns, now_ns, warn_ms, fatal_ms) {
+            .Ok => {},
+            .Stalled => {
+                if rx_u64_atomic_load(stall_state) < 1u64 {
+                    rx_u64_atomic_store(stall_state, 1u64)
+                }
+                if !logged_stalled {
+                    logged_stalled = true
+                    let elapsed_ms = if now_ns > start_ns { (now_ns - start_ns) / 1_000_000u64 } else { 0u64 }
+                    std.sys.Stdio.eprintln(
+                        "solen: ERROR WAL disk stall detected (Fs.sync blocked ${elapsed_ms}ms >= warn ${warn_ms}ms); failing writes closed and marking node disk_stalled",
+                    )
+                }
+            },
+            .Fatal => {
+                rx_u64_atomic_store(stall_state, 2u64)
+                let elapsed_ms = if now_ns > start_ns { (now_ns - start_ns) / 1_000_000u64 } else { 0u64 }
+                std.sys.Stdio.eprintln(
+                    "solen: FATAL WAL disk stall detected (Fs.sync blocked ${elapsed_ms}ms >= fatal ${fatal_ms}ms); exiting immediately (code 2) for K8s failover",
+                )
+                std.sys.Process.exit(2u8)
+                break
+            },
+        }
+    }
+}
+
+/// Latches `wal.mark_disk_stalled()` and `node.set_disk_stalled(true)` when the watchdog
+/// reports an active or unrecovered disk stall (`stall_state >= 1`). Once recovery succeeds
+/// and clears `stall_state = 0`, subsequent ticks with `sync_watch == 0` will NOT re-latch.
+priv fn rx_sync_disk_stall_latch(
+    mut wal: WalStore,
+    mut node: SolenNode,
+    stall_state: Shared<Atomic<u64>>,
+    sync_watch: Shared<Atomic<u64>>,
+) {
+    if !wal.enabled {
+        return
+    }
+    let ss = rx_u64_atomic_load(stall_state)
+    if ss >= 1u64 && !wal.is_disk_stalled() && (wal_sync_watch_load(sync_watch) != 0u64 || !wal.is_io_failed()) {
+        wal.mark_disk_stalled()
+        node.set_disk_stalled(true)
+    }
+}
+
+/// Returns `true` when a periodic snapshot/WAL-GC or S3 backup with `interval_secs` is due.
+/// Under tick-lag shedding (`shed_elastic == true`), defers only up to `2 * interval_secs`
+/// so periodic snapshots, WAL GC, and S3 backups are never starved indefinitely.
+priv fn rx_periodic_due(
+    now_ms: u64,
+    last_ms: u64,
+    interval_secs: u64,
+    shed_elastic: bool,
+) -> bool {
+    if interval_secs == 0u64 {
+        return false
+    }
+    let interval_ms = interval_secs * 1_000u64
+    if now_ms < last_ms || now_ms - last_ms < interval_ms {
+        return false
+    }
+    if !shed_elastic {
+        return true
+    }
+    let hard_interval_ms = if interval_ms > std.u64.MAX / 2u64 {
+        std.u64.MAX
+    } else {
+        interval_ms * 2u64
+    }
+    now_ms - last_ms >= hard_interval_ms
+}
+
+/// Periodic 5-second disk-space/health auto-recovery probe when `wal_io_failed` or `disk_stalled`
+/// is latched. Verifies durable write+sync+unlink headroom, re-establishes `.solen-ballast` (when
+/// configured), retries any buffered WAL flush, resets `stall_state = 0`, and clears both
+/// `wal_io_failed` and `node.disk_stalled` so the pod heals without a restart.
+/// Any pending WAL operations flushed during recovery are delivered to `node.on_wal_written`
+/// (populating `out_vsr` and `completed`) so no previously stalled op ever hangs after recovery.
+priv fn rx_wal_try_auto_recover(
+    mut wal: WalStore,
+    mut node: SolenNode,
+    mut wal_io_failed: bool,
+    ballast_bytes: u64,
+    sync_watch: Shared<Atomic<u64>>,
+    stall_state: Shared<Atomic<u64>>,
+    now_ms: u64,
+    mut out_vsr: Vec<vsr.Effect>,
+    mut completed: Vec<CompletedReply>,
+) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, OpenSslTls } {
+    if !wal.enabled || (!wal_io_failed && !wal.is_disk_stalled()) {
+        return false
+    }
+    let was_stalled = wal.is_disk_stalled() || node.disk_stalled
+    let probe_path = "${wal.wal_dir}/.solen-space-probe"
+    let probe_bytes = std.bytes.Bytes.zeroed(4096u64)
+    let probe_ok: bool = try {
+        std.sys.Fs.write_durable(probe_path, probe_bytes.view_of(), std.os.SyncMode.Ordered)?
+        std.sys.Fs.remove(probe_path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => {
+            let _ = try {
+                std.sys.Fs.remove(probe_path)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            false
+        },
+    }
+    if !probe_ok {
+        return false
+    }
+    if ballast_bytes > 0u64 {
+        // Best-effort 5%-capped ballast restoration (matching boot semantics in `open_with_ballast`)
+        // so recovery on small volumes never loops on an uncapped ballast allocation.
+        match try wal.ensure_ballast_capped(ballast_bytes) {
+            .Ok(_) => {},
+            .Err(e) => std.sys.Stdio.eprintln("solen: warning: best-effort WAL ballast re-arm skipped during recovery: $e"),
+        }
+    }
+    // Clear stall_state before tracked flush so a fresh stall during flush re-trips it.
+    // Call `flush_sync_tracked` unconditionally (even when `write_buf` is empty) so any
+    // `(gid, op)` pairs stranded in `pending_ops` after a failed segment rotation are delivered.
+    rx_u64_atomic_store(stall_state, 0u64)
+    wal.clear_io_failed()
+    let synced_opt: Option<Vec<(u16, u64)>> = try {
+        .Some(wal.flush_sync_tracked(sync_watch)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(synced) = move synced_opt else {
+        if was_stalled {
+            wal.mark_disk_stalled()
+            rx_u64_atomic_store(stall_state, 1u64)
+        }
+        wal_io_failed = true
+        return false
+    }
+    if wal.durability == DurabilityMode.QuorumDurable && !synced.is_empty() {
+        for pair in move synced {
+            let (gid, op) = pair
+            let sub_fx: Vec<vsr.Effect> = []
+            node.on_wal_written(gid, op, now_ms, mut sub_fx, mut completed)
+            let gidx = gid.to_u64()
+            if gidx < node.vsr_node.groups.len() {
+                wal.record_commit(gid, node.vsr_node.groups[gidx].commit_op)
+            }
+            for s in move sub_fx {
+                out_vsr.push(move s)
+            }
+        }
+        if wal.has_pending() {
+            let cw_ok: bool = try {
+                let _ = wal.flush_sync_tracked(sync_watch)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            if !cw_ok {
+                if was_stalled {
+                    wal.mark_disk_stalled()
+                    rx_u64_atomic_store(stall_state, 1u64)
+                }
+                wal_io_failed = true
+                return false
+            }
+        }
+    }
+    let meta_ok: bool = try {
+        wal.persist_meta(node)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !meta_ok {
+        if was_stalled {
+            wal.mark_disk_stalled()
+            rx_u64_atomic_store(stall_state, 1u64)
+        }
+        wal_io_failed = true
+        return false
+    }
+    if rx_u64_atomic_load(stall_state) >= 1u64 {
+        wal.mark_disk_stalled()
+        node.set_disk_stalled(true)
+        wal_io_failed = true
+        return false
+    }
+    wal.clear_io_failed()
+    node.set_disk_stalled(false)
+    wal_io_failed = false
+    std.sys.Stdio.eprintln("solen: disk health recovered — cleared WAL I/O failure and disk_stalled state automatically")
+    true
+}
