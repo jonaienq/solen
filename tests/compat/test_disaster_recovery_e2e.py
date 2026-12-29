@@ -41,15 +41,15 @@ from urllib.parse import parse_qs, urlparse
 
 
 # ---------------------------------------------------------------------------
-# Strict Port Allocator (33000..33999 ONLY)
+# Strict Port Allocator (23000..23999 ONLY — below Linux ephemeral range 32768+)
 # ---------------------------------------------------------------------------
 
-PORT_RANGE_START = 33000
-PORT_RANGE_END = 33999
+PORT_RANGE_START = 23000
+PORT_RANGE_END = 23999
 
 
 class PortAllocator:
-    """Allocates free loopback TCP ports strictly inside [33000, 33999]."""
+    """Allocates free loopback TCP ports strictly inside [23000, 23999]."""
 
     def __init__(self, start: int = PORT_RANGE_START, end: int = PORT_RANGE_END):
         self._next = start
