@@ -620,3 +620,16 @@ uint64_t solen_fs_malloc_trim(void) {
     return 0u;
 #endif
 }
+
+uint64_t solen_fs_tune_allocator(void) {
+#if defined(__linux__) && defined(__GLIBC__)
+    /* Pin glibc mmap/trim thresholds to 128 KiB so dynamic threshold inflation
+     * (up to 32 MiB on 64-bit Linux) cannot trap freed checkpoint buffers and
+     * retired DashTable segments in per-thread arenas under tight cgroup limits. */
+    int ok1 = mallopt(M_MMAP_THRESHOLD, 128 * 1024);
+    int ok2 = mallopt(M_TRIM_THRESHOLD, 128 * 1024);
+    return (ok1 && ok2) ? 1u : 0u;
+#else
+    return 0u;
+#endif
+}

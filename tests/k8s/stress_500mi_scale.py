@@ -499,6 +499,11 @@ spec:
         worker_report = http_json(f"{base_url}/finish", timeout=60.0)
     finally:
         stop_monitor.set()
+        mon_th.join(timeout=5.0)
+        if pod_telemetry_samples:
+            print("[diag] last 3 telemetry samples before teardown:", flush=True)
+            for smp in pod_telemetry_samples[-3:]:
+                print(f"  phase={smp['phase']} pods={smp['pods']}", flush=True)
         pf.terminate()
         try:
             pf.wait(timeout=5.0)
