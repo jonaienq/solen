@@ -112,6 +112,7 @@ if command -v helm >/dev/null 2>&1; then
         -s templates/operator.yaml \
         --namespace solen-system \
         --set operator.enabled=true \
+        --set auth.clusterSecretEnabled=false \
         --set operator.replicas=2 \
         --set operator.image.repository="${OPERATOR_IMAGE%:*}" \
         --set operator.image.tag="${OPERATOR_IMAGE#*:}" \

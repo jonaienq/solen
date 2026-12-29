@@ -169,7 +169,8 @@ helm install solen ./deploy/charts/solen \
   --set cores=4 \
   --set durability=quorum-durable \
   --set metrics.enabled=true \
-  --set operator.enabled=true
+  --set operator.enabled=true \
+  --set auth.autoGenerateClusterSecret=true
 ```
 
 - Native Blood Kubernetes Operator + CRDs + Dockerfile: [operator/](operator/)

@@ -9,6 +9,19 @@ priv const TOPO_SECRET_FILE_MODE: u64 = 256u64
 /// Termination grace period allowing `preStop --send-drain` to flush VSR/client work cleanly.
 priv const TOPO_TERMINATION_GRACE_SEC: u64 = 60u64
 
+/// StatefulSet annotation recording that cluster bus shared-secret authentication is active.
+/// Brand-new clusters stamp this annotation on creation (for all replica counts `>= 1`);
+/// pre-existing legacy StatefulSets without this annotation remain untouched on operator upgrade
+/// until the user opts into zero-downtime migration via `spec.auth.clusterSecretTransition`.
+pub const STS_BUS_SECRET_ANNOTATION: str = "solen.io/cluster-bus-secret"
+
+/// Controls whether a rendered StatefulSet mounts and enforces cluster bus shared-secret auth.
+@derive(Copy, Eq, Show)
+pub enum ClusterBusSecretMode {
+    Enabled,
+    LegacyDisabled,
+}
+
 priv fn topo_push_kv_str(mut out: std.bytes.Bytes, key: str, val: str) {
     std.json.push_str(mut out, key)
     out.push_byte(':')
@@ -68,6 +81,7 @@ priv fn topo_push_metadata(
     obj_name: str,
     cluster: SolenCluster,
     component: Option<str> = .None,
+    bus_secret_annotation: bool = false,
 ) {
     out.push_str("\"metadata\":{")
     topo_push_kv_str(mut out, "name", obj_name)
@@ -75,6 +89,11 @@ priv fn topo_push_metadata(
     topo_push_kv_str(mut out, "namespace", cluster.metadata.r#namespace)
     out.push_str(",\"labels\":")
     topo_push_standard_labels(mut out, cluster.metadata.name, component)
+    if bus_secret_annotation {
+        out.push_str(",\"annotations\":{")
+        topo_push_kv_str(mut out, STS_BUS_SECRET_ANNOTATION, "enabled")
+        out.push_byte('}')
+    }
     if !cluster.metadata.uid.is_empty() {
         out.push_str(",\"ownerReferences\":[{")
         topo_push_kv_str(mut out, "apiVersion", "solen.io/v1alpha1")
@@ -149,7 +168,50 @@ priv fn topo_push_shell_single_quoted(mut out: std.bytes.Bytes, val: str) {
     out.push_byte('\'')
 }
 
-priv fn topo_build_entrypoint_script(cluster: SolenCluster) -> str {
+/// Determines whether the cluster StatefulSet should provision and mount a cluster bus Secret.
+///
+/// - Brand-new clusters (`current_sts is .None`) always enable the cluster bus Secret regardless
+///   of replica count (`>= 1`), so scaling `1 -> 3 -> 1` never mutates the pod template or restarts
+///   pod 0.
+/// - Existing StatefulSets (`current_sts is .Some(sts)`) enable it only when explicitly opted in
+///   via `spec.auth.clusterSecretName` or `spec.auth.clusterSecretTransition`, or already stamped
+///   with `solen.io/cluster-bus-secret: enabled`. Client auth fields (`secretName` / `aclSecretName`)
+///   never force a strict bus secret onto an existing unannotated legacy StatefulSet on operator upgrade.
+pub fn topo_use_cluster_bus_secret(cluster: SolenCluster, current_sts: Option<StatefulSet>) -> bool {
+    match current_sts {
+        .None => true,
+        .Some(sts) => {
+            if !cluster.spec.auth.clusterSecretName.is_empty()
+                || cluster.spec.auth.clusterSecretTransition
+            {
+                return true
+            }
+            match sts.metadata.annotations.get_view(STS_BUS_SECRET_ANNOTATION) {
+                .Some(v) => v == "enabled",
+                .None => false,
+            }
+        },
+    }
+}
+
+priv fn topo_cluster_bus_secret_spec(cluster: SolenCluster, use_bus_secret: bool) -> Option<(str, str)> {
+    if !use_bus_secret {
+        return .None
+    }
+    let key = if cluster.spec.auth.clusterSecretKey.is_empty() {
+        "cluster-secret"
+    } else {
+        cluster.spec.auth.clusterSecretKey.clone()
+    }
+    let name = if !cluster.spec.auth.clusterSecretName.is_empty() {
+        cluster.spec.auth.clusterSecretName.clone()
+    } else {
+        cluster_bus_secret_name(cluster)
+    }
+    .Some((name, key))
+}
+
+priv fn topo_build_entrypoint_script(cluster: SolenCluster, use_bus_secret: bool) -> str {
     let rf = topo_effective_rf(cluster)
     let cores = topo_effective_cores(cluster)
     let hl = cluster_headless_service(cluster)
@@ -171,10 +233,11 @@ priv fn topo_build_entrypoint_script(cluster: SolenCluster) -> str {
     s.push_u64(cluster.spec.groups.to_u64())
     s.push_str(" --rf ")
     s.push_u64(rf.to_u64())
+    let eff_eviction = if cluster.spec.eviction.is_empty() { "noeviction" } else { cluster.spec.eviction }
     s.push_str(" --durability ")
     topo_push_shell_single_quoted(mut s, cluster.spec.durability)
     s.push_str(" --eviction ")
-    topo_push_shell_single_quoted(mut s, cluster.spec.eviction)
+    topo_push_shell_single_quoted(mut s, eff_eviction)
 
     if !cluster.spec.maxmemory.is_empty() {
         s.push_str(" --maxmemory ")
@@ -220,6 +283,13 @@ priv fn topo_build_entrypoint_script(cluster: SolenCluster) -> str {
         }
         s.push_str(" --acl-file ")
         topo_push_shell_single_quoted(mut s, "/etc/solen/acl/$akey")
+    }
+    if topo_cluster_bus_secret_spec(cluster, use_bus_secret) is .Some((_, bus_key)) {
+        s.push_str(" --cluster-secret-file ")
+        topo_push_shell_single_quoted(mut s, "/etc/solen/bus-secret/$bus_key")
+        if cluster.spec.auth.clusterSecretTransition {
+            s.push_str(" --cluster-secret-transition")
+        }
     }
     let s3 = cluster.spec.backup.s3
     if !s3.bucket.is_empty() {
@@ -466,7 +536,9 @@ pub fn build_statefulset_json(
     cluster: SolenCluster,
     effective_replicas: u32,
     is_update: bool = false,
+    bus_secret_mode: ClusterBusSecretMode = .Enabled,
 ) -> str {
+    let use_bus_secret = bus_secret_mode == ClusterBusSecretMode.Enabled
     let out = std.bytes.Bytes.with_capacity(4_096u64)
     let rf = topo_effective_rf(cluster)
     let cores = topo_effective_cores(cluster)
@@ -479,6 +551,7 @@ pub fn build_statefulset_json(
         && (!cluster.spec.tls.caSecretName.is_empty() || cluster.spec.tls.requireClientCert)
     let has_auth = !cluster.spec.auth.secretName.is_empty()
     let has_acl = !cluster.spec.auth.aclSecretName.is_empty()
+    let bus_secret_opt = topo_cluster_bus_secret_spec(cluster, use_bus_secret)
     let has_s3_creds = !cluster.spec.backup.s3.bucket.is_empty()
         && !cluster.spec.backup.s3.credentialsSecretRef.is_empty()
 
@@ -487,7 +560,7 @@ pub fn build_statefulset_json(
     out.push_byte(',')
     topo_push_kv_str(mut out, "kind", "StatefulSet")
     out.push_byte(',')
-    topo_push_metadata(mut out, cluster.metadata.name, cluster)
+    topo_push_metadata(mut out, cluster.metadata.name, cluster, .None, use_bus_secret)
     out.push_str(",\"spec\":{")
     if !is_update {
         topo_push_kv_str(mut out, "serviceName", cluster_headless_service(cluster))
@@ -557,7 +630,7 @@ pub fn build_statefulset_json(
 
     // Ordinal-aware entrypoint adding `--join` whenever `ordinal >= rf`
     out.push_str(",\"command\":[\"/bin/sh\",\"-ec\"],\"args\":[")
-    std.json.push_str(mut out, topo_build_entrypoint_script(cluster))
+    std.json.push_str(mut out, topo_build_entrypoint_script(cluster, use_bus_secret))
     out.push_byte(']')
 
     // Container ports
@@ -587,9 +660,10 @@ pub fn build_statefulset_json(
     out.push_byte(',')
     topo_push_env_str(mut out, "SOLEN_CORES", "$cores")
     out.push_byte(',')
+    let eff_eviction = if cluster.spec.eviction.is_empty() { "noeviction" } else { cluster.spec.eviction }
     topo_push_env_str(mut out, "SOLEN_DURABILITY", cluster.spec.durability)
     out.push_byte(',')
-    topo_push_env_str(mut out, "SOLEN_EVICTION", cluster.spec.eviction)
+    topo_push_env_str(mut out, "SOLEN_EVICTION", eff_eviction)
     if has_auth {
         let pkey = if cluster.spec.auth.passwordKey.is_empty() {
             "password"
@@ -668,6 +742,10 @@ pub fn build_statefulset_json(
         out.push_byte(',')
         topo_push_ro_mount(mut out, "acl", "/etc/solen/acl")
     }
+    if bus_secret_opt.is_some() {
+        out.push_byte(',')
+        topo_push_ro_mount(mut out, "bus-secret", "/etc/solen/bus-secret")
+    }
     out.push_str("]}]")
 
     // Pod volumes
@@ -687,6 +765,10 @@ pub fn build_statefulset_json(
     if has_acl {
         out.push_byte(',')
         topo_push_secret_volume(mut out, "acl", cluster.spec.auth.aclSecretName)
+    }
+    if bus_secret_opt is .Some((bus_sec_name, _)) {
+        out.push_byte(',')
+        topo_push_secret_volume(mut out, "bus-secret", bus_sec_name)
     }
     out.push_str("]}}")
 
@@ -712,7 +794,116 @@ pub fn build_statefulset_json(
     std.bytes.Bytes.into_str_lossy(move out)
 }
 
-/// Reconciles Services, PDB, optional ServiceMonitor, and StatefulSet via Server-Side Apply.
+/// Builds Kubernetes `v1` `Secret` JSON for the operator-managed cluster bus shared secret.
+/// The secret value is passed already base64-encoded (`data`) so live Kubernetes API servers
+/// and in-memory test stores decode `Secret.data` identically.
+pub fn build_cluster_bus_secret_json(
+    cluster: SolenCluster,
+    secret_name: str,
+    secret_key: str,
+    secret_b64: str,
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_byte('{')
+    topo_push_kv_str(mut out, "apiVersion", "v1")
+    out.push_byte(',')
+    topo_push_kv_str(mut out, "kind", "Secret")
+    out.push_byte(',')
+    topo_push_metadata(mut out, secret_name, cluster)
+    out.push_byte(',')
+    topo_push_kv_str(mut out, "type", "Opaque")
+    out.push_str(",\"data\":{")
+    topo_push_kv_str(mut out, secret_key, secret_b64)
+    out.push_str("}}")
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Generates a 32-byte (256-bit) cryptographically random secret formatted as 64 lowercase hex characters.
+priv fn topo_generate_cluster_secret_hex() -> Result<str, K8sError> needs { std.sys.Random } {
+    let raw = try {
+        std.sys.Random.bytes(32u64)?
+    } catch {
+        std.os.Errno { code } => return .Err(K8sError {
+            status_code: 500u16,
+            reason: "EntropyError",
+            message: "failed to generate 32 random bytes for cluster bus secret (errno $code)",
+        }),
+    }
+    if raw.len() != 32u64 {
+        return .Err(K8sError {
+            status_code: 500u16,
+            reason: "EntropyError",
+            message: "short random read (${raw.len()}/32 bytes) for cluster bus secret",
+        })
+    }
+    .Ok(std.enc.hex_str(raw.view_of()))
+}
+
+/// Ensures the cluster bus Secret exists and holds a non-empty value for `clusterSecretKey`
+/// whenever `use_bus_secret` is `true`.
+///
+/// - When `use_bus_secret == false`: returns `.Ok(false)` without touching Kubernetes Secrets.
+/// - For both managed (`<cluster>-cluster-secret`) and custom (`spec.auth.clusterSecretName`)
+///   Secrets: if the Secret already exists, validates that `clusterSecretKey` is present and
+///   non-empty (returning HTTP 422 `InvalidSecretKey` otherwise).
+/// - For custom Secrets (`spec.auth.clusterSecretName`) when absent (GET 404): returns HTTP 404
+///   `NotFound` rather than mounting a nonexistent Secret.
+/// - For managed Secrets when absent (GET 404): creates `<cluster>-cluster-secret` with 32 random
+///   bytes (64 lowercase hex chars) and treats HTTP 409 (`AlreadyExists`) as idempotent success so
+///   an existing Secret is NEVER overwritten or rotated on reconcile.
+pub fn ensure_cluster_bus_secret(
+    cluster: SolenCluster,
+    use_bus_secret: bool = true,
+) -> Result<bool, K8sError> needs { K8sApi, std.sys.Random } {
+    let .Some((secret_name, secret_key)) = topo_cluster_bus_secret_spec(cluster, use_bus_secret) else {
+        return .Ok(false)
+    }
+    let ns = if cluster.metadata.r#namespace.is_empty() { "default" } else { cluster.metadata.r#namespace }
+    let existing = match try K8sApi.get_secret(ns, secret_name) {
+        .Ok(opt) => opt,
+        .Err(err) => return .Err(err),
+    }
+    if existing is .Some(sec) {
+        match sec.data.get_view(secret_key) {
+            .Some(val) if !val.is_empty() => return .Ok(false),
+            .Some(_) => return .Err(K8sError {
+                status_code: 422u16,
+                reason: "InvalidSecretKey",
+                message: "cluster bus Secret '$secret_name' has empty value for key '$secret_key'",
+            }),
+            .None => return .Err(K8sError {
+                status_code: 422u16,
+                reason: "InvalidSecretKey",
+                message: "cluster bus Secret '$secret_name' is missing key '$secret_key'",
+            }),
+        }
+    }
+    if !cluster.spec.auth.clusterSecretName.is_empty() {
+        return .Err(K8sError {
+            status_code: 404u16,
+            reason: "NotFound",
+            message: "custom cluster bus Secret '$secret_name' not found in namespace '$ns'",
+        })
+    }
+    let hex_secret = topo_generate_cluster_secret_hex()?
+    let b64_secret = std.enc.base64_str(
+        std.bytes.of_str(hex_secret).view_of(),
+        std.enc.Base64.Standard,
+    )
+    let body_json = build_cluster_bus_secret_json(cluster, secret_name, secret_key, b64_secret)
+    match try K8sApi.create_secret(ns, body_json) {
+        .Ok(_) => .Ok(true),
+        .Err(err) => {
+            if err.is_conflict() {
+                .Ok(false)
+            } else {
+                .Err(err)
+            }
+        },
+    }
+}
+
+/// Reconciles cluster bus Secret, Services, PDB, optional ServiceMonitor, and StatefulSet via Server-Side Apply.
 ///
 /// SAFETY INVARIANT: when `current_sts` already exists, SSA updates omit immutable fields and
 /// `spec.replicas` so `reconciler_scaler` exclusively controls StatefulSet scaling after upgrades
@@ -720,7 +911,26 @@ pub fn build_statefulset_json(
 pub fn reconcile_topology(
     cluster: SolenCluster,
     current_sts: Option<StatefulSet>,
-) -> Result<u32, K8sError> needs { K8sApi } {
+) -> Result<u32, K8sError> needs { K8sApi, std.sys.Random } {
+    if !cluster.spec.eviction.is_empty() && !is_valid_eviction_policy(cluster.spec.eviction) {
+        return .Err(K8sError {
+            status_code: 422u16,
+            reason: "Invalid",
+            message: "unsupported spec.eviction policy '${cluster.spec.eviction}'",
+        })
+    }
+    if cluster.spec.auth.clusterSecretTransition
+        && (!cluster.spec.auth.secretName.is_empty() || !cluster.spec.auth.aclSecretName.is_empty())
+        && !(cluster.spec.tls.enabled && !cluster.spec.tls.secretName.is_empty() && cluster.spec.tls.requireClientCert)
+    {
+        return .Err(K8sError {
+            status_code: 422u16,
+            reason: "InvalidTransition",
+            message: "spec.auth.clusterSecretTransition requires cluster mTLS (spec.tls.enabled + requireClientCert) when client auth is enabled; without mTLS, perform a coordinated restart with spec.auth.clusterSecretName",
+        })
+    }
+    let use_bus_secret = topo_use_cluster_bus_secret(cluster, current_sts)
+    let _ = ensure_cluster_bus_secret(cluster, use_bus_secret)?
     let ns = cluster.metadata.r#namespace
     let name = cluster.metadata.name
     let is_update = current_sts.is_some()
@@ -738,10 +948,15 @@ pub fn reconcile_topology(
         if cluster.spec.metrics.enabled && cluster.spec.metrics.serviceMonitor {
             K8sApi.apply_servicemonitor(ns, name, build_servicemonitor_json(cluster))?
         }
-        if is_update {
-            K8sApi.apply_statefulset(ns, name, build_statefulset_json(cluster, effective_replicas, true))?
+        let bus_mode = if use_bus_secret {
+            ClusterBusSecretMode.Enabled
         } else {
-            K8sApi.apply_statefulset_init(ns, name, build_statefulset_json(cluster, effective_replicas, false))?
+            ClusterBusSecretMode.LegacyDisabled
+        }
+        if is_update {
+            K8sApi.apply_statefulset(ns, name, build_statefulset_json(cluster, effective_replicas, true, bus_mode))?
+        } else {
+            K8sApi.apply_statefulset_init(ns, name, build_statefulset_json(cluster, effective_replicas, false, bus_mode))?
         }
         effective_replicas
     }

@@ -57,6 +57,32 @@ priv const ENG_OP_TX_BATCH: u8 = 23u8
 priv const ENG_OP_FLUSHDB: u8 = 24u8
 priv const ENG_OP_SETRANGE: u8 = 25u8
 
+/// Internal cluster-replicated maintenance opcodes (`85..=87`, disjoint from `1..=25`, `30..=84`, and `0x7f`).
+priv const ENG_OP_EVICT_DEL: u8 = 85u8
+priv const ENG_OP_EXPIRE_DEL: u8 = 86u8
+priv const ENG_OP_PRUNE_FIELD_TTL: u8 = 87u8
+
+/// Binary magic (`"SADM"` LE) and format version for serialized cluster-wide admin state.
+priv const ENG_ADMIN_STATE_MAGIC: u32 = 0x4d44_4153u32
+priv const ENG_ADMIN_STATE_VERSION: u8 = 2u8
+
+/// Selective runtime admin override bitmask flags persisted in v2 admin state blobs.
+pub const ADMIN_OVR_AUTH: u32 = 1u32
+pub const ADMIN_OVR_MAXMEM: u32 = 2u32
+pub const ADMIN_OVR_EVICTION: u32 = 4u32
+pub const ADMIN_OVR_KSE: u32 = 8u32
+pub const ADMIN_OVR_SLOWLOG: u32 = 16u32
+pub const ADMIN_OVR_TUNING: u32 = 32u32
+pub const ADMIN_OVR_FUNCS: u32 = 64u32
+
+/// Rotating bucket scan budget per `on_tick` when `field_ttl_keys` reaches `ENG_MAX_FIELD_TTL_KEYS`.
+priv const ENG_FIELD_TTL_OVERFLOW_BUCKETS_PER_TICK: u64 = 4u64
+
+/// Reserved binary sentinel key carrying Group 0 admin metadata inside checkpoints/snapshots (never stored in DashTable).
+pub fn eng_admin_meta_key() -> Vec<u8> {
+    std.slice.to_vec(b"\x00\xff__solen_admin_meta__")
+}
+
 /// Sub-item kind tags inside `ENG_OP_TX_BATCH`.
 priv const ENG_TX_SUB_OP: u8 = 1u8
 priv const ENG_TX_SUB_READ_CMD: u8 = 2u8
@@ -231,6 +257,15 @@ pub struct SolenNode {
     pub bigkey_tracker: BigKeyTracker
     pub out_pushes: Vec<(u64, Vec<u8>)>
     pub out_admin_ops: Vec<Vec<u8>>
+    pub pending_replicated_evicts: Vec<(u16, Vec<u8>)>
+    priv pending_group_write_bytes: Vec<u64>
+    priv pending_group_evict_bytes: Vec<u64>
+    priv pending_write_resv: Vec<std.VecDeque<(u64, u64)>>
+    priv pending_evict_resv: Vec<std.VecDeque<(u64, u64)>>
+    priv staged_write_resv_gid: u16
+    priv staged_write_resv_bytes: u64
+    pub admin_epoch: u64
+    pub admin_override_mask: u32
     pub total_commands: u64
     pub total_evictions: u64
     pub total_expired: u64
@@ -244,16 +279,22 @@ pub struct SolenNode {
     priv pending_async_replies: Vec<CompletedReply>
     priv watched_keys: Map<u64, Vec<EngWatchedKey>>
     priv key_versions: Map<Vec<u8>, u64>
+    priv watched_key_refcounts: Map<Vec<u8>, u64>
     priv pending_batches: Vec<PendingBatchWaiter>
     priv last_proxied_tx: Vec<RespCommand>
     priv client_meta: Map<u64, EngClientMeta>
     priv tuning_config: Map<str, str>
     priv functions: Map<str, Vec<u8>>
+    priv func_index: Map<str, (str, bool)>
+    priv admin_state_dirty: bool
     priv xread_waiters: Vec<EngXReadWaiter>
     priv mpop_waiters: Vec<EngMpopWaiter>
     priv field_ttl_keys: Vec<(u16, Vec<u8>)>
     priv field_ttl_index: Map<Vec<u8>, u64>
     priv field_ttl_cursor: u64
+    priv field_ttl_scan_group: u64
+    priv field_ttl_scan_seg: u64
+    priv field_ttl_scan_bucket: u64
     priv active_writer_conn: u64
     priv skip_tracking_cmd_end: bool
     priv boot_ms: u64
@@ -852,7 +893,553 @@ priv fn eng_unregister_field_ttl_idx(mut node: SolenNode, idx: u64) {
     let _ = node.field_ttl_keys.try_pop()
 }
 
-/// Low-cost periodic sweep for per-field/per-member TTLs (`HEXPIRE`/`SEXPIRE`/`ZEXPIRE`).
+/// Removes `key` from `node.field_ttl_keys` if present (O(1) lookup + swap-remove).
+priv fn eng_unregister_field_ttl_key(mut node: SolenNode, key: [u8]) {
+    if node.field_ttl_index.index_of_slice_opt(key) is .Some(map_idx) {
+        let vec_idx = node.field_ttl_index.values_view()[map_idx]
+        eng_unregister_field_ttl_idx(mut node, vec_idx)
+    }
+}
+
+/// Returns `true` when `val` is a Hash/Set/ZSet carrying any active per-field/per-member TTL.
+priv fn eng_val_has_field_ttl(val: CompactVal) -> bool {
+    match val {
+        .Hash { val: hv } => hash_val_has_ttl(hv),
+        .Set { val: sv } => set_val_has_ttl(sv),
+        .ZSet { val: zv } => zset_val_has_ttl(zv),
+        _ => false,
+    }
+}
+
+/// Read-only check returning `true` if `val` has at least one field/member expired at `now_ms`.
+/// Zero mutation and O(1) fast-exit when `!has_ttl`.
+priv fn eng_val_has_expired_field(val: CompactVal, now_ms: u64) -> bool {
+    match val {
+        .Hash { val: hv } => match hv {
+            .Packed { blob, has_ttl, .. } => {
+                if !has_ttl {
+                    return false
+                }
+                let b = blob.view_of()
+                let n = b.len()
+                let off: u64 = 0u64
+                while off + 10u64 <= n {
+                    let exp = std.bytes.load_u64_le(b, off)
+                    if exp != NO_EXPIRE && now_ms >= exp {
+                        return true
+                    }
+                    let flen = std.bytes.load_u16_le(b, off + 8u64).to_u64()
+                    let vlen_off = off + 10u64 + flen
+                    if vlen_off + 2u64 > n {
+                        break
+                    }
+                    let vlen = std.bytes.load_u16_le(b, vlen_off).to_u64()
+                    let next_off = vlen_off + 2u64 + vlen
+                    if next_off <= off || next_off > n {
+                        break
+                    }
+                    off = next_off
+                }
+                false
+            },
+            .Full { entries, has_ttl, .. } => {
+                if !has_ttl {
+                    return false
+                }
+                let vals = entries.values_view()
+                for i in 0u64..vals.len() {
+                    let exp = vals[i].expire_at_ms
+                    if exp != NO_EXPIRE && now_ms >= exp {
+                        return true
+                    }
+                }
+                false
+            },
+        },
+        .Set { val: sv } => match sv {
+            .Full { has_ttl, expiries, .. } => {
+                if !has_ttl {
+                    return false
+                }
+                let exps = expiries.values_view()
+                for i in 0u64..exps.len() {
+                    let exp = exps[i]
+                    if exp != NO_EXPIRE && now_ms >= exp {
+                        return true
+                    }
+                }
+                false
+            },
+            _ => false,
+        },
+        .ZSet { val: zv } => match zv {
+            .Tree { tree } => {
+                if !tree.has_ttl {
+                    return false
+                }
+                let exps = tree.expiries.values_view()
+                for i in 0u64..exps.len() {
+                    let exp = exps[i]
+                    if exp != NO_EXPIRE && now_ms >= exp {
+                        return true
+                    }
+                }
+                false
+            },
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// Rebuilds `node.field_ttl_keys` / `node.field_ttl_index` entries for `group_id` by scanning
+/// every entry across primary segments and overflow buckets in `stores[group_id]`.
+priv fn eng_rebuild_field_ttl_for_group(mut node: SolenNode, group_id: u16) {
+    let gidx = group_id.to_u64()
+    if gidx >= node.stores.len() {
+        return
+    }
+    // Remove stale registrations belonging to `group_id` first.
+    let ri: u64 = 0u64
+    while ri < node.field_ttl_keys.len() {
+        if node.field_ttl_keys[ri].0 == group_id {
+            eng_unregister_field_ttl_idx(mut node, ri)
+        } else {
+            ri += 1u64
+        }
+    }
+    let to_register: Vec<Vec<u8>> = []
+    node.stores[gidx].table.for_each_live(0u64) { key, _meta, val =>
+        if eng_val_has_field_ttl(val) {
+            to_register.push(std.slice.to_vec(key))
+        }
+    }
+    for i in 0u64..to_register.len() {
+        eng_register_field_ttl_key(mut node, group_id, to_register[i].view_of())
+    }
+}
+
+/// Sweeps any keys in `stores[group_id]` still expired at `now_ms` (after snapshot load + WAL
+/// replay so `PERSIST` / `EXPIRE` in WAL are never lost) and rebuilds `field_ttl_keys` for `group_id`.
+priv fn eng_post_replay_expire_and_rebuild_field_ttl(
+    mut node: SolenNode,
+    group_id: u16,
+    now_ms: u64,
+) {
+    let gidx = group_id.to_u64()
+    if gidx >= node.stores.len() {
+        return
+    }
+    if now_ms > 0u64 {
+        let expired_keys: Vec<Vec<u8>> = []
+        node.stores[gidx].table.for_each_live(0u64) { key, meta, _val =>
+            if eng_is_expired(meta, now_ms) {
+                expired_keys.push(std.slice.to_vec(key))
+            }
+        }
+        for i in 0u64..expired_keys.len() {
+            let kv = expired_keys[i].view_of()
+            let kh = eng_table_hash(node.stores[gidx], kv)
+            if node.stores[gidx].table.locate(kv, kh) is .Some(loc) {
+                let meta = node.stores[gidx].table.get_at_meta(loc.0, loc.1, loc.2)
+                if eng_is_expired(meta, now_ms) {
+                    if node.stores[gidx].ttl.tracked > 0u64 {
+                        let _ = node.stores[gidx].ttl.cancel(kv)
+                    }
+                    if node.stores[gidx].table.remove_at(loc.0, loc.1, loc.2, 0u64) is .Some(rm) {
+                        let old_b = rm.2.approx_bytes()
+                        node.stores[gidx].table.sub_bytes(old_b)
+                    }
+                }
+            }
+        }
+    }
+    eng_rebuild_field_ttl_for_group(mut node, group_id)
+}
+
+/// Helper: proposes one internal (fire-and-forget, `conn_id = 0`) replicated op on `gid` via VSR,
+/// returning `.Some(op)` on proposal success or `.None` on failure.
+priv fn eng_propose_internal_op_num(
+    mut node: SolenNode,
+    gid: u16,
+    move payload: Vec<u8>,
+    khs: [u64],
+    now_ms: u64,
+    mut vsr_effects: Vec<vsr.Effect>,
+    mut completed: Vec<CompletedReply>,
+) -> Option<u64> {
+    let gidx = gid.to_u64()
+    if gidx >= node.vsr_node.groups.len()
+        || node.vsr_node.groups[gidx].retired
+        || !node.vsr_node.groups[gidx].is_primary()
+        || !(node.vsr_node.groups[gidx].status is .Normal)
+    {
+        return .None
+    }
+    let req_id = node.next_req_id
+    node.next_req_id += 1u64
+    let raw_effects: Vec<vsr.Effect> = []
+    match (try node.vsr_node.groups[gidx].propose(move payload, khs, req_id, now_ms, mut raw_effects)) {
+        .Ok(op) => {
+            eng_process_effects(mut node, move raw_effects, mut vsr_effects, mut completed)
+            .Some(op)
+        },
+        .Err(_) => .None,
+    }
+}
+
+/// Helper: proposes one internal (fire-and-forget, `conn_id = 0`) replicated op on `gid` via VSR.
+priv fn eng_propose_internal_op(
+    mut node: SolenNode,
+    gid: u16,
+    move payload: Vec<u8>,
+    khs: [u64],
+    now_ms: u64,
+    mut vsr_effects: Vec<vsr.Effect>,
+    mut completed: Vec<CompletedReply>,
+) -> bool {
+    eng_propose_internal_op_num(mut node, gid, move payload, khs, now_ms, mut vsr_effects, mut completed).is_some()
+}
+
+/// Encodes one batched `ENG_OP_EVICT_DEL` or `ENG_OP_EXPIRE_DEL` op for `gid`.
+priv fn eng_encode_key_batch_op(gid: u16, opcode: u8, keys: [Vec<u8>]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(16u64 + keys.len() * 24u64)
+    eng_push_op_header(mut b, gid, opcode)
+    b.push_u32_le(keys.len().to_u32())
+    for i in 0u64..keys.len() {
+        eng_push_len_bytes(mut b, keys[i].view_of())
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Encodes one `ENG_OP_PRUNE_FIELD_TTL` op for `(gid, key)`.
+priv fn eng_encode_prune_field_ttl_op(gid: u16, key: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(16u64 + key.len())
+    eng_push_op_header(mut b, gid, ENG_OP_PRUNE_FIELD_TTL)
+    eng_push_len_bytes(mut b, key)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Applies one replicated `ENG_OP_EVICT_DEL` batch identically on primary and every backup.
+priv fn eng_apply_evict_del_node(mut node: SolenNode, group_id: u16, payload: [u8]) {
+    let gidx = group_id.to_u64()
+    if gidx >= node.stores.len() {
+        return
+    }
+    let r = std.bytes.Reader.new(payload)
+    let .Some(_) = r.skip(4u64) else { return }
+    let .Some(cnt_u32) = r.u32_le() else { return }
+    for _ in 0u64..cnt_u32.to_u64() {
+        let .Some(key) = eng_read_len_vec(mut r) else { break }
+        let kv = key.view_of()
+        let kh = eng_table_hash(node.stores[gidx], kv)
+        if node.stores[gidx].table.locate(kv, kh) is .Some(loc) {
+            if node.stores[gidx].ttl.tracked > 0u64 {
+                let _ = node.stores[gidx].ttl.cancel(kv)
+            }
+            if node.stores[gidx].table.remove_at(loc.0, loc.1, loc.2, 0u64) is .Some(rm) {
+                let old_b = rm.2.approx_bytes()
+                node.stores[gidx].table.sub_bytes(old_b)
+                node.total_evictions += 1u64
+                if !node.watched_keys.is_empty() {
+                    eng_touch_key_version(mut node, kv)
+                }
+                eng_unregister_field_ttl_key(mut node, kv)
+                eng_track_key_del_cold(mut node, kv, old_b)
+                eng_maybe_notify_mutated(mut node, KSE_EVICTED, "evicted", kv, .None)
+            }
+        }
+    }
+}
+
+/// Applies one replicated `ENG_OP_EXPIRE_DEL` batch identically on primary and every backup.
+/// CRITICAL SAFETY: re-checks `eng_is_expired(meta, ts_ms)` before deleting so any concurrent
+/// `PERSIST` or `EXPIRE` committed ahead of this op is NEVER clobbered.
+priv fn eng_apply_expire_del_node(mut node: SolenNode, group_id: u16, payload: [u8], ts_ms: u64) {
+    let gidx = group_id.to_u64()
+    if gidx >= node.stores.len() {
+        return
+    }
+    let r = std.bytes.Reader.new(payload)
+    let .Some(_) = r.skip(4u64) else { return }
+    let .Some(cnt_u32) = r.u32_le() else { return }
+    for _ in 0u64..cnt_u32.to_u64() {
+        let .Some(key) = eng_read_len_vec(mut r) else { break }
+        let kv = key.view_of()
+        let kh = eng_table_hash(node.stores[gidx], kv)
+        if node.stores[gidx].table.locate(kv, kh) is .Some(loc) {
+            let meta = node.stores[gidx].table.get_at_meta(loc.0, loc.1, loc.2)
+            if eng_is_expired(meta, ts_ms) {
+                if node.stores[gidx].ttl.tracked > 0u64 {
+                    let _ = node.stores[gidx].ttl.cancel(kv)
+                }
+                if node.stores[gidx].table.remove_at(loc.0, loc.1, loc.2, 0u64) is .Some(rm) {
+                    let old_b = rm.2.approx_bytes()
+                    node.stores[gidx].table.sub_bytes(old_b)
+                    node.total_expired += 1u64
+                    if !node.watched_keys.is_empty() {
+                        eng_touch_key_version(mut node, kv)
+                    }
+                    eng_unregister_field_ttl_key(mut node, kv)
+                    eng_track_key_del_cold(mut node, kv, old_b)
+                    eng_maybe_notify_mutated(mut node, KSE_EXPIRED, "expired", kv, .None)
+                }
+            }
+        }
+    }
+}
+
+/// Prunes expired fields/members of `(gid, key)` at deterministic timestamp `ts_ms` (shared by
+/// standalone field-TTL sweep and replicated `ENG_OP_PRUNE_FIELD_TTL` across primary & backups).
+/// Returns `(still_exists_with_field_ttl, did_prune_or_delete)`.
+priv fn eng_prune_field_ttl_key_at(
+    mut node: SolenNode,
+    gid: u16,
+    key: [u8],
+    ts_ms: u64,
+) -> (bool, bool) {
+    let gidx = gid.to_u64()
+    if gidx >= node.stores.len() {
+        return (false, false)
+    }
+    let kh = eng_table_hash(node.stores[gidx], key)
+    let .Some(loc) = node.stores[gidx].table.locate(key, kh) else {
+        return (false, false)
+    }
+    let meta = node.stores[gidx].table.get_at_meta(loc.0, loc.1, loc.2)
+    if eng_is_expired(meta, ts_ms) {
+        if node.stores[gidx].ttl.tracked > 0u64 {
+            let _ = node.stores[gidx].ttl.cancel(key)
+        }
+        if node.stores[gidx].table.remove_at(loc.0, loc.1, loc.2, 0u64) is .Some(rm) {
+            let old_b = rm.2.approx_bytes()
+            node.stores[gidx].table.sub_bytes(old_b)
+            node.total_expired += 1u64
+            if !node.watched_keys.is_empty() {
+                eng_touch_key_version(mut node, key)
+            }
+            eng_track_key_del_cold(mut node, key, old_b)
+            eng_maybe_notify_mutated(mut node, KSE_EXPIRED, "expired", key, .None)
+        }
+        return (false, true)
+    }
+    let has_field_ttl: bool = match node.stores[gidx].table.get_at_val(loc.0, loc.1, loc.2) {
+        .Some(v) => eng_val_has_field_ttl(v),
+        .None => false,
+    }
+    if !has_field_ttl {
+        return (false, false)
+    }
+    let .Some(val) = node.stores[gidx].table.take_at_val(loc.0, loc.1, loc.2) else {
+        return (false, false)
+    }
+    let old_bytes = val.approx_bytes()
+    let pruned: u64 = 0u64
+    let now_empty: bool = false
+    let still_has_ttl: bool = false
+    let new_bytes: u64 = old_bytes
+    match move val {
+        .Hash { val: hv } => {
+            let mhv = move hv
+            pruned = mhv.prune_expired(ts_ms)
+            now_empty = mhv.is_effectively_empty(ts_ms)
+            still_has_ttl = hash_val_has_ttl(mhv)
+            if !now_empty {
+                let updated = CompactVal.Hash { val: move mhv }
+                new_bytes = updated.approx_bytes()
+                node.stores[gidx].table.put_at_val(loc.0, loc.1, loc.2, move updated, old_bytes, new_bytes)
+            }
+        },
+        .Set { val: sv } => {
+            let msv = move sv
+            pruned = set_val_prune_expired(mut msv, ts_ms)
+            now_empty = set_val_is_effectively_empty(msv, ts_ms)
+            still_has_ttl = set_val_has_ttl(msv)
+            if !now_empty {
+                let updated = CompactVal.Set { val: move msv }
+                new_bytes = updated.approx_bytes()
+                node.stores[gidx].table.put_at_val(loc.0, loc.1, loc.2, move updated, old_bytes, new_bytes)
+            }
+        },
+        .ZSet { val: zv } => {
+            let mzv = move zv
+            pruned = zset_val_prune_expired(mut mzv, ts_ms)
+            now_empty = zset_val_is_effectively_empty(mzv, ts_ms)
+            still_has_ttl = zset_val_has_ttl(mzv)
+            if !now_empty {
+                let updated = CompactVal.ZSet { val: move mzv }
+                new_bytes = updated.approx_bytes()
+                node.stores[gidx].table.put_at_val(loc.0, loc.1, loc.2, move updated, old_bytes, new_bytes)
+            }
+        },
+        other => {
+            node.stores[gidx].table.put_at_val(loc.0, loc.1, loc.2, move other, old_bytes, old_bytes)
+        },
+    }
+    if now_empty {
+        if node.stores[gidx].ttl.tracked > 0u64 {
+            let _ = node.stores[gidx].ttl.cancel(key)
+        }
+        let _ = node.stores[gidx].table.remove_at(loc.0, loc.1, loc.2, 0u64)
+        node.stores[gidx].table.sub_bytes(old_bytes)
+        node.total_expired += 1u64
+        if !node.watched_keys.is_empty() {
+            eng_touch_key_version(mut node, key)
+        }
+        eng_track_key_del_cold(mut node, key, old_bytes)
+        eng_maybe_notify_mutated(mut node, KSE_EXPIRED, "expired", key, .None)
+        return (false, true)
+    }
+    if pruned > 0u64 {
+        if !node.watched_keys.is_empty() {
+            eng_touch_key_version(mut node, key)
+        }
+        if old_bytes != new_bytes {
+            eng_track_key_put_cold(mut node, key, false, old_bytes, new_bytes, meta.val_type)
+        }
+        eng_maybe_notify_mutated(mut node, KSE_EXPIRED, "expired", key, .None)
+    }
+    (still_has_ttl, pruned > 0u64)
+}
+
+/// Applies one replicated `ENG_OP_PRUNE_FIELD_TTL` identically on primary and every backup.
+priv fn eng_apply_prune_field_ttl_node(mut node: SolenNode, group_id: u16, payload: [u8], ts_ms: u64) {
+    let r = std.bytes.Reader.new(payload)
+    let .Some(_) = r.skip(4u64) else { return }
+    let .Some(key) = eng_read_len_vec(mut r) else { return }
+    let (still_has_ttl, _) = eng_prune_field_ttl_key_at(mut node, group_id, key.view_of(), ts_ms)
+    if !still_has_ttl {
+        eng_unregister_field_ttl_key(mut node, key.view_of())
+    }
+}
+
+/// Slow rotating 4-bucket table-scan fallback invoked ONLY when `field_ttl_keys.len() >= ENG_MAX_FIELD_TTL_KEYS`
+/// so field-TTL keys beyond 65,536 are never permanently abandoned in RAM.
+@inline(never)
+priv fn eng_sweep_field_ttl_overflow_scan(
+    mut node: SolenNode,
+    now_ms: u64,
+    is_cluster: bool,
+    mut vsr_effects: Vec<vsr.Effect>,
+    mut completed: Vec<CompletedReply>,
+) {
+    let n_stores = node.stores.len()
+    if n_stores == 0u64 {
+        return
+    }
+    let buckets_scanned: u64 = 0u64
+    let stores_tried: u64 = 0u64
+    while buckets_scanned < ENG_FIELD_TTL_OVERFLOW_BUCKETS_PER_TICK && stores_tried < n_stores {
+        let gidx = node.field_ttl_scan_group % n_stores
+        let eligible = node.owns_group(gidx)
+            && !node.stores[gidx].table.is_empty()
+            && (!is_cluster
+                || (gidx < node.vsr_node.groups.len()
+                    && !node.vsr_node.groups[gidx].retired
+                    && node.vsr_node.groups[gidx].is_primary()
+                    && (node.vsr_node.groups[gidx].status is .Normal)))
+        if !eligible {
+            node.field_ttl_scan_group = (gidx + 1u64) % n_stores
+            node.field_ttl_scan_seg = 0u64
+            node.field_ttl_scan_bucket = 0u64
+            stores_tried += 1u64
+            continue
+        }
+        let n_segs = node.stores[gidx].table.segment_count()
+        let n_ov = node.stores[gidx].table.overflow_buckets.len()
+        let total_b = n_segs * DASH_TOTAL_BUCKETS + n_ov
+        if total_b == 0u64 {
+            node.field_ttl_scan_group = (gidx + 1u64) % n_stores
+            node.field_ttl_scan_bucket = 0u64
+            stores_tried += 1u64
+            continue
+        }
+        let b_linear = node.field_ttl_scan_bucket % total_b
+        node.field_ttl_scan_bucket = b_linear + 1u64
+        if node.field_ttl_scan_bucket >= total_b {
+            node.field_ttl_scan_bucket = 0u64
+            node.field_ttl_scan_group = (gidx + 1u64) % n_stores
+        }
+        buckets_scanned += 1u64
+
+        let to_expire_whole: Vec<Vec<u8>> = []
+        let to_prune_fields: Vec<Vec<u8>> = []
+        if b_linear < n_segs * DASH_TOTAL_BUCKETS {
+            let si = b_linear / DASH_TOTAL_BUCKETS
+            let bi = b_linear % DASH_TOTAL_BUCKETS
+            let occ = node.stores[gidx].table.segments[si].buckets[bi].occupied
+            let m: u32 = occ.to_u32()
+            while m != 0u32 {
+                let slot = std.u32.trailing_zeros(m).to_u64()
+                m = m & (m - 1u32)
+                if slot >= DASH_SLOTS {
+                    continue
+                }
+                let meta = node.stores[gidx].table.get_at_meta(si, bi, slot)
+                if eng_is_expired(meta, now_ms) {
+                    to_expire_whole.push(node.stores[gidx].table.segments[si].buckets[bi].keys[slot].clone())
+                } else if node.stores[gidx].table.get_at_val(si, bi, slot) is .Some(v) {
+                    if eng_val_has_expired_field(v, now_ms) {
+                        to_prune_fields.push(node.stores[gidx].table.segments[si].buckets[bi].keys[slot].clone())
+                    }
+                }
+            }
+        } else {
+            let obi = b_linear - n_segs * DASH_TOTAL_BUCKETS
+            if obi < node.stores[gidx].table.overflow_buckets.len() {
+                let occ = node.stores[gidx].table.overflow_buckets[obi].occupied
+                let m: u32 = occ.to_u32()
+                while m != 0u32 {
+                    let slot = std.u32.trailing_zeros(m).to_u64()
+                    m = m & (m - 1u32)
+                    if slot >= DASH_SLOTS {
+                        continue
+                    }
+                    let meta = node.stores[gidx].table.get_at_meta(DASH_OVERFLOW_SEG, obi, slot)
+                    if eng_is_expired(meta, now_ms) {
+                        to_expire_whole.push(node.stores[gidx].table.overflow_buckets[obi].keys[slot].clone())
+                    } else if node.stores[gidx].table.get_at_val(DASH_OVERFLOW_SEG, obi, slot) is .Some(v) {
+                        if eng_val_has_expired_field(v, now_ms) {
+                            to_prune_fields.push(node.stores[gidx].table.overflow_buckets[obi].keys[slot].clone())
+                        }
+                    }
+                }
+            }
+        }
+
+        let gid = gidx.to_u16()
+        if !to_expire_whole.is_empty() {
+            if is_cluster {
+                let khs: Vec<u64> = Vec.with_capacity<u64>(to_expire_whole.len())
+                for ki in 0u64..to_expire_whole.len() {
+                    khs.push(hash_key(to_expire_whole[ki].view_of()))
+                }
+                let payload = eng_encode_key_batch_op(gid, ENG_OP_EXPIRE_DEL, to_expire_whole.view_of())
+                let _ = eng_propose_internal_op(mut node, gid, move payload, khs.view_of(), now_ms, mut vsr_effects, mut completed)
+            } else {
+                for ki in 0u64..to_expire_whole.len() {
+                    let _ = eng_prune_field_ttl_key_at(mut node, gid, to_expire_whole[ki].view_of(), now_ms)
+                    eng_unregister_field_ttl_key(mut node, to_expire_whole[ki].view_of())
+                }
+            }
+        }
+        for pi in 0u64..to_prune_fields.len() {
+            let kv = to_prune_fields[pi].view_of()
+            if is_cluster {
+                let payload = eng_encode_prune_field_ttl_op(gid, kv)
+                let khs: [u64; 1] = [hash_key(kv)]
+                let _ = eng_propose_internal_op(mut node, gid, move payload, khs, now_ms, mut vsr_effects, mut completed)
+            } else {
+                let (still, _) = eng_prune_field_ttl_key_at(mut node, gid, kv, now_ms)
+                if !still {
+                    eng_unregister_field_ttl_key(mut node, kv)
+                }
+            }
+        }
+    }
+}
+
+/// Low-cost periodic sweep for per-field/per-member TTLs (`HEXPIRE`/`SEXPIRE`/`ZEXPIRE`) in standalone mode.
 /// Zero overhead when `field_ttl_keys` is empty; inspects at most 4 keys per 100ms tick.
 @inline(never)
 priv fn eng_sweep_field_ttl_tick(mut node: SolenNode, now_ms: u64) {
@@ -869,123 +1456,80 @@ priv fn eng_sweep_field_ttl_tick(mut node: SolenNode, now_ms: u64) {
         let idx = node.field_ttl_cursor
         let gid = node.field_ttl_keys[idx].0
         let key = node.field_ttl_keys[idx].1.clone()
+        let (still_has_ttl, _) = eng_prune_field_ttl_key_at(mut node, gid, key.view_of(), now_ms)
+        if !still_has_ttl {
+            eng_unregister_field_ttl_idx(mut node, idx)
+        } else {
+            node.field_ttl_cursor += 1u64
+        }
+    }
+}
+
+/// Bounded cluster-mode field-TTL sweep on primary-owned Normal groups: inspects up to 4 tracked
+/// keys per tick WITHOUT mutating local RAM and proposes replicated `ENG_OP_PRUNE_FIELD_TTL`
+/// (or `ENG_OP_EXPIRE_DEL` if the whole key expired) through Multi-VSR+.
+@inline(never)
+priv fn eng_sweep_field_ttl_tick_cluster(
+    mut node: SolenNode,
+    now_ms: u64,
+    mut vsr_effects: Vec<vsr.Effect>,
+    mut completed: Vec<CompletedReply>,
+) {
+    if node.field_ttl_keys.is_empty() {
+        return
+    }
+    let steps: u64 = 0u64
+    while steps < ENG_TICK_FIELD_TTL_BUDGET && !node.field_ttl_keys.is_empty() {
+        steps += 1u64
+        let n = node.field_ttl_keys.len()
+        if node.field_ttl_cursor >= n {
+            node.field_ttl_cursor = 0u64
+        }
+        let idx = node.field_ttl_cursor
+        let gid = node.field_ttl_keys[idx].0
+        let key = node.field_ttl_keys[idx].1.clone()
         let gidx = gid.to_u64()
-        if gidx >= node.stores.len() {
+        if gidx >= node.stores.len() || gidx >= node.vsr_node.groups.len() {
             eng_unregister_field_ttl_idx(mut node, idx)
             continue
         }
-        let kh = eng_table_hash(node.stores[gidx], key.view_of())
-        let .Some(loc) = node.stores[gidx].table.locate(key.view_of(), kh) else {
+        if !node.owns_group(gidx)
+            || node.vsr_node.groups[gidx].retired
+            || !node.vsr_node.groups[gidx].is_primary()
+            || !(node.vsr_node.groups[gidx].status is .Normal)
+        {
+            node.field_ttl_cursor += 1u64
+            continue
+        }
+        let kv = key.view_of()
+        let kh = eng_table_hash(node.stores[gidx], kv)
+        let .Some(loc) = node.stores[gidx].table.locate(kv, kh) else {
             eng_unregister_field_ttl_idx(mut node, idx)
             continue
         }
         let meta = node.stores[gidx].table.get_at_meta(loc.0, loc.1, loc.2)
         if eng_is_expired(meta, now_ms) {
-            if node.stores[gidx].ttl.tracked > 0u64 {
-                let _ = node.stores[gidx].ttl.cancel(key.view_of())
-            }
-            if node.stores[gidx].table.remove_at(loc.0, loc.1, loc.2, 0u64) is .Some(rm) {
-                let old_b = rm.2.approx_bytes()
-                node.stores[gidx].table.sub_bytes(old_b)
-                node.total_expired += 1u64
-                if !node.watched_keys.is_empty() {
-                    eng_touch_key_version(mut node, key.view_of())
-                }
-                eng_track_key_del_cold(mut node, key.view_of(), old_b)
-                eng_maybe_notify_mutated(mut node, KSE_EXPIRED, "expired", key.view_of(), .None)
-            }
+            let batch_keys: [Vec<u8>; 1] = [key.clone()]
+            let payload = eng_encode_key_batch_op(gid, ENG_OP_EXPIRE_DEL, batch_keys)
+            let khs: [u64; 1] = [hash_key(kv)]
+            let _ = eng_propose_internal_op(mut node, gid, move payload, khs, now_ms, mut vsr_effects, mut completed)
+            node.field_ttl_cursor += 1u64
+            continue
+        }
+        let (has_ttl, has_exp): (bool, bool) = match node.stores[gidx].table.get_at_val(loc.0, loc.1, loc.2) {
+            .Some(v) => (eng_val_has_field_ttl(v), eng_val_has_expired_field(v, now_ms)),
+            .None => (false, false),
+        }
+        if !has_ttl {
             eng_unregister_field_ttl_idx(mut node, idx)
             continue
         }
-        let has_field_ttl: bool = match node.stores[gidx].table.get_at_val(loc.0, loc.1, loc.2) {
-            .Some(v) => match v {
-                .Hash { val } => hash_val_has_ttl(val),
-                .Set { val } => set_val_has_ttl(val),
-                .ZSet { val } => zset_val_has_ttl(val),
-                _ => false,
-            },
-            .None => false,
+        if has_exp {
+            let payload = eng_encode_prune_field_ttl_op(gid, kv)
+            let khs: [u64; 1] = [hash_key(kv)]
+            let _ = eng_propose_internal_op(mut node, gid, move payload, khs, now_ms, mut vsr_effects, mut completed)
         }
-        if !has_field_ttl {
-            eng_unregister_field_ttl_idx(mut node, idx)
-            continue
-        }
-        let .Some(val) = node.stores[gidx].table.take_at_val(loc.0, loc.1, loc.2) else {
-            eng_unregister_field_ttl_idx(mut node, idx)
-            continue
-        }
-        let old_bytes = val.approx_bytes()
-        let pruned: u64 = 0u64
-        let now_empty: bool = false
-        let still_has_ttl: bool = false
-        let new_bytes: u64 = old_bytes
-        match move val {
-            .Hash { val: hv } => {
-                let mhv = move hv
-                pruned = mhv.prune_expired(now_ms)
-                now_empty = mhv.is_effectively_empty(now_ms)
-                still_has_ttl = hash_val_has_ttl(mhv)
-                if !now_empty {
-                    let updated = CompactVal.Hash { val: move mhv }
-                    new_bytes = updated.approx_bytes()
-                    node.stores[gidx].table.put_at_val(loc.0, loc.1, loc.2, move updated, old_bytes, new_bytes)
-                }
-            },
-            .Set { val: sv } => {
-                let msv = move sv
-                pruned = set_val_prune_expired(mut msv, now_ms)
-                now_empty = set_val_is_effectively_empty(msv, now_ms)
-                still_has_ttl = set_val_has_ttl(msv)
-                if !now_empty {
-                    let updated = CompactVal.Set { val: move msv }
-                    new_bytes = updated.approx_bytes()
-                    node.stores[gidx].table.put_at_val(loc.0, loc.1, loc.2, move updated, old_bytes, new_bytes)
-                }
-            },
-            .ZSet { val: zv } => {
-                let mzv = move zv
-                pruned = zset_val_prune_expired(mut mzv, now_ms)
-                now_empty = zset_val_is_effectively_empty(mzv, now_ms)
-                still_has_ttl = zset_val_has_ttl(mzv)
-                if !now_empty {
-                    let updated = CompactVal.ZSet { val: move mzv }
-                    new_bytes = updated.approx_bytes()
-                    node.stores[gidx].table.put_at_val(loc.0, loc.1, loc.2, move updated, old_bytes, new_bytes)
-                }
-            },
-            other => {
-                node.stores[gidx].table.put_at_val(loc.0, loc.1, loc.2, move other, old_bytes, old_bytes)
-            },
-        }
-        if now_empty {
-            if node.stores[gidx].ttl.tracked > 0u64 {
-                let _ = node.stores[gidx].ttl.cancel(key.view_of())
-            }
-            let _ = node.stores[gidx].table.remove_at(loc.0, loc.1, loc.2, 0u64)
-            node.stores[gidx].table.sub_bytes(old_bytes)
-            node.total_expired += 1u64
-            if !node.watched_keys.is_empty() {
-                eng_touch_key_version(mut node, key.view_of())
-            }
-            eng_track_key_del_cold(mut node, key.view_of(), old_bytes)
-            eng_maybe_notify_mutated(mut node, KSE_EXPIRED, "expired", key.view_of(), .None)
-            eng_unregister_field_ttl_idx(mut node, idx)
-        } else {
-            if pruned > 0u64 {
-                if !node.watched_keys.is_empty() {
-                    eng_touch_key_version(mut node, key.view_of())
-                }
-                if old_bytes != new_bytes {
-                    eng_track_key_put_cold(mut node, key.view_of(), false, old_bytes, new_bytes, meta.val_type)
-                }
-                eng_maybe_notify_mutated(mut node, KSE_EXPIRED, "expired", key.view_of(), .None)
-            }
-            if !still_has_ttl {
-                eng_unregister_field_ttl_idx(mut node, idx)
-            } else {
-                node.field_ttl_cursor += 1u64
-            }
-        }
+        node.field_ttl_cursor += 1u64
     }
 }
 
@@ -1081,36 +1625,677 @@ priv fn eng_check_write_owner(
     EngWriteRoute.Ready { gid, slot, hash: hash_key(key) }
 }
 
+priv fn eng_is_evict_queued(node: SolenNode, gid: u16, key: [u8]) -> bool {
+    for i in 0u64..node.pending_replicated_evicts.len() {
+        if node.pending_replicated_evicts[i].0 == gid
+            && std.bytes.eq(node.pending_replicated_evicts[i].1.view_of(), key)
+        {
+            return true
+        }
+    }
+    false
+}
+
+priv fn eng_entry_estimated_bytes(store: GroupStore, key: [u8]) -> u64 {
+    let kh = eng_table_hash(store, key)
+    let .Some(loc) = store.table.locate(key, kh) else {
+        return 0u64
+    }
+    let val_b = match store.table.get_at_val(loc.0, loc.1, loc.2) {
+        .Some(v) => v.approx_bytes(),
+        .None => 0u64,
+    }
+    48u64 + key.len() + val_b
+}
+
+priv fn eng_pending_evict_bytes(node: SolenNode) -> u64 {
+    let total: u64 = 0u64
+    for i in 0u64..node.pending_replicated_evicts.len() {
+        let gidx = node.pending_replicated_evicts[i].0.to_u64()
+        if gidx < node.stores.len() {
+            let eb = eng_entry_estimated_bytes(node.stores[gidx], node.pending_replicated_evicts[i].1.view_of())
+            total += if eb > 0u64 { eb } else { 48u64 + node.pending_replicated_evicts[i].1.len() }
+        }
+    }
+    total
+}
+
+priv fn eng_pending_evict_bytes_for_group(node: SolenNode, gid: u16) -> u64 {
+    let total: u64 = 0u64
+    let gidx = gid.to_u64()
+    if gidx >= node.stores.len() {
+        return 0u64
+    }
+    for i in 0u64..node.pending_replicated_evicts.len() {
+        if node.pending_replicated_evicts[i].0 == gid {
+            let eb = eng_entry_estimated_bytes(node.stores[gidx], node.pending_replicated_evicts[i].1.view_of())
+            total += if eb > 0u64 { eb } else { 48u64 + node.pending_replicated_evicts[i].1.len() }
+        }
+    }
+    total
+}
+
+priv fn eng_clear_staged_write_resv(mut node: SolenNode) {
+    node.staged_write_resv_gid = 0u16
+    node.staged_write_resv_bytes = 0u64
+}
+
+priv fn eng_clear_group_resv(mut node: SolenNode, gid: u16) {
+    let gidx = gid.to_u64()
+    if gidx < node.pending_group_write_bytes.len() {
+        node.pending_group_write_bytes[gidx] = 0u64
+    }
+    if gidx < node.pending_group_evict_bytes.len() {
+        node.pending_group_evict_bytes[gidx] = 0u64
+    }
+    if gidx < node.pending_write_resv.len() {
+        node.pending_write_resv[gidx].clear()
+    }
+    if gidx < node.pending_evict_resv.len() {
+        node.pending_evict_resv[gidx].clear()
+    }
+}
+
+priv fn eng_record_write_reservation(mut node: SolenNode, gid: u16, op: u64) {
+    let rb = node.staged_write_resv_bytes
+    if rb == 0u64 {
+        return
+    }
+    node.staged_write_resv_bytes = 0u64
+    node.staged_write_resv_gid = 0u16
+    if node.vsr_node.router.num_nodes <= 1u8 {
+        return
+    }
+    let gidx = gid.to_u64()
+    if gidx < node.pending_group_write_bytes.len() && gidx < node.pending_write_resv.len() {
+        if gidx < node.vsr_node.groups.len() && op <= node.vsr_node.groups[gidx].commit_op {
+            return
+        }
+        node.pending_write_resv[gidx].push_back((op, rb))
+        node.pending_group_write_bytes[gidx] += rb
+    }
+}
+
+priv fn eng_release_committed_resv(mut node: SolenNode, gid: u16, e_op: u64) {
+    let gidx = gid.to_u64()
+    if gidx >= node.pending_write_resv.len() {
+        return
+    }
+    if node.pending_write_resv[gidx].is_empty()
+        && node.pending_evict_resv[gidx].is_empty()
+        && node.pending_group_write_bytes[gidx] == 0u64
+        && node.pending_group_evict_bytes[gidx] == 0u64
+    {
+        return
+    }
+    if gidx < node.vsr_node.groups.len()
+        && node.vsr_node.groups[gidx].commit_op >= node.vsr_node.groups[gidx].op
+    {
+        eng_clear_group_resv(mut node, gid)
+        return
+    }
+    while !node.pending_write_resv[gidx].is_empty() {
+        let front_op = if node.pending_write_resv[gidx].front() is .Some(r) {
+            r.0
+        } else {
+            break
+        }
+        if front_op > e_op {
+            break
+        }
+        if node.pending_write_resv[gidx].pop_front() is .Some(pair) {
+            node.pending_group_write_bytes[gidx] = eng_sat_sub_u64(
+                node.pending_group_write_bytes[gidx],
+                pair.1,
+            )
+        }
+    }
+    while !node.pending_evict_resv[gidx].is_empty() {
+        let front_op = if node.pending_evict_resv[gidx].front() is .Some(r) {
+            r.0
+        } else {
+            break
+        }
+        if front_op > e_op {
+            break
+        }
+        if node.pending_evict_resv[gidx].pop_front() is .Some(pair) {
+            node.pending_group_evict_bytes[gidx] = eng_sat_sub_u64(
+                node.pending_group_evict_bytes[gidx],
+                pair.1,
+            )
+        }
+    }
+}
+
+priv fn eng_set_payload_net_bytes(node: SolenNode, g: u64, payload: [u8]) -> u64 {
+    if payload.len() < 22u64 {
+        return payload.len() + 48u64
+    }
+    let r = std.bytes.Reader.new(payload)
+    let .Some(_) = r.skip(14u64) else { return payload.len() + 48u64 }
+    let .Some(klen_u32) = r.u32_le() else { return payload.len() + 48u64 }
+    let klen = klen_u32.to_u64()
+    if klen > MAX_RESP_BULK_BYTES {
+        return payload.len() + 48u64
+    }
+    let .Some(kv) = r.take(klen) else { return payload.len() + 48u64 }
+    let .Some(vlen_u32) = r.u32_le() else { return payload.len() + 48u64 }
+    let vlen = vlen_u32.to_u64()
+    let new_est = 48u64 + klen + vlen
+    if g < node.stores.len() {
+        let old_est = eng_entry_estimated_bytes(node.stores[g], kv)
+        if old_est > 0u64 {
+            return eng_sat_sub_u64(new_est, old_est)
+        }
+    }
+    80u64 + klen + vlen
+}
+
+priv fn eng_backup_prepared_del_bytes(node: SolenNode, g: u64, payload: [u8]) -> u64 {
+    if g >= node.stores.len() || payload.len() < 8u64 {
+        return 0u64
+    }
+    let r = std.bytes.Reader.new(payload)
+    let .Some(_) = r.skip(4u64) else { return 0u64 }
+    let .Some(cnt_u32) = r.u32_le() else { return 0u64 }
+    let cnt = cnt_u32.to_u64()
+    let cap = if cnt > 256u64 { 256u64 } else { cnt }
+    let freed: u64 = 0u64
+    for _ in 0u64..cap {
+        let .Some(klen_u32) = r.u32_le() else { break }
+        let klen = klen_u32.to_u64()
+        if klen > MAX_RESP_BULK_BYTES {
+            break
+        }
+        let .Some(kv) = r.take(klen) else { break }
+        freed += eng_entry_estimated_bytes(node.stores[g], kv)
+    }
+    freed
+}
+
+priv fn eng_sync_inflight_mem(mut node: SolenNode) -> (u64, u64) {
+    let tot_w: u64 = 0u64
+    let tot_e: u64 = 0u64
+    let n = node.pending_group_write_bytes.len()
+    for g in 0u64..n {
+        if g < node.vsr_node.groups.len() {
+            let retired = node.vsr_node.groups[g].retired
+            let is_prim = node.vsr_node.groups[g].is_primary()
+            let c_op = node.vsr_node.groups[g].commit_op
+            let g_op = node.vsr_node.groups[g].op
+            if retired || !is_prim {
+                eng_clear_group_resv(mut node, g.to_u16())
+                if node.staged_write_resv_bytes > 0u64 && node.staged_write_resv_gid.to_u64() == g {
+                    eng_clear_staged_write_resv(mut node)
+                }
+                // On active backup groups, count prepared-but-not-yet-applied VSR ring ops
+                // so backups see the same effective memory pressure as the primary (which
+                // commits immediately before periodic Commit heartbeats reach every backup).
+                if !retired && g_op > c_op && g < node.stores.len() {
+                    let span = g_op - c_op
+                    let limit_span = if span > 64u64 { 64u64 } else { span }
+                    let end_op = c_op + limit_span
+                    let op: u64 = c_op + 1u64
+                    while op <= end_op {
+                        if node.vsr_node.groups[g].ring.get_view(op) is .Some(slot) {
+                            if (slot.state is .Prepared)
+                                && slot.payload.len() >= 4u64
+                                && slot.payload[0u64] == ENG_OP_MAGIC
+                            {
+                                let opcode = slot.payload[3u64]
+                                if opcode == ENG_OP_EVICT_DEL
+                                    || opcode == ENG_OP_EXPIRE_DEL
+                                    || opcode == ENG_OP_DEL
+                                {
+                                    tot_e += eng_backup_prepared_del_bytes(node, g, slot.payload.view_of())
+                                } else if opcode == ENG_OP_FLUSHDB {
+                                    tot_e += node.stores[g].table.memory_bytes()
+                                } else if opcode == ENG_OP_SET {
+                                    tot_w += eng_set_payload_net_bytes(node, g, slot.payload.view_of())
+                                } else if opcode != ENG_OP_EXPIRE
+                                    && opcode != ENG_OP_PERSIST
+                                    && opcode != ENG_OP_HDEL
+                                    && opcode != ENG_OP_SREM
+                                    && opcode != ENG_OP_ZREM
+                                    && opcode != ENG_OP_LPOP
+                                    && opcode != ENG_OP_RPOP
+                                    && opcode != ENG_OP_DELEX
+                                    && opcode != ENG_OP_GETDEL
+                                    && opcode != ENG_OP_PRUNE_FIELD_TTL
+                                {
+                                    tot_w += slot.payload.len() + 48u64
+                                }
+                            }
+                        }
+                        op += 1u64
+                    }
+                }
+                continue
+            }
+            if c_op >= g_op {
+                eng_clear_group_resv(mut node, g.to_u16())
+                continue
+            }
+            eng_release_committed_resv(mut node, g.to_u16(), c_op)
+        }
+        tot_w += node.pending_group_write_bytes[g]
+        if g < node.pending_group_evict_bytes.len() {
+            tot_e += node.pending_group_evict_bytes[g]
+        }
+    }
+    (tot_w, tot_e)
+}
+
+priv fn eng_cluster_peek_min_ttl_across_stores(mut node: SolenNode) -> Option<(u64, Vec<u8>)> {
+    let n_stores = node.stores.len()
+    let has_best = false
+    let best_exp: u64 = std.u64.MAX
+    let best_sidx: u64 = 0u64
+    let best_key: Vec<u8> = []
+    for sidx in 0u64..n_stores {
+        if !eng_store_can_cluster_evict(node, sidx) {
+            continue
+        }
+        if node.stores[sidx].table.peek_evict_volatile_ttl_with_exp() is .Some(pair) {
+            if !eng_is_evict_queued(node, sidx.to_u16(), pair.0.view_of()) {
+                if !has_best || pair.1 < best_exp {
+                    has_best = true
+                    best_exp = pair.1
+                    best_sidx = sidx
+                    best_key = move pair.0
+                }
+            }
+        }
+    }
+    if has_best {
+        .Some((best_sidx, move best_key))
+    } else {
+        .None
+    }
+}
+
+priv fn eng_sat_sub_u64(a: u64, b: u64) -> u64 {
+    if a > b { a - b } else { 0u64 }
+}
+
+priv fn eng_store_can_cluster_evict(node: SolenNode, sidx: u64) -> bool {
+    node.owns_group(sidx)
+        && sidx < node.vsr_node.groups.len()
+        && !node.vsr_node.groups[sidx].retired
+        && node.vsr_node.groups[sidx].is_primary()
+        && (node.vsr_node.groups[sidx].status is .Normal)
+        && !node.stores[sidx].table.is_empty()
+}
+
+/// Peeks one unqueued eviction victim key from `stores[sidx]` without mutating the entry table.
+priv fn eng_cluster_peek_victim_in_store(
+    mut node: SolenNode,
+    sidx: u64,
+    pol: EvictionPolicy,
+) -> Option<Vec<u8>> {
+    let gid = sidx.to_u16()
+    if pol is .VolatileTtl {
+        if node.stores[sidx].table.peek_evict_volatile_ttl() is .Some(k) {
+            if !eng_is_evict_queued(node, gid, k.view_of()) {
+                return .Some(move k)
+            }
+        }
+        // Fallback to volatile SIEVE hand advance when the earliest TTL key is already queued in this pass.
+        for _ in 0u64..16u64 {
+            let .Some(k) = node.stores[sidx].table.peek_evict_volatile_sieve() else {
+                return .None
+            }
+            if !eng_is_evict_queued(node, gid, k.view_of()) {
+                return .Some(move k)
+            }
+        }
+        return .None
+    }
+    if pol is .VolatileSieve {
+        for _ in 0u64..16u64 {
+            let .Some(k) = node.stores[sidx].table.peek_evict_volatile_sieve() else {
+                return .None
+            }
+            if !eng_is_evict_queued(node, gid, k.view_of()) {
+                return .Some(move k)
+            }
+        }
+        return .None
+    }
+    for _ in 0u64..16u64 {
+        let .Some(k) = node.stores[sidx].table.peek_evict_sieve() else {
+            return .None
+        }
+        if !eng_is_evict_queued(node, gid, k.view_of()) {
+            return .Some(move k)
+        }
+    }
+    .None
+}
+
+/// Proposes all queued cluster eviction victims (`node.pending_replicated_evicts`) as batched
+/// replicated `ENG_OP_EVICT_DEL` ops through Multi-VSR+ so primary and backups evict the exact
+/// same keys in log order and stay 100% converged. Returns total victim keys proposed.
+pub fn SolenNode.drain_replicated_evictions(
+    mut node: SolenNode,
+    now_ms: u64,
+    mut vsr_effects: Vec<vsr.Effect>,
+) -> u64 {
+    if node.pending_replicated_evicts.is_empty() {
+        return 0u64
+    }
+    let items = std.mem.take(mut node.pending_replicated_evicts)
+    let grouped: Vec<(u16, Vec<Vec<u8>>)> = []
+    for item in move items {
+        let (gid, key) = item
+        let found: Option<u64> = for gi in 0u64..grouped.len() {
+            if grouped[gi].0 == gid {
+                break .Some(gi)
+            }
+        } else {
+            .None
+        }
+        match found {
+            .Some(gi) => grouped[gi].1.push(move key),
+            .None => grouped.push((gid, [move key])),
+        }
+    }
+    let proposed_keys: u64 = 0u64
+    let dummy_completed: Vec<CompletedReply> = []
+    for gi in 0u64..grouped.len() {
+        let gid = grouped[gi].0
+        let keys_view = grouped[gi].1.view_of()
+        if keys_view.is_empty() {
+            continue
+        }
+        let khs: Vec<u64> = Vec.with_capacity<u64>(keys_view.len())
+        let est_freed: u64 = 0u64
+        let gidx = gid.to_u64()
+        for ki in 0u64..keys_view.len() {
+            khs.push(hash_key(keys_view[ki].view_of()))
+            if gidx < node.stores.len() {
+                let eb = eng_entry_estimated_bytes(node.stores[gidx], keys_view[ki].view_of())
+                est_freed += if eb > 0u64 { eb } else { 48u64 + keys_view[ki].len() }
+            }
+        }
+        let payload = eng_encode_key_batch_op(gid, ENG_OP_EVICT_DEL, keys_view)
+        if eng_propose_internal_op_num(mut node, gid, move payload, khs.view_of(), now_ms, mut vsr_effects, mut dummy_completed) is .Some(ev_op) {
+            proposed_keys += keys_view.len()
+            if gidx < node.pending_group_evict_bytes.len()
+                && gidx < node.pending_evict_resv.len()
+                && (gidx >= node.vsr_node.groups.len() || ev_op > node.vsr_node.groups[gidx].commit_op)
+            {
+                node.pending_evict_resv[gidx].push_back((ev_op, est_freed))
+                node.pending_group_evict_bytes[gidx] += est_freed
+            }
+        }
+    }
+    proposed_keys
+}
+
 /// Enforces `maxmemory_bytes` before admitting a write. Returns `false` when OOM fail-closed triggers.
+/// - Standalone (RF=1): evicts locally honoring `NoEviction`, `VolatileTtl`, `VolatileSieve` (`volatile-lru`),
+///   `Sieve` (`allkeys-lru`), and `S3Fifo` (persistent keys are NEVER evicted under `VolatileTtl`/`VolatileSieve`).
+/// - Cluster (RF>1): NEVER deletes locally; non-destructively selects primary-owned victims into
+///   `node.pending_replicated_evicts` so they replicate through VSR via `ENG_OP_EVICT_DEL` BEFORE the write!
 priv fn eng_ensure_memory(mut node: SolenNode, target_gid: u16, incoming_bytes: u64) -> bool {
     let limit = node.config.maxmemory_bytes
     if limit == 0u64 {
         return true
     }
-    if node.total_memory_bytes() + incoming_bytes <= limit {
-        return true
-    }
-    if node.config.eviction is .NoEviction {
-        return false
+    let is_cluster = node.vsr_node.router.num_nodes > 1u8
+    let cur_mem = node.total_memory_bytes()
+    if !is_cluster {
+        if cur_mem + incoming_bytes <= limit {
+            return true
+        }
     }
     let n_stores = node.stores.len()
     if n_stores == 0u64 {
         return true
     }
+    let pol = node.config.eviction
 
-    let is_cluster = node.vsr_node.router.num_nodes > 1u8
+    if is_cluster {
+        let (inflight_w, inflight_e) = eng_sync_inflight_mem(mut node)
+        let saved_pending_len = node.pending_replicated_evicts.len()
+        let queued_freed = if saved_pending_len == 0u64 { 0u64 } else { eng_pending_evict_bytes(node) }
+        let t_gidx = target_gid.to_u64() % n_stores
+
+        // Count groups owned by this core; when >1, enforce a 75% soft per-group ceiling in cache mode
+        // so a skewed single-hash-tag flood cannot consume 100% of every backup pod's RAM and starve
+        // sibling empty primary groups on those backup pods.
+        let owned_groups: u64 = 0u64
+        for si in 0u64..n_stores {
+            if node.owns_group(si) {
+                owned_groups += 1u64
+            }
+        }
+        let use_grp_cap = !(pol is .NoEviction) && owned_groups > 1u64
+        let grp_limit = (limit * 3u64) / 4u64
+        let eff_inflight_w = inflight_w + node.staged_write_resv_bytes
+        let t_staged_w = if node.staged_write_resv_bytes > 0u64
+            && (node.staged_write_resv_gid.to_u64() % n_stores) == t_gidx
+        {
+            node.staged_write_resv_bytes
+        } else {
+            0u64
+        }
+        let t_grp_raw = node.stores[t_gidx].table.memory_bytes()
+            + (if t_gidx < node.pending_group_write_bytes.len() { node.pending_group_write_bytes[t_gidx] } else { 0u64 })
+            + t_staged_w
+        let t_grp_ev_base = (if t_gidx < node.pending_group_evict_bytes.len() { node.pending_group_evict_bytes[t_gidx] } else { 0u64 })
+            + (if saved_pending_len == 0u64 { 0u64 } else { eng_pending_evict_bytes_for_group(node, t_gidx.to_u16()) })
+        let grp_over = use_grp_cap
+            && incoming_bytes <= grp_limit
+            && eng_sat_sub_u64(t_grp_raw, t_grp_ev_base) + incoming_bytes > grp_limit
+            && eng_store_can_cluster_evict(node, t_gidx)
+
+        if eng_sat_sub_u64(cur_mem + eff_inflight_w, inflight_e + queued_freed) + incoming_bytes <= limit && !grp_over {
+            node.staged_write_resv_gid = t_gidx.to_u16()
+            node.staged_write_resv_bytes += incoming_bytes
+            return true
+        }
+        if pol is .NoEviction {
+            return false
+        }
+        if incoming_bytes > limit {
+            return false
+        }
+
+        let evicts: u64 = 0u64
+        // Step 1: If `t_gidx` itself exceeds the 75% soft per-group ceiling, evict cold victims from
+        // `t_gidx` first so backup pods always keep >= 25% headroom for sibling primary groups.
+        let grp_ev_added: u64 = 0u64
+        if grp_over {
+            while eng_sat_sub_u64(t_grp_raw, t_grp_ev_base + grp_ev_added) + incoming_bytes > grp_limit
+                && evicts < ENG_MAX_EVICTS_PER_WRITE
+            {
+                if eng_cluster_peek_victim_in_store(mut node, t_gidx, pol) is .Some(vkey) {
+                    let eb = eng_entry_estimated_bytes(node.stores[t_gidx], vkey.view_of())
+                    let freed = if eb > 0u64 { eb } else { 48u64 + vkey.len() }
+                    grp_ev_added += freed
+                    queued_freed += freed
+                    node.pending_replicated_evicts.push((t_gidx.to_u16(), move vkey))
+                    evicts += 1u64
+                } else {
+                    break
+                }
+            }
+        }
+
+        // Step 2: Enforce node/core-wide `maxmemory_bytes` across all primary-owned stores.
+        while eng_sat_sub_u64(cur_mem + eff_inflight_w, inflight_e + queued_freed) + incoming_bytes > limit
+            && evicts < ENG_MAX_EVICTS_PER_WRITE
+        {
+            let picked = false
+            if pol is .VolatileTtl {
+                if eng_cluster_peek_min_ttl_across_stores(mut node) is .Some(pair) {
+                    let sidx = pair.0
+                    let vkey = move pair.1
+                    let eb = eng_entry_estimated_bytes(node.stores[sidx], vkey.view_of())
+                    queued_freed += if eb > 0u64 { eb } else { 48u64 + vkey.len() }
+                    node.pending_replicated_evicts.push((sidx.to_u16(), move vkey))
+                    evicts += 1u64
+                    picked = true
+                }
+                if !picked {
+                    let start = t_gidx
+                    for offset in 0u64..n_stores {
+                        let sidx = (start + offset) % n_stores
+                        if !eng_store_can_cluster_evict(node, sidx) {
+                            continue
+                        }
+                        if eng_cluster_peek_victim_in_store(mut node, sidx, pol) is .Some(vkey) {
+                            let eb = eng_entry_estimated_bytes(node.stores[sidx], vkey.view_of())
+                            queued_freed += if eb > 0u64 { eb } else { 48u64 + vkey.len() }
+                            node.pending_replicated_evicts.push((sidx.to_u16(), move vkey))
+                            evicts += 1u64
+                            picked = true
+                            break
+                        }
+                    }
+                }
+                if !picked {
+                    if cur_mem <= limit {
+                        node.pending_replicated_evicts.truncate(saved_pending_len)
+                    }
+                    return false
+                }
+            } else if pol is .VolatileSieve {
+                let start = t_gidx
+                for offset in 0u64..n_stores {
+                    let sidx = (start + offset) % n_stores
+                    if !eng_store_can_cluster_evict(node, sidx) {
+                        continue
+                    }
+                    if eng_cluster_peek_victim_in_store(mut node, sidx, pol) is .Some(vkey) {
+                        let eb = eng_entry_estimated_bytes(node.stores[sidx], vkey.view_of())
+                        queued_freed += if eb > 0u64 { eb } else { 48u64 + vkey.len() }
+                        node.pending_replicated_evicts.push((sidx.to_u16(), move vkey))
+                        evicts += 1u64
+                        picked = true
+                        break
+                    }
+                }
+                if !picked {
+                    if cur_mem <= limit {
+                        node.pending_replicated_evicts.truncate(saved_pending_len)
+                    }
+                    return false
+                }
+            } else {
+                // SIEVE / S3Fifo: try highest-memory primary store first, then fall back across other primary stores.
+                let best_idx: u64 = t_gidx
+                let best_mem: u64 = 0u64
+                for si in 0u64..n_stores {
+                    if !eng_store_can_cluster_evict(node, si) {
+                        continue
+                    }
+                    let sm = node.stores[si].table.memory_bytes()
+                    if sm > best_mem {
+                        best_mem = sm
+                        best_idx = si
+                    }
+                }
+                if best_mem > 0u64 {
+                    if eng_cluster_peek_victim_in_store(mut node, best_idx, pol) is .Some(vkey) {
+                        let eb = eng_entry_estimated_bytes(node.stores[best_idx], vkey.view_of())
+                        queued_freed += if eb > 0u64 { eb } else { 48u64 + vkey.len() }
+                        node.pending_replicated_evicts.push((best_idx.to_u16(), move vkey))
+                        evicts += 1u64
+                        picked = true
+                    }
+                }
+                if !picked {
+                    let start = t_gidx
+                    for offset in 0u64..n_stores {
+                        let sidx = (start + offset) % n_stores
+                        if sidx == best_idx || !eng_store_can_cluster_evict(node, sidx) {
+                            continue
+                        }
+                        if eng_cluster_peek_victim_in_store(mut node, sidx, pol) is .Some(vkey) {
+                            let eb = eng_entry_estimated_bytes(node.stores[sidx], vkey.view_of())
+                            queued_freed += if eb > 0u64 { eb } else { 48u64 + vkey.len() }
+                            node.pending_replicated_evicts.push((sidx.to_u16(), move vkey))
+                            evicts += 1u64
+                            picked = true
+                            break
+                        }
+                    }
+                }
+                if !picked {
+                    break
+                }
+            }
+        }
+        let admitted = eng_sat_sub_u64(cur_mem + eff_inflight_w, inflight_e + queued_freed) + incoming_bytes <= limit
+        if admitted {
+            node.staged_write_resv_gid = t_gidx.to_u16()
+            node.staged_write_resv_bytes += incoming_bytes
+        } else if cur_mem <= limit {
+            node.pending_replicated_evicts.truncate(saved_pending_len)
+        }
+        return admitted
+    }
+
+    if pol is .NoEviction {
+        return false
+    }
+    if incoming_bytes > limit {
+        return false
+    }
+
+    // Standalone (RF=1) local eviction fast path.
     let evicts: u64 = 0u64
     while node.total_memory_bytes() + incoming_bytes > limit && evicts < ENG_MAX_EVICTS_PER_WRITE {
         let evicted_any = false
-        if node.config.eviction is .VolatileTtl {
-            // Sweep stores starting from `target_gid` for a volatile victim (never evict backups locally).
+        if pol is .VolatileTtl {
+            // Select the store holding the global earliest `expire_at_ms` across all owned stores
+            // so shorter-TTL keys in sibling groups are always evicted before longer-TTL keys.
+            let has_best = false
+            let best_exp: u64 = std.u64.MAX
+            let best_sidx: u64 = 0u64
+            for sidx in 0u64..n_stores {
+                if !node.owns_group(sidx) || node.stores[sidx].table.is_empty() {
+                    continue
+                }
+                if node.stores[sidx].table.peek_evict_volatile_ttl_with_exp() is .Some(pair) {
+                    if !has_best || pair.1 < best_exp {
+                        has_best = true
+                        best_exp = pair.1
+                        best_sidx = sidx
+                    }
+                }
+            }
+            if !has_best {
+                return false
+            }
+            if node.stores[best_sidx].table.evict_one_volatile_ttl() is .Some(ev) {
+                let ev_bytes = ev.2.approx_bytes()
+                if node.stores[best_sidx].ttl.tracked > 0u64 {
+                    let _ = node.stores[best_sidx].ttl.cancel(ev.0.view_of())
+                }
+                node.stores[best_sidx].table.sub_bytes(ev_bytes)
+                node.total_evictions += 1u64
+                if !node.watched_keys.is_empty() {
+                    eng_touch_key_version(mut node, ev.0.view_of())
+                }
+                eng_unregister_field_ttl_key(mut node, ev.0.view_of())
+                eng_track_key_del_cold(mut node, ev.0.view_of(), ev_bytes)
+                eng_maybe_notify_mutated(mut node, KSE_EVICTED, "evicted", ev.0.view_of(), .None)
+                evicted_any = true
+                evicts += 1u64
+            }
+            if !evicted_any {
+                return false
+            }
+        } else if pol is .VolatileSieve {
             let start = target_gid.to_u64() % n_stores
             for offset in 0u64..n_stores {
                 let sidx = (start + offset) % n_stores
-                if is_cluster && sidx < node.vsr_node.groups.len() && !node.vsr_node.groups[sidx].is_primary() {
-                    continue
-                }
-                if node.stores[sidx].table.evict_one_volatile_ttl() is .Some(ev) {
+                if node.stores[sidx].table.evict_one_volatile_sieve() is .Some(ev) {
                     let ev_bytes = ev.2.approx_bytes()
                     if node.stores[sidx].ttl.tracked > 0u64 {
                         let _ = node.stores[sidx].ttl.cancel(ev.0.view_of())
@@ -1120,6 +2305,7 @@ priv fn eng_ensure_memory(mut node: SolenNode, target_gid: u16, incoming_bytes: 
                     if !node.watched_keys.is_empty() {
                         eng_touch_key_version(mut node, ev.0.view_of())
                     }
+                    eng_unregister_field_ttl_key(mut node, ev.0.view_of())
                     eng_track_key_del_cold(mut node, ev.0.view_of(), ev_bytes)
                     eng_maybe_notify_mutated(mut node, KSE_EVICTED, "evicted", ev.0.view_of(), .None)
                     evicted_any = true
@@ -1131,13 +2317,9 @@ priv fn eng_ensure_memory(mut node: SolenNode, target_gid: u16, incoming_bytes: 
                 return false
             }
         } else {
-            // SIEVE / S3Fifo: prefer evicting from the highest-memory store first (never evict backups locally).
             let best_idx: u64 = target_gid.to_u64() % n_stores
             let best_mem: u64 = 0u64
             for si in 0u64..n_stores {
-                if is_cluster && si < node.vsr_node.groups.len() && !node.vsr_node.groups[si].is_primary() {
-                    continue
-                }
                 let sm = node.stores[si].table.memory_bytes()
                 if sm > best_mem && !node.stores[si].table.is_empty() {
                     best_mem = sm
@@ -1157,6 +2339,7 @@ priv fn eng_ensure_memory(mut node: SolenNode, target_gid: u16, incoming_bytes: 
                 if !node.watched_keys.is_empty() {
                     eng_touch_key_version(mut node, ev.0.view_of())
                 }
+                eng_unregister_field_ttl_key(mut node, ev.0.view_of())
                 eng_track_key_del_cold(mut node, ev.0.view_of(), ev_bytes)
                 eng_maybe_notify_mutated(mut node, KSE_EVICTED, "evicted", ev.0.view_of(), .None)
                 evicted_any = true
@@ -4425,6 +5608,18 @@ priv fn eng_apply_replicated_op(
         }
         return
     }
+    if opcode == ENG_OP_EVICT_DEL {
+        eng_apply_evict_del_node(mut node, group_id, payload)
+        return
+    }
+    if opcode == ENG_OP_EXPIRE_DEL {
+        eng_apply_expire_del_node(mut node, group_id, payload, ts_ms)
+        return
+    }
+    if opcode == ENG_OP_PRUNE_FIELD_TTL {
+        eng_apply_prune_field_ttl_node(mut node, group_id, payload, ts_ms)
+        return
+    }
     if opcode == ENG_OP_TX_BATCH {
         let mutated_subs: Vec<Vec<u8>> = []
         eng_apply_tx_batch(mut node.stores[gidx], payload, ts_ms, resp3, want_reply, mut out, mut mutated_subs)
@@ -5531,6 +6726,7 @@ priv fn eng_process_effects(
                         eng_ext_wake_after_op_cluster(mut node, gid, entry.payload.view_of(), e_ts, mut vsr_effects)
                     }
                 }
+                eng_release_committed_resv(mut node, gid, e_op)
                 eng_drain_pending_reads(mut node, gid, e_ts, mut completed)
                 eng_maybe_checkpoint_group(mut node, gid)
                 // Immediately notify backups on replicated FLUSHDB commit so secondary copies
@@ -5572,6 +6768,7 @@ priv fn eng_process_effects(
                 if gidx_l < node.placement.groups.len() {
                     node.placement.groups[gidx_l].primary_node = prim_node
                 }
+                eng_clear_group_resv(mut node, group_id)
                 eng_fail_group_waiters(mut node, group_id, mut completed)
                 vsr_effects.push(vsr.Effect.LeaderChanged { group_id, view, primary })
             },
@@ -5584,9 +6781,12 @@ priv fn eng_process_effects(
                     }
                     node.placement.epoch += 1u64
                 }
-                if retired && gidx_c < node.stores.len() {
-                    node.stores[gidx_c].table.clear()
-                    node.stores[gidx_c].ttl.clear()
+                if retired {
+                    if gidx_c < node.stores.len() {
+                        node.stores[gidx_c].table.clear()
+                        node.stores[gidx_c].ttl.clear()
+                    }
+                    eng_clear_group_resv(mut node, group_id)
                 }
                 vsr_effects.push(vsr.Effect.ConfigChanged {
                     group_id,
@@ -5678,6 +6878,7 @@ priv fn eng_finish_proposal(
                     )
                     node.active_writer_conn = prev_wc
                 }
+                eng_release_committed_resv(mut node, gid, e_op)
                 eng_maybe_checkpoint_group(mut node, gid)
             },
             vsr.Effect.LeaderChanged { group_id, view, primary } => {
@@ -5692,6 +6893,7 @@ priv fn eng_finish_proposal(
                 if gidx_l < node.placement.groups.len() {
                     node.placement.groups[gidx_l].primary_node = prim_node
                 }
+                eng_clear_group_resv(mut node, group_id)
                 vsr_effects.push(vsr.Effect.LeaderChanged { group_id, view, primary })
             },
             vsr.Effect.ConfigChanged { group_id, config_epoch, voters, retired } => {
@@ -5703,9 +6905,12 @@ priv fn eng_finish_proposal(
                     }
                     node.placement.epoch += 1u64
                 }
-                if retired && gidx_c < node.stores.len() {
-                    node.stores[gidx_c].table.clear()
-                    node.stores[gidx_c].ttl.clear()
+                if retired {
+                    if gidx_c < node.stores.len() {
+                        node.stores[gidx_c].table.clear()
+                        node.stores[gidx_c].ttl.clear()
+                    }
+                    eng_clear_group_resv(mut node, group_id)
                 }
                 vsr_effects.push(vsr.Effect.ConfigChanged {
                     group_id,
@@ -5747,8 +6952,10 @@ priv fn eng_finish_proposal(
         }
     }
     if committed_here {
+        eng_clear_staged_write_resv(mut node)
         return ExecOutcome.Replied
     }
+    eng_record_write_reservation(mut node, proposed_gid, proposed_op)
     node.pending.push(PendingWaiter {
         group_id: proposed_gid,
         op: proposed_op,
@@ -5776,8 +6983,13 @@ priv fn eng_handle_propose_error(
             eng_redirect_or_proxy(node, slot, hint_node, mut reply_buf)
         },
         .NotNormal => {
-            resp_write_error(mut reply_buf, "TRYAGAIN Group is in view change or recovering")
-            ExecOutcome.Replied
+            let gidx = node.placement.group_for_slot(slot).to_u64()
+            if gidx < node.vsr_node.groups.len() && node.vsr_node.groups[gidx].retired {
+                eng_redirect_or_proxy(node, slot, node.placement.route_slot(slot).1, mut reply_buf)
+            } else {
+                resp_write_error(mut reply_buf, "TRYAGAIN Group is in view change or recovering")
+                ExecOutcome.Replied
+            }
         },
         .RingFull => {
             resp_write_error(mut reply_buf, "TRYAGAIN Replication ring full")
@@ -5818,8 +7030,12 @@ priv fn eng_propose_single_key(
     mut vsr_effects: Vec<vsr.Effect>,
 ) -> ExecOutcome {
     if node.vsr_node.router.num_nodes > 1u8 && node.pending.len() >= ENG_MAX_PENDING_WAITERS {
+        eng_clear_staged_write_resv(mut node)
         resp_write_error(mut reply_buf, "TRYAGAIN Too many pending replicated writes")
         return ExecOutcome.Replied
+    }
+    if !node.pending_replicated_evicts.is_empty() {
+        let _ = node.drain_replicated_evictions(now_ms, mut vsr_effects)
     }
     let req_id = node.next_req_id
     node.next_req_id += 1u64
@@ -5839,7 +7055,10 @@ priv fn eng_propose_single_key(
                 mut vsr_effects,
             )
         },
-        .Err(err) => eng_handle_propose_error(node, slot, err, mut reply_buf),
+        .Err(err) => {
+            eng_clear_staged_write_resv(mut node)
+            eng_handle_propose_error(node, slot, err, mut reply_buf)
+        },
     }
 }
 
@@ -5857,12 +7076,17 @@ priv fn eng_propose_multi_key(
 ) -> ExecOutcome {
     let gidx = gid.to_u64()
     if gidx >= node.vsr_node.groups.len() {
+        eng_clear_staged_write_resv(mut node)
         eng_write_kv_err(mut reply_buf, KvError.InternalError)
         return ExecOutcome.Replied
     }
     if node.vsr_node.router.num_nodes > 1u8 && node.pending.len() >= ENG_MAX_PENDING_WAITERS {
+        eng_clear_staged_write_resv(mut node)
         resp_write_error(mut reply_buf, "TRYAGAIN Too many pending replicated writes")
         return ExecOutcome.Replied
+    }
+    if !node.pending_replicated_evicts.is_empty() {
+        let _ = node.drain_replicated_evictions(now_ms, mut vsr_effects)
     }
     let req_id = node.next_req_id
     node.next_req_id += 1u64
@@ -5888,7 +7112,10 @@ priv fn eng_propose_multi_key(
                 mut vsr_effects,
             )
         },
-        .Err(err) => eng_handle_propose_error(node, slot, err, mut reply_buf),
+        .Err(err) => {
+            eng_clear_staged_write_resv(mut node)
+            eng_handle_propose_error(node, slot, err, mut reply_buf)
+        },
     }
 }
 
@@ -9096,6 +10323,7 @@ priv fn eng_eviction_policy_str(pol: EvictionPolicy) -> str {
     match pol {
         .NoEviction => "noeviction",
         .VolatileTtl => "volatile-ttl",
+        .VolatileSieve => "volatile-lru",
         .S3Fifo => "s3fifo",
         .Sieve => "sieve",
     }
@@ -9151,8 +10379,17 @@ priv fn eng_is_tuning_knob(lower: str) -> bool {
 }
 
 priv fn eng_write_config_get(node: SolenNode, pats: [Vec<u8>], resp3: bool, mut out: std.bytes.Bytes) {
+    let reported_maxmem = if node.shard_cores > 1u64 && node.config.maxmemory_bytes > 0u64 {
+        if node.config.maxmemory_bytes > std.u64.MAX / node.shard_cores {
+            std.u64.MAX
+        } else {
+            node.config.maxmemory_bytes * node.shard_cores
+        }
+    } else {
+        node.config.maxmemory_bytes
+    }
     let mm: str = ""
-    std.text.push_u64(mut mm, node.config.maxmemory_bytes)
+    std.text.push_u64(mut mm, reported_maxmem)
     let th: str = ""
     std.text.push_u64(mut th, node.metrics.slowlog_threshold_us)
     let ml: str = ""
@@ -9588,7 +10825,21 @@ priv fn eng_exec_standalone_wal_tx(
             match enc_res {
                 .Ok(pair) => {
                     let (payload, est) = pair
-                    if est > 0u64 && !eng_ensure_memory(mut node, gid, est) {
+                    let eff_est = est
+                    if cmd_eq_ascii(nm, "JSON.SET") {
+                        match eng_ext_estimate_json_set_extra(node, gid, qcmd, now_ms) {
+                            .Ok(j_est) => {
+                                if j_est > eff_est {
+                                    eff_est = j_est
+                                }
+                            },
+                            .Err(msg) => {
+                                resp_write_error(mut tx_buf, msg)
+                                continue
+                            },
+                        }
+                    }
+                    if eff_est > 0u64 && !eng_ensure_memory(mut node, gid, eff_est) {
                         eng_write_kv_err(mut tx_buf, KvError.OutOfMemory)
                         continue
                     }
@@ -10335,7 +11586,7 @@ priv fn eng_exec_single(
                 eng_write_arity_err(mut reply_buf, "config|set")
                 return ExecOutcome.Replied
             }
-            if node.vsr_node.router.num_nodes > 1u8 {
+            if !eng_is_rf1_ephemeral(node) {
                 if eng_ext_validate_config_set_pairs(cmd.args.view_of()[2u64..cmd.args.len()]) is .Err(msg) {
                     resp_write_error(mut reply_buf, msg)
                     return ExecOutcome.Replied
@@ -10362,6 +11613,8 @@ priv fn eng_exec_single(
                 resp_write_error(mut reply_buf, msg)
                 return ExecOutcome.Replied
             }
+            node.admin_epoch += 1u64
+            node.admin_state_dirty = true
             resp_write_ok(mut reply_buf)
         } else if cmd_eq_ascii(sub, "RESETSTAT") {
             resp_write_ok(mut reply_buf)
@@ -11962,7 +13215,16 @@ priv fn eng_exec_single(
             }
         }
         let (payload, est_bytes) = encoded
-        if est_bytes > 0u64 && !eng_ensure_memory(mut node, gid, est_bytes) {
+        let eff_est = if node.config.maxmemory_bytes > 0u64
+            && est_bytes > 0u64
+            && payload.len() >= 4u64
+            && payload[3u64] == ENG_OP_SET
+        {
+            eng_set_payload_net_bytes(node, gid.to_u64(), payload.view_of())
+        } else {
+            est_bytes
+        }
+        if eff_est > 0u64 && !eng_ensure_memory(mut node, gid, eff_est) {
             eng_write_kv_err(mut reply_buf, KvError.OutOfMemory)
             return ExecOutcome.Replied
         }
@@ -12119,10 +13381,27 @@ priv fn eng_exec_cluster_tx(
                 continue
             }
             let (sub_payload, est) = pair
+            let eff_est = est
+            if cmd_eq_ascii(nm, "JSON.SET") {
+                match eng_ext_estimate_json_set_extra(node, tx_gid, queue[i], now_ms) {
+                    .Ok(j_est) => {
+                        if j_est > eff_est {
+                            eff_est = j_est
+                        }
+                    },
+                    .Err(msg) => {
+                        let eb = std.bytes.Bytes.new()
+                        resp_write_error(mut eb, msg)
+                        batch.push_byte(ENG_TX_SUB_RAW_REPLY)
+                        eng_push_len_bytes(mut batch, eb.view_of())
+                        continue
+                    },
+                }
+            }
             batch.push_byte(ENG_TX_SUB_OP)
             eng_push_len_bytes(mut batch, sub_payload.view_of())
             khs.push(hash_key(queue[i].args[1u64].view_of()))
-            total_est += est
+            total_est = if eff_est > std.u64.MAX - total_est { std.u64.MAX } else { total_est + eff_est }
         } else if (cmd_eq_ascii(nm, "DEL") || cmd_eq_ascii(nm, "UNLINK")) && queue[i].args.len() >= 2u64 {
             let sub = std.bytes.Bytes.with_capacity(32u64)
             eng_push_op_header(mut sub, tx_gid, ENG_OP_DEL)
@@ -12266,12 +13545,16 @@ pub fn SolenNode.new(cfg: ServerConfig) -> SolenNode fails { PlacementError } {
     }
 
     let stores: Vec<GroupStore> = Vec.with_capacity<GroupStore>(g_count.to_u64())
+    let pending_write_resv: Vec<std.VecDeque<(u64, u64)>> = Vec.with_capacity<std.VecDeque<(u64, u64)>>(g_count.to_u64())
+    let pending_evict_resv: Vec<std.VecDeque<(u64, u64)>> = Vec.with_capacity<std.VecDeque<(u64, u64)>>(g_count.to_u64())
     for g in 0u16..g_count {
         stores.push(GroupStore {
             group_id: g,
             table: DashTable.new<CompactVal>(),
             ttl: TtlWheel.new(0u64),
         })
+        pending_write_resv.push(std.VecDeque.new<(u64, u64)>())
+        pending_evict_resv.push(std.VecDeque.new<(u64, u64)>())
     }
 
     let req_seed: u64 = ((cfg.node_id.to_u64() & 0xffffu64) << 48u64) | 1u64
@@ -12305,6 +13588,15 @@ pub fn SolenNode.new(cfg: ServerConfig) -> SolenNode fails { PlacementError } {
         bigkey_tracker: BigKeyTracker.new(),
         out_pushes: [],
         out_admin_ops: [],
+        pending_replicated_evicts: [],
+        pending_group_write_bytes: Vec.filled<u64>(g_count.to_u64(), 0u64),
+        pending_group_evict_bytes: Vec.filled<u64>(g_count.to_u64(), 0u64),
+        pending_write_resv,
+        pending_evict_resv,
+        staged_write_resv_gid: 0u16,
+        staged_write_resv_bytes: 0u64,
+        admin_epoch: 0u64,
+        admin_override_mask: 0u32,
         total_commands: 0u64,
         total_evictions: 0u64,
         total_expired: 0u64,
@@ -12318,16 +13610,22 @@ pub fn SolenNode.new(cfg: ServerConfig) -> SolenNode fails { PlacementError } {
         pending_async_replies: [],
         watched_keys: Map.new(),
         key_versions: Map.new(),
+        watched_key_refcounts: Map.new(),
         pending_batches: [],
         last_proxied_tx: [],
         client_meta: Map.new(),
         tuning_config: Map.new(),
         functions: Map.new(),
+        func_index: Map.new(),
+        admin_state_dirty: false,
         xread_waiters: [],
         mpop_waiters: [],
         field_ttl_keys: [],
         field_ttl_index: Map.new(),
         field_ttl_cursor: 0u64,
+        field_ttl_scan_group: 0u64,
+        field_ttl_scan_seg: 0u64,
+        field_ttl_scan_bucket: 0u64,
         active_writer_conn: 0u64,
         skip_tracking_cmd_end: false,
         boot_ms: 0u64,
@@ -12438,6 +13736,21 @@ pub fn SolenNode.exec_lua_cross_core(
     if node.metrics.slowlog_threshold_us == 0u64 || !node.metrics.record_hot_name(name) {
         node.metrics.record_command(arg_to_upper_ascii(name), 0u64, now_ms, cmd.args.view_of())
     }
+    if cmd_eq_ascii(name, "FCALL") || cmd_eq_ascii(name, "FCALL_RO") {
+        let read_only = cmd_eq_ascii(name, "FCALL_RO")
+        return ext_exec_fcall_routed(
+            mut node,
+            conn_id,
+            resp3,
+            read_only,
+            LuaRouting.CrossCore,
+            cmd,
+            now_ms,
+            mut reply_buf,
+            mut vsr_effects,
+            remote_exec,
+        )
+    }
     let is_sha = cmd_eq_ascii(name, "EVALSHA") || cmd_eq_ascii(name, "EVALSHA_RO")
     let read_only = cmd_eq_ascii(name, "EVAL_RO") || cmd_eq_ascii(name, "EVALSHA_RO")
     if !cmd_eq_ascii(name, "EVAL")
@@ -12509,7 +13822,12 @@ pub fn SolenNode.exec_command(
 
     let prev_wc = node.active_writer_conn
     node.active_writer_conn = conn_id
+    eng_clear_staged_write_resv(mut node)
     let out = eng_exec_command_inner(mut node, conn_id, resp3, cmd, now_ms, mut reply_buf, mut vsr_effects)
+    eng_clear_staged_write_resv(mut node)
+    if !node.pending_replicated_evicts.is_empty() {
+        let _ = node.drain_replicated_evictions(now_ms, mut vsr_effects)
+    }
     node.active_writer_conn = prev_wc
     if node.tracking.enabled {
         if node.skip_tracking_cmd_end {
@@ -13491,15 +14809,93 @@ pub fn SolenNode.on_tick(
         node.mpop_waiters = move kept
     }
 
-    // Bounded proactive TTL sweep (standalone RF=1 only; cluster mode enforces deterministic
-    // expiry via replicated `leader_ts_ms` on reads/writes so backups never diverge ahead of PERSIST).
-    if node.vsr_node.router.num_nodes > 1u8 {
-        return
+    if !node.pending_replicated_evicts.is_empty() {
+        let _ = node.drain_replicated_evictions(now_ms, mut vsr_effects)
     }
+
     let n_stores = node.stores.len()
     if n_stores == 0u64 {
         return
     }
+    let is_cluster = node.vsr_node.router.num_nodes > 1u8
+    if is_cluster {
+        // Cluster-mode active key expiry: on each locally owned primary-Normal group, collect up to
+        // 32 expired keys and propose ONE batched replicated `ENG_OP_EXPIRE_DEL` op through VSR.
+        // Apply-time `eng_is_expired(meta, ts_ms)` guarantees concurrent `PERSIST` is never clobbered.
+        let budget = ENG_TICK_TTL_BUDGET
+        let expired_refs: Vec<TtlRef> = Vec.with_capacity<TtlRef>(32u64)
+        let checked: u64 = 0u64
+        while checked < n_stores && budget > 0u64 {
+            let gidx = (node.ttl_sweep_group + checked) % n_stores
+            checked += 1u64
+            if !node.owns_group(gidx)
+                || gidx >= node.vsr_node.groups.len()
+                || node.vsr_node.groups[gidx].retired
+                || !node.vsr_node.groups[gidx].is_primary()
+                || !(node.vsr_node.groups[gidx].status is .Normal)
+            {
+                continue
+            }
+            if node.stores[gidx].ttl.tracked == 0u64 {
+                continue
+            }
+            let group_budget = if budget > 32u64 { 32u64 } else { budget }
+            expired_refs.clear()
+            let got = node.stores[gidx].ttl.collect_expired(now_ms, group_budget, mut expired_refs)
+            if got == 0u64 {
+                continue
+            }
+            let live_expired_keys: Vec<Vec<u8>> = []
+            let live_expired_exps: Vec<u64> = []
+            let live_expired_khs: Vec<u64> = []
+            for ei in 0u64..expired_refs.len() {
+                let kv = expired_refs[ei].key.view_of()
+                let kh = eng_table_hash(node.stores[gidx], kv)
+                if node.stores[gidx].table.locate(kv, kh) is .Some(loc) {
+                    let meta = node.stores[gidx].table.get_at_meta(loc.0, loc.1, loc.2)
+                    if eng_is_expired(meta, now_ms) {
+                        live_expired_keys.push(expired_refs[ei].key.clone())
+                        live_expired_exps.push(meta.expire_at_ms)
+                        live_expired_khs.push(hash_key(kv))
+                    }
+                }
+            }
+            if !live_expired_keys.is_empty() {
+                let gid = gidx.to_u16()
+                let payload = eng_encode_key_batch_op(gid, ENG_OP_EXPIRE_DEL, live_expired_keys.view_of())
+                let proposed = eng_propose_internal_op(
+                    mut node,
+                    gid,
+                    move payload,
+                    live_expired_khs.view_of(),
+                    now_ms,
+                    mut vsr_effects,
+                    mut completed,
+                )
+                if !proposed {
+                    // VSR ring/dirty table busy: re-schedule expired keys so they retry on the next tick.
+                    for ri in 0u64..live_expired_keys.len() {
+                        let rk = live_expired_keys[ri].clone()
+                        node.stores[gidx].ttl.schedule(move rk, live_expired_khs[ri], live_expired_exps[ri], now_ms)
+                    }
+                }
+            }
+            if got >= budget {
+                budget = 0u64
+            } else {
+                budget -= got
+            }
+        }
+        node.ttl_sweep_group = (node.ttl_sweep_group + 1u64) % n_stores
+        if !node.field_ttl_keys.is_empty() {
+            eng_sweep_field_ttl_tick_cluster(mut node, now_ms, mut vsr_effects, mut completed)
+        }
+        if node.field_ttl_keys.len() >= ENG_MAX_FIELD_TTL_KEYS {
+            eng_sweep_field_ttl_overflow_scan(mut node, now_ms, true, mut vsr_effects, mut completed)
+        }
+        return
+    }
+
     let budget = ENG_TICK_TTL_BUDGET
     let expired_refs: Vec<TtlRef> = Vec.with_capacity<TtlRef>(budget)
     let checked: u64 = 0u64
@@ -13520,6 +14916,7 @@ pub fn SolenNode.on_tick(
                         if !node.watched_keys.is_empty() {
                             eng_touch_key_version(mut node, key_view)
                         }
+                        eng_unregister_field_ttl_key(mut node, key_view)
                         eng_track_key_del_cold(mut node, key_view, old_b)
                         eng_maybe_notify_mutated(mut node, KSE_EXPIRED, "expired", key_view, .None)
                     }
@@ -13536,6 +14933,9 @@ pub fn SolenNode.on_tick(
     node.ttl_sweep_group = (node.ttl_sweep_group + 1u64) % n_stores
     if !node.field_ttl_keys.is_empty() {
         eng_sweep_field_ttl_tick(mut node, now_ms)
+    }
+    if node.field_ttl_keys.len() >= ENG_MAX_FIELD_TTL_KEYS {
+        eng_sweep_field_ttl_overflow_scan(mut node, now_ms, false, mut vsr_effects, mut completed)
     }
 }
 
@@ -13621,8 +15021,9 @@ pub fn SolenNode.is_ready(node: SolenNode, _now_ms: u64) -> bool {
     true
 }
 
-/// Atomically extracts a live key's `(expire_at_ms, encoded_val_bytes)` for lossless cross-core `RENAME`.
-priv fn eng_extract_key_for_move(
+/// Non-destructively encodes and round-trip-verifies a live key's `(expire_at_ms, encoded_val_bytes)`
+/// for lossless 2-phase cross-core `RENAME`. Never deletes the source key.
+pub fn SolenNode.peek_key_for_move(
     mut node: SolenNode,
     key: [u8],
     now_ms: u64,
@@ -13632,18 +15033,121 @@ priv fn eng_extract_key_for_move(
     if gidx >= node.stores.len() {
         return .None
     }
-    let kh = hash_key(key)
+    let kh = eng_table_hash(node.stores[gidx], key)
     let .Some(loc) = eng_store_locate_live_mut(mut node.stores[gidx], key, kh, now_ms) else {
         return .None
     }
-    let .Some(rm) = node.stores[gidx].table.remove_at(loc.0, loc.1, loc.2, 0u64) else {
+    let meta = node.stores[gidx].table.get_at_meta(loc.0, loc.1, loc.2)
+    let enc = std.bytes.Bytes.new()
+    let encoded_ok = match node.stores[gidx].table.get_at_val(loc.0, loc.1, loc.2) {
+        .Some(v) => {
+            encode_compact_val(v, mut enc)
+            true
+        },
+        .None => false,
+    }
+    if !encoded_ok {
         return .None
     }
-    let (_, meta, val) = rm
-    node.stores[gidx].table.sub_bytes(val.approx_bytes())
-    let enc = std.bytes.Bytes.new()
-    encode_compact_val(val, mut enc)
+    // Verify lossless round-trip decode BEFORE any caller can delete the source key.
+    let .Ok(dec_pair) = (try decode_compact_val(enc.view_of())) else {
+        return .None
+    }
+    if dec_pair.1 != enc.len() {
+        return .None
+    }
     .Some((meta.expire_at_ms, std.bytes.Bytes.into_vec(move enc)))
+}
+
+/// Deletes a moved source key after cross-core `RENAME` destination insert succeeds.
+pub fn SolenNode.delete_moved_source_key(
+    mut node: SolenNode,
+    key: [u8],
+    now_ms: u64,
+) -> bool {
+    let slot = vsr.redis_hash_slot(key)
+    let gidx = node.placement.group_for_slot(slot).to_u64()
+    if gidx >= node.stores.len() {
+        return false
+    }
+    let kh = eng_table_hash(node.stores[gidx], key)
+    let .Some(loc) = eng_store_locate_live_mut(mut node.stores[gidx], key, kh, now_ms) else {
+        return false
+    }
+    if node.stores[gidx].ttl.tracked > 0u64 {
+        let _ = node.stores[gidx].ttl.cancel(key)
+    }
+    let .Some(rm) = node.stores[gidx].table.remove_at(loc.0, loc.1, loc.2, 0u64) else {
+        return false
+    }
+    let old_b = rm.2.approx_bytes()
+    node.stores[gidx].table.sub_bytes(old_b)
+    eng_unregister_field_ttl_key(mut node, key)
+    eng_track_key_del_cold(mut node, key, old_b)
+    true
+}
+
+/// Atomically extracts a live key's `(expire_at_ms, encoded_val_bytes)` for lossless cross-core `RENAME`.
+/// Verifies lossless round-trip `decode_compact_val` BEFORE removing the source key so data can never be lost.
+priv fn eng_extract_key_for_move(
+    mut node: SolenNode,
+    key: [u8],
+    now_ms: u64,
+) -> Option<(u64, Vec<u8>)> {
+    let .Some(pair) = node.peek_key_for_move(key, now_ms) else {
+        return .None
+    }
+    let _ = node.delete_moved_source_key(key, now_ms)
+    .Some(move pair)
+}
+
+/// Inserts a key moved from another core during standalone multi-core `RENAME` / `RENAMENX`.
+/// Returns `1i8` on insert, `0i8` when `nx == true` and destination already exists live, or `-1i8`
+/// on OOM or malformed payload.
+priv fn eng_insert_moved_key_inner(
+    mut node: SolenNode,
+    move dst_key: Vec<u8>,
+    expire_at_ms: u64,
+    encoded_val: [u8],
+    nx: bool,
+    now_ms: u64,
+) -> i8 {
+    let slot = vsr.redis_hash_slot(dst_key.view_of())
+    let gid = node.placement.group_for_slot(slot)
+    let gidx = gid.to_u64()
+    if gidx >= node.stores.len() {
+        return -1i8
+    }
+    let kh = eng_table_hash(node.stores[gidx], dst_key.view_of())
+    if nx && eng_store_locate_live_mut(mut node.stores[gidx], dst_key.view_of(), kh, now_ms).is_some() {
+        return 0i8
+    }
+    let .Ok(pair) = try decode_compact_val(encoded_val) else { return -1i8 }
+    let (val, consumed) = pair
+    if consumed != encoded_val.len() {
+        return -1i8
+    }
+    let has_fttl = eng_val_has_field_ttl(val)
+    let val_bytes = val.approx_bytes()
+    if node.config.maxmemory_bytes > 0u64 {
+        let est = 48u64 + dst_key.len() + val_bytes
+        if !eng_ensure_memory(mut node, gid, est) {
+            return -1i8
+        }
+    }
+    let vtype = val.value_type()
+    let meta = EntryMeta {
+        expire_at_ms,
+        slot,
+        val_type: vtype,
+    }
+    let dst_copy = dst_key.clone()
+    eng_store_put_val(mut node.stores[gidx], move dst_key, kh, meta, move val, now_ms)
+    if has_fttl {
+        eng_register_field_ttl_key(mut node, gid, dst_copy.view_of())
+    }
+    eng_track_key_put_cold(mut node, dst_copy.view_of(), true, 0u64, val_bytes, vtype)
+    1i8
 }
 
 /// Inserts a key moved from another core during standalone multi-core `RENAME`.
@@ -13654,21 +15158,30 @@ priv fn eng_insert_moved_key(
     encoded_val: [u8],
     now_ms: u64,
 ) -> bool {
-    let slot = vsr.redis_hash_slot(dst_key.view_of())
-    let gidx = node.placement.group_for_slot(slot).to_u64()
-    if gidx >= node.stores.len() {
-        return false
-    }
-    let .Ok(pair) = try decode_compact_val(encoded_val) else { return false }
-    let (val, _) = pair
-    let meta = EntryMeta {
-        expire_at_ms,
-        slot,
-        val_type: val.value_type(),
-    }
-    let kh = hash_key(dst_key.view_of())
-    eng_store_put_val(mut node.stores[gidx], move dst_key, kh, meta, move val, now_ms)
-    true
+    eng_insert_moved_key_inner(mut node, move dst_key, expire_at_ms, encoded_val, false, now_ms) == 1i8
+}
+
+/// Public wrapper for `eng_insert_moved_key` for 2-phase cross-core `RENAME`.
+pub fn SolenNode.insert_moved_key(
+    mut node: SolenNode,
+    move dst_key: Vec<u8>,
+    expire_at_ms: u64,
+    encoded_val: [u8],
+    now_ms: u64,
+) -> bool {
+    eng_insert_moved_key(mut node, move dst_key, expire_at_ms, encoded_val, now_ms)
+}
+
+/// Atomic NX variant of `insert_moved_key` for 2-phase cross-core `RENAMENX`.
+/// Returns `1i8` if moved, `0i8` if destination already exists live, `-1i8` on OOM/error.
+pub fn SolenNode.insert_moved_key_nx(
+    mut node: SolenNode,
+    move dst_key: Vec<u8>,
+    expire_at_ms: u64,
+    encoded_val: [u8],
+    now_ms: u64,
+) -> i8 {
+    eng_insert_moved_key_inner(mut node, move dst_key, expire_at_ms, encoded_val, true, now_ms)
 }
 
 /// Serializes every non-expired entry in `stores[group_id]` into a versioned, CRC32C-verified binary
@@ -13756,6 +15269,21 @@ pub fn SolenNode.encode_group_checkpoint(
         }
     }
 
+    // Group 0 embeds serialized cluster-wide admin state (ACL, requirepass, CONFIG, FUNCTION)
+    // ONLY after runtime admin mutations occur (`admin_epoch > 0`), so boot-only checkpoints
+    // never clobber updated startup flags (`--maxmemory`, `--requirepass`) on rolling restart.
+    if group_id == 0u16 && node.admin_epoch > 0u64 {
+        let admin_blob = node.encode_admin_state()
+        let admin_val = CompactVal.from_string_bytes(move admin_blob)
+        let meta_key = eng_admin_meta_key()
+        out.push_u64_le(NO_EXPIRE)
+        out.push_u16_le(0u16)
+        out.push_u32_le(meta_key.len().to_u32())
+        out.push_bytes(meta_key.view_of())
+        encode_compact_val(admin_val, mut out)
+        entry_count += 1u64
+    }
+
     out.put_u32_le(count_at, entry_count.to_u32())
     let crc = std.hash.crc32c(out.view_of())
     out.push_u32_le(crc)
@@ -13779,9 +15307,12 @@ pub fn SolenNode.install_group_checkpoint(
     if gidx >= node.stores.len() || data.len() < 16u64 {
         return false
     }
-    // Reject blank or stale checkpoints BEFORE touching live state when VSR group is replicated.
+    // Reject blank or stale checkpoints BEFORE touching live state when VSR group is replicated,
+    // while allowing a `Recovering` replica to install a full verified checkpoint when `cp_op > checkpoint_op`.
     if node.vsr_node.router.num_nodes > 1u8 && gidx < node.vsr_node.groups.len() {
-        if cp_op == 0u64 || cp_op <= node.vsr_node.groups[gidx].commit_op {
+        let grp = node.vsr_node.groups[gidx]
+        let need_cp_recover = (grp.status is .Recovering) && cp_op > grp.checkpoint_op
+        if cp_op == 0u64 || (cp_op <= grp.commit_op && !need_cp_recover) {
             return false
         }
     }
@@ -13819,6 +15350,8 @@ pub fn SolenNode.install_group_checkpoint(
         table: move shadow_table,
         ttl: TtlWheel.new(0u64),
     }
+    let admin_meta_blob: Option<Vec<u8>> = .None
+    let admin_sentinel = eng_admin_meta_key()
     for _ in 0u64..cnt {
         let .Some(exp) = r.u64_le() else { return false }
         let .Some(slot) = r.u16_le() else { return false }
@@ -13843,15 +15376,21 @@ pub fn SolenNode.install_group_checkpoint(
         if r.skip(consumed) is .None {
             return false
         }
+        if group_id == 0u16 && std.bytes.eq(key.view_of(), admin_sentinel.view_of()) {
+            if (try val.as_string_bytes()) is .Ok(raw_admin) {
+                admin_meta_blob = .Some(move raw_admin)
+            }
+            continue
+        }
         let meta = EntryMeta {
             expire_at_ms: exp,
             slot,
             val_type: val.value_type(),
         }
-        if !eng_is_expired(meta, now_ms) {
-            let h = hash_key(key.view_of())
-            eng_store_put_val(mut shadow, move key, h, meta, move val, now_ms)
-        }
+        // Preserve expired entries intact during load so post-checkpoint delta commits
+        // (e.g. PERSIST / EXPIRE) can rescue them before the post-replay expiry sweep runs.
+        let h = hash_key(key.view_of())
+        eng_store_put_val(mut shadow, move key, h, meta, move val, now_ms)
     }
     if r.remaining() != 0u64 {
         return false
@@ -13860,6 +15399,11 @@ pub fn SolenNode.install_group_checkpoint(
     // Atomically swap the verified shadow store into `stores[group_id]`.
     let _ = std.mem.replace(mut node.stores[gidx], move shadow)
 
+    // Restore Group 0 admin state BEFORE replaying post-checkpoint delta commits so newer ops win.
+    if admin_meta_blob is .Some(blob) {
+        let _ = node.apply_admin_state(blob.view_of())
+    }
+
     // Advance VSR replica checkpoint anchor and apply any post-checkpoint delta commits.
     if gidx < node.vsr_node.groups.len() && cp_op > 0u64 {
         let raw_effects: Vec<vsr.Effect> = []
@@ -13867,6 +15411,7 @@ pub fn SolenNode.install_group_checkpoint(
         let dummy_completed: Vec<CompletedReply> = []
         eng_process_effects(mut node, move raw_effects, mut vsr_effects, mut dummy_completed)
     }
+    eng_post_replay_expire_and_rebuild_field_ttl(mut node, group_id, now_ms)
     true
 }
 
@@ -13913,6 +15458,8 @@ pub fn SolenNode.install_disk_snapshot(
         table: move shadow_table,
         ttl: TtlWheel.new(0u64),
     }
+    let admin_meta_blob: Option<Vec<u8>> = .None
+    let admin_sentinel = eng_admin_meta_key()
     for _ in 0u64..cnt {
         let .Some(exp) = r.u64_le() else { return false }
         let .Some(slot) = r.u16_le() else { return false }
@@ -13937,25 +15484,36 @@ pub fn SolenNode.install_disk_snapshot(
         if r.skip(consumed) is .None {
             return false
         }
+        if group_id == 0u16 && std.bytes.eq(key.view_of(), admin_sentinel.view_of()) {
+            if (try val.as_string_bytes()) is .Ok(raw_admin) {
+                admin_meta_blob = .Some(move raw_admin)
+            }
+            continue
+        }
         let meta = EntryMeta {
             expire_at_ms: exp,
             slot,
             val_type: val.value_type(),
         }
-        if !eng_is_expired(meta, now_ms) {
-            let h = hash_key(key.view_of())
-            eng_store_put_val(mut shadow, move key, h, meta, move val, now_ms)
-        }
+        // Do NOT drop expired entries during snapshot load: post-snapshot WAL replay
+        // (PERSIST / EXPIRE) runs in `restore_group_from_disk`, followed by post-replay expiry.
+        let h = hash_key(key.view_of())
+        eng_store_put_val(mut shadow, move key, h, meta, move val, now_ms)
     }
     if r.remaining() != 0u64 {
         return false
     }
     let _ = std.mem.replace(mut node.stores[gidx], move shadow)
+    if admin_meta_blob is .Some(blob) {
+        let _ = node.apply_admin_state(blob.view_of())
+    }
+    eng_rebuild_field_ttl_for_group(mut node, group_id)
     true
 }
 
 /// Restores one group's VSR replica state from disk metadata/WAL and deterministically replays
-/// every committed post-checkpoint entry into `stores[group_id]`.
+/// every committed post-checkpoint entry into `stores[group_id]`, followed by post-replay expiry
+/// and `field_ttl_keys` rebuild.
 pub fn SolenNode.restore_group_from_disk(
     mut node: SolenNode,
     group_id: u16,
@@ -13972,6 +15530,21 @@ pub fn SolenNode.restore_group_from_disk(
     let gidx = group_id.to_u64()
     if gidx >= node.vsr_node.groups.len() || gidx >= node.stores.len() {
         return
+    }
+    // If a v3 snapshot loader inserted the Group 0 admin sentinel into DashTable, extract & apply
+    // it BEFORE replaying post-checkpoint WAL entries so newer ENG_OP_ADMIN_CMD ops take precedence.
+    if group_id == 0u16 {
+        let sentinel = eng_admin_meta_key()
+        let sh = eng_table_hash(node.stores[0u64], sentinel.view_of())
+        if node.stores[0u64].table.locate(sentinel.view_of(), sh) is .Some(loc) {
+            if node.stores[0u64].table.remove_at(loc.0, loc.1, loc.2, 0u64) is .Some(rm) {
+                let old_b = rm.2.approx_bytes()
+                node.stores[0u64].table.sub_bytes(old_b)
+                if (try rm.2.as_string_bytes()) is .Ok(raw_admin) {
+                    let _ = node.apply_admin_state(raw_admin.view_of())
+                }
+            }
+        }
     }
     let replay_entries = entries.clone()
     let has_voters = !voters.is_empty()
@@ -14006,6 +15579,7 @@ pub fn SolenNode.restore_group_from_disk(
             )
         }
     }
+    eng_post_replay_expire_and_rebuild_field_ttl(mut node, group_id, now_ms)
 }
 
 /// Simulates a VSR §4.3 volatile crash-reboot: wipes all in-memory KV tables, TTL wheels, and
@@ -14029,6 +15603,21 @@ pub fn SolenNode.reboot_volatile(
     node.pending_batches.clear()
     node.watched_keys.clear()
     node.key_versions.clear()
+    node.watched_key_refcounts.clear()
+    node.pending_replicated_evicts.clear()
+    for gi in 0u64..node.pending_group_write_bytes.len() {
+        node.pending_group_write_bytes[gi] = 0u64
+    }
+    for gi in 0u64..node.pending_group_evict_bytes.len() {
+        node.pending_group_evict_bytes[gi] = 0u64
+    }
+    for gi in 0u64..node.pending_write_resv.len() {
+        node.pending_write_resv[gi].clear()
+    }
+    for gi in 0u64..node.pending_evict_resv.len() {
+        node.pending_evict_resv[gi].clear()
+    }
+    eng_clear_staged_write_resv(mut node)
     node.pending_pubsub.clear()
     node.pending_async_replies.clear()
     node.xread_waiters.clear()
@@ -14036,6 +15625,9 @@ pub fn SolenNode.reboot_volatile(
     node.field_ttl_keys.clear()
     node.field_ttl_index.clear()
     node.field_ttl_cursor = 0u64
+    node.field_ttl_scan_group = 0u64
+    node.field_ttl_scan_seg = 0u64
+    node.field_ttl_scan_bucket = 0u64
     node.prefix_tracker.reset()
     node.bigkey_tracker.reset()
 
@@ -14151,6 +15743,12 @@ pub fn eng_is_write_command(cmd: RespCommand) -> bool {
         return cmd.args.len() >= 2u64
             && (cmd_eq_ascii(cmd.args[1u64].view_of(), "SETUSER")
                 || cmd_eq_ascii(cmd.args[1u64].view_of(), "DELUSER"))
+    }
+    if cmd_eq_ascii(name, "FCALL") {
+        return true
+    }
+    if cmd_eq_ascii(name, "FCALL_RO") {
+        return false
     }
     if cmd_eq_ascii(name, "FUNCTION") {
         return cmd.args.len() >= 2u64
@@ -14416,8 +16014,19 @@ pub fn SolenNode.try_encode_batchable_write(
     }
     let (payload, est_bytes) = pair
     if node.config.maxmemory_bytes > 0u64 && est_bytes > 0u64 {
-        if node.total_memory_bytes() + est_bytes > node.config.maxmemory_bytes {
-            return .None
+        let eff_est = if payload.len() >= 4u64 && payload[3u64] == ENG_OP_SET {
+            eng_set_payload_net_bytes(node, gidx, payload.view_of())
+        } else {
+            est_bytes
+        }
+        if eff_est > 0u64 {
+            let inflight_w: u64 = node.staged_write_resv_bytes
+            for gi in 0u64..node.pending_group_write_bytes.len() {
+                inflight_w += node.pending_group_write_bytes[gi]
+            }
+            if node.total_memory_bytes() + inflight_w + eff_est > node.config.maxmemory_bytes {
+                return .None
+            }
         }
     }
     .Some((gid, move payload, [hash_key(key)]))
@@ -14441,6 +16050,24 @@ pub fn SolenNode.propose_batched_group(
     for i in 0u64..cnt {
         waiters.push((ops[i].conn_id, resp3))
     }
+    if node.config.maxmemory_bytes > 0u64 && node.vsr_node.router.num_nodes > 1u8 {
+        let batch_est: u64 = 0u64
+        let gidx = group_id.to_u64()
+        for i in 0u64..cnt {
+            let p = ops[i].sub_op_payload.view_of()
+            if p.len() >= 4u64 && p[3u64] != ENG_OP_DEL {
+                if p[3u64] == ENG_OP_SET {
+                    batch_est += eng_set_payload_net_bytes(node, gidx, p)
+                } else {
+                    batch_est += 64u64 + p.len()
+                }
+            }
+        }
+        if batch_est > 0u64 {
+            node.staged_write_resv_gid = group_id
+            node.staged_write_resv_bytes += batch_est
+        }
+    }
     let res = eng_ext_propose_batch_internal(
         mut node,
         group_id,
@@ -14455,4 +16082,650 @@ pub fn SolenNode.propose_batched_group(
         node.total_commands += cnt
     }
     res
+}
+
+// ---------------------------------------------------------------------------
+// Cluster-Wide Admin State Serialization, Sync & Replicated RDBLOAD Helpers
+// ---------------------------------------------------------------------------
+
+priv fn eng_eviction_to_u8(pol: EvictionPolicy) -> u8 {
+    match pol {
+        .NoEviction => 0u8,
+        .Sieve => 1u8,
+        .VolatileSieve => 2u8,
+        .S3Fifo => 3u8,
+        .VolatileTtl => 4u8,
+    }
+}
+
+priv fn eng_u8_to_eviction(tag: u8) -> Option<EvictionPolicy> {
+    if tag == 0u8 {
+        .Some(EvictionPolicy.NoEviction)
+    } else if tag == 1u8 {
+        .Some(EvictionPolicy.Sieve)
+    } else if tag == 2u8 {
+        .Some(EvictionPolicy.VolatileSieve)
+    } else if tag == 3u8 {
+        .Some(EvictionPolicy.S3Fifo)
+    } else if tag == 4u8 {
+        .Some(EvictionPolicy.VolatileTtl)
+    } else {
+        .None
+    }
+}
+
+/// Serializes all cluster-wide admin state (`admin_epoch`, `requirepass`, full `AclRegistry` users,
+/// `maxmemory`/`eviction`, `notify-keyspace-events`, slowlog config, tuning config, and Lua `FUNCTION`
+/// libraries) into a versioned CRC32C-verified binary payload for Group 0 checkpoints and `BusFrame.AdminSync`.
+pub fn SolenNode.encode_admin_state(node: SolenNode) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_u32_le(ENG_ADMIN_STATE_MAGIC)
+    out.push_byte(ENG_ADMIN_STATE_VERSION)
+    out.push_byte(0u8)
+    out.push_u64_le(node.admin_epoch)
+    out.push_u32_le(node.admin_override_mask)
+
+    // AuthConfig
+    let rp_b = std.bytes.of_str(node.auth.requirepass)
+    eng_push_len_bytes(mut out, rp_b.view_of())
+    out.push_byte(if node.auth.acl_enabled { 1u8 } else { 0u8 })
+
+    // AclRegistry (deterministic sorted username order)
+    out.push_u64_le(node.acl.epoch_num)
+    let unames = node.acl.users_list()
+    out.push_u32_le(unames.len().to_u32())
+    for ui in 0u64..unames.len() {
+        let .Some(u) = node.acl.users.get_view(unames[ui]) else { continue }
+        let nb = std.bytes.of_str(u.name)
+        eng_push_len_bytes(mut out, nb.view_of())
+        out.push_byte(if u.enabled { 1u8 } else { 0u8 })
+        out.push_byte(if u.nopass { 1u8 } else { 0u8 })
+        out.push_u32_le(u.password_hashes.len().to_u32())
+        for hi in 0u64..u.password_hashes.len() {
+            eng_push_len_bytes(mut out, u.password_hashes[hi].view_of())
+        }
+        out.push_byte(if u.allow_all_keys { 1u8 } else { 0u8 })
+        out.push_u32_le(u.key_patterns.len().to_u32())
+        for pi in 0u64..u.key_patterns.len() {
+            eng_push_len_bytes(mut out, u.key_patterns[pi].view_of())
+        }
+        out.push_byte(if u.allow_all_cmds { 1u8 } else { 0u8 })
+        out.push_u32_le(u.allowed_cats)
+        out.push_u32_le(u.denied_cats)
+        let ac = u.allowed_cmds.items()
+        ac.sort()
+        out.push_u32_le(ac.len().to_u32())
+        for ci in 0u64..ac.len() {
+            let cb = std.bytes.of_str(ac[ci])
+            eng_push_len_bytes(mut out, cb.view_of())
+        }
+        let dc = u.denied_cmds.items()
+        dc.sort()
+        out.push_u32_le(dc.len().to_u32())
+        for ci in 0u64..dc.len() {
+            let cb = std.bytes.of_str(dc[ci])
+            eng_push_len_bytes(mut out, cb.view_of())
+        }
+    }
+
+    // Memory / Eviction / KSE / Slowlog config (encode node-total maxmemory for heterogeneous core counts)
+    let cores = if node.shard_cores == 0u64 { 1u64 } else { node.shard_cores }
+    let total_maxmem = if node.config.maxmemory_bytes > 0u64 && cores > 1u64 {
+        if node.config.maxmemory_bytes > std.u64.MAX / cores {
+            std.u64.MAX
+        } else {
+            node.config.maxmemory_bytes * cores
+        }
+    } else {
+        node.config.maxmemory_bytes
+    }
+    out.push_u64_le(total_maxmem)
+    out.push_byte(eng_eviction_to_u8(node.config.eviction))
+    let kse_b = std.bytes.of_str(node.kse.get_config())
+    eng_push_len_bytes(mut out, kse_b.view_of())
+    out.push_u64_le(node.metrics.slowlog_threshold_us)
+    out.push_u64_le(node.metrics.slowlog_max_len)
+
+    // Tuning config map
+    let tkeys = node.tuning_config.keys()
+    tkeys.sort()
+    out.push_u32_le(tkeys.len().to_u32())
+    for ti in 0u64..tkeys.len() {
+        let tk = std.bytes.of_str(tkeys[ti])
+        let tv = std.bytes.of_str(node.tuning_config.lookup(tkeys[ti]) ?? "")
+        eng_push_len_bytes(mut out, tk.view_of())
+        eng_push_len_bytes(mut out, tv.view_of())
+    }
+
+    // Function libraries (sorted by lib_name)
+    let fkeys = node.functions.keys()
+    fkeys.sort()
+    out.push_u32_le(fkeys.len().to_u32())
+    for fi in 0u64..fkeys.len() {
+        let fk = std.bytes.of_str(fkeys[fi])
+        eng_push_len_bytes(mut out, fk.view_of())
+        if node.functions.get_view(fkeys[fi]) is .Some(code) {
+            eng_push_len_bytes(mut out, code.view_of())
+        } else {
+            eng_push_len_bytes(mut out, b"")
+        }
+    }
+
+    let crc = std.hash.crc32c(out.view_of())
+    out.push_u32_le(crc)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Validates and atomically restores cluster-wide admin state from `data` (produced by `encode_admin_state`).
+/// Supports both v1 (`in_mask = 0x7f`) and v2 (selective `admin_override_mask`) blobs.
+/// Fails closed (returns `false` without mutating `node`) on bad magic/version, CRC mismatch, truncation,
+/// epoch 0 (`in_epoch == 0`), or stale `admin_epoch` (`in_epoch <= node.admin_epoch`).
+pub fn SolenNode.apply_admin_state(mut node: SolenNode, data: [u8]) -> bool {
+    if data.len() < 18u64 {
+        return false
+    }
+    let body_len = data.len() - 4u64
+    let want_crc = std.bytes.load_u32_le(data, body_len)
+    if std.hash.crc32c(data[0u64..body_len]) != want_crc {
+        return false
+    }
+    let r = std.bytes.Reader.new(data[0u64..body_len])
+    let .Some(magic) = r.u32_le() else { return false }
+    if magic != ENG_ADMIN_STATE_MAGIC {
+        return false
+    }
+    let .Some(ver) = r.u8() else { return false }
+    if ver != 1u8 && ver != ENG_ADMIN_STATE_VERSION {
+        return false
+    }
+    let .Some(_) = r.u8() else { return false }
+    let .Some(in_epoch) = r.u64_le() else { return false }
+    if in_epoch == 0u64 || in_epoch <= node.admin_epoch {
+        return false
+    }
+    let in_mask: u32 = if ver >= 2u8 {
+        let .Some(m) = r.u32_le() else { return false }
+        m
+    } else {
+        0x7fu32
+    }
+
+    let .Some(rp_vec) = eng_read_len_vec(mut r) else { return false }
+    let in_requirepass = ext_bytes_to_str_lossy(rp_vec.view_of())
+    let .Some(acl_en_b) = r.u8() else { return false }
+    let in_acl_enabled = acl_en_b != 0u8
+
+    let .Some(in_acl_epoch) = r.u64_le() else { return false }
+    let .Some(user_cnt_u32) = r.u32_le() else { return false }
+    let user_cnt = user_cnt_u32.to_u64()
+    if user_cnt == 0u64 || user_cnt > 4096u64 {
+        return false
+    }
+    let shadow_users: Map<str, AclUser> = Map.new<str, AclUser>()
+    for _ in 0u64..user_cnt {
+        let .Some(name_b) = eng_read_len_vec(mut r) else { return false }
+        let uname = ext_bytes_to_str_lossy(name_b.view_of())
+        let .Some(en_b) = r.u8() else { return false }
+        let .Some(np_b) = r.u8() else { return false }
+        let .Some(hcnt_u32) = r.u32_le() else { return false }
+        let hcnt = hcnt_u32.to_u64()
+        if hcnt > 256u64 {
+            return false
+        }
+        let hashes: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(hcnt)
+        for _ in 0u64..hcnt {
+            let .Some(hv) = eng_read_len_vec(mut r) else { return false }
+            hashes.push(move hv)
+        }
+        let .Some(aak_b) = r.u8() else { return false }
+        let .Some(pcnt_u32) = r.u32_le() else { return false }
+        let pcnt = pcnt_u32.to_u64()
+        if pcnt > 4096u64 {
+            return false
+        }
+        let pats: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(pcnt)
+        for _ in 0u64..pcnt {
+            let .Some(pv) = eng_read_len_vec(mut r) else { return false }
+            pats.push(move pv)
+        }
+        let .Some(aac_b) = r.u8() else { return false }
+        let .Some(acats) = r.u32_le() else { return false }
+        let .Some(dcats) = r.u32_le() else { return false }
+        let .Some(acc_u32) = r.u32_le() else { return false }
+        let acc = acc_u32.to_u64()
+        if acc > 4096u64 {
+            return false
+        }
+        let acmds: Set<str> = Set.new<str>()
+        for _ in 0u64..acc {
+            let .Some(cv) = eng_read_len_vec(mut r) else { return false }
+            let _ = acmds.insert(ext_bytes_to_str_lossy(cv.view_of()))
+        }
+        let .Some(dcc_u32) = r.u32_le() else { return false }
+        let dcc = dcc_u32.to_u64()
+        if dcc > 4096u64 {
+            return false
+        }
+        let dcmds: Set<str> = Set.new<str>()
+        for _ in 0u64..dcc {
+            let .Some(cv) = eng_read_len_vec(mut r) else { return false }
+            let _ = dcmds.insert(ext_bytes_to_str_lossy(cv.view_of()))
+        }
+        shadow_users.insert(
+            uname.clone(),
+            AclUser {
+                name: move uname,
+                enabled: en_b != 0u8,
+                nopass: np_b != 0u8,
+                password_hashes: move hashes,
+                allow_all_keys: aak_b != 0u8,
+                key_patterns: move pats,
+                allow_all_cmds: aac_b != 0u8,
+                allowed_cats: acats,
+                denied_cats: dcats,
+                allowed_cmds: move acmds,
+                denied_cmds: move dcmds,
+            },
+        )
+    }
+
+    let .Some(in_maxmem) = r.u64_le() else { return false }
+    let .Some(ev_tag) = r.u8() else { return false }
+    let .Some(in_eviction) = eng_u8_to_eviction(ev_tag) else { return false }
+    let .Some(kse_vec) = eng_read_len_vec(mut r) else { return false }
+    let in_kse_str = ext_bytes_to_str_lossy(kse_vec.view_of())
+    let .Ok(in_kse_mask) = parse_keyspace_events_config_checked(in_kse_str) else { return false }
+    let .Some(in_sl_thresh) = r.u64_le() else { return false }
+    let .Some(in_sl_max) = r.u64_le() else { return false }
+
+    let .Some(tcnt_u32) = r.u32_le() else { return false }
+    let tcnt = tcnt_u32.to_u64()
+    if tcnt > 4096u64 {
+        return false
+    }
+    let shadow_tuning: Map<str, str> = Map.new<str, str>()
+    for _ in 0u64..tcnt {
+        let .Some(tk) = eng_read_len_vec(mut r) else { return false }
+        let .Some(tv) = eng_read_len_vec(mut r) else { return false }
+        shadow_tuning.insert(ext_bytes_to_str_lossy(tk.view_of()), ext_bytes_to_str_lossy(tv.view_of()))
+    }
+
+    let .Some(fcnt_u32) = r.u32_le() else { return false }
+    let fcnt = fcnt_u32.to_u64()
+    if fcnt > 4096u64 {
+        return false
+    }
+    let shadow_funcs: Map<str, Vec<u8>> = Map.new<str, Vec<u8>>()
+    for _ in 0u64..fcnt {
+        let .Some(fk) = eng_read_len_vec(mut r) else { return false }
+        let .Some(fv) = eng_read_len_vec(mut r) else { return false }
+        shadow_funcs.insert(ext_bytes_to_str_lossy(fk.view_of()), move fv)
+    }
+
+    if r.remaining() != 0u64 {
+        return false
+    }
+
+    // All validation passed: commit atomically into `node`, applying ONLY overridden subsystems.
+    node.admin_epoch = in_epoch
+    node.admin_override_mask = node.admin_override_mask | in_mask
+    if (in_mask & ADMIN_OVR_AUTH) != 0u32 {
+        node.auth.requirepass = move in_requirepass
+        node.auth.acl_enabled = in_acl_enabled
+        node.acl.users = move shadow_users
+        node.acl.auth_required = acl_compute_auth_required(node.acl.users)
+        let next_acl_ep = node.acl.epoch_num + 1u64
+        node.acl.epoch_num = if in_acl_epoch > next_acl_ep { in_acl_epoch } else { next_acl_ep }
+        node.acl.failed_by_user.clear()
+    }
+    if (in_mask & ADMIN_OVR_MAXMEM) != 0u32 {
+        let cores = if node.shard_cores == 0u64 { 1u64 } else { node.shard_cores }
+        node.config.maxmemory_bytes = if in_maxmem == 0u64 {
+            0u64
+        } else {
+            let slice_mem = in_maxmem / cores
+            if slice_mem == 0u64 { 1u64 } else { slice_mem }
+        }
+    }
+    if (in_mask & ADMIN_OVR_EVICTION) != 0u32 {
+        node.config.eviction = in_eviction
+    }
+    if (in_mask & ADMIN_OVR_KSE) != 0u32 {
+        node.kse.flags = in_kse_mask
+    }
+    if (in_mask & ADMIN_OVR_SLOWLOG) != 0u32 {
+        node.metrics.slowlog_threshold_us = in_sl_thresh
+        node.metrics.slowlog_max_len = if in_sl_max > MAX_SLOWLOG_ENTRIES { MAX_SLOWLOG_ENTRIES } else { in_sl_max }
+    }
+    if (in_mask & ADMIN_OVR_TUNING) != 0u32 {
+        node.tuning_config = move shadow_tuning
+    }
+    if (in_mask & ADMIN_OVR_FUNCS) != 0u32 {
+        node.functions = move shadow_funcs
+        eng_ext_rebuild_func_index(mut node)
+    }
+    true
+}
+
+/// Returns `.Some((admin_epoch, encoded_admin_state))` and clears the dirty flag whenever an admin
+/// mutation has committed since the last call, enabling Reactor to broadcast `BusFrame.AdminSync`.
+pub fn SolenNode.take_admin_sync_payload(mut node: SolenNode) -> Option<(u64, Vec<u8>)> {
+    if !node.admin_state_dirty {
+        return .None
+    }
+    node.admin_state_dirty = false
+    .Some((node.admin_epoch, node.encode_admin_state()))
+}
+
+/// Replicates or loads decoded RDB `(key, val, expire_at_ms)` entries through `ENG_OP_PUT_RAW`
+/// so `approx_bytes` stays accurate on overwrite, WAL persists entries, and Multi-VSR+ replicates
+/// them across all replicas in batched chunks (`CLUSTER_MAX_BATCH_OPS`). Returns count loaded/proposed.
+pub fn SolenNode.propose_rdb_entries(
+    mut node: SolenNode,
+    entries: [(Vec<u8>, CompactVal, u64)],
+    now_ms: u64,
+    mut vsr_effects: Vec<vsr.Effect>,
+) -> Result<u64, str> {
+    let is_ephem = eng_is_rf1_ephemeral(node)
+    let is_cluster = node.vsr_node.router.num_nodes > 1u8
+    let loaded: u64 = 0u64
+    let group_ops: Vec<(u16, Vec<BatchedWriteOp>)> = []
+    let group_ests: Vec<(u16, Vec<u64>)> = []
+    eng_clear_staged_write_resv(mut node)
+
+    for i in 0u64..entries.len() {
+        let key_v = entries[i].0.view_of()
+        let exp = entries[i].2
+        if now_ms > 0u64 && exp > NO_EXPIRE && exp <= now_ms {
+            continue
+        }
+        let slot = vsr.redis_hash_slot(key_v)
+        let gid = node.placement.group_for_slot(slot)
+        let gidx = gid.to_u64()
+        if gidx >= node.stores.len() || !node.owns_group(gidx) {
+            continue
+        }
+        if is_cluster {
+            if gidx >= node.vsr_node.groups.len()
+                || node.vsr_node.groups[gidx].retired
+                || !node.vsr_node.groups[gidx].is_primary()
+                || !(node.vsr_node.groups[gidx].status is .Normal)
+            {
+                continue
+            }
+        }
+        let val_b = entries[i].1.approx_bytes()
+        let est = 64u64 + key_v.len() + val_b
+        if !eng_ensure_memory(mut node, gid, est) {
+            eng_clear_staged_write_resv(mut node)
+            return .Err(kv_error_message(KvError.OutOfMemory))
+        }
+        let vt = entries[i].1.value_type()
+        let meta = EntryMeta { expire_at_ms: exp, slot, val_type: vt }
+        let kh = hash_key(key_v)
+        if is_ephem {
+            let has_fttl = eng_val_has_field_ttl(entries[i].1)
+            eng_store_put_val(
+                mut node.stores[gidx],
+                entries[i].0.clone(),
+                kh,
+                meta,
+                entries[i].1.clone(),
+                now_ms,
+            )
+            if has_fttl {
+                eng_register_field_ttl_key(mut node, gid, key_v)
+            }
+            if !node.watched_keys.is_empty() {
+                eng_touch_key_version(mut node, key_v)
+            }
+            eng_track_key_put_cold(mut node, key_v, true, 0u64, val_b, vt)
+            loaded += 1u64
+        } else {
+            let raw_op = eng_encode_put_raw_op(gid, key_v, meta, entries[i].1)
+            eng_wal_push_group_op(
+                mut group_ops,
+                gid,
+                BatchedWriteOp { sub_op_payload: move raw_op, key_hashes: [kh], conn_id: 0u64 },
+            )
+            let est_found = for ei in 0u64..group_ests.len() {
+                if group_ests[ei].0 == gid {
+                    group_ests[ei].1.push(est)
+                    break true
+                }
+            } else {
+                false
+            }
+            if !est_found {
+                group_ests.push((gid, [est]))
+            }
+            loaded += 1u64
+        }
+    }
+
+    eng_clear_staged_write_resv(mut node)
+    if is_ephem || group_ops.is_empty() {
+        return .Ok(loaded)
+    }
+    if !node.pending_replicated_evicts.is_empty() {
+        let _ = node.drain_replicated_evictions(now_ms, mut vsr_effects)
+    }
+    let dummy_completed: Vec<CompletedReply> = []
+    for gi in 0u64..group_ops.len() {
+        let gid = group_ops[gi].0
+        let gidx = gid.to_u64()
+        let ops_view = group_ops[gi].1.view_of()
+        let ests_view = group_ests[gi].1.view_of()
+        let n = ops_view.len()
+        let off: u64 = 0u64
+        while off < n {
+            let end = if off + CLUSTER_MAX_BATCH_OPS < n {
+                off + CLUSTER_MAX_BATCH_OPS
+            } else {
+                n
+            }
+            let chunk = ops_view[off..end]
+            let khs: Vec<u64> = Vec.with_capacity<u64>(chunk.len())
+            let chunk_est: u64 = 0u64
+            for ci in 0u64..chunk.len() {
+                for hi in 0u64..chunk[ci].key_hashes.len() {
+                    khs.push(chunk[ci].key_hashes[hi])
+                }
+                if off + ci < ests_view.len() {
+                    chunk_est += ests_view[off + ci]
+                }
+            }
+            let payload: Vec<u8> = if chunk.len() == 1u64 {
+                chunk[0u64].sub_op_payload.clone()
+            } else {
+                let bbuf = std.bytes.Bytes.new()
+                encode_batched_ops(gid, chunk, mut bbuf)
+                std.bytes.Bytes.into_vec(move bbuf)
+            }
+            let .Some(op) = eng_propose_internal_op_num(
+                mut node,
+                gid,
+                move payload,
+                khs.view_of(),
+                now_ms,
+                mut vsr_effects,
+                mut dummy_completed,
+            ) else {
+                return .Err("TRYAGAIN Failed to propose RDBLOAD replication batch")
+            }
+            if is_cluster
+                && node.config.maxmemory_bytes > 0u64
+                && chunk_est > 0u64
+                && gidx < node.pending_write_resv.len()
+                && gidx < node.pending_group_write_bytes.len()
+                && (gidx >= node.vsr_node.groups.len() || op > node.vsr_node.groups[gidx].commit_op)
+            {
+                node.pending_write_resv[gidx].push_back((op, chunk_est))
+                node.pending_group_write_bytes[gidx] += chunk_est
+            }
+            off = end
+        }
+    }
+    .Ok(loaded)
+}
+
+/// Collects this core's Top-K HeavyKeeper hot-key stats for cross-core `HOTKEYS TOP` aggregation.
+pub fn SolenNode.collect_hotkey_stats(node: SolenNode, limit: u64) -> Vec<(Vec<u8>, u64)> {
+    node.hotkey.top_k(limit)
+}
+
+/// Collects this core's Top-K prefix stats for cross-core `MEMORY PREFIXES` aggregation.
+pub fn SolenNode.collect_prefix_stats(node: SolenNode, limit: u64) -> Vec<PrefixStats> {
+    node.prefix_tracker.top_prefixes(limit)
+}
+
+/// Collects this core's Top-K big-key stats for cross-core `MEMORY BIGKEYS` aggregation.
+pub fn SolenNode.collect_bigkey_stats(node: SolenNode, limit: u64) -> Vec<BigKeyEntry> {
+    node.bigkey_tracker.top_k(limit)
+}
+
+/// Collects all loaded Lua function libraries sorted by name for cross-core `FUNCTION LIST` / sync.
+pub fn SolenNode.collect_function_libs(node: SolenNode) -> Vec<(str, Vec<u8>)> {
+    let keys = node.functions.keys()
+    keys.sort()
+    let out: Vec<(str, Vec<u8>)> = Vec.with_capacity<(str, Vec<u8>)>(keys.len())
+    for i in 0u64..keys.len() {
+        if node.functions.get_view(keys[i]) is .Some(code) {
+            out.push((keys[i].clone(), std.slice.to_vec(code.view_of())))
+        }
+    }
+    out
+}
+
+/// Merges per-core HeavyKeeper hot-key vectors (summing counts for identical keys), sorted descending.
+pub fn eng_merge_hotkey_stats(per_core: [Vec<(Vec<u8>, u64)>], limit: u64) -> Vec<(Vec<u8>, u64)> {
+    let acc: Map<Vec<u8>, u64> = Map.new<Vec<u8>, u64>()
+    for ci in 0u64..per_core.len() {
+        let list = per_core[ci].view_of()
+        for i in 0u64..list.len() {
+            let kv = list[i].0.view_of()
+            let cnt = list[i].1
+            if acc.index_of_slice_opt(kv) is .Some(idx) {
+                acc.with_value_mut(idx) { mut v => v += cnt }
+            } else {
+                acc.insert(list[i].0.clone(), cnt)
+            }
+        }
+    }
+    let ks = acc.keys_view()
+    let vs = acc.values_view()
+    let out: Vec<(Vec<u8>, u64)> = Vec.with_capacity<(Vec<u8>, u64)>(ks.len())
+    for i in 0u64..ks.len() {
+        out.push((ks[i].clone(), vs[i]))
+    }
+    out.sort_by { a, b =>
+        if a.1 > b.1 {
+            Ordering.Less
+        } else if a.1 < b.1 {
+            Ordering.Greater
+        } else {
+            Ordering.Equal
+        }
+    }
+    if limit < out.len() {
+        out.truncate(limit)
+    }
+    out
+}
+
+/// Merges per-core `PrefixStats` vectors (summing `key_count` and `total_bytes`), sorted by `total_bytes` desc.
+pub fn eng_merge_prefix_stats(per_core: [Vec<PrefixStats>], limit: u64) -> Vec<PrefixStats> {
+    let acc: Map<Vec<u8>, (u64, u64)> = Map.new<Vec<u8>, (u64, u64)>()
+    for ci in 0u64..per_core.len() {
+        let list = per_core[ci].view_of()
+        for i in 0u64..list.len() {
+            let pv = list[i].prefix.view_of()
+            let kc = list[i].key_count
+            let tb = list[i].total_bytes
+            if acc.index_of_slice_opt(pv) is .Some(idx) {
+                acc.with_value_mut(idx) { mut pair =>
+                    pair.0 += kc
+                    pair.1 += tb
+                }
+            } else {
+                acc.insert(list[i].prefix.clone(), (kc, tb))
+            }
+        }
+    }
+    let ks = acc.keys_view()
+    let vs = acc.values_view()
+    let out: Vec<PrefixStats> = Vec.with_capacity<PrefixStats>(ks.len())
+    for i in 0u64..ks.len() {
+        out.push(PrefixStats { prefix: ks[i].clone(), key_count: vs[i].0, total_bytes: vs[i].1 })
+    }
+    out.sort_by { a, b =>
+        if a.total_bytes > b.total_bytes {
+            Ordering.Less
+        } else if a.total_bytes < b.total_bytes {
+            Ordering.Greater
+        } else {
+            Ordering.Equal
+        }
+    }
+    if limit < out.len() {
+        out.truncate(limit)
+    }
+    out
+}
+
+/// Merges per-core `BigKeyEntry` vectors (keeping largest size per key), sorted by `size_bytes` desc.
+pub fn eng_merge_bigkey_stats(per_core: [Vec<BigKeyEntry>], limit: u64) -> Vec<BigKeyEntry> {
+    let acc: Map<Vec<u8>, (u64, ValueType)> = Map.new<Vec<u8>, (u64, ValueType)>()
+    for ci in 0u64..per_core.len() {
+        let list = per_core[ci].view_of()
+        for i in 0u64..list.len() {
+            let kv = list[i].key.view_of()
+            let sz = list[i].size_bytes
+            let vt = list[i].val_type
+            if acc.index_of_slice_opt(kv) is .Some(idx) {
+                acc.with_value_mut(idx) { mut pair =>
+                    if sz > pair.0 {
+                        pair.0 = sz
+                        pair.1 = vt
+                    }
+                }
+            } else {
+                acc.insert(list[i].key.clone(), (sz, vt))
+            }
+        }
+    }
+    let ks = acc.keys_view()
+    let vs = acc.values_view()
+    let out: Vec<BigKeyEntry> = Vec.with_capacity<BigKeyEntry>(ks.len())
+    for i in 0u64..ks.len() {
+        out.push(BigKeyEntry { key: ks[i].clone(), size_bytes: vs[i].0, val_type: vs[i].1 })
+    }
+    out.sort_by { a, b =>
+        if a.size_bytes > b.size_bytes {
+            Ordering.Less
+        } else if a.size_bytes < b.size_bytes {
+            Ordering.Greater
+        } else {
+            Ordering.Equal
+        }
+    }
+    if limit < out.len() {
+        out.truncate(limit)
+    }
+    out
+}
+
+/// Returns `true` when `node` has any pending Pub/Sub fanout or tracking/OBSERVE push frames to drain.
+pub fn SolenNode.has_pending_pubsub_or_pushes(node: SolenNode) -> bool {
+    !node.pending_pubsub.is_empty() || !node.out_pushes.is_empty()
+}
+
+/// Drains both queued Pub/Sub fanout deliveries (into `pubsub_out`) and tracking/OBSERVE pushes (returned)
+/// in one call for cross-core forwarding.
+pub fn SolenNode.drain_pending_pubsub_and_pushes(
+    mut node: SolenNode,
+    mut pubsub_out: Vec<PubSubDelivery>,
+) -> Vec<(u64, Vec<u8>)> {
+    node.drain_pubsub(mut pubsub_out)
+    node.drain_pushes()
 }

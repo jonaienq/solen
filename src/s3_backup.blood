@@ -103,10 +103,20 @@ pub struct S3SnapshotManifest {
     pub object_key: str
 }
 
+/// Outcome of a single S3 HTTP GET request distinguishing confirmed 404 from transport/5xx errors.
+@derive(Eq, Show)
+pub enum S3GetOutcome {
+    Ok { body: Vec<u8> }
+    NotFound
+    Err { detail: str }
+}
+
 /// Result of running the 5-layer fenced cold-start auto-recovery check for one consensus group.
 @derive(Eq, Show)
 pub enum S3RestoreFenceResult {
     Skipped { reason: str }
+    SkippedLivePeer
+    NoManifest
     Restored {
         group_id: u16
         cp_op: u64
@@ -260,6 +270,30 @@ pub fn s3_manifest_key(cfg: S3Config, group_id: u16) -> str {
 /// Canonical S3 object key for one `"ASNP"` snapshot of `group_id` at `cp_op`.
 pub fn s3_snapshot_key(cfg: S3Config, group_id: u16, cp_op: u64) -> str {
     s3_join_prefix(cfg.prefix, "snapshots/group-$group_id/op-$cp_op.asnp")
+}
+
+/// Canonical content-addressed S3 object key for one `"ASNP"` snapshot of `group_id` at `cp_op`,
+/// incorporating the first 8 lowercase hex characters of `sha256_hex` (`.../snap-g<gid>-op<op>-<sha8>.bin`)
+/// so re-uploads at the same `(group_id, cp_op)` never overwrite or mismatch an in-flight manifest read.
+pub fn s3_snapshot_key_content(cfg: S3Config, group_id: u16, cp_op: u64, sha256_hex: str) -> str {
+    let raw = std.bytes.of_str(sha256_hex)
+    let out = std.bytes.Bytes.with_capacity(8u64)
+    for i in 0u64..raw.len() {
+        if out.len() >= 8u64 {
+            break
+        }
+        let b = raw[i]
+        if (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') {
+            out.push_byte(b)
+        } else if b >= 'A' && b <= 'F' {
+            out.push_byte(b + 32u8)
+        }
+    }
+    if out.is_empty() {
+        return s3_snapshot_key(cfg, group_id, cp_op)
+    }
+    let sha8 = std.bytes.Bytes.into_str_lossy(move out)
+    s3_join_prefix(cfg.prefix, "snapshots/group-$group_id/snap-g$group_id-op$cp_op-$sha8.bin")
 }
 
 // ---------------------------------------------------------------------------
@@ -878,7 +912,7 @@ priv fn s3_xml_unescape(s: str) -> str {
 }
 
 /// Extracts all `<Key>...</Key>` object names from an S3 `ListObjectsV2` XML response body.
-pub fn s3_parse_list_objects_xml(xml: str) -> Vec<str> {
+priv fn s3_parse_list_objects_xml(xml: str) -> Vec<str> {
     let keys: Vec<str> = []
     let pos: u64 = 0u64
     let n = xml.len()
@@ -1947,17 +1981,21 @@ priv fn s3_cleanup_tmp_file(path: str) needs { std.sys.Fs } {
     }
 }
 
-/// Fetches S3 object `key` into memory (bounded by `MAX_RESP_BULK_BYTES`), returning `.None`
-/// on 404, non-2xx status, timeout, or transport error.
-pub fn s3_get_object(
+/// Fetches S3 object `key` into memory (bounded by `MAX_RESP_BULK_BYTES`), explicitly
+/// distinguishing HTTP 2xx (`Ok`), confirmed HTTP 404 (`NotFound`), and any other HTTP status,
+/// timeout, DNS/TLS/transport error, or truncated body (`Err`).
+pub fn s3_get_object_detailed(
     cfg: S3Config,
     key: str,
     now_ms: u64,
-) -> Option<Vec<u8>> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Fs, OpenSslTls } {
+) -> S3GetOutcome needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Fs, OpenSslTls } {
     if !cfg.enabled {
-        return .None
+        return S3GetOutcome.Err { detail: "s3 backup is disabled" }
     }
-    let .Ok(ep) = s3_resolve_endpoint(cfg, key) else { return .None }
+    let ep = match s3_resolve_endpoint(cfg, key) {
+        .Ok(v) => v,
+        .Err(msg) => return S3GetOutcome.Err { detail: msg },
+    }
     let empty_q: Vec<(str, str)> = []
     let empty_h: Vec<(str, str)> = []
     let creds = cfg.credentials()
@@ -1972,19 +2010,29 @@ pub fn s3_get_object(
         now_ms,
     )
     let head_buf = s3_build_request_head("GET", ep, signed, cfg.session_token, .None)
-    let .Ok(conn) = s3_conn_open(ep, cfg.timeout_ms) else { return .None }
-    if s3_conn_write_all(mut conn, head_buf) is .Err(_) {
+    let conn = match s3_conn_open(ep, cfg.timeout_ms) {
+        .Ok(c) => c,
+        .Err(msg) => return S3GetOutcome.Err { detail: msg },
+    }
+    if s3_conn_write_all(mut conn, head_buf) is .Err(msg) {
         s3_conn_close(move conn)
-        return .None
+        return S3GetOutcome.Err { detail: msg }
     }
     let rx = std.bytes.Bytes.with_capacity(8192u64)
-    let .Ok(head) = s3_read_response_head(mut conn, mut rx) else {
+    let head = match s3_read_response_head(mut conn, mut rx) {
+        .Ok(h) => h,
+        .Err(msg) => {
+            s3_conn_close(move conn)
+            return S3GetOutcome.Err { detail: msg }
+        },
+    }
+    if head.status == 404u16 {
         s3_conn_close(move conn)
-        return .None
+        return S3GetOutcome.NotFound
     }
     if head.status < 200u16 || head.status >= 300u16 {
         s3_conn_close(move conn)
-        return .None
+        return S3GetOutcome.Err { detail: "s3 GET '$key' failed with HTTP ${head.status}" }
     }
     rx.consume(head.header_end)
     let out: Vec<u8> = []
@@ -1992,8 +2040,21 @@ pub fn s3_get_object(
     let body_res = s3_stream_response_body(mut conn, head, mut rx, false, -1i32, mut out, mut sha)
     s3_conn_close(move conn)
     match body_res {
-        .Ok(_) => .Some(move out),
-        .Err(_) => .None,
+        .Ok(_) => S3GetOutcome.Ok { body: move out },
+        .Err(msg) => S3GetOutcome.Err { detail: msg },
+    }
+}
+
+/// Fetches S3 object `key` into memory (bounded by `MAX_RESP_BULK_BYTES`), returning `.None`
+/// on 404, non-2xx status, timeout, or transport error.
+priv fn s3_get_object(
+    cfg: S3Config,
+    key: str,
+    now_ms: u64,
+) -> Option<Vec<u8>> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Fs, OpenSslTls } {
+    match s3_get_object_detailed(cfg, key, now_ms) {
+        .Ok { body } => .Some(move body),
+        .NotFound | .Err { .. } => .None,
     }
 }
 
@@ -2075,7 +2136,7 @@ pub fn s3_get_to_file(
 
 /// Lists object keys matching `prefix` using S3 `ListObjectsV2` (`?list-type=2&prefix=...`),
 /// parsing `<Key>...</Key>` from the XML response body.
-pub fn s3_list_objects(
+priv fn s3_list_objects(
     cfg: S3Config,
     prefix: str,
     now_ms: u64,
@@ -2179,8 +2240,23 @@ priv fn s3_hash_local_file(local_path: str) -> Result<(u64, str), str> needs { s
     .Ok((total, s3_digest_to_hex(sha.finish())))
 }
 
+/// Returns `true` if publishing `(new_view, new_op)` over `(existing_view, existing_op)` would
+/// regress the canonical S3 group manifest (either an older view or a lower committed op).
+/// Equal `(view, op)` (idempotent re-upload) and strictly advancing `(view, op)` return `false`.
+pub fn s3_manifest_would_regress(
+    existing_view: u64,
+    existing_op: u64,
+    new_view: u64,
+    new_op: u64,
+) -> bool {
+    existing_view > new_view || existing_op > new_op
+}
+
 /// Streams an `"ASNP"` snapshot file from disk to S3, then atomically publishes its verified
 /// `S3SnapshotManifest` JSON at `s3_manifest_key(cfg, group_id)` (snapshot first, manifest second).
+/// Enforces non-regressing manifest protection: performs a GET on the existing canonical manifest
+/// and refuses to overwrite if the existing manifest has a newer `(cp_view, cp_op)` or belongs to
+/// a different `cluster_id`.
 pub fn s3_upload_snapshot_file(
     cfg: S3Config,
     local_path: str,
@@ -2193,11 +2269,41 @@ pub fn s3_upload_snapshot_file(
     cp_checksum: u64,
     now_ms: u64,
 ) -> Result<S3SnapshotManifest, str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Fs, OpenSslTls } {
+    let mkey = s3_manifest_key(cfg, group_id)
+    match s3_get_object_detailed(cfg, mkey, now_ms) {
+        .NotFound => {},
+        .Err { detail } => {
+            return .Err("ERR failed to check existing S3 manifest '$mkey' before upload: $detail")
+        },
+        .Ok { body } => {
+            let mtext = try {
+                std.text.from_utf8(body)?
+            } catch {
+                std.Malformed { .. } => {
+                    return .Err("ERR refusing to overwrite unreadable/corrupt existing S3 manifest '$mkey'")
+                },
+            }
+            let .Some(existing) = s3_manifest_decode_json(mtext) else {
+                return .Err("ERR refusing to overwrite unreadable/corrupt existing S3 manifest '$mkey'")
+            }
+            if cluster_id != 0u64 && existing.cluster_id != 0u64 && existing.cluster_id != cluster_id {
+                return .Err(
+                    "ERR refusing to overwrite S3 manifest for cluster ${existing.cluster_id} from cluster $cluster_id",
+                )
+            }
+            if s3_manifest_would_regress(existing.cp_view, existing.cp_op, cp_view, cp_op) {
+                return .Err(
+                    "ERR refusing to overwrite newer S3 manifest for group $group_id (existing view=${existing.cp_view} op=${existing.cp_op}, candidate view=$cp_view op=$cp_op)",
+                )
+            }
+        },
+    }
+
     let (byte_len, sha256_hex) = match s3_hash_local_file(local_path) {
         .Ok(pair) => pair,
         .Err(msg) => return .Err(msg),
     }
-    let obj_key = s3_snapshot_key(cfg, group_id, cp_op)
+    let obj_key = s3_snapshot_key_content(cfg, group_id, cp_op, sha256_hex)
     if s3_put_file(cfg, obj_key, local_path, now_ms) is .Err(msg) {
         return .Err(msg)
     }
@@ -2216,7 +2322,6 @@ pub fn s3_upload_snapshot_file(
     }
     let json_str = s3_manifest_encode_json(manifest)
     let json_bytes = std.bytes.of_str(json_str)
-    let mkey = s3_manifest_key(cfg, group_id)
     if s3_put_object(cfg, mkey, json_bytes.view_of(), now_ms) is .Err(msg) {
         return .Err(msg)
     }
@@ -2273,16 +2378,17 @@ pub fn s3_fenced_cold_restore_group(
 
     // Layer 3: Live quorum peer fence.
     if fence.live_peer_detected {
-        return S3RestoreFenceResult.Skipped { reason: "live cluster peer detected; recover from VSR quorum" }
+        return S3RestoreFenceResult.SkippedLivePeer
     }
 
     // Layer 4: Fetch and verify manifest cluster_id + group_id identity.
+    // Explicitly distinguish confirmed HTTP 404 (`NoManifest` — brand-new cluster safe to boot
+    // empty) from HTTP 5xx/403/timeout/network/corrupt failures (`Failed` — caller MUST fail closed).
     let mkey = s3_manifest_key(cfg, group_id)
-    let .Some(mbytes) = s3_get_object(cfg, mkey, now_ms) else {
-        let existing = s3_list_objects(cfg, s3_join_prefix(cfg.prefix, "groups/g$group_id/"), now_ms)
-        return S3RestoreFenceResult.Failed {
-            detail: "manifest not found at s3 key '$mkey' (discovered ${existing.len()} objects under group prefix)",
-        }
+    let mbytes = match s3_get_object_detailed(cfg, mkey, now_ms) {
+        .Ok { body } => move body,
+        .NotFound => return S3RestoreFenceResult.NoManifest,
+        .Err { detail } => return S3RestoreFenceResult.Failed { detail },
     }
     let mtext = try {
         std.text.from_utf8(mbytes)?

@@ -374,7 +374,8 @@ def test_standalone_features(bin_path: str):
         # 10. S3 Streaming Snapshot Upload + TOTAL PVC WIPE + 5-Layer Fenced Cold-Start Auto-Recovery!
         for i in range(60):
             assert c.cmd("SET", f"s3k:{i}", f"s3v:{i}") == "OK"
-        assert c.cmd("BGSAVE", "S3") == "Background S3 saving completed"
+        bgsave_s3_rep = c.cmd("BGSAVE", "S3")
+        assert bgsave_s3_rep.startswith("Background S3 saving completed (groups="), f"bad BGSAVE S3 reply: {bgsave_s3_rep!r}"
         with s3.lock:
             assert any("manifests/group-" in k and k.endswith("-latest.json") for k in s3.objects), f"no manifest in {list(s3.objects.keys())}"
             assert any("AWS4-HMAC-SHA256" in a for a in s3.auth_headers), "missing SigV4 header"

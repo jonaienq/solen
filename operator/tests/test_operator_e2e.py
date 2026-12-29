@@ -16,6 +16,7 @@ Boots a local mock Kubernetes API server and spawns the compiled native
 from __future__ import annotations
 
 import argparse
+import base64
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -62,6 +63,8 @@ class MockK8sStore:
         self.applied_services: dict[str, dict] = {}
         self.applied_pdb: dict | None = None
         self.applied_sts: dict | None = None
+        self.secrets: dict[str, dict] = {}
+        self.created_secrets: list[dict] = []
         self.status_patches: list[dict] = []
         self.events: list[dict] = []
         self.watch_requests: list[str] = []
@@ -138,6 +141,16 @@ def make_handler(store: MockK8sStore):
                         self._send_json(200, store.applied_sts)
                 return
 
+            if self.path.startswith("/api/v1/namespaces/prod/secrets/"):
+                name = self.path.split("/secrets/")[1].split("?")[0]
+                with store.lock:
+                    sec = store.secrets.get(name)
+                    if sec is None:
+                        self._send_json(404, {"kind": "Status", "status": "Failure", "reason": "NotFound", "code": 404, "message": f"secrets {name!r} not found"})
+                    else:
+                        self._send_json(200, sec)
+                return
+
             if self.path.startswith("/api/v1/namespaces/prod/pods"):
                 self._send_json(200, {"metadata": {"resourceVersion": "10"}, "items": []})
                 return
@@ -152,6 +165,18 @@ def make_handler(store: MockK8sStore):
                     store.rv += 1
                     store.lease = body
                     self._send_json(201, store.lease)
+                return
+            if self.path.startswith("/api/v1/namespaces/prod/secrets"):
+                with store.lock:
+                    name = body.get("metadata", {}).get("name", "")
+                    if name in store.secrets:
+                        self._send_json(409, {"kind": "Status", "status": "Failure", "reason": "AlreadyExists", "code": 409, "message": f"secrets {name!r} already exists"})
+                        return
+                    body.setdefault("metadata", {})["resourceVersion"] = str(store.rv)
+                    store.rv += 1
+                    store.secrets[name] = body
+                    store.created_secrets.append(body)
+                    self._send_json(201, body)
                 return
             if self.path.startswith("/api/v1/namespaces/prod/events"):
                 with store.lock:
@@ -278,9 +303,38 @@ def main() -> int:
             assert store.applied_sts is not None, "missing StatefulSet SSA"
             assert store.applied_sts["spec"]["updateStrategy"]["type"] == "OnDelete"
             assert store.applied_sts["spec"]["podManagementPolicy"] == "Parallel"
+            assert store.applied_sts["metadata"].get("annotations", {}).get("solen.io/cluster-bus-secret") == "enabled", (
+                f"missing solen.io/cluster-bus-secret annotation on StatefulSet: {store.applied_sts['metadata']}"
+            )
+            assert "demo-cluster-secret" in store.secrets, "operator did not POST demo-cluster-secret"
+            assert len(store.created_secrets) == 1, f"expected exactly 1 secret POST (no rotation), got {len(store.created_secrets)}"
+            bus_secret_data = store.secrets["demo-cluster-secret"].get("data", {})
+            assert "cluster-secret" in bus_secret_data, f"missing cluster-secret key in {bus_secret_data}"
+            decoded_bus_secret = base64.b64decode(bus_secret_data["cluster-secret"]).decode("ascii")
+            assert len(decoded_bus_secret) == 64 and all(c in "0123456789abcdef" for c in decoded_bus_secret), (
+                f"expected 64 lowercase hex chars in demo-cluster-secret, got {decoded_bus_secret!r}"
+            )
             pod_spec = store.applied_sts["spec"]["template"]["spec"]
             assert pod_spec["enableServiceLinks"] is False
             assert pod_spec["securityContext"]["fsGroupChangePolicy"] == "OnRootMismatch"
+            container = pod_spec["containers"][0]
+            assert any(
+                "--cluster-secret-file '/etc/solen/bus-secret/cluster-secret'" in arg
+                for arg in container.get("args", [])
+            ), f"missing --cluster-secret-file in container args: {container.get('args')}"
+            assert any(
+                m.get("name") == "bus-secret"
+                and m.get("mountPath") == "/etc/solen/bus-secret"
+                and m.get("readOnly") is True
+                for m in container.get("volumeMounts", [])
+            ), f"missing bus-secret volumeMount: {container.get('volumeMounts')}"
+            assert any(
+                v.get("name") == "bus-secret"
+                and v.get("secret", {}).get("secretName") == "demo-cluster-secret"
+                and v.get("secret", {}).get("defaultMode") == 256
+                for v in pod_spec.get("volumes", [])
+            ), f"missing bus-secret volume: {pod_spec.get('volumes')}"
+            assert not any(e.get("name") == "SOLEN_CLUSTER_SECRET" for e in container.get("env", []))
             assert len(store.status_patches) >= 1, "missing /status patch"
             assert len(store.watch_requests) >= 1, "missing streaming ?watch=true request"
             assert any("allowWatchBookmarks=true" in w for w in store.watch_requests)

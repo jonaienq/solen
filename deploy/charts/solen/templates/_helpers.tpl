@@ -143,6 +143,27 @@ password
 {{- end }}
 
 {{/*
+Cluster bus secret helpers: enabled whenever auth.clusterSecretEnabled is true or auth.clusterSecretName is explicitly set (all replica counts >= 1)
+*/}}
+{{- define "solen.clusterSecretEnabled" -}}
+{{- if or .Values.auth.clusterSecretEnabled .Values.auth.clusterSecretName -}}
+true
+{{- end -}}
+{{- end }}
+
+{{- define "solen.clusterSecretName" -}}
+{{- if .Values.auth.clusterSecretName -}}
+{{- .Values.auth.clusterSecretName -}}
+{{- else -}}
+{{- printf "%s-cluster-secret" (include "solen.fullname" .) | trunc 63 | trimSuffix "-" -}}
+{{- end -}}
+{{- end }}
+
+{{- define "solen.clusterSecretKey" -}}
+{{- default "cluster-secret" .Values.auth.clusterSecretKey -}}
+{{- end }}
+
+{{/*
 Fail-closed validation of critical cluster invariants at render time
 */}}
 {{- define "solen.validateValues" -}}
@@ -165,5 +186,23 @@ Fail-closed validation of critical cluster invariants at render time
 {{- $validDur := list "quorum-ram" "quorum-ram-wal" "quorum-durable" -}}
 {{- if not (has .Values.durability $validDur) }}
 {{- fail (printf "durability %q must be one of: quorum-ram, quorum-ram-wal, quorum-durable" .Values.durability) }}
+{{- end }}
+{{- $validEviction := list "noeviction" "sieve" "s3fifo" "volatile-ttl" "allkeys-lru" "volatile-lru" "allkeys-lfu" "volatile-lfu" "allkeys-random" "volatile-random" -}}
+{{- if not (has .Values.eviction $validEviction) }}
+{{- fail (printf "eviction %q must be one of: %s" .Values.eviction (join ", " $validEviction)) }}
+{{- end }}
+{{- $clusterSecretKey := include "solen.clusterSecretKey" . -}}
+{{- if not (regexMatch "^[A-Za-z0-9._-]+$" $clusterSecretKey) }}
+{{- fail (printf "auth.clusterSecretKey %q must match ^[A-Za-z0-9._-]+$" $clusterSecretKey) }}
+{{- end }}
+{{- if .Values.auth.clusterSecretTransition }}
+{{- $auth := .Values.auth | default dict -}}
+{{- $tls := .Values.tls | default dict -}}
+{{- $extraArgsStr := join " " (.Values.extraArgs | default list) -}}
+{{- $clientAuth := or (include "solen.authEnabled" .) $auth.enabled (contains "--requirepass" $extraArgsStr) (contains "--acl-file" $extraArgsStr) -}}
+{{- $hasMtls := or (and $tls.enabled $tls.requireClientCert) (and (contains "--cluster-tls" $extraArgsStr) (or (contains "--tls-client-auth required" $extraArgsStr) (contains "--tls-client-auth=required" $extraArgsStr))) -}}
+{{- if and $clientAuth (not $hasMtls) }}
+{{- fail "auth.clusterSecretTransition requires cluster mTLS (--cluster-tls + --tls-client-auth required, or tls.enabled + tls.requireClientCert) when client auth is enabled; without mTLS, perform a coordinated restart with auth.clusterSecret or auth.clusterSecretName" }}
+{{- end }}
 {{- end }}
 {{- end }}

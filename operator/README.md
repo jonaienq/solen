@@ -143,7 +143,8 @@ Install the CRDs and operator (cluster-wide RBAC, 2 HA replicas with Lease leade
 ```bash
 helm upgrade --install solen deploy/charts/solen \
   --namespace solen-system --create-namespace \
-  --set operator.enabled=true
+  --set operator.enabled=true \
+  --set auth.autoGenerateClusterSecret=true
 ```
 
 Restrict the operator to a single namespace (switches RBAC from `ClusterRole`/`ClusterRoleBinding` to namespaced `Role`/`RoleBinding`):
@@ -152,7 +153,8 @@ Restrict the operator to a single namespace (switches RBAC from `ClusterRole`/`C
 helm upgrade --install solen deploy/charts/solen \
   --namespace solen-system --create-namespace \
   --set operator.enabled=true \
-  --set operator.watchNamespace=prod
+  --set operator.watchNamespace=prod \
+  --set auth.autoGenerateClusterSecret=true
 ```
 
 Apply CRDs standalone:

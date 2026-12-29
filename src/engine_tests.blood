@@ -2692,4 +2692,966 @@ test "engine: 3-node VSR cluster lease fence on SCAN/KEYS/RANDOMKEY/DBSIZE and r
     }
 }
 
+// ---------------------------------------------------------------------------
+// Lane 2A Tests: Cache-Mode Eviction, Cluster Active Expiry, Snapshot+WAL
+// Recovery, Pre-Admission OOM Guards, Bounded WATCH, Admin Durability & FCALL
+// ---------------------------------------------------------------------------
+
+test "engine_config_set_all_eviction_policies_and_volatile_sieve_never_evicts_persistent" {
+    let t0: u64 = 10_000u64
+    let node = SolenNode.new(ServerConfig {
+        num_groups: 4u16,
+        maxmemory_bytes: 0u64,
+        eviction: EvictionPolicy.Sieve,
+    })?
+
+    let policies: Vec<(str, EvictionPolicy, str)> = [
+        ("noeviction", EvictionPolicy.NoEviction, "noeviction"),
+        ("volatile-ttl", EvictionPolicy.VolatileTtl, "volatile-ttl"),
+        ("s3fifo", EvictionPolicy.S3Fifo, "s3fifo"),
+        ("s3-fifo", EvictionPolicy.S3Fifo, "s3fifo"),
+        ("sieve", EvictionPolicy.Sieve, "sieve"),
+        ("allkeys-lru", EvictionPolicy.Sieve, "sieve"),
+        ("allkeys-lfu", EvictionPolicy.Sieve, "sieve"),
+        ("allkeys-random", EvictionPolicy.Sieve, "sieve"),
+        ("volatile-lru", EvictionPolicy.VolatileSieve, "volatile-lru"),
+        ("volatile-lfu", EvictionPolicy.VolatileSieve, "volatile-lru"),
+        ("volatile-random", EvictionPolicy.VolatileSieve, "volatile-lru"),
+        ("volatile-sieve", EvictionPolicy.VolatileSieve, "volatile-lru"),
+    ]
+    for i in 0u64..policies.len() {
+        let (_, set_r, _) = et_exec(mut node, 1u64, false, ["CONFIG", "SET", "maxmemory-policy", policies[i].0.clone()], t0)
+        assert set_r == "+OK\r\n"
+        assert node.config.eviction == policies[i].1
+        let (_, get_r, _) = et_exec(mut node, 1u64, false, ["CONFIG", "GET", "maxmemory-policy"], t0)
+        assert get_r.contains(policies[i].2)
+    }
+
+    // VolatileSieve (`volatile-lru`): write persistent + volatile keys, then force eviction.
+    // Persistent keys MUST survive; volatile keys MUST be evicted.
+    let node_vs = SolenNode.new(ServerConfig {
+        num_groups: 4u16,
+        maxmemory_bytes: 3072u64,
+        eviction: EvictionPolicy.VolatileSieve,
+    })?
+    let val200: str = ""
+    for _ in 0u64..200u64 { val200.push("x") }
+    for i in 0u64..4u64 {
+        let pk = et_key_str("persist:", i)
+        let (_, r, _) = et_exec(mut node_vs, 1u64, false, ["SET", pk, val200.clone()], t0)
+        assert r == "+OK\r\n"
+    }
+    for i in 0u64..20u64 {
+        let vk = et_key_str("vol:", i)
+        let (_, r, _) = et_exec(mut node_vs, 1u64, false, ["SET", vk, val200.clone(), "EX", "300"], t0)
+        assert r == "+OK\r\n"
+    }
+    assert node_vs.total_evictions > 0u64
+    for i in 0u64..4u64 {
+        let pk = et_key_str("persist:", i)
+        let (_, r, _) = et_exec(mut node_vs, 1u64, false, ["GET", pk], t0)
+        assert r.contains(val200)
+    }
+
+    // When ONLY persistent keys exist and maxmemory is reached under `volatile-lru`, return `-OOM`.
+    let node_oom = SolenNode.new(ServerConfig {
+        num_groups: 1u16,
+        maxmemory_bytes: 1200u64,
+        eviction: EvictionPolicy.VolatileSieve,
+    })?
+    let saw_oom = false
+    for i in 0u64..15u64 {
+        let pk = et_key_str("onlyp:", i)
+        let (_, r, _) = et_exec(mut node_oom, 1u64, false, ["SET", pk, val200.clone()], t0)
+        if r.starts_with("-OOM") {
+            saw_oom = true
+            break
+        }
+    }
+    assert saw_oom
+    assert node_oom.total_evictions == 0u64
+}
+
+test "engine_cluster_replicated_eviction_converges_primary_and_backups" {
+    let peers = et_make_peers(0u16, 3u16)
+    let pods: Vec<SolenNode> = []
+    for i in 0u16..3u16 {
+        pods.push(SolenNode.new(ServerConfig {
+            node_id: i,
+            role: NodeRole.Cluster,
+            num_groups: 1u16,
+            replication_factor: 3u8,
+            maxmemory_bytes: 2048u64,
+            eviction: EvictionPolicy.Sieve,
+            peers: peers.clone(),
+        })?)
+    }
+    let alive: [bool; 3] = [true, true, true]
+    let disk_views: Vec<Vec<u64>> = [[0u64], [0u64], [0u64]]
+    let bus: Vec<EtPacket> = []
+    let need_cps: Vec<EtNeedCp> = []
+    let completed: Vec<(u8, CompletedReply)> = []
+
+    let t: u64 = 1000u64
+    et_tick_cluster(mut pods, alive, t, mut disk_views, mut bus, mut need_cps, mut completed)
+    et_tick_cluster(mut pods, alive, t + 50u64, mut disk_views, mut bus, mut need_cps, mut completed)
+    t += 50u64
+
+    let prim: u64 = for p in 0u64..3u64 {
+        if pods[p].vsr_node.groups[0u64].is_primary() { break p }
+    } else {
+        0u64
+    }
+
+    let val220: str = ""
+    for _ in 0u64..220u64 { val220.push("v") }
+
+    // Write 14 keys exceeding maxmemory=2048 so cluster replicated eviction (`ENG_OP_EVICT_DEL`) triggers!
+    for i in 0u64..14u64 {
+        let k = et_key_str("ck:", i)
+        let (_, _, fx) = et_exec(mut pods[prim], 10u64 + i, false, ["SET", k, val220.clone()], t)
+        et_enqueue_effects(prim.to_u8(), move fx, mut disk_views, mut bus, mut need_cps)
+        et_drain_bus(mut pods, alive, t, mut disk_views, mut bus, mut need_cps, mut completed)
+        t += 10u64
+    }
+    // Tick once more so backups apply the final Commit message.
+    et_tick_cluster(mut pods, alive, t + 50u64, mut disk_views, mut bus, mut need_cps, mut completed)
+    t += 50u64
+
+    assert pods[prim].total_evictions > 0u64
+    assert pods[prim].total_memory_bytes() <= 2048u64
+    let prim_keys = pods[prim].total_keys(t)
+    let prim_mem = pods[prim].total_memory_bytes()
+    let prim_ev = pods[prim].total_evictions
+    for p in 0u64..3u64 {
+        assert pods[p].total_evictions == prim_ev
+        assert pods[p].total_keys(t) == prim_keys
+        assert pods[p].total_memory_bytes() == prim_mem
+    }
+
+    // Switch cluster to `volatile-lru`: since all resident keys are persistent, next write MUST fail `-OOM`
+    // without evicting persistent keys!
+    let (_, _, fx_pol) = et_exec(mut pods[prim], 99u64, false, ["CONFIG", "SET", "maxmemory-policy", "volatile-lru"], t)
+    et_enqueue_effects(prim.to_u8(), move fx_pol, mut disk_views, mut bus, mut need_cps)
+    et_drain_bus(mut pods, alive, t, mut disk_views, mut bus, mut need_cps, mut completed)
+    et_tick_cluster(mut pods, alive, t + 50u64, mut disk_views, mut bus, mut need_cps, mut completed)
+    t += 50u64
+
+    let big_val: str = ""
+    for _ in 0u64..1500u64 { big_val.push("z") }
+    let (_, oom_r, _) = et_exec(mut pods[prim], 100u64, false, ["SET", "ck:big", big_val], t)
+    assert oom_r.starts_with("-OOM")
+    assert pods[prim].total_evictions == prim_ev
+}
+
+test "engine_cluster_active_expiry_and_concurrent_persist_safety" {
+    let peers = et_make_peers(0u16, 3u16)
+    let pods: Vec<SolenNode> = []
+    for i in 0u16..3u16 {
+        pods.push(SolenNode.new(ServerConfig {
+            node_id: i,
+            role: NodeRole.Cluster,
+            num_groups: 1u16,
+            replication_factor: 3u8,
+            peers: peers.clone(),
+        })?)
+    }
+    let alive: [bool; 3] = [true, true, true]
+    let disk_views: Vec<Vec<u64>> = [[0u64], [0u64], [0u64]]
+    let bus: Vec<EtPacket> = []
+    let need_cps: Vec<EtNeedCp> = []
+    let completed: Vec<(u8, CompletedReply)> = []
+
+    let t: u64 = 1000u64
+    et_tick_cluster(mut pods, alive, t, mut disk_views, mut bus, mut need_cps, mut completed)
+    et_tick_cluster(mut pods, alive, t + 50u64, mut disk_views, mut bus, mut need_cps, mut completed)
+    t += 50u64
+
+    let prim: u64 = for p in 0u64..3u64 {
+        if pods[p].vsr_node.groups[0u64].is_primary() { break p }
+    } else {
+        0u64
+    }
+
+    // Create an expiring key `k_exp` (PX 400), a key `k_persist` (PX 400), and a Hash with per-field TTL.
+    let (_, _, fx1) = et_exec(mut pods[prim], 1u64, false, ["SET", "k_exp", "vanish", "PX", "400"], t)
+    et_enqueue_effects(prim.to_u8(), move fx1, mut disk_views, mut bus, mut need_cps)
+    let (_, _, fx2) = et_exec(mut pods[prim], 2u64, false, ["SET", "k_persist", "stay", "PX", "400"], t)
+    et_enqueue_effects(prim.to_u8(), move fx2, mut disk_views, mut bus, mut need_cps)
+    let (_, _, fx3) = et_exec(mut pods[prim], 3u64, false, ["HSET", "h_fttl", "f_exp", "v1", "f_keep", "v2"], t)
+    et_enqueue_effects(prim.to_u8(), move fx3, mut disk_views, mut bus, mut need_cps)
+    let (_, _, fx4) = et_exec(mut pods[prim], 4u64, false, ["HPEXPIRE", "h_fttl", "400", "FIELDS", "1", "f_exp"], t)
+    et_enqueue_effects(prim.to_u8(), move fx4, mut disk_views, mut bus, mut need_cps)
+    et_drain_bus(mut pods, alive, t, mut disk_views, mut bus, mut need_cps, mut completed)
+    et_tick_cluster(mut pods, alive, t + 50u64, mut disk_views, mut bus, mut need_cps, mut completed)
+    t += 50u64
+
+    // PERSIST `k_persist` BEFORE expiration.
+    let (_, _, fx_p) = et_exec(mut pods[prim], 5u64, false, ["PERSIST", "k_persist"], t)
+    et_enqueue_effects(prim.to_u8(), move fx_p, mut disk_views, mut bus, mut need_cps)
+    et_drain_bus(mut pods, alive, t, mut disk_views, mut bus, mut need_cps, mut completed)
+
+    // Advance past 400ms expiry and the 1s coarse TtlWheel bucket boundary in realistic 100ms
+    // heartbeat ticks WITHOUT reading `k_exp` or `h_fttl`!
+    for _ in 0u64..15u64 {
+        t += 100u64
+        et_tick_cluster(mut pods, alive, t, mut disk_views, mut bus, mut need_cps, mut completed)
+    }
+
+    // Every replica (primary AND backups) must have actively expired `k_exp` and pruned `f_exp`!
+    for p in 0u64..3u64 {
+        assert pods[p].total_expired >= 1u64
+        assert pods[p].stores[0u64].table.locate(b"k_exp", hash_key(b"k_exp")).is_none()
+        assert pods[p].stores[0u64].table.locate(b"k_persist", hash_key(b"k_persist")).is_some()
+        // Verify Hash `h_fttl` pruned `f_exp` while keeping `f_keep` physically on every replica!
+        let loc_opt = pods[p].stores[0u64].table.locate(b"h_fttl", hash_key(b"h_fttl"))
+        assert loc_opt is .Some(_)
+        if loc_opt is .Some(loc) {
+            if pods[p].stores[0u64].table.get_at_val(loc.0, loc.1, loc.2) is .Some(.Hash { val }) {
+                assert !hash_val_contains_raw(val, b"f_exp")
+                assert hash_val_contains_raw(val, b"f_keep")
+            } else {
+                assert false
+            }
+        }
+    }
+
+    // Critical safety check: even if an in-flight `ENG_OP_EXPIRE_DEL` for `k_persist` arrives
+    // AFTER `PERSIST k_persist` committed, `eng_apply_expire_del_node` MUST treat it as a no-op!
+    let k_list: [Vec<u8>; 1] = [std.bytes.of_str("k_persist")]
+    let stale_exp_op = eng_encode_key_batch_op(0u16, ENG_OP_EXPIRE_DEL, k_list)
+    let dummy_out = std.bytes.Bytes.new()
+    eng_apply_replicated_op(mut pods[prim], 0u16, stale_exp_op.view_of(), t + 10_000u64, false, false, mut dummy_out)
+    assert pods[prim].stores[0u64].table.locate(b"k_persist", hash_key(b"k_persist")).is_some()
+}
+
+test "engine_snapshot_load_wal_persist_post_replay_expiry_and_field_ttl_rebuild" {
+    let t_snap: u64 = 1000u64
+    let node1 = SolenNode.new(ServerConfig { num_groups: 1u16 })?
+
+    // Create 2 keys expiring at t=2000 plus a Hash with per-field TTL expiring at t=11000.
+    let (_, r1, _) = et_exec(mut node1, 1u64, false, ["SET", "k_rescued", "alive", "PX", "1000"], t_snap)
+    assert r1 == "+OK\r\n"
+    let (_, r2, _) = et_exec(mut node1, 1u64, false, ["SET", "k_dead", "gone", "PX", "1000"], t_snap)
+    assert r2 == "+OK\r\n"
+    let (_, r3, _) = et_exec(mut node1, 1u64, false, ["HSET", "h_ttl", "f1", "v1"], t_snap)
+    assert r3 == ":1\r\n"
+    let (_, r4, _) = et_exec(mut node1, 1u64, false, ["HPEXPIRE", "h_ttl", "10000", "FIELDS", "1", "f1"], t_snap)
+    assert r4.contains(":1\r\n")
+
+    let snap = node1.encode_group_checkpoint(0u16, t_snap)
+
+    // Craft a post-snapshot WAL entry at op=2, leader_ts_ms=1500 that runs PERSIST on `k_rescued`.
+    let persist_buf = std.bytes.Bytes.new()
+    eng_push_op_header(mut persist_buf, 0u16, ENG_OP_PERSIST)
+    eng_push_len_bytes(mut persist_buf, b"k_rescued")
+    let persist_payload = std.bytes.Bytes.into_vec(move persist_buf)
+    let ck = vsr.compute_entry_checksum(0u16, 2u64, 0u64, 0u64, 1500u64, 0u64, 2u64, persist_payload.view_of())
+    let wal_entry = vsr.LogEntry {
+        op: 2u64,
+        view: 0u64,
+        parent_checksum: 0u64,
+        checksum: ck,
+        leader_ts_ms: 1500u64,
+        client_id: 0u64,
+        client_req_id: 2u64,
+        payload: move persist_payload,
+    }
+
+    // Boot fresh `node2` at wall-clock `now_ms = 5000` (well AFTER t=2000!).
+    let node2 = SolenNode.new(ServerConfig { num_groups: 1u16 })?
+    assert node2.install_disk_snapshot(0u16, snap.view_of(), 5000u64)
+    node2.restore_group_from_disk(
+        0u16,
+        0u64,
+        0u64,
+        [],
+        1u64,
+        0u64,
+        0u64,
+        2u64,
+        [move wal_entry],
+        5000u64,
+    )
+
+    // `k_rescued` MUST survive with TTL -1 because WAL PERSIST at ts=1500 ran before post-replay expiry!
+    let (_, gr, _) = et_exec(mut node2, 2u64, false, ["GET", "k_rescued"], 5000u64)
+    assert gr == "$5\r\nalive\r\n"
+    let (_, tr, _) = et_exec(mut node2, 2u64, false, ["TTL", "k_rescued"], 5000u64)
+    assert tr == ":-1\r\n"
+
+    // `k_dead` was NOT persisted in WAL and MUST be swept by post-replay expiry!
+    assert node2.stores[0u64].table.locate(b"k_dead", hash_key(b"k_dead")).is_none()
+
+    // `h_ttl` MUST be rebuilt into `node2.field_ttl_keys` and pruned when time passes t=11000!
+    assert node2.field_ttl_keys.len() == 1u64
+    let fx_tick: Vec<vsr.Effect> = []
+    let comp_tick: Vec<CompletedReply> = []
+    node2.on_tick(12_000u64, mut fx_tick, mut comp_tick)
+    assert node2.stores[0u64].table.locate(b"h_ttl", hash_key(b"h_ttl")).is_none()
+}
+
+test "engine_preadmission_oom_guards_bf_cf_json_restore_msetex" {
+    let t0: u64 = 10_000u64
+    let node = SolenNode.new(ServerConfig {
+        num_groups: 1u16,
+        maxmemory_bytes: 4096u64,
+        eviction: EvictionPolicy.NoEviction,
+    })?
+
+    // 1. BF.RESERVE: exceeds maxmemory -> -OOM before allocation; exceeds 64 MiB -> -ERR before allocation.
+    let (_, bf_oom, _) = et_exec(mut node, 1u64, false, ["BF.RESERVE", "bf1", "0.001", "100000"], t0)
+    assert bf_oom.starts_with("-OOM")
+    assert node.stores[0u64].table.locate(b"bf1", hash_key(b"bf1")).is_none()
+
+    let (_, bf_huge, _) = et_exec(mut node, 1u64, false, ["BF.RESERVE", "bf_huge", "0.0001", "10000000000"], t0)
+    assert bf_huge.starts_with("-ERR")
+
+    // 2. CF.RESERVE: exceeds maxmemory -> -OOM before allocation; exceeds 64 MiB -> -ERR before allocation.
+    let (_, cf_oom, _) = et_exec(mut node, 1u64, false, ["CF.RESERVE", "cf1", "100000"], t0)
+    assert cf_oom.starts_with("-OOM")
+    assert node.stores[0u64].table.locate(b"cf1", hash_key(b"cf1")).is_none()
+
+    let (_, cf_huge, _) = et_exec(mut node, 1u64, false, ["CF.RESERVE", "cf_huge", "10000000000"], t0)
+    assert cf_huge.starts_with("-ERR")
+
+    // 3. JSON.SET wildcard expansion amplification (`$.*` on 10 fields with 600B string -> ~6000B > 4096B -> -OOM!).
+    let (_, j_init, _) = et_exec(
+        mut node,
+        1u64,
+        false,
+        ["JSON.SET", "jdoc", "$", "{\"a\":1,\"b\":2,\"c\":3,\"d\":4,\"e\":5,\"f\":6,\"g\":7,\"h\":8,\"i\":9,\"j\":10}"],
+        t0,
+    )
+    assert j_init == "+OK\r\n"
+    let big_jstr: str = "\""
+    for _ in 0u64..600u64 { big_jstr.push("a") }
+    big_jstr.push("\"")
+    let (_, j_oom, _) = et_exec(mut node, 1u64, false, ["JSON.SET", "jdoc", "$.*", big_jstr], t0)
+    assert j_oom.starts_with("-OOM")
+
+    // 4. RESTORE conservative 4x decompression estimate guard (`payload ~ 1100B -> 4x ~ 4400B > 4096B -> -OOM!`).
+    let dump_src = SolenNode.new(ServerConfig { num_groups: 1u16 })?
+    let s1100: str = ""
+    for _ in 0u64..1100u64 { s1100.push("q") }
+    let (_, _, _) = et_exec(mut dump_src, 1u64, false, ["SET", "src", s1100], t0)
+    let d_buf = std.bytes.Bytes.new()
+    let d_fx: Vec<vsr.Effect> = []
+    let _ = dump_src.exec_command(1u64, false, et_cmd(["DUMP", "src"]), t0, mut d_buf, mut d_fx)
+    // Extract raw bulk bytes from RESP `$<len>\r\n<payload>\r\n`
+    let d_view = d_buf.view_of()
+    let crlf_pos: u64 = for bi in 0u64..d_view.len() {
+        if d_view[bi] == '\n' { break bi + 1u64 }
+    } else {
+        0u64
+    }
+    let dump_raw = std.slice.to_vec(d_view[crlf_pos..(d_view.len() - 2u64)])
+    let r_cmd = RespCommand {
+        args: [std.bytes.of_str("RESTORE"), std.bytes.of_str("rkey"), std.bytes.of_str("0"), move dump_raw],
+    }
+    let r_out = std.bytes.Bytes.new()
+    let r_fx: Vec<vsr.Effect> = []
+    let _ = node.exec_command(1u64, false, r_cmd, t0, mut r_out, mut r_fx)
+    let r_txt = std.bytes.Bytes.into_str_lossy(move r_out)
+    assert r_txt.starts_with("-OOM")
+
+    // 5. MSETEX OOM admission guard.
+    let s2200: str = ""
+    for _ in 0u64..2200u64 { s2200.push("m") }
+    let (_, m_oom, _) = et_exec(mut node, 1u64, false, ["MSETEX", "2", "mk1", s2200.clone(), "mk2", s2200, "EX", "60"], t0)
+    assert m_oom.starts_with("-OOM")
+}
+
+test "engine_watch_key_versions_bounded_under_unrelated_writes" {
+    let t0: u64 = 10_000u64
+    let node = SolenNode.new(ServerConfig { num_groups: 4u16 })?
+
+    let (_, w1, _) = et_exec(mut node, 1u64, false, ["WATCH", "watched:a"], t0)
+    assert w1 == "+OK\r\n"
+    let (_, w2, _) = et_exec(mut node, 2u64, false, ["WATCH", "watched:a"], t0)
+    assert w2 == "+OK\r\n"
+    assert node.key_versions.len() == 1u64
+
+    // Write 1,000 unrelated keys while 2 connections hold WATCH on `watched:a`.
+    for i in 0u64..1000u64 {
+        let uk = et_key_str("unrelated:", i)
+        let (_, sr, _) = et_exec(mut node, 3u64, false, ["SET", uk, "v"], t0)
+        assert sr == "+OK\r\n"
+    }
+    // `key_versions` MUST remain strictly bounded to watched keys (`== 1`, never 1001!).
+    assert node.key_versions.len() == 1u64
+
+    // Conn 1 executes MULTI/EXEC cleanly; Conn 2 still holds watch so `key_versions` stays 1.
+    let (_, _, _) = et_exec(mut node, 1u64, false, ["MULTI"], t0)
+    let (_, _, _) = et_exec(mut node, 1u64, false, ["SET", "watched:a", "updated"], t0)
+    let (_, ex1, _) = et_exec(mut node, 1u64, false, ["EXEC"], t0)
+    assert ex1.contains("+OK\r\n")
+    assert node.key_versions.len() == 1u64
+
+    // Conn 2's transaction MUST abort because `watched:a` was bumped, and after EXEC `key_versions` empties!
+    let (_, _, _) = et_exec(mut node, 2u64, false, ["MULTI"], t0)
+    let (_, _, _) = et_exec(mut node, 2u64, false, ["SET", "watched:a", "stale"], t0)
+    let (_, ex2, _) = et_exec(mut node, 2u64, false, ["EXEC"], t0)
+    assert ex2 == "*-1\r\n"
+    assert node.key_versions.len() == 0u64
+    assert node.watched_key_refcounts.len() == 0u64
+}
+
+test "engine_admin_state_roundtrip_group0_checkpoint_and_fcall_fcall_ro" {
+    let t0: u64 = 10_000u64
+    let node1 = SolenNode.new(ServerConfig { num_groups: 2u16 })?
+
+    let (_, c1, _) = et_exec(
+        mut node1,
+        1u64,
+        false,
+        ["CONFIG", "SET", "maxmemory", "64mb", "maxmemory-policy", "volatile-lru", "notify-keyspace-events", "KEA", "slowlog-log-slower-than", "2500", "slowlog-max-len", "64"],
+        t0,
+    )
+    assert c1 == "+OK\r\n"
+    let (_, a1, _) = et_exec(mut node1, 1u64, false, ["ACL", "SETUSER", "bob", "on", ">bobpass", "+get", "+set", "~app:*"], t0)
+    assert a1 == "+OK\r\n"
+
+    // Load a Lua function library using BOTH positional AND table `redis.register_function` syntax!
+    let lib_code = "#!lua name=mathlib\nlocal function double_it(x) return tonumber(x) * 2 end\nredis.register_function('set_and_double', function(keys, args)\n  local d = double_it(args[1])\n  redis.call('SET', keys[1], tostring(d))\n  return d\nend)\nredis.register_function{function_name='ro_get', callback=function(keys, args)\n  return redis.call('GET', keys[1])\nend, flags={'no-writes'}}\n"
+    let (_, f1, _) = et_exec(mut node1, 1u64, false, ["FUNCTION", "LOAD", lib_code], t0)
+    assert f1 == "$7\r\nmathlib\r\n"
+
+    // Test FCALL + FCALL_RO + read-only enforcement!
+    let (_, fc1, _) = et_exec(mut node1, 1u64, false, ["FCALL", "set_and_double", "1", "app:n", "21"], t0)
+    assert fc1 == ":42\r\n"
+    let (_, fc_ro, _) = et_exec(mut node1, 1u64, false, ["FCALL_RO", "ro_get", "1", "app:n"], t0)
+    assert fc_ro == "$2\r\n42\r\n"
+    let (_, fc_ro_deny, _) = et_exec(mut node1, 1u64, false, ["FCALL_RO", "set_and_double", "1", "app:n", "5"], t0)
+    assert fc_ro_deny.starts_with("-ERR")
+    let (_, flist, _) = et_exec(mut node1, 1u64, false, ["FUNCTION", "LIST"], t0)
+    assert flist.contains("set_and_double") && flist.contains("ro_get") && flist.contains("no-writes")
+
+    // Test `take_admin_sync_payload` + `apply_admin_state` round-trip and stale-epoch rejection.
+    let sync_opt = node1.take_admin_sync_payload()
+    assert sync_opt is .Some(_)
+    assert node1.take_admin_sync_payload().is_none()
+    if sync_opt is .Some(pair) {
+        let (ep, blob) = pair
+        assert ep == node1.admin_epoch && ep >= 3u64
+        let node2 = SolenNode.new(ServerConfig { num_groups: 2u16 })?
+        assert node2.apply_admin_state(blob.view_of())
+        // Re-applying same epoch is rejected (idempotent stale guard).
+        assert !node2.apply_admin_state(blob.view_of())
+        assert node2.config.maxmemory_bytes == 67_108_864u64
+        assert node2.config.eviction == EvictionPolicy.VolatileSieve
+        assert node2.kse.get_config() == "KEA"
+        assert node2.metrics.slowlog_threshold_us == 2500u64
+        assert node2.metrics.slowlog_max_len == 64u64
+        assert node2.acl_authenticate(b"bob", b"bobpass")
+        assert node2.acl_can_exec("bob", "GET", [std.bytes.of_str("app:1")])
+        assert !node2.acl_can_exec("bob", "DEL", [std.bytes.of_str("app:1")])
+        let (_, fc2, _) = et_exec(mut node2, 1u64, false, ["FCALL", "set_and_double", "1", "app:m", "7"], t0)
+        assert fc2 == ":14\r\n"
+    }
+
+    // Group 0 checkpoint durability: admin state survives checkpoint without polluting DBSIZE!
+    let (_, _, _) = et_exec(mut node1, 1u64, false, ["SET", "{g0}:real", "yes"], t0)
+    let keys_before = node1.total_keys(t0)
+    let cp0 = node1.encode_group_checkpoint(0u16, t0)
+    let node3 = SolenNode.new(ServerConfig { num_groups: 2u16 })?
+    let fx3: Vec<vsr.Effect> = []
+    assert node3.install_group_checkpoint(0u16, cp0.view_of(), 0u64, 0u64, 0u64, t0, mut fx3)
+    assert node3.total_keys(t0) <= keys_before
+    assert node3.stores[0u64].table.locate(eng_admin_meta_key().view_of(), hash_key(eng_admin_meta_key().view_of())).is_none()
+    assert node3.acl_authenticate(b"bob", b"bobpass")
+    assert node3.config.maxmemory_bytes == 67_108_864u64
+    assert node3.config.eviction == EvictionPolicy.VolatileSieve
+    let (_, fc3, _) = et_exec(mut node3, 1u64, false, ["FCALL", "set_and_double", "1", "app:k3", "11"], t0)
+    assert fc3 == ":22\r\n"
+}
+
+priv fn et_extract_resp_bulk(raw: [u8]) -> Option<Vec<u8>> {
+    if raw.len() < 4u64 || raw[0u64] != '$' || raw[1u64] == '-' {
+        return .None
+    }
+    let lf = for i in 0u64..raw.len() {
+        if raw[i] == '\n' { break i }
+    } else {
+        return .None
+    }
+    if lf + 3u64 > raw.len() {
+        return .None
+    }
+    .Some(std.slice.to_vec(raw[(lf + 1u64)..(raw.len() - 2u64)]))
+}
+
+test "engine_dump_restore_extended_types_and_propose_rdb_entries_and_helpers" {
+    let t0: u64 = 10_000u64
+    let node = SolenNode.new(ServerConfig { num_groups: 1u16 })?
+
+    // Populate JSON, Bloom, Cuckoo, Vector, and per-member TTL Hash/Set/ZSet.
+    let (_, r_j, _) = et_exec(mut node, 1u64, false, ["JSON.SET", "k:json", "$", "{\"score\":99}"], t0)
+    assert r_j == "+OK\r\n"
+    let (_, r_bf, _) = et_exec(mut node, 1u64, false, ["BF.ADD", "k:bf", "item1"], t0)
+    assert r_bf == ":1\r\n"
+    let (_, r_cf, _) = et_exec(mut node, 1u64, false, ["CF.ADD", "k:cf", "item2"], t0)
+    assert r_cf == ":1\r\n"
+    let (_, r_vs, _) = et_exec(mut node, 1u64, false, ["VADD", "k:vec", "VALUES", "2", "1.0", "0.0", "e1"], t0)
+    assert r_vs == ":1\r\n"
+    let (_, _, _) = et_exec(mut node, 1u64, false, ["HSET", "k:h", "f_live", "a", "f_exp", "b"], t0)
+    let (_, _, _) = et_exec(mut node, 1u64, false, ["HPEXPIRE", "k:h", "5000", "FIELDS", "1", "f_live"], t0)
+    let (_, _, _) = et_exec(mut node, 1u64, false, ["HPEXPIRE", "k:h", "100", "FIELDS", "1", "f_exp"], t0)
+    let (_, _, _) = et_exec(mut node, 1u64, false, ["SADD", "k:s", "m1"], t0)
+    let (_, _, _) = et_exec(mut node, 1u64, false, ["SPEXPIRE", "k:s", "5000", "MEMBERS", "1", "m1"], t0)
+    let (_, _, _) = et_exec(mut node, 1u64, false, ["ZADD", "k:z", "3.5", "z1"], t0)
+    let (_, _, _) = et_exec(mut node, 1u64, false, ["ZPEXPIRE", "k:z", "5000", "MEMBERS", "1", "z1"], t0)
+
+    // DUMP at t0 + 500ms (so `f_exp` is pruned during DUMP, while `f_live`/`m1`/`z1` TTLs are preserved!).
+    let t_dump = t0 + 500u64
+    let dst = SolenNode.new(ServerConfig { num_groups: 1u16 })?
+    let keys: [str; 7] = ["k:json", "k:bf", "k:cf", "k:vec", "k:h", "k:s", "k:z"]
+    for ki in 0u64..7u64 {
+        let dbuf = std.bytes.Bytes.new()
+        let dfx: Vec<vsr.Effect> = []
+        let _ = node.exec_command(1u64, false, et_cmd(["DUMP", keys[ki].clone()]), t_dump, mut dbuf, mut dfx)
+        let .Some(payload) = et_extract_resp_bulk(dbuf.view_of()) else { assert false }
+        let rbuf = std.bytes.Bytes.new()
+        let rfx: Vec<vsr.Effect> = []
+        let rcmd = RespCommand {
+            args: [std.bytes.of_str("RESTORE"), std.bytes.of_str(keys[ki]), std.bytes.of_str("0"), move payload],
+        }
+        let _ = dst.exec_command(1u64, false, rcmd, t_dump, mut rbuf, mut rfx)
+        assert std.bytes.Bytes.into_str_lossy(move rbuf) == "+OK\r\n"
+    }
+
+    let (_, jg, _) = et_exec(mut dst, 1u64, false, ["JSON.GET", "k:json", "$.score"], t_dump)
+    assert jg.contains("99")
+    let (_, bfe, _) = et_exec(mut dst, 1u64, false, ["BF.EXISTS", "k:bf", "item1"], t_dump)
+    assert bfe == ":1\r\n"
+    let (_, cfe, _) = et_exec(mut dst, 1u64, false, ["CF.EXISTS", "k:cf", "item2"], t_dump)
+    assert cfe == ":1\r\n"
+    let (_, vc, _) = et_exec(mut dst, 1u64, false, ["VCARD", "k:vec"], t_dump)
+    assert vc == ":1\r\n"
+    let (_, hfl, _) = et_exec(mut dst, 1u64, false, ["HGET", "k:h", "f_live"], t_dump)
+    assert hfl == "$1\r\na\r\n"
+    let (_, hfe, _) = et_exec(mut dst, 1u64, false, ["HGET", "k:h", "f_exp"], t_dump)
+    assert hfe == "$-1\r\n"
+    let (_, hpt, _) = et_exec(mut dst, 1u64, false, ["HPTTL", "k:h", "FIELDS", "1", "f_live"], t_dump)
+    assert !hpt.contains(":-1\r\n") && !hpt.contains(":-2\r\n")
+    let (_, spt, _) = et_exec(mut dst, 1u64, false, ["SPTTL", "k:s", "MEMBERS", "1", "m1"], t_dump)
+    assert !spt.contains(":-1\r\n") && !spt.contains(":-2\r\n")
+    let (_, zpt, _) = et_exec(mut dst, 1u64, false, ["ZPTTL", "k:z", "MEMBERS", "1", "z1"], t_dump)
+    assert !zpt.contains(":-1\r\n") && !zpt.contains(":-2\r\n")
+    // Restored Hash/Set/ZSet with per-member TTLs MUST be registered in `field_ttl_keys`!
+    assert dst.field_ttl_keys.len() == 3u64
+
+    // Test replicated `propose_rdb_entries` on a 3-node VSR cluster.
+    let peers = et_make_peers(0u16, 3u16)
+    let pods: Vec<SolenNode> = []
+    for i in 0u16..3u16 {
+        pods.push(SolenNode.new(ServerConfig {
+            node_id: i,
+            role: NodeRole.Cluster,
+            num_groups: 1u16,
+            replication_factor: 3u8,
+            peers: peers.clone(),
+        })?)
+    }
+    let alive: [bool; 3] = [true, true, true]
+    let disk_views: Vec<Vec<u64>> = [[0u64], [0u64], [0u64]]
+    let bus: Vec<EtPacket> = []
+    let need_cps: Vec<EtNeedCp> = []
+    let completed: Vec<(u8, CompletedReply)> = []
+    let tc: u64 = 1000u64
+    et_tick_cluster(mut pods, alive, tc, mut disk_views, mut bus, mut need_cps, mut completed)
+    et_tick_cluster(mut pods, alive, tc + 50u64, mut disk_views, mut bus, mut need_cps, mut completed)
+    tc += 50u64
+    let prim: u64 = for p in 0u64..3u64 {
+        if pods[p].vsr_node.groups[0u64].is_primary() { break p }
+    } else {
+        0u64
+    }
+
+    let rdb_entries: Vec<(Vec<u8>, CompactVal, u64)> = [
+        (std.bytes.of_str("rdb:k1"), CompactVal.from_string_bytes(std.bytes.of_str("hello")), NO_EXPIRE),
+        (std.bytes.of_str("rdb:k2"), CompactVal.from_string_bytes(std.bytes.of_str("world")), tc + 60_000u64),
+    ]
+    let fx_rdb: Vec<vsr.Effect> = []
+    let loaded_res = pods[prim].propose_rdb_entries(rdb_entries.view_of(), tc, mut fx_rdb)
+    assert loaded_res == .Ok(2u64)
+    et_enqueue_effects(prim.to_u8(), move fx_rdb, mut disk_views, mut bus, mut need_cps)
+    et_drain_bus(mut pods, alive, tc, mut disk_views, mut bus, mut need_cps, mut completed)
+    et_tick_cluster(mut pods, alive, tc + 50u64, mut disk_views, mut bus, mut need_cps, mut completed)
+    tc += 50u64
+    for p in 0u64..3u64 {
+        assert pods[p].total_keys(tc) == 2u64
+        assert pods[p].stores[0u64].table.locate(b"rdb:k1", hash_key(b"rdb:k1")).is_some()
+        assert pods[p].stores[0u64].table.locate(b"rdb:k2", hash_key(b"rdb:k2")).is_some()
+    }
+
+    // Test lossless cross-core RENAME 2-phase helpers & multi-core telemetry merge helpers.
+    let mv_src = SolenNode.new(ServerConfig { num_groups: 1u16 })?
+    let mv_dst = SolenNode.new(ServerConfig { num_groups: 1u16 })?
+    let (_, _, _) = et_exec(mut mv_src, 1u64, false, ["SET", "mv:a", "payload", "EX", "60"], t0)
+    let .Some(peeked) = mv_src.peek_key_for_move(b"mv:a", t0) else { assert false }
+    // Peek MUST NOT delete source key!
+    assert mv_src.stores[0u64].table.locate(b"mv:a", hash_key(b"mv:a")).is_some()
+    assert mv_dst.insert_moved_key(std.bytes.of_str("mv:b"), peeked.0, peeked.1.view_of(), t0)
+    assert mv_src.delete_moved_source_key(b"mv:a", t0)
+    assert mv_src.stores[0u64].table.locate(b"mv:a", hash_key(b"mv:a")).is_none()
+    let (_, mget, _) = et_exec(mut mv_dst, 1u64, false, ["GET", "mv:b"], t0)
+    assert mget == "$7\r\npayload\r\n"
+
+    let merged_hk = eng_merge_hotkey_stats(
+        [[(std.bytes.of_str("a"), 5u64), (std.bytes.of_str("b"), 2u64)], [(std.bytes.of_str("a"), 4u64)]],
+        2u64,
+    )
+    assert merged_hk.len() == 2u64
+    assert std.bytes.eq(merged_hk[0u64].0.view_of(), b"a") && merged_hk[0u64].1 == 9u64
+}
+
+priv fn et_bytes_contains(haystack: [u8], needle: [u8]) -> bool {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return false
+    }
+    let limit = haystack.len() - needle.len()
+    for i in 0u64..=limit {
+        if std.bytes.eq(haystack[i..(i + needle.len())], needle) {
+            return true
+        }
+    }
+    false
+}
+
+test "engine_admin_state_epoch0_protection_and_selective_override_bitmask" {
+    let t0: u64 = 10_000u64
+
+    // (a) Group-0 checkpoint at `admin_epoch == 0` MUST NOT embed `eng_admin_meta_key()`,
+    // so boot-only checkpoints never clobber updated startup flags on rolling restart.
+    let node_old = SolenNode.new(ServerConfig {
+        num_groups: 2u16,
+        maxmemory_bytes: 16_777_216u64,
+        eviction: EvictionPolicy.NoEviction,
+        requirepass: "oldbootpass",
+    })?
+    assert node_old.admin_epoch == 0u64
+    assert node_old.admin_override_mask == 0u32
+    let (_, _, _) = et_exec(mut node_old, 1u64, false, ["SET", "{g0}:seed", "v1"], t0)
+    let cp_ep0 = node_old.encode_group_checkpoint(0u16, t0)
+    let sentinel = eng_admin_meta_key()
+    assert !et_bytes_contains(cp_ep0.view_of(), sentinel.view_of())
+
+    let node_new = SolenNode.new(ServerConfig {
+        num_groups: 2u16,
+        maxmemory_bytes: 67_108_864u64,
+        eviction: EvictionPolicy.VolatileTtl,
+        requirepass: "newbootpass",
+    })?
+    let fx_new: Vec<vsr.Effect> = []
+    assert node_new.install_group_checkpoint(0u16, cp_ep0.view_of(), 0u64, 0u64, 0u64, t0, mut fx_new)
+    assert node_new.admin_epoch == 0u64
+    assert node_new.config.maxmemory_bytes == 67_108_864u64
+    assert node_new.config.eviction == EvictionPolicy.VolatileTtl
+    assert node_new.auth.requirepass == "newbootpass"
+    assert node_new.acl_authenticate(b"default", b"newbootpass")
+
+    // (b) `apply_admin_state` MUST ALWAYS reject epoch-0 blobs!
+    let blob_ep0 = node_old.encode_admin_state()
+    assert !node_new.apply_admin_state(blob_ep0.view_of())
+    assert node_new.admin_epoch == 0u64
+    assert node_new.config.maxmemory_bytes == 67_108_864u64
+    assert node_new.auth.requirepass == "newbootpass"
+
+    // (c) Selective override bitmask: runtime `CONFIG SET notify-keyspace-events Ex` MUST ONLY
+    // override KSE on restarting pods and MUST NOT clobber their new `--maxmemory`, `--requirepass`,
+    // or `--eviction` boot flags!
+    let (_, kse_r, _) = et_exec(mut node_old, 1u64, false, ["CONFIG", "SET", "notify-keyspace-events", "Ex"], t0)
+    assert kse_r == "+OK\r\n"
+    assert node_old.admin_epoch == 1u64
+    assert node_old.admin_override_mask == ADMIN_OVR_KSE
+
+    let blob_kse = node_old.encode_admin_state()
+    let cp_kse = node_old.encode_group_checkpoint(0u16, t0)
+    assert et_bytes_contains(cp_kse.view_of(), sentinel.view_of())
+
+    let node_restart_sync = SolenNode.new(ServerConfig {
+        num_groups: 2u16,
+        maxmemory_bytes: 134_217_728u64,
+        eviction: EvictionPolicy.VolatileTtl,
+        requirepass: "rotatedbootpass",
+    })?
+    assert node_restart_sync.apply_admin_state(blob_kse.view_of())
+    assert node_restart_sync.admin_epoch == 1u64
+    assert node_restart_sync.admin_override_mask == ADMIN_OVR_KSE
+    assert node_restart_sync.kse.get_config() == "Ex"
+    assert node_restart_sync.config.maxmemory_bytes == 134_217_728u64
+    assert node_restart_sync.config.eviction == EvictionPolicy.VolatileTtl
+    assert node_restart_sync.auth.requirepass == "rotatedbootpass"
+    assert node_restart_sync.acl_authenticate(b"default", b"rotatedbootpass")
+    assert !node_restart_sync.acl_authenticate(b"default", b"oldbootpass")
+
+    let node_restart_cp = SolenNode.new(ServerConfig {
+        num_groups: 2u16,
+        maxmemory_bytes: 134_217_728u64,
+        eviction: EvictionPolicy.VolatileTtl,
+        requirepass: "rotatedbootpass",
+    })?
+    let fx_cp: Vec<vsr.Effect> = []
+    assert node_restart_cp.install_group_checkpoint(0u16, cp_kse.view_of(), 0u64, 0u64, 0u64, t0, mut fx_cp)
+    assert node_restart_cp.kse.get_config() == "Ex"
+    assert node_restart_cp.config.maxmemory_bytes == 134_217_728u64
+    assert node_restart_cp.auth.requirepass == "rotatedbootpass"
+
+    // Now runtime `CONFIG SET requirepass runtimepass` DOES set `ADMIN_OVR_AUTH`, propagates, and persists!
+    let (_, rp_r, _) = et_exec(mut node_old, 1u64, false, ["CONFIG", "SET", "requirepass", "runtimepass"], t0)
+    assert rp_r == "+OK\r\n"
+    assert node_old.admin_epoch == 2u64
+    assert node_old.admin_override_mask == (ADMIN_OVR_KSE | ADMIN_OVR_AUTH)
+
+    let blob_auth = node_old.encode_admin_state()
+    assert node_restart_sync.apply_admin_state(blob_auth.view_of())
+    assert node_restart_sync.auth.requirepass == "runtimepass"
+    assert node_restart_sync.acl_authenticate(b"default", b"runtimepass")
+    assert !node_restart_sync.acl_authenticate(b"default", b"rotatedbootpass")
+    // Boot `--maxmemory` is STILL preserved because `ADMIN_OVR_MAXMEM` was never set!
+    assert node_restart_sync.config.maxmemory_bytes == 134_217_728u64
+
+    // Persist via Group 0 checkpoint from `node_restart_sync` onto a fresh pod.
+    let cp_auth = node_restart_sync.encode_group_checkpoint(0u16, t0)
+    let node_reloaded = SolenNode.new(ServerConfig {
+        num_groups: 2u16,
+        maxmemory_bytes: 268_435_456u64,
+        requirepass: "staleboot",
+    })?
+    let fx_rel: Vec<vsr.Effect> = []
+    assert node_reloaded.install_group_checkpoint(0u16, cp_auth.view_of(), 0u64, 0u64, 0u64, t0, mut fx_rel)
+    assert node_reloaded.kse.get_config() == "Ex"
+    assert node_reloaded.auth.requirepass == "runtimepass"
+    assert node_reloaded.acl_authenticate(b"default", b"runtimepass")
+    assert node_reloaded.config.maxmemory_bytes == 268_435_456u64
+
+    // Heterogeneous core-count `maxmemory` scaling: 4-core pod (16 MiB/core = 64 MiB total) -> 2-core pod (32 MiB/core).
+    let node_4c = SolenNode.new(ServerConfig { num_groups: 1u16 })?
+    node_4c.shard_cores = 4u64
+    let (_, mm_r, _) = et_exec(mut node_4c, 1u64, false, ["CONFIG", "SET", "maxmemory", "16777216"], t0)
+    assert mm_r == "+OK\r\n"
+    assert (node_4c.admin_override_mask & ADMIN_OVR_MAXMEM) != 0u32
+    let blob_mm = node_4c.encode_admin_state()
+    let node_2c = SolenNode.new(ServerConfig { num_groups: 1u16 })?
+    node_2c.shard_cores = 2u64
+    assert node_2c.apply_admin_state(blob_mm.view_of())
+    assert node_2c.config.maxmemory_bytes == 33_554_432u64
+
+    // v1 backward-compatibility: v1 blobs (no 4-byte mask field) apply all subsystems (`0x7f`) when
+    // `epoch > 0` and are still rejected when `epoch == 0`.
+    let v1_ok_buf = std.bytes.Bytes.with_capacity(blob_auth.len())
+    v1_ok_buf.push_bytes(blob_auth.view_of()[0u64..4u64])
+    v1_ok_buf.push_byte(1u8)
+    v1_ok_buf.push_bytes(blob_auth.view_of()[5u64..14u64])
+    v1_ok_buf.push_bytes(blob_auth.view_of()[18u64..(blob_auth.len() - 4u64)])
+    let v1_ok_crc = std.hash.crc32c(v1_ok_buf.view_of())
+    v1_ok_buf.push_u32_le(v1_ok_crc)
+    let v1_ok_blob = std.bytes.Bytes.into_vec(move v1_ok_buf)
+
+    let node_v1 = SolenNode.new(ServerConfig {
+        num_groups: 2u16,
+        maxmemory_bytes: 999_999u64,
+        requirepass: "beforev1",
+    })?
+    assert node_v1.apply_admin_state(v1_ok_blob.view_of())
+    assert node_v1.admin_override_mask == 0x7fu32
+    assert node_v1.config.maxmemory_bytes == 16_777_216u64
+    assert node_v1.auth.requirepass == "runtimepass"
+    assert node_v1.kse.get_config() == "Ex"
+
+    let v1_ep0_buf = std.bytes.Bytes.with_capacity(v1_ok_blob.len())
+    v1_ep0_buf.push_bytes(v1_ok_blob.view_of()[0u64..6u64])
+    v1_ep0_buf.push_u64_le(0u64)
+    v1_ep0_buf.push_bytes(v1_ok_blob.view_of()[14u64..(v1_ok_blob.len() - 4u64)])
+    let v1_ep0_crc = std.hash.crc32c(v1_ep0_buf.view_of())
+    v1_ep0_buf.push_u32_le(v1_ep0_crc)
+    let v1_ep0_blob = std.bytes.Bytes.into_vec(move v1_ep0_buf)
+    let node_v1_ep0 = SolenNode.new(ServerConfig { num_groups: 2u16, maxmemory_bytes: 555_555u64 })?
+    assert !node_v1_ep0.apply_admin_state(v1_ep0_blob.view_of())
+    assert node_v1_ep0.config.maxmemory_bytes == 555_555u64
+}
+
+test "engine_cluster_pipelined_overwrites_bounded_reserved_bytes_no_false_evict" {
+    let peers = et_make_peers(0u16, 3u16)
+    let limit_bytes: u64 = 65_536u64
+    let pods: Vec<SolenNode> = []
+    for i in 0u16..3u16 {
+        pods.push(SolenNode.new(ServerConfig {
+            node_id: i,
+            role: NodeRole.Cluster,
+            num_groups: 1u16,
+            replication_factor: 3u8,
+            maxmemory_bytes: limit_bytes,
+            eviction: EvictionPolicy.Sieve,
+            peers: peers.clone(),
+        })?)
+    }
+    let alive: [bool; 3] = [true, true, true]
+    let disk_views: Vec<Vec<u64>> = [[0u64], [0u64], [0u64]]
+    let bus: Vec<EtPacket> = []
+    let need_cps: Vec<EtNeedCp> = []
+    let completed: Vec<(u8, CompletedReply)> = []
+
+    let t: u64 = 1000u64
+    et_tick_cluster(mut pods, alive, t, mut disk_views, mut bus, mut need_cps, mut completed)
+    et_tick_cluster(mut pods, alive, t + 50u64, mut disk_views, mut bus, mut need_cps, mut completed)
+    t += 50u64
+
+    let prim: u64 = for p in 0u64..3u64 {
+        if pods[p].vsr_node.groups[0u64].is_primary() { break p }
+    } else {
+        0u64
+    }
+
+    let val1k: str = ""
+    for _ in 0u64..1024u64 { val1k.push("x") }
+
+    // Seed target key `k:hot` + filler keys up to ~90% of 64 KiB (~57-58 KiB), leaving ~6-8 KiB headroom
+    // (enough for 4 in-flight ~1.1 KiB writes, but small enough that leaking reserved bytes would
+    // trigger false evictions or `-OOM` within <10 pipelined overwrites!).
+    let (h_out, _, h_fx) = et_exec(mut pods[prim], 1u64, false, ["SET", "k:hot", val1k.clone()], t)
+    assert h_out is .PendingReplication { .. }
+    et_enqueue_effects(prim.to_u8(), move h_fx, mut disk_views, mut bus, mut need_cps)
+    et_drain_bus(mut pods, alive, t, mut disk_views, mut bus, mut need_cps, mut completed)
+    t += 5u64
+
+    let seed_idx: u64 = 0u64
+    while pods[prim].total_memory_bytes() < 57_000u64 {
+        let sk = et_key_str("k:pad:", seed_idx)
+        let (so, _, sfx) = et_exec(mut pods[prim], 2u64 + seed_idx, false, ["SET", sk, val1k.clone()], t)
+        assert so is .PendingReplication { .. }
+        et_enqueue_effects(prim.to_u8(), move sfx, mut disk_views, mut bus, mut need_cps)
+        et_drain_bus(mut pods, alive, t, mut disk_views, mut bus, mut need_cps, mut completed)
+        seed_idx += 1u64
+        t += 5u64
+    }
+    et_tick_cluster(mut pods, alive, t + 50u64, mut disk_views, mut bus, mut need_cps, mut completed)
+    t += 50u64
+
+    let base_mem = pods[prim].total_memory_bytes()
+    let base_keys = pods[prim].total_keys(t)
+    assert base_mem >= 57_000u64 && base_mem <= 60_500u64
+    assert pods[prim].total_evictions == 0u64
+    assert pods[prim].pending_group_write_bytes[0u64] == 0u64
+    assert pods[prim].pending_write_resv[0u64].is_empty()
+
+    // Phase A: Pipeline 200 same-size overwrites of `k:hot` while committing incrementally so
+    // `commit_op` stays strictly 4 ops behind `op`. Same-size overwrites have 0 net byte growth
+    // and reserve 0 bytes (never falsely tripping maxmemory or triggering spurious evictions).
+    let inflight_fx: std.VecDeque<Vec<vsr.Effect>> = std.VecDeque.new<Vec<vsr.Effect>>()
+    for i in 0u64..200u64 {
+        if inflight_fx.len() >= 4u64 {
+            let .Some(old_fx) = inflight_fx.pop_front() else {
+                assert false
+                break
+            }
+            et_enqueue_effects(prim.to_u8(), move old_fx, mut disk_views, mut bus, mut need_cps)
+            et_drain_bus(mut pods, alive, t, mut disk_views, mut bus, mut need_cps, mut completed)
+        }
+        let (wo, wr, wfx) = et_exec(mut pods[prim], 1000u64 + i, false, ["SET", "k:hot", val1k.clone()], t)
+        assert !wr.starts_with("-OOM")
+        assert wo is .PendingReplication { .. }
+        inflight_fx.push_back(move wfx)
+
+        let lag = pods[prim].vsr_node.groups[0u64].op - pods[prim].vsr_node.groups[0u64].commit_op
+        if i >= 3u64 {
+            assert lag == 4u64
+        }
+        assert pods[prim].pending_group_write_bytes[0u64] == 0u64
+        assert pods[prim].pending_replicated_evicts.is_empty()
+        assert pods[prim].total_evictions == 0u64
+        t += 1u64
+    }
+
+    // Drain Phase A ops before Phase B.
+    while inflight_fx.pop_front() is .Some(rem_fx) {
+        et_enqueue_effects(prim.to_u8(), move rem_fx, mut disk_views, mut bus, mut need_cps)
+        et_drain_bus(mut pods, alive, t, mut disk_views, mut bus, mut need_cps, mut completed)
+    }
+    et_tick_cluster(mut pods, alive, t + 50u64, mut disk_views, mut bus, mut need_cps, mut completed)
+    t += 50u64
+
+    // Phase B: Pipeline 20 genuinely growing writes (64B new keys staying under maxmemory) with
+    // lag == 4 continuously so `pending_write_resv` tracks and releases exact per-op byte deltas
+    // FIFO without monotonically accumulating while `commit_op < op`.
+    let val64: str = ""
+    for _ in 0u64..64u64 { val64.push("g") }
+    let single_est: u64 = 0u64
+    for i in 0u64..20u64 {
+        if inflight_fx.len() >= 4u64 {
+            let .Some(old_fx) = inflight_fx.pop_front() else {
+                assert false
+                break
+            }
+            et_enqueue_effects(prim.to_u8(), move old_fx, mut disk_views, mut bus, mut need_cps)
+            et_drain_bus(mut pods, alive, t, mut disk_views, mut bus, mut need_cps, mut completed)
+        }
+        let gk = et_key_str("k:grow:", i)
+        let (wo, wr, wfx) = et_exec(mut pods[prim], 1500u64 + i, false, ["SET", gk, val64.clone()], t)
+        assert !wr.starts_with("-OOM")
+        assert wo is .PendingReplication { .. }
+        if i == 0u64 {
+            single_est = pods[prim].pending_group_write_bytes[0u64]
+            assert single_est > 0u64
+        }
+        inflight_fx.push_back(move wfx)
+
+        let lag = pods[prim].vsr_node.groups[0u64].op - pods[prim].vsr_node.groups[0u64].commit_op
+        if i >= 3u64 {
+            assert lag == 4u64
+        }
+        assert pods[prim].pending_write_resv[0u64].len() <= 4u64
+        assert pods[prim].pending_group_write_bytes[0u64] <= 4u64 * single_est + 64u64
+        assert pods[prim].pending_replicated_evicts.is_empty()
+        assert pods[prim].total_evictions == 0u64
+        t += 1u64
+    }
+
+    // Drain the final 4 in-flight ops and verify clean zeroing & 3-pod convergence with ZERO evictions.
+    while inflight_fx.pop_front() is .Some(rem_fx) {
+        et_enqueue_effects(prim.to_u8(), move rem_fx, mut disk_views, mut bus, mut need_cps)
+        et_drain_bus(mut pods, alive, t, mut disk_views, mut bus, mut need_cps, mut completed)
+    }
+    et_tick_cluster(mut pods, alive, t + 50u64, mut disk_views, mut bus, mut need_cps, mut completed)
+    t += 50u64
+
+    assert pods[prim].vsr_node.groups[0u64].commit_op == pods[prim].vsr_node.groups[0u64].op
+    assert pods[prim].pending_group_write_bytes[0u64] == 0u64
+    assert pods[prim].pending_write_resv[0u64].is_empty()
+    assert pods[prim].pending_group_evict_bytes[0u64] == 0u64
+    assert pods[prim].pending_evict_resv[0u64].is_empty()
+    assert pods[prim].total_evictions == 0u64
+    for p in 0u64..3u64 {
+        assert pods[p].total_keys(t) == base_keys + 20u64
+        assert pods[p].total_evictions == 0u64
+    }
+
+    // Verify pipelined growth beyond `maxmemory` cleanly tracks & releases `pending_evict_resv` too.
+    for i in 0u64..10u64 {
+        let ek = et_key_str("k:extra:", i)
+        let (eo, er, efx) = et_exec(mut pods[prim], 2000u64 + i, false, ["SET", ek, val1k.clone()], t)
+        assert !er.starts_with("-OOM")
+        assert eo is .PendingReplication { .. }
+        et_enqueue_effects(prim.to_u8(), move efx, mut disk_views, mut bus, mut need_cps)
+        t += 1u64
+    }
+    et_drain_bus(mut pods, alive, t, mut disk_views, mut bus, mut need_cps, mut completed)
+    et_tick_cluster(mut pods, alive, t + 50u64, mut disk_views, mut bus, mut need_cps, mut completed)
+    t += 50u64
+
+    assert pods[prim].total_evictions > 0u64
+    assert pods[prim].pending_group_write_bytes[0u64] == 0u64
+    assert pods[prim].pending_write_resv[0u64].is_empty()
+    assert pods[prim].pending_group_evict_bytes[0u64] == 0u64
+    assert pods[prim].pending_evict_resv[0u64].is_empty()
+    let final_keys = pods[prim].total_keys(t)
+    let final_ev = pods[prim].total_evictions
+    for p in 0u64..3u64 {
+        assert pods[p].total_keys(t) == final_keys
+        assert pods[p].total_evictions == final_ev
+    }
+}
+
+
 

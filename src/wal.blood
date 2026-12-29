@@ -41,6 +41,18 @@ pub const WAL_BALLAST_DEFAULT_BYTES: u64 = 64u64 * 1024u64 * 1024u64
 /// Sentinel value in `min_cp_by_group[g]` indicating group `g` is retired/unowned and must never pin WAL segments.
 pub const WAL_GROUP_RETIRED_CP: u64 = std.u64.MAX
 
+/// Magic bytes `"AADM"` (LE) prefixing durable node-wide admin state (`<wal_dir>/admin-state.bin`).
+pub const WAL_ADMIN_STATE_MAGIC: u32 = 0x4d44_4141u32
+
+/// Current binary format version for `<wal_dir>/admin-state.bin`.
+pub const WAL_ADMIN_STATE_VERSION: u8 = 1u8
+
+/// Maximum allowed node-wide admin-state payload size (16 MiB — Never-OOM fail-closed cap).
+priv const WAL_ADMIN_STATE_MAX_BYTES: u64 = 16_777_216u64
+
+/// Fixed header size for `admin-state.bin`: `magic:u32, ver:u8, reserved:[u8;3], len:u32 = 12B`.
+priv const WAL_ADMIN_STATE_HEADER_BYTES: u64 = 12u64
+
 /// Fixed WAL record header size: `magic:u32, tag:u8, reserved:u8, group_id:u16, body_len:u32`.
 priv const WAL_HEADER_BYTES: u64 = 12u64
 
@@ -121,6 +133,30 @@ priv fn wal_snap_path(wal_dir: str, group_id: u16) -> str {
 
 priv fn wal_quarantine_path(path: str, ts_ms: u64) -> str {
     "$path.corrupt.$ts_ms"
+}
+
+/// Returns the canonical path of the persistent per-group VSR recovery marker file.
+pub fn wal_recovery_flag_path(wal_dir: str, gid: u16) -> str {
+    "$wal_dir/recovering-g$gid.flag"
+}
+
+/// Returns the canonical path of the durable node-wide admin state file inside `wal_dir`.
+pub fn wal_admin_state_path(wal_dir: str) -> str {
+    "$wal_dir/admin-state.bin"
+}
+
+/// Durably writes `<wal_dir>/recovering-g<gid>.flag` (`"recovering\n"` + `SyncMode.Stable` + dir-fsync)
+/// so a crash mid-recovery still forces VSR `Recovering` on subsequent restarts.
+pub fn wal_mark_group_recovering(
+    wal_dir: str,
+    gid: u16,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if wal_dir.is_empty() {
+        return
+    }
+    let fpath = wal_recovery_flag_path(wal_dir, gid)
+    std.sys.Fs.write_durable(fpath, b"recovering\n", std.os.SyncMode.Stable)?
+    wal_sync_dir(wal_dir)?
 }
 
 /// Fsyncs parent directory `dir` metadata so newly created segments, renames, and unlinks survive power loss.
@@ -860,21 +896,21 @@ priv fn wal_install_snap_v3_into_node(
                     slot: entry.slot,
                     val_type: val.value_type(),
                 }
-                let expired = meta.expire_at_ms > NO_EXPIRE && meta.expire_at_ms <= now_ms
-                if !expired {
-                    let h = hash_key(entry.key.view_of())
-                    let vb = val.approx_bytes()
-                    let exp = meta.expire_at_ms
-                    if exp > NO_EXPIRE {
-                        let ttl_key = entry.key.clone()
-                        if shadow.table.put(move entry.key, h, meta, move val, vb) is .Some(old_val) {
-                            shadow.table.sub_bytes(old_val.approx_bytes())
-                        }
-                        shadow.ttl.schedule(move ttl_key, h, exp, now_ms)
-                    } else {
-                        if shadow.table.put(move entry.key, h, meta, move val, vb) is .Some(old_val) {
-                            shadow.table.sub_bytes(old_val.approx_bytes())
-                        }
+                // Preserve expired snapshot entries intact during snapshot load so post-snapshot
+                // WAL replay (e.g. PERSIST / EXPIRE / SET KEEPTTL at an earlier leader_ts_ms) can
+                // still locate and update them; un-persisted expired entries are swept afterwards.
+                let h = hash_key(entry.key.view_of())
+                let vb = val.approx_bytes()
+                let exp = meta.expire_at_ms
+                if exp > NO_EXPIRE {
+                    let ttl_key = entry.key.clone()
+                    if shadow.table.put(move entry.key, h, meta, move val, vb) is .Some(old_val) {
+                        shadow.table.sub_bytes(old_val.approx_bytes())
+                    }
+                    shadow.ttl.schedule(move ttl_key, h, exp, now_ms)
+                } else {
+                    if shadow.table.put(move entry.key, h, meta, move val, vb) is .Some(old_val) {
+                        shadow.table.sub_bytes(old_val.approx_bytes())
                     }
                 }
             },
@@ -1797,6 +1833,40 @@ pub fn WalStore.persist_meta(mut wal: WalStore, node: SolenNode) needs { std.sys
     wal.meta_gen = next_gen
 }
 
+/// Removes `<wal_dir>/recovering-g<gid>.flag` (if present) + dir-fsync, and removes `gid`
+/// from `wal.last_recovery_corrupted_groups`.
+pub fn WalStore.clear_group_recovery_flag(
+    mut wal: WalStore,
+    gid: u16,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if wal.enabled && !wal.wal_dir.is_empty() {
+        let fpath = wal_recovery_flag_path(wal.wal_dir, gid)
+        let removed = try {
+            std.sys.Fs.remove(fpath)?
+            true
+        } catch {
+            err => {
+                if err.kind is .NotFound {
+                    false
+                } else {
+                    fail err
+                }
+            },
+        }
+        if removed {
+            wal_sync_dir(wal.wal_dir)?
+        }
+    }
+    let kept: Vec<u16> = Vec.with_capacity<u16>(wal.last_recovery_corrupted_groups.len())
+    for i in 0u64..wal.last_recovery_corrupted_groups.len() {
+        let g = wal.last_recovery_corrupted_groups[i]
+        if g != gid {
+            kept.push(g)
+        }
+    }
+    wal.last_recovery_corrupted_groups = move kept
+}
+
 /// Streams a self-describing `"ASNP"` v3 CRC32C-verified forkless checkpoint for `group_id`
 /// directly to disk in 64 KiB chunks (eliminating full-table RAM spikes and `u32` 4 GiB caps),
 /// then updates dual ping-pong superblocks (`meta-a.bin` / `meta-b.bin`).
@@ -1937,6 +2007,9 @@ pub fn WalStore.persist_group_snapshot_v3(
         wal.disk_cp_ck[gidx] = cp_ck
     }
     wal.persist_meta(node)?
+    if !(node.vsr_node.groups[gidx].status is .Recovering) {
+        wal.clear_group_recovery_flag(group_id)?
+    }
 }
 
 /// Atomically persists a self-describing `"ASNP"` v3 streaming CRC32C-verified forkless checkpoint
@@ -1972,6 +2045,7 @@ pub fn WalStore.persist_received_snapshot(
     let spath = wal_snap_path(wal.wal_dir, group_id)
     let write_err: Option<std.sys.IoError> = try {
         std.sys.Fs.write_durable(spath, wrapped.view_of(), std.os.SyncMode.Stable)?
+        wal_sync_dir(wal.wal_dir)?
         .None
     } catch {
         err => .Some(err),
@@ -1979,6 +2053,7 @@ pub fn WalStore.persist_received_snapshot(
     if write_err is .Some(err) {
         if wal_is_enospc(err) && wal.release_ballast() {
             std.sys.Fs.write_durable(spath, wrapped.view_of(), std.os.SyncMode.Stable)?
+            wal_sync_dir(wal.wal_dir)?
         } else {
             wal.io_failed = true
             wal.last_io_err = .Some("WAL persist_received_snapshot failed")
@@ -1991,6 +2066,7 @@ pub fn WalStore.persist_received_snapshot(
         wal.disk_cp_ck[gidx] = cp_ck
     }
     wal.persist_meta(node)?
+    wal.clear_group_recovery_flag(group_id)?
 }
 
 /// Parses and CRC32C-verifies one superblock file (`meta-a.bin`, `meta-b.bin`, or legacy `meta.bin`).
@@ -2443,21 +2519,28 @@ pub fn WalStore.recover_into_node_detailed(
 
     let states: Vec<WalGroupState> = Vec.with_capacity<WalGroupState>(ng)
     let group_results: Vec<WalRecoverGroupResult> = Vec.with_capacity<WalRecoverGroupResult>(ng)
-    for g in 0u64..ng {
-        states.push(wal_group_state_new())
-        group_results.push(WalRecoverGroupResult {
-            group_id: g.to_u16(),
-            snapshot_loaded: false,
-            snapshot_corrupted: false,
-            wal_corrupted: false,
-            needs_recovery: false,
-            recovered_cp_op: 0u64,
-            recovered_commit_op: 0u64,
-        })
-    }
     let needs_recovery_groups: Vec<u16> = []
     let corrupted_groups: Vec<u16> = []
     let quarantined_files: Vec<str> = []
+
+    // Check persisted `<wal_dir>/recovering-g<gid>.flag` markers from prior incomplete recoveries.
+    for g in 0u64..ng {
+        let gid = g.to_u16()
+        let flag_exists = std.sys.Fs.exists(wal_recovery_flag_path(wal.wal_dir, gid))?
+        states.push(wal_group_state_new())
+        group_results.push(WalRecoverGroupResult {
+            group_id: gid,
+            snapshot_loaded: false,
+            snapshot_corrupted: false,
+            wal_corrupted: false,
+            needs_recovery: flag_exists,
+            recovered_cp_op: 0u64,
+            recovered_commit_op: 0u64,
+        })
+        if flag_exists {
+            wal_push_unique_u16(mut needs_recovery_groups, gid)
+        }
+    }
 
     let (loaded_gen, loaded_cid) = wal_load_meta(wal.wal_dir, mut states)
     wal.meta_gen = loaded_gen
@@ -2476,46 +2559,9 @@ pub fn WalStore.recover_into_node_detailed(
             std.sys.IoError { .. } => false,
         }
         if has_snap {
-            let peek = wal_peek_snap_magic_ver(spath)
-            if peek is .Some(mv) && mv.0 == WAL_SNAP_MAGIC && mv.1 == WAL_SNAP_VERSION_V3 {
-                if wal_install_snap_v3_into_node(spath, mut node, gid, now_ms) is .Some(hdr) {
-                    snap_loaded = true
-                    states[g].cp_op = hdr.cp_op
-                    states[g].cp_view = hdr.cp_view
-                    states[g].cp_ck = hdr.cp_ck
-                    if hdr.cp_view > states[g].disk_view {
-                        states[g].disk_view = hdr.cp_view
-                    }
-                    if hdr.cp_op > states[g].committed_up_to {
-                        states[g].committed_up_to = hdr.cp_op
-                    }
-                }
-            } else {
-                let sbytes_res = try std.sys.Fs.read_regular_bounded(spath, WAL_SNAP_MAX_LEGACY_BYTES)
-                if sbytes_res is .Ok(sb) {
-                    let sview = sb.view_of()
-                    if wal_decode_snap_v2(sview, gid) is .Some(hdr) {
-                        let inner = sview[WAL_SNAP_HEADER_BYTES..(WAL_SNAP_HEADER_BYTES + hdr.payload_len)]
-                        snap_loaded = node.install_disk_snapshot(gid, inner, now_ms)
-                        if snap_loaded {
-                            states[g].cp_op = hdr.cp_op
-                            states[g].cp_view = hdr.cp_view
-                            states[g].cp_ck = hdr.cp_ck
-                            if hdr.cp_view > states[g].disk_view {
-                                states[g].disk_view = hdr.cp_view
-                            }
-                            if hdr.cp_op > states[g].committed_up_to {
-                                states[g].committed_up_to = hdr.cp_op
-                            }
-                        }
-                    } else {
-                        // Backward-compatible legacy v1 `"AOCP"` snapshot format.
-                        snap_loaded = node.install_disk_snapshot(gid, sview, now_ms)
-                    }
-                }
-            }
-            if !snap_loaded {
-                // Corrupt snapshot file on disk: quarantine and mark group for VSR Recovering!
+            if group_results[g].needs_recovery {
+                // Persisted recovery flag already active from a prior boot: quarantine any leftover
+                // stale snapshot so it can never mask VSR `Recovering` or wipe newer ops.
                 let qpath = wal_quarantine_path(spath, now_ms)
                 let renamed = try {
                     std.sys.Fs.rename(spath, qpath)?
@@ -2527,10 +2573,65 @@ pub fn WalStore.recover_into_node_detailed(
                 if renamed {
                     quarantined_files.push(move qpath)
                 }
-                group_results[g].snapshot_corrupted = true
-                group_results[g].needs_recovery = true
-                wal_push_unique_u16(mut needs_recovery_groups, gid)
-                wal_push_unique_u16(mut corrupted_groups, gid)
+            } else {
+                let peek = wal_peek_snap_magic_ver(spath)
+                if peek is .Some(mv) && mv.0 == WAL_SNAP_MAGIC && mv.1 == WAL_SNAP_VERSION_V3 {
+                    if wal_install_snap_v3_into_node(spath, mut node, gid, now_ms) is .Some(hdr) {
+                        snap_loaded = true
+                        states[g].cp_op = hdr.cp_op
+                        states[g].cp_view = hdr.cp_view
+                        states[g].cp_ck = hdr.cp_ck
+                        if hdr.cp_view > states[g].disk_view {
+                            states[g].disk_view = hdr.cp_view
+                        }
+                        if hdr.cp_op > states[g].committed_up_to {
+                            states[g].committed_up_to = hdr.cp_op
+                        }
+                    }
+                } else {
+                    let sbytes_res = try std.sys.Fs.read_regular_bounded(spath, WAL_SNAP_MAX_LEGACY_BYTES)
+                    if sbytes_res is .Ok(sb) {
+                        let sview = sb.view_of()
+                        if wal_decode_snap_v2(sview, gid) is .Some(hdr) {
+                            let inner = sview[WAL_SNAP_HEADER_BYTES..(WAL_SNAP_HEADER_BYTES + hdr.payload_len)]
+                            snap_loaded = node.install_disk_snapshot(gid, inner, now_ms)
+                            if snap_loaded {
+                                states[g].cp_op = hdr.cp_op
+                                states[g].cp_view = hdr.cp_view
+                                states[g].cp_ck = hdr.cp_ck
+                                if hdr.cp_view > states[g].disk_view {
+                                    states[g].disk_view = hdr.cp_view
+                                }
+                                if hdr.cp_op > states[g].committed_up_to {
+                                    states[g].committed_up_to = hdr.cp_op
+                                }
+                            }
+                        } else {
+                            // Backward-compatible legacy v1 `"AOCP"` snapshot format.
+                            snap_loaded = node.install_disk_snapshot(gid, sview, now_ms)
+                        }
+                    }
+                }
+                if !snap_loaded {
+                    // Corrupt snapshot file on disk: durably persist recovery flag FIRST, then
+                    // quarantine snap-g<gid>.bin so a crash mid-recovery still remembers!
+                    wal_mark_group_recovering(wal.wal_dir, gid)?
+                    let qpath = wal_quarantine_path(spath, now_ms)
+                    let renamed = try {
+                        std.sys.Fs.rename(spath, qpath)?
+                        wal_sync_dir(wal.wal_dir)?
+                        true
+                    } catch {
+                        std.sys.IoError { .. } => false,
+                    }
+                    if renamed {
+                        quarantined_files.push(move qpath)
+                    }
+                    group_results[g].snapshot_corrupted = true
+                    group_results[g].needs_recovery = true
+                    wal_push_unique_u16(mut needs_recovery_groups, gid)
+                    wal_push_unique_u16(mut corrupted_groups, gid)
+                }
             }
         }
         group_results[g].snapshot_loaded = snap_loaded
@@ -2556,6 +2657,7 @@ pub fn WalStore.recover_into_node_detailed(
     let total_records: u64 = 0u64
     let last_seg_max_op: u64 = 0u64
     let quarantined_last_seg = false
+    let any_wal_seg_quarantined = false
 
     for si in 0u64..segs.len() {
         let seg_num = segs[si]
@@ -2569,23 +2671,27 @@ pub fn WalStore.recover_into_node_detailed(
         if valid_len < raw.len() {
             let (is_interior, affected) = wal_detect_interior_corruption(raw.view_of(), valid_len, !is_last, ng)
             if is_interior {
-                let qpath = wal_quarantine_path(path, now_ms)
-                std.sys.Fs.rename(path, qpath)?
-                wal_sync_dir(wal.wal_dir)?
-                quarantined_files.push(move qpath)
-                seg_quarantined = true
-                if is_last {
-                    quarantined_last_seg = true
-                }
+                // Durably write per-group recovery flags BEFORE quarantining the corrupt WAL segment
+                // so a crash between flag write and segment rename still remembers `needs_recovery`.
                 for ai in 0u64..affected.len() {
                     let ag = affected[ai]
                     let ag_idx = ag.to_u64()
                     if ag_idx < group_results.len() {
                         group_results[ag_idx].wal_corrupted = true
                         group_results[ag_idx].needs_recovery = true
+                        wal_mark_group_recovering(wal.wal_dir, ag)?
                     }
                     wal_push_unique_u16(mut needs_recovery_groups, ag)
                     wal_push_unique_u16(mut corrupted_groups, ag)
+                }
+                let qpath = wal_quarantine_path(path, now_ms)
+                std.sys.Fs.rename(path, qpath)?
+                wal_sync_dir(wal.wal_dir)?
+                quarantined_files.push(move qpath)
+                seg_quarantined = true
+                any_wal_seg_quarantined = true
+                if is_last {
+                    quarantined_last_seg = true
                 }
             } else {
                 // Benign power-loss EOF torn tail on the final segment: truncate cleanly and fsync.
@@ -2620,22 +2726,84 @@ pub fn WalStore.recover_into_node_detailed(
         }
     }
 
+    // P0-2: Whenever a group suffered interior WAL corruption and an old `snap-g<gid>.bin` still
+    // sits on disk, quarantine the old snapshot too and clear its disk checkpoint watermark + in-RAM
+    // store so an old op-N snapshot can never stay on disk to wipe newer ops on a subsequent restart.
+    for g in 0u64..ng {
+        if group_results[g].wal_corrupted {
+            let gid = g.to_u16()
+            let spath = wal_snap_path(wal.wal_dir, gid)
+            let has_snap = try {
+                std.sys.Fs.exists(spath)?
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            if has_snap {
+                let qpath = wal_quarantine_path(spath, now_ms)
+                std.sys.Fs.rename(spath, qpath)?
+                wal_sync_dir(wal.wal_dir)?
+                quarantined_files.push(move qpath)
+            }
+            if g < wal.disk_cp_op.len() {
+                wal.disk_cp_op[g] = 0u64
+                wal.disk_cp_view[g] = 0u64
+                wal.disk_cp_ck[g] = 0u64
+            }
+            if group_results[g].snapshot_loaded && g < node.stores.len() {
+                let existing_seed = dash_table_hash_seed(node.stores[g].table)
+                let fresh_table = if existing_seed != 0u64 {
+                    DashTable.new_seeded<CompactVal>(existing_seed)
+                } else {
+                    DashTable.new<CompactVal>()
+                }
+                let _ = std.mem.replace(
+                    mut node.stores[g],
+                    GroupStore {
+                        group_id: gid,
+                        table: move fresh_table,
+                        ttl: TtlWheel.new(0u64),
+                    },
+                )
+                group_results[g].snapshot_loaded = false
+            }
+        }
+    }
+
     // Restore each consensus group's VSR replica state and replay committed post-checkpoint entries.
+    // For any group with `needs_recovery == true` (including persisted `recovering-g<gid>.flag`
+    // from a prior restart, quarantined corrupt snapshot, or interior WAL corruption), skip WAL
+    // replay and reset `cp_op`/`commit_op` to 0 (preserving `disk_view`, `config_epoch`, `voters`)
+    // so VSR `Recovering` accepts a verified replacement checkpoint from live peers.
     for g in 0u64..ng {
         let st = std.mem.replace(mut states[g], wal_group_state_new())
-        let canon = wal_canonicalize_entries(st.cp_op, st.cp_ck, move st.entries)
-        node.restore_group_from_disk(
-            g.to_u16(),
-            st.disk_view,
-            st.config_epoch,
-            move st.voters,
-            st.cp_op,
-            st.cp_view,
-            st.cp_ck,
-            st.committed_up_to,
-            move canon,
-            now_ms,
-        )
+        if group_results[g].needs_recovery || group_results[g].snapshot_corrupted || group_results[g].wal_corrupted {
+            node.restore_group_from_disk(
+                g.to_u16(),
+                st.disk_view,
+                st.config_epoch,
+                move st.voters,
+                0u64,
+                0u64,
+                0u64,
+                0u64,
+                [],
+                now_ms,
+            )
+        } else {
+            let canon = wal_canonicalize_entries(st.cp_op, st.cp_ck, move st.entries)
+            node.restore_group_from_disk(
+                g.to_u16(),
+                st.disk_view,
+                st.config_epoch,
+                move st.voters,
+                st.cp_op,
+                st.cp_view,
+                st.cp_ck,
+                st.committed_up_to,
+                move canon,
+                now_ms,
+            )
+        }
         group_results[g].recovered_cp_op = node.vsr_node.groups[g].checkpoint_op
         group_results[g].recovered_commit_op = node.vsr_node.groups[g].commit_op
     }
@@ -2671,6 +2839,80 @@ pub fn WalStore.recover_into_node_detailed(
         wal_sync_dir(wal.wal_dir)?
     }
 
+    // P1-8: When interior WAL corruption quarantined a WAL segment that also held valid records
+    // for healthy unaffected sibling groups, durably snapshot each such healthy group BEFORE
+    // returning so its pre-corruption committed ops survive subsequent restarts.
+    let persisted_meta = false
+    if any_wal_seg_quarantined {
+        for g in 0u64..ng {
+            if !group_results[g].needs_recovery
+                && !group_results[g].snapshot_corrupted
+                && !group_results[g].wal_corrupted
+                && group_results[g].recovered_commit_op > group_results[g].recovered_cp_op
+            {
+                let gid = g.to_u16()
+                let injected_admin = g == 0u64
+                    && 0u64 < node.stores.len()
+                    && (node.admin_epoch > 0u64 || node.auth.acl_enabled || !node.collect_function_libs().is_empty())
+                let sentinel: Vec<u8> = if injected_admin { eng_admin_meta_key() } else { [] }
+                let sh: u64 = 0u64
+                if injected_admin {
+                    let admin_blob = node.encode_admin_state()
+                    let admin_val = CompactVal.from_string_bytes(move admin_blob)
+                    let vb = admin_val.approx_bytes()
+                    sh = eng_table_hash(node.stores[0u64], sentinel.view_of())
+                    let meta = EntryMeta { expire_at_ms: NO_EXPIRE, slot: 0u16, val_type: ValueType.String }
+                    if node.stores[0u64].table.put(sentinel.clone(), sh, meta, move admin_val, vb) is .Some(old_v) {
+                        node.stores[0u64].table.sub_bytes(old_v.approx_bytes())
+                    }
+                }
+                let snap_res = try wal_persist_group_snapshot(mut wal, mut node, gid, now_ms)
+                if injected_admin {
+                    if node.stores[0u64].table.locate(sentinel.view_of(), sh) is .Some(loc) {
+                        if node.stores[0u64].table.remove_at(loc.0, loc.1, loc.2, 0u64) is .Some(rm) {
+                            node.stores[0u64].table.sub_bytes(rm.2.approx_bytes())
+                        }
+                    }
+                }
+                if snap_res is .Err(e) {
+                    fail e
+                }
+                group_results[g].recovered_cp_op = node.vsr_node.groups[g].checkpoint_op
+                persisted_meta = true
+            }
+        }
+        // P1-3: Re-append any prepared-but-uncommitted entries (`op > commit_op`) for healthy
+        // unaffected sibling groups into the fresh active WAL segment and fsync so quorum-durable
+        // prepares survive a subsequent crash after the shared segment was quarantined.
+        let rewrote_uncommitted = false
+        for g in 0u64..ng {
+            if !group_results[g].needs_recovery
+                && !group_results[g].snapshot_corrupted
+                && !group_results[g].wal_corrupted
+                && g < node.vsr_node.groups.len()
+                && !node.vsr_node.groups[g].retired
+            {
+                let gid = g.to_u16()
+                let cop = node.vsr_node.groups[g].commit_op
+                let top_op = node.vsr_node.groups[g].op
+                if top_op > cop {
+                    for op in (cop + 1u64)..=top_op {
+                        if node.vsr_node.groups[g].ring.clone_entry(op) is .Some(entry) {
+                            wal.record_entry(gid, entry)
+                            rewrote_uncommitted = true
+                        }
+                    }
+                }
+            }
+        }
+        if rewrote_uncommitted {
+            let _ = wal.flush_sync()?
+        }
+    }
+    if !quarantined_files.is_empty() && !persisted_meta {
+        wal.persist_meta(node)?
+    }
+
     WalRecoverReport {
         total_records,
         groups: move group_results,
@@ -2678,6 +2920,216 @@ pub fn WalStore.recover_into_node_detailed(
         corrupted_groups: move corrupted_groups,
         quarantined_files: move quarantined_files,
     }
+}
+
+/// Parses a `.solen-layout` marker line (`"v1 cores=<N>"`) and returns the recorded core count.
+priv fn wal_parse_layout_cores(raw: str) -> Option<u64> {
+    let trimmed = raw.trim()
+    let prefix = "v1 cores="
+    if !trimmed.starts_with(prefix) {
+        return .None
+    }
+    let num_v: view str = trimmed[prefix.len()..trimmed.len()]
+    let parsed_opt: Option<u64> = try std.num.parse_u64(num_v.trim())
+    let .Some(parsed) = parsed_opt else {
+        return .None
+    }
+    if parsed == 0u64 {
+        return .None
+    }
+    .Some(parsed)
+}
+
+/// Checks or durably records the `--cores` data-dir layout marker at `<data_dir>/.solen-layout`.
+/// Refuses to boot when the recorded core count disagrees with `num_cores`, or when an unmarked
+/// legacy data directory has a single-core vs multi-core layout conflict that would silently hide
+/// existing WAL/snapshot data.
+pub fn wal_check_or_write_layout_cores(
+    data_dir: str,
+    num_cores: u64,
+) -> Result<(), str> needs { std.sys.Fs } {
+    if num_cores == 0u64 {
+        return .Err("ERR invalid --cores 0 for data-dir '$data_dir'")
+    }
+    let root = if data_dir.is_empty() { "./solen-data" } else { data_dir }
+    if (try std.sys.Fs.make_dir_all(root)) is .Err(err) {
+        return .Err("ERR failed creating data-dir '$root': $err")
+    }
+    let marker_path = "$root/.solen-layout"
+    let has_marker = match try std.sys.Fs.exists(marker_path) {
+        .Ok(b) => b,
+        .Err(err) => return .Err("ERR failed checking layout marker '$marker_path': $err"),
+    }
+    if has_marker {
+        let raw_res: Result<str, str> = try {
+            .Ok(std.sys.Fs.read_text(marker_path)?)
+        } catch {
+            std.sys.IoError { kind, path } => .Err("ERR failed reading layout marker '$path': $kind"),
+            std.Malformed { .. } => .Err("ERR corrupt layout marker '$marker_path': invalid UTF-8"),
+        }
+        let raw = match raw_res {
+            .Ok(s) => s,
+            .Err(msg) => return .Err(msg),
+        }
+        let .Some(old) = wal_parse_layout_cores(raw) else {
+            return .Err("ERR corrupt layout marker '$marker_path': expected 'v1 cores=<N>'")
+        }
+        if old != num_cores {
+            return .Err(
+                "ERR data-dir '$root' was initialized with --cores $old, cannot boot with --cores $num_cores (would hide sharded WAL/snapshot data)",
+            )
+        }
+        return .Ok(())
+    }
+
+    // No `.solen-layout` marker yet: inspect existing directory entries for legacy layout conflicts.
+    let entries = match try std.sys.Fs.list(root) {
+        .Ok(list) => list,
+        .Err(err) => return .Err("ERR failed listing data-dir '$root': $err"),
+    }
+    let has_core_dirs = false
+    let has_single_core_data = false
+    for i in 0u64..entries.len() {
+        let name = entries[i].name
+        if name.starts_with("core-") {
+            has_core_dirs = true
+        } else if name.starts_with("wal-")
+            || name.starts_with("snap-")
+            || name.starts_with("meta-")
+            || name == "meta.bin"
+            || name.starts_with("node-")
+        {
+            has_single_core_data = true
+        }
+    }
+    if has_core_dirs && num_cores == 1u64 {
+        return .Err(
+            "ERR data-dir '$root' contains legacy multi-core layout (core-*), cannot boot with --cores 1 (would hide sharded WAL/snapshot data)",
+        )
+    }
+    if has_single_core_data && num_cores > 1u64 {
+        return .Err(
+            "ERR data-dir '$root' contains legacy single-core WAL/snapshot data, cannot boot with --cores $num_cores (would hide sharded WAL/snapshot data)",
+        )
+    }
+
+    let payload = std.bytes.Bytes.with_capacity(32u64)
+    payload.push_str("v1 cores=")
+    payload.push_u64(num_cores)
+    payload.push_byte('\n')
+    if (try std.sys.Fs.write_durable(marker_path, payload.view_of(), std.os.SyncMode.Stable)) is .Err(err) {
+        return .Err("ERR failed writing layout marker '$marker_path': $err")
+    }
+    let _ = wal_sync_dir_best_effort(root)
+    .Ok(())
+}
+
+/// Atomically persists node-wide admin state `blob` to `<wal_dir>/admin-state.bin`
+/// (`admin-state.bin.tmp` -> write -> `SyncMode.Stable` fsync -> close -> rename -> dir-fsync)
+/// framed with `WAL_ADMIN_STATE_MAGIC`, version, length, and trailing CRC32C checksum.
+pub fn wal_persist_admin_state(
+    wal_dir: str,
+    blob: [u8],
+) -> Result<(), str> needs { std.sys.Fs } {
+    if wal_dir.is_empty() {
+        return .Err("ERR admin-state wal_dir cannot be empty")
+    }
+    if blob.len() > WAL_ADMIN_STATE_MAX_BYTES {
+        return .Err("ERR admin-state blob exceeds 16 MiB cap")
+    }
+    if (try std.sys.Fs.make_dir_all(wal_dir)) is .Err(err) {
+        return .Err("ERR failed creating wal_dir '$wal_dir' for admin-state: $err")
+    }
+
+    let out = std.bytes.Bytes.with_capacity(WAL_ADMIN_STATE_HEADER_BYTES + blob.len() + 4u64)
+    out.push_u32_le(WAL_ADMIN_STATE_MAGIC)
+    out.push_byte(WAL_ADMIN_STATE_VERSION)
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    out.push_u32_le(blob.len().to_u32())
+    out.push_bytes(blob)
+    let crc = std.hash.crc32c(out.view_of())
+    out.push_u32_le(crc)
+
+    let final_path = wal_admin_state_path(wal_dir)
+    let tmp_path = "$final_path.tmp"
+    let raw_fd = match wal_open_raw(tmp_path, std.sys.OpenHow.ReadWriteCreateTrunc) {
+        .Ok(r) => r,
+        .Err(err) => return .Err("ERR failed opening '$tmp_path': $err"),
+    }
+    let fd = std.os.from_raw(raw_fd)
+    let io_err: Option<std.sys.IoError> = try {
+        std.sys.Fs.write_all(fd, out.view_of())?
+        std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+        .None
+    } catch {
+        err => .Some(err),
+    }
+    std.sys.Fs.close_quiet(move fd)
+    if io_err is .Some(err) {
+        let _ = wal_remove_best_effort(tmp_path)
+        return .Err("ERR failed writing/fsyncing '$tmp_path': $err")
+    }
+    if (try std.sys.Fs.rename(tmp_path, final_path)) is .Err(err) {
+        let _ = wal_remove_best_effort(tmp_path)
+        return .Err("ERR failed renaming '$tmp_path' to '$final_path': $err")
+    }
+    if (try wal_sync_dir(wal_dir)) is .Err(err) {
+        return .Err("ERR failed fsyncing dir '$wal_dir' after admin-state persist: $err")
+    }
+    .Ok(())
+}
+
+/// Loads and verifies `<wal_dir>/admin-state.bin` (magic, version, reserved bytes, exact length,
+/// and CRC32C checksum), returning `.None` if absent, truncated, or corrupt.
+pub fn wal_load_admin_state(wal_dir: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    if wal_dir.is_empty() {
+        return .None
+    }
+    let path = wal_admin_state_path(wal_dir)
+    let exists = try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    if !exists {
+        return .None
+    }
+    let raw = try {
+        std.sys.Fs.read_regular_bounded(path, WAL_ADMIN_STATE_MAX_BYTES + WAL_ADMIN_STATE_HEADER_BYTES + 4u64)?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    let buf = raw.view_of()
+    if buf.len() < WAL_ADMIN_STATE_HEADER_BYTES + 4u64 {
+        return .None
+    }
+    let body_end = buf.len() - 4u64
+    let want_crc = std.bytes.load_u32_le(buf, body_end)
+    if std.hash.crc32c(buf[0u64..body_end]) != want_crc {
+        return .None
+    }
+    let magic = std.bytes.load_u32_le(buf, 0u64)
+    if magic != WAL_ADMIN_STATE_MAGIC {
+        return .None
+    }
+    if buf[4u64] != WAL_ADMIN_STATE_VERSION
+        || buf[5u64] != 0u8
+        || buf[6u64] != 0u8
+        || buf[7u64] != 0u8
+    {
+        return .None
+    }
+    let blob_len = std.bytes.load_u32_le(buf, 8u64).to_u64()
+    if WAL_ADMIN_STATE_HEADER_BYTES + blob_len != body_end {
+        return .None
+    }
+    let out: Vec<u8> = Vec.with_capacity<u8>(blob_len)
+    if blob_len > 0u64 {
+        out.push_bytes(buf[WAL_ADMIN_STATE_HEADER_BYTES..body_end])
+    }
+    .Some(move out)
 }
 
 /// Recovers persisted metadata, group snapshots, and WAL segments into `node`, returning total
