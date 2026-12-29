@@ -1507,9 +1507,17 @@ def _run_placement_mode(bin_path: str, mode: str, base_c: int, base_cl: int, bas
         for nid in range(3):
             cl.start_pod(nid, peer_ids=[0, 1, 2], join=False)
         cl.wait_ready([0, 1, 2], timeout=35.0)
+        # On slow 2-vCPU CI runners, 2 pods may temporarily form quorum before the 3rd finishes
+        # opening its WAL; wait briefly for automatic `rx_cluster_rebalance_primaries` to spread
+        # primaries across all 3 pods.
+        dl_bal = time.monotonic() + 12.0
         slot_map = cl.cluster_slots(0)
-        assert len(slot_map) == 12, f"expected 12 groups, got {len(slot_map)}"
         prim_pods = {cl.nid_by_port(g["primary_port"]) for g in slot_map}
+        while (len(slot_map) != 12 or prim_pods != {0, 1, 2}) and time.monotonic() < dl_bal:
+            time.sleep(0.25)
+            slot_map = cl.cluster_slots(0)
+            prim_pods = {cl.nid_by_port(g["primary_port"]) for g in slot_map}
+        assert len(slot_map) == 12, f"expected 12 groups, got {len(slot_map)}"
         assert prim_pods == {0, 1, 2}, f"primaries not spread across all 3 pods: {prim_pods}"
 
         def exec_fn(*args: Any) -> Any:

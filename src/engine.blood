@@ -2254,6 +2254,90 @@ pub fn SolenNode.compact_ram_rings_under_pressure(mut node: SolenNode) -> u64 {
     compacted
 }
 
+/// Computes the fair per-group memory ceiling for `gidx` in an `N > RF` or imbalanced-voter cluster
+/// (`3 -> 5`, steady 5+ pods, or `5 -> 3`) under an evictable policy: `pod_limit / max_voter_groups(gidx)`.
+/// Returns `.None` when all pods hold the exact same group set (`active_nodes <= rf && max_vg <= local_vg`,
+/// e.g. steady 3-pod RF=3), preserving the 75% soft single-group skew ceiling for single-hash-tag workloads.
+priv fn eng_cluster_fair_group_cap(node: SolenNode, gidx: u64, core_limit: u64) -> Option<u64> {
+    if node.vsr_node.router.num_nodes <= 1u8 || core_limit == 0u64 {
+        return .None
+    }
+    if node.config.eviction is .NoEviction {
+        return .None
+    }
+    let ng = node.vsr_node.groups.len()
+    if ng <= 1u64 || gidx >= ng || gidx >= node.placement.groups.len() {
+        return .None
+    }
+    let rf = node.placement.replication_factor.to_u64()
+    if rf == 0u64 {
+        return .None
+    }
+    let active_nodes: u64 = 0u64
+    for ni in 0u64..node.placement.nodes.len() {
+        if node.placement.nodes[ni].status == NodeStatus.Active {
+            active_nodes += 1u64
+        }
+    }
+    let self_id = node.config.node_id
+    let local_vg: u64 = 0u64
+    for gi in 0u64..node.placement.groups.len() {
+        let gv = node.placement.groups[gi].voters.view_of()
+        for vi in 0u64..gv.len() {
+            if gv[vi] == self_id {
+                local_vg += 1u64
+                break
+            }
+        }
+    }
+    let target_voters = if !node.vsr_node.groups[gidx].voters.is_empty() {
+        node.vsr_node.groups[gidx].voters.view_of()
+    } else {
+        node.placement.groups[gidx].voters.view_of()
+    }
+    let max_vg: u64 = local_vg
+    for ti in 0u64..target_voters.len() {
+        let vnid = target_voters[ti]
+        let cnt: u64 = 0u64
+        for gi in 0u64..node.placement.groups.len() {
+            let gv = node.placement.groups[gi].voters.view_of()
+            for vi in 0u64..gv.len() {
+                if gv[vi] == vnid {
+                    cnt += 1u64
+                    break
+                }
+            }
+        }
+        if cnt > max_vg {
+            max_vg = cnt
+        }
+    }
+    if active_nodes <= rf && max_vg <= local_vg {
+        return .None
+    }
+    let min_expected = if active_nodes > 0u64 {
+        (ng * rf + active_nodes - 1u64) / active_nodes
+    } else {
+        ng
+    }
+    let eff_vg_raw = if max_vg > min_expected { max_vg } else { min_expected }
+    let eff_vg = if eff_vg_raw == 0u64 {
+        1u64
+    } else if eff_vg_raw > ng {
+        ng
+    } else {
+        eff_vg_raw
+    }
+    let cores = if node.shard_cores > 0u64 { node.shard_cores } else { 1u64 }
+    let pod_lim = if core_limit > std.u64.MAX / cores {
+        std.u64.MAX
+    } else {
+        core_limit * cores
+    }
+    let cap = pod_lim / eff_vg
+    .Some(if cap < 65_536u64 { 65_536u64 } else { cap })
+}
+
 /// Sets a temporary per-group memory ceiling across primaries during active cluster scale-down
 /// (`CLUSTER DRAINNODE`) so surviving pods never exceed `maxmemory`/cgroup limits when absorbing
 /// drained groups. Strictly a no-op under `NoEviction`.
@@ -2315,12 +2399,14 @@ pub fn SolenNode.evict_over_budget_tick(
     }
     let is_cluster = node.vsr_node.router.num_nodes > 1u8
 
-    // Fast scale-down pre-shrink pass: shrink any primary-owned group exceeding `drain_group_budget_bytes`
-    // so draining groups fit cleanly onto fewer surviving pods before checkpoint transfer.
+    let limit = eng_effective_maxmemory(node)
+
+    // Fast per-group pre-shrink pass: shrink any primary-owned group exceeding `drain_group_budget_bytes`
+    // or its voter-fair share (`eng_cluster_fair_group_cap`) so groups never overflow backup voters
+    // during 3->5 scale-up, 5-pod steady state, or 5->3 drain consolidation.
     let drain_evicts: u64 = 0u64
-    if is_cluster && node.drain_group_budget_bytes > 0u64 && !(is_volatile && now_ms < node.evict_tick_backoff_until_ms) {
+    if is_cluster && !(is_volatile && now_ms < node.evict_tick_backoff_until_ms) {
         let _ = eng_sync_inflight_mem(mut node)
-        let d_budget = node.drain_group_budget_bytes
         let d_bytes: u64 = 0u64
         let max_drain_evicts: u64 = 256u64
         let max_drain_bytes: u64 = 4u64 * 1_048_576u64
@@ -2334,6 +2420,15 @@ pub fn SolenNode.evict_over_budget_tick(
             if is_volatile && node.stores[si].ttl.tracked == 0u64 {
                 continue
             }
+            let target_cap: u64 = node.drain_group_budget_bytes
+            if eng_cluster_fair_group_cap(node, si, limit) is .Some(fc) {
+                if target_cap == 0u64 || fc < target_cap {
+                    target_cap = fc
+                }
+            }
+            if target_cap == 0u64 {
+                continue
+            }
             let inflight_ge = if si < node.pending_group_evict_bytes.len() {
                 node.pending_group_evict_bytes[si]
             } else {
@@ -2345,7 +2440,7 @@ pub fn SolenNode.evict_over_budget_tick(
                 eng_pending_evict_bytes_for_group(node, si.to_u16())
             }
             let cur_g = node.stores[si].table.memory_bytes()
-            while eng_sat_sub_u64(cur_g, inflight_ge + queued_ge) > d_budget
+            while eng_sat_sub_u64(cur_g, inflight_ge + queued_ge) > target_cap
                 && drain_evicts < max_drain_evicts
                 && d_bytes < max_drain_bytes
             {
@@ -2366,7 +2461,6 @@ pub fn SolenNode.evict_over_budget_tick(
         }
     }
 
-    let limit = eng_effective_maxmemory(node)
     if limit == 0u64 {
         return drain_evicts
     }
@@ -2440,6 +2534,7 @@ pub fn SolenNode.evict_over_budget_tick(
                     }
                 }
             } else {
+                let protect_hot = cur_mem <= limit + (limit / 2u64)
                 let best_idx: u64 = 0u64
                 let best_mem: u64 = 0u64
                 for si in 0u64..n_stores {
@@ -2447,6 +2542,13 @@ pub fn SolenNode.evict_over_budget_tick(
                         continue
                     }
                     let sm = node.stores[si].table.memory_bytes()
+                    if protect_hot {
+                        if eng_cluster_fair_group_cap(node, si, limit) is .Some(fc) {
+                            if sm <= fc / 2u64 {
+                                continue
+                            }
+                        }
+                    }
                     if sm > best_mem {
                         best_mem = sm
                         best_idx = si
@@ -2467,6 +2569,13 @@ pub fn SolenNode.evict_over_budget_tick(
                     for sidx in 0u64..n_stores {
                         if sidx == best_idx || !eng_store_can_cluster_evict(node, sidx) {
                             continue
+                        }
+                        if protect_hot {
+                            if eng_cluster_fair_group_cap(node, sidx, limit) is .Some(fc) {
+                                if node.stores[sidx].table.memory_bytes() <= fc / 2u64 {
+                                    continue
+                                }
+                            }
                         }
                         if eng_cluster_peek_victim_in_store(mut node, sidx, pol) is .Some(vkey) {
                             let eb = eng_entry_estimated_bytes(node.stores[sidx], vkey.view_of())
@@ -2671,12 +2780,17 @@ priv fn eng_ensure_memory(mut node: SolenNode, target_gid: u16, incoming_bytes: 
         }
         let base_grp_cap = !(pol is .NoEviction) && owned_groups > 1u64
         let base_grp_limit = (limit * 3u64) / 4u64
+        let fair_cap_opt = eng_cluster_fair_group_cap(node, t_gidx, limit)
         let has_drain_budget = !(pol is .NoEviction) && node.drain_group_budget_bytes > 0u64
-        let use_grp_cap = base_grp_cap || has_drain_budget
-        let grp_limit = if has_drain_budget && (!base_grp_cap || node.drain_group_budget_bytes < base_grp_limit) {
-            node.drain_group_budget_bytes
-        } else {
-            base_grp_limit
+        let use_grp_cap = base_grp_cap || fair_cap_opt.is_some() || has_drain_budget
+        let grp_limit: u64 = if base_grp_cap { base_grp_limit } else { limit }
+        if fair_cap_opt is .Some(fc) {
+            if fc < grp_limit {
+                grp_limit = fc
+            }
+        }
+        if has_drain_budget && node.drain_group_budget_bytes < grp_limit {
+            grp_limit = node.drain_group_budget_bytes
         }
         let eff_inflight_w = inflight_w + node.staged_write_resv_bytes
         let t_staged_w = if node.staged_write_resv_bytes > 0u64
@@ -2790,7 +2904,9 @@ priv fn eng_ensure_memory(mut node: SolenNode, target_gid: u16, incoming_bytes: 
                     return false
                 }
             } else {
-                // SIEVE / S3Fifo: try highest-memory primary store first, then fall back across other primary stores.
+                // SIEVE / S3Fifo: try highest-memory primary store first (respecting protected hot-key floor
+                // during N>RF rebalance), then fall back across other primary stores.
+                let protect_hot_w = fair_cap_opt.is_some() && cur_mem <= limit + (limit / 2u64)
                 let best_idx: u64 = t_gidx
                 let best_mem: u64 = 0u64
                 for si in 0u64..n_stores {
@@ -2798,6 +2914,13 @@ priv fn eng_ensure_memory(mut node: SolenNode, target_gid: u16, incoming_bytes: 
                         continue
                     }
                     let sm = node.stores[si].table.memory_bytes()
+                    if protect_hot_w {
+                        if eng_cluster_fair_group_cap(node, si, limit) is .Some(fc) {
+                            if sm <= fc / 2u64 {
+                                continue
+                            }
+                        }
+                    }
                     if sm > best_mem {
                         best_mem = sm
                         best_idx = si
@@ -2819,6 +2942,13 @@ priv fn eng_ensure_memory(mut node: SolenNode, target_gid: u16, incoming_bytes: 
                         if sidx == best_idx || !eng_store_can_cluster_evict(node, sidx) {
                             continue
                         }
+                        if protect_hot_w {
+                            if eng_cluster_fair_group_cap(node, sidx, limit) is .Some(fc) {
+                                if node.stores[sidx].table.memory_bytes() <= fc / 2u64 {
+                                    continue
+                                }
+                            }
+                        }
                         if eng_cluster_peek_victim_in_store(mut node, sidx, pol) is .Some(vkey) {
                             let eb = eng_entry_estimated_bytes(node.stores[sidx], vkey.view_of())
                             queued_freed += if eb > 0u64 { eb } else { 48u64 + vkey.len() }
@@ -2834,7 +2964,15 @@ priv fn eng_ensure_memory(mut node: SolenNode, target_gid: u16, incoming_bytes: 
                 }
             }
         }
-        let admitted = eng_sat_sub_u64(cur_mem + eff_inflight_w, inflight_e + queued_freed) + incoming_bytes <= limit
+        let pod_ok = eng_sat_sub_u64(cur_mem + eff_inflight_w, inflight_e + queued_freed) + incoming_bytes <= limit
+        let grp_now_ok = incoming_bytes <= grp_limit
+            && eng_sat_sub_u64(t_grp_raw, t_grp_ev_base + grp_ev_added) + incoming_bytes <= grp_limit
+        let is_allkeys = (pol is .Sieve) || (pol is .S3Fifo)
+        let admitted = pod_ok
+            || (fair_cap_opt.is_some()
+                && is_allkeys
+                && grp_now_ok
+                && cur_mem <= limit + (limit / 2u64))
         if admitted {
             node.staged_write_resv_gid = t_gidx.to_u16()
             node.staged_write_resv_bytes += incoming_bytes
