@@ -25516,13 +25516,64 @@ priv fn rx_cluster_deliver_waiter_reply(
 /// Resolves the current primary `node_id` for `group_id` from VSR group state or placement table.
 priv fn rx_cluster_primary_for_group(st: RxClusterState, group_id: u16) -> u16 {
     let gidx = group_id.to_u64()
-    if gidx < st.node.vsr_node.groups.len() && !st.node.vsr_node.groups[gidx].retired {
+    if gidx < st.node.vsr_node.groups.len()
+        && st.node.owns_group(gidx)
+        && !st.node.vsr_node.groups[gidx].retired
+    {
         return st.node.vsr_node.groups[gidx].primary_node_id()
     }
     if gidx < st.node.placement.groups.len() {
         return st.node.placement.groups[gidx].primary_node
     }
     st.self_node_id
+}
+
+/// Parses a `-MOVED <slot> <host>:<port>\r\n` RESP error and resolves the target peer's `node_id`
+/// matching BOTH host and port so it works identically on localhost and Kubernetes (shared `:6379`).
+priv fn rx_resolve_moved_node_id(pt: PlacementTable, resp: [u8]) -> Option<u16> {
+    if resp.len() < 11u64 || !std.bytes.eq(resp[0u64..7u64], b"-MOVED ") {
+        return .None
+    }
+    let end = resp.len()
+    while end > 0u64 && (resp[end - 1u64] == '\r' || resp[end - 1u64] == '\n') {
+        end -= 1u64
+    }
+    let space2_opt: Option<u64> = for i in 7u64..end {
+        if resp[i] == ' ' {
+            break .Some(i)
+        }
+    } else {
+        .None
+    }
+    let .Some(s2) = space2_opt else { return .None }
+    let colon_opt: Option<u64> = for i in 0u64..end {
+        let idx = end - 1u64 - i
+        if idx <= s2 {
+            break .None
+        }
+        if resp[idx] == ':' {
+            break .Some(idx)
+        }
+    } else {
+        .None
+    }
+    let .Some(cpos) = colon_opt else { return .None }
+    if cpos <= s2 + 1u64 || cpos + 1u64 >= end {
+        return .None
+    }
+    let host_bytes = resp[(s2 + 1u64)..cpos]
+    let .Ok(port_u64) = try parse_u64_bytes(resp[(cpos + 1u64)..end]) else { return .None }
+    if port_u64 == 0u64 || port_u64 > 65_535u64 {
+        return .None
+    }
+    let port = port_u64.to_u16()
+    for i in 0u64..pt.nodes.len() {
+        let sp = pt.nodes[i].spec
+        if sp.client_port == port && std.bytes.eq(std.bytes.of_str(sp.host).view_of(), host_bytes) {
+            return .Some(sp.node_id)
+        }
+    }
+    .None
 }
 
 /// Prepares disposable `"ASNP"` v3 snapshot temp files (`<dir>/s3-job-<job_id>-g<gid>.bin`) on
@@ -26620,7 +26671,7 @@ priv fn rx_cluster_exec_multislot_lua_routed(
 
     loop {
         let call_idx: u64 = 0u64
-        let need_remote: Option<(u16, RespCommand)> = .None
+        let need_remote: Option<(u16, u16, RespCommand)> = .None
         let prog_pass = base_prog.clone()
         let eval_res = lua_eval_program(move prog_pass, keys.view_of(), argv.view_of()) { sub_cmd =>
             if call_idx < cached_replies.len() {
@@ -26674,10 +26725,27 @@ priv fn rx_cluster_exec_multislot_lua_routed(
                             let gidx = gid0.to_u64()
                             let owner_core = if st.num_cores > 1u64 { gidx % st.num_cores } else { st.core_id }
                             if owner_core != st.core_id {
-                                let r = remote_core_exec(owner_core, sub_cmd)
-                                cached_replies.push(r.clone())
-                                call_idx += 1u64
-                                r
+                                let prim_nid = rx_cluster_primary_for_group(st, gid0)
+                                if prim_nid != st.self_node_id {
+                                    need_remote = .Some((gid0, prim_nid, sub_cmd.clone()))
+                                    rx_vec_copy(b"-ERR __SOLEN_YIELD_REMOTE__\r\n")
+                                } else {
+                                    let r = remote_core_exec(owner_core, sub_cmd.clone())
+                                    if rx_resolve_moved_node_id(st.node.placement, r.view_of()) is .Some(moved_nid) {
+                                        if moved_nid != st.self_node_id {
+                                            need_remote = .Some((gid0, moved_nid, sub_cmd.clone()))
+                                            rx_vec_copy(b"-ERR __SOLEN_YIELD_REMOTE__\r\n")
+                                        } else {
+                                            cached_replies.push(r.clone())
+                                            call_idx += 1u64
+                                            r
+                                        }
+                                    } else {
+                                        cached_replies.push(r.clone())
+                                        call_idx += 1u64
+                                        r
+                                    }
+                                }
                             } else {
                                 let is_local_prim = st.node.vsr_node.router.num_nodes <= 1u8
                                     || (gidx < st.node.vsr_node.groups.len()
@@ -26699,7 +26767,7 @@ priv fn rx_cluster_exec_multislot_lua_routed(
                                 } else {
                                     let prim_nid = rx_cluster_primary_for_group(st, gid0)
                                     if prim_nid != st.self_node_id {
-                                        need_remote = .Some((prim_nid, sub_cmd.clone()))
+                                        need_remote = .Some((gid0, prim_nid, sub_cmd.clone()))
                                         rx_vec_copy(b"-ERR __SOLEN_YIELD_REMOTE__\r\n")
                                     } else {
                                         let r = rx_vec_copy(b"-TRYAGAIN group primary unavailable during Lua\r\n")
@@ -26715,15 +26783,40 @@ priv fn rx_cluster_exec_multislot_lua_routed(
             }
         }
 
-        if move need_remote is .Some(rem_pair) {
-            let (prim_nid, rcmd) = move rem_pair
+        if move need_remote is .Some(rem_triple) {
+            let (rem_gid, prim_nid, rcmd) = move rem_triple
             if remote_hops >= 64u64 {
                 final_reply.clear()
                 resp_write_error(mut final_reply, "ERR multi-shard Lua exceeded max remote calls (64)")
                 break
             }
             remote_hops += 1u64
-            let remote_rep = rx_cluster_sync_remote_exec(st, prim_nid, rcmd)
+            let target_nid = prim_nid
+            let remote_rep = rx_cluster_sync_remote_exec(st, target_nid, rcmd)
+            let retry_local = false
+            for _redir in 0u64..2u64 {
+                if rx_resolve_moved_node_id(st.node.placement, remote_rep.view_of()) is .Some(redir_nid) {
+                    let rg = rem_gid.to_u64()
+                    if !st.node.owns_group(rg) && rg < st.node.placement.groups.len() {
+                        st.node.placement.groups[rg].primary_node = redir_nid
+                    }
+                    if redir_nid == st.self_node_id {
+                        if !st.node.owns_group(rg) {
+                            retry_local = true
+                        }
+                        break
+                    }
+                    if redir_nid != target_nid {
+                        target_nid = redir_nid
+                        remote_rep = rx_cluster_sync_remote_exec(st, target_nid, rcmd)
+                        continue
+                    }
+                }
+                break
+            }
+            if retry_local {
+                continue
+            }
             cached_replies.push(move remote_rep)
             continue
         }
@@ -34732,4 +34825,34 @@ test "reactor_cgroup_trim_tracker_backoff_none_and_force_hint" {
     assert !rx_cgroup_tracker_step(mut tr, .Some(389u64 * 1_048_576u64), 2u64, 6_300u64, false)
     assert tr.sample_after_trim_epoch == 2u64
     assert tr.cooldown_ms == RX_MALLOC_TRIM_BASE_MS
+}
+
+test "reactor_resolve_moved_node_id_matches_host_and_port" {
+    // Localhost peers distinguish by port.
+    let local_peers: Vec<PeerSpec> = [
+        PeerSpec { node_id: 0u16, host: "127.0.0.1", client_port: 26700u16, cluster_port: 36700u16 },
+        PeerSpec { node_id: 1u16, host: "127.0.0.1", client_port: 26701u16, cluster_port: 36701u16 },
+        PeerSpec { node_id: 2u16, host: "127.0.0.1", client_port: 26702u16, cluster_port: 36702u16 },
+    ]
+    let pt_local = PlacementTable.new_cluster(12u16, 3u8, local_peers)?
+    assert rx_resolve_moved_node_id(pt_local, b"-MOVED 2068 127.0.0.1:26702\r\n") == .Some(2u16)
+    assert rx_resolve_moved_node_id(pt_local, b"-MOVED 0 127.0.0.1:26700\r\n") == .Some(0u16)
+    assert rx_resolve_moved_node_id(pt_local, b"-MOVED 2068 10.0.0.2:26702\r\n") == .None
+
+    // Kubernetes peers share port 6379 and distinguish by host.
+    let k8s_peers: Vec<PeerSpec> = [
+        PeerSpec { node_id: 0u16, host: "solen-0.solen-headless.default.svc", client_port: 6379u16, cluster_port: 16379u16 },
+        PeerSpec { node_id: 1u16, host: "solen-1.solen-headless.default.svc", client_port: 6379u16, cluster_port: 16379u16 },
+        PeerSpec { node_id: 2u16, host: "solen-2.solen-headless.default.svc", client_port: 6379u16, cluster_port: 16379u16 },
+    ]
+    let pt_k8s = PlacementTable.new_cluster(12u16, 3u8, k8s_peers)?
+    assert rx_resolve_moved_node_id(pt_k8s, b"-MOVED 12182 solen-1.solen-headless.default.svc:6379\r\n") == .Some(1u16)
+    assert rx_resolve_moved_node_id(pt_k8s, b"-MOVED 12182 solen-2.solen-headless.default.svc:6379\r\n") == .Some(2u16)
+
+    // Non-MOVED and malformed replies return .None.
+    assert rx_resolve_moved_node_id(pt_k8s, b"+OK\r\n") == .None
+    assert rx_resolve_moved_node_id(pt_k8s, b"-ERR nope\r\n") == .None
+    assert rx_resolve_moved_node_id(pt_k8s, b"-MOVED 12182 solen-9.svc:6379\r\n") == .None
+    assert rx_resolve_moved_node_id(pt_k8s, b"-MOVED 12182 solen-1.solen-headless.default.svc:99999\r\n") == .None
+    assert rx_resolve_moved_node_id(pt_k8s, b"-MOVED 12182 nocolon\r\n") == .None
 }
