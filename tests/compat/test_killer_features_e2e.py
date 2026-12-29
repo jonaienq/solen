@@ -434,7 +434,24 @@ def test_cluster_features(bin_path: str):
             )
         for p in ports:
             wait_port(p, timeout=15.0)
-        time.sleep(2.0)
+        # Wait for all 3 pods to report CLUSTER READY before running cross-slot & Lua tests
+        rd_dl = time.monotonic() + 30.0
+        while time.monotonic() < rd_dl:
+            all_ok = True
+            for p in ports:
+                try:
+                    rc = RespClient("127.0.0.1", p, timeout=2.0)
+                    r = rc.cmd("CLUSTER", "READY")
+                    rc.close()
+                    if r != "OK":
+                        all_ok = False
+                        break
+                except Exception:
+                    all_ok = False
+                    break
+            if all_ok:
+                break
+            time.sleep(0.15)
 
         # 1. Cross-slot MSET / MGET / EXISTS / DEL spanning all 3 pods & all 12 groups!
         c0 = RespClient("127.0.0.1", 26700)
@@ -463,11 +480,17 @@ def test_cluster_features(bin_path: str):
         print("  [ok] CLUSTERSCAN walked 40/40 cross-cluster keys cleanly", flush=True)
 
         # 3. Transparent multi-shard Lua spanning multiple groups & pods!
-        lua_res = c0.cmd(
-            "EVAL",
-            "local a = redis.call('GET', KEYS[1]); local b = redis.call('GET', KEYS[2]); redis.call('SET', KEYS[3], a .. '+' .. b); return redis.call('GET', KEYS[3])",
-            "3", "xslot:key:0", "xslot:key:1", "xslot:key:2",
-        )
+        lua_res = None
+        for _ in range(10):
+            lua_res = c0.cmd(
+                "EVAL",
+                "local a = redis.call('GET', KEYS[1]); local b = redis.call('GET', KEYS[2]); redis.call('SET', KEYS[3], a .. '+' .. b); return redis.call('GET', KEYS[3])",
+                "3", "xslot:key:0", "xslot:key:1", "xslot:key:2",
+            )
+            if isinstance(lua_res, tuple) and len(lua_res) == 2 and lua_res[0] == "ERR" and ("MOVED " in lua_res[1] or "TRYAGAIN" in lua_res[1]):
+                time.sleep(0.15)
+                continue
+            break
         assert lua_res == b"val:0+val:1", f"multi-shard Lua failed: {lua_res!r}"
         print("  [ok] Transparent multi-shard Lua EVAL across pods/cores", flush=True)
 

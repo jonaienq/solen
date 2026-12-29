@@ -1554,6 +1554,7 @@ def _run_placement_mode(bin_path: str, mode: str, base_c: int, base_cl: int, bas
                 ("VCARD", manifest["vec_noquant_keys"] + manifest["vec_q8_keys"]),
                 ("XLEN", [k for k, _ in manifest["stream_keys"]]),
             ]
+            slot_map = cl.cluster_slots(0)
             for verb, items in probe_cmds:
                 for item in items:
                     if isinstance(item, tuple):
@@ -1563,17 +1564,29 @@ def _run_placement_mode(bin_path: str, mode: str, base_c: int, base_cl: int, bas
                         key = item
                         cmd = (verb, item)
                     sl = cl.cmd_on(0, "CLUSTER", "KEYSLOT", key)
-                    expected_port = group_for_slot(slot_map, sl)["primary_port"]
-                    owner_nid = cl.nid_by_port(expected_port)
-                    for nid in range(3):
-                        rep = cl.cmd_on(nid, *cmd)
-                        if nid == owner_nid:
-                            assert not is_err(rep), f"MOVED mode: owner pod {owner_nid} returned error for {cmd}: {rep!r}"
-                        else:
-                            expected_err = f"MOVED {sl} 127.0.0.1:{expected_port}"
-                            assert is_err(rep) and rep[1] == expected_err, (
-                                f"MOVED mode: non-owner pod {nid} for {cmd} expected {expected_err!r}, got {rep!r}"
-                            )
+                    for attempt in range(4):
+                        expected_port = group_for_slot(slot_map, sl)["primary_port"]
+                        owner_nid = cl.nid_by_port(expected_port)
+                        view_shifted = False
+                        for nid in range(3):
+                            rep = cl.cmd_on(nid, *cmd)
+                            if nid == owner_nid:
+                                if is_err(rep) and (rep[1].startswith("MOVED ") or "TRYAGAIN" in rep[1]) and attempt < 3:
+                                    view_shifted = True
+                                    break
+                                assert not is_err(rep), f"MOVED mode: owner pod {owner_nid} returned error for {cmd}: {rep!r}"
+                            else:
+                                expected_err = f"MOVED {sl} 127.0.0.1:{expected_port}"
+                                if is_err(rep) and (rep[1].startswith("MOVED ") or "TRYAGAIN" in rep[1]) and rep[1] != expected_err and attempt < 3:
+                                    view_shifted = True
+                                    break
+                                assert is_err(rep) and rep[1] == expected_err, (
+                                    f"MOVED mode: non-owner pod {nid} for {cmd} expected {expected_err!r}, got {rep!r}"
+                                )
+                        if not view_shifted:
+                            break
+                        time.sleep(0.15)
+                        slot_map = cl.cluster_slots(0)
             # Full semantic verification routed to primaries
             verify_extended_dataset(exec_fn, manifest, check_ttls=True)
 
@@ -1590,8 +1603,17 @@ def _run_placement_mode(bin_path: str, mode: str, base_c: int, base_cl: int, bas
             print(f"  [ok] moved mode: exact -MOVED & direct primary hits across 12 groups / 3 pods / 8 types (DBSIZE={expected_n}x3)", flush=True)
         else:
             # PROXY mode: querying ANY pod (0, 1, 2) transparently returns the exact same data!
+            def _proxy_cmd(target_nid: int, *a: Any) -> Any:
+                dl = time.monotonic() + 5.0
+                while True:
+                    r = cl.cmd_on(target_nid, *a)
+                    if is_err(r) and "TRYAGAIN" in r[1] and time.monotonic() < dl:
+                        time.sleep(0.05)
+                        continue
+                    return r
+
             for nid in range(3):
-                verify_extended_dataset(lambda *a, _n=nid: cl.cmd_on(_n, *a), manifest, check_ttls=True)
+                verify_extended_dataset(lambda *a, _n=nid: _proxy_cmd(_n, *a), manifest, check_ttls=True)
 
             # SCAN on pod 0 must return 100% of keys across all 3 pods!
             seen: Set[str] = set()
@@ -1841,6 +1863,13 @@ def _verify_rdbload_into_fresh_cluster(
             tgt.start_pod(nid, peer_ids=[0, 1, 2], join=False)
         tgt.wait_ready([0, 1, 2], timeout=35.0)
 
+        # Wait for all 3 restarted pods to apply committed WAL entries after CLUSTER READY
+        deadline = time.monotonic() + 15.0
+        while time.monotonic() < deadline:
+            sizes_after = [_dbsize_ready(nid) for nid in range(3)]
+            if all(s == expected_dbsize for s in sizes_after):
+                break
+            time.sleep(0.1)
         sizes_after = [_dbsize_ready(nid) for nid in range(3)]
         assert all(s == expected_dbsize for s in sizes_after), (
             f"post-kill9 DBSIZE mismatch after RDBLOAD({src_label}): {sizes_after} != {expected_dbsize}"
