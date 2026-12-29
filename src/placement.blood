@@ -9,11 +9,13 @@ pub enum NodeStatus {
     Left,
 }
 
-/// Cluster pod entry pairing static network identity with dynamic cloud lifecycle state.
+/// Cluster pod entry pairing static network identity with dynamic cloud lifecycle state
+/// and optional key-value locality string (e.g. `"region=us-east-1,zone=us-east-1a"`).
 @derive(Eq, Show)
 pub struct ClusterNode {
     pub spec: PeerSpec
     pub status: NodeStatus
+    pub locality: str = ""
 }
 
 /// Safe 3-step zero-data-loss replica replacement state machine for one Multi-VSR+ group.
@@ -58,6 +60,7 @@ pub enum PlacementError {
     UnknownGroup,
     GroupBusy,
     SlotOutOfRange,
+    InvalidLocality,
 }
 
 /// Control-plane actions emitted by `PlacementTable` transitions for the cluster bus and pod runtime.
@@ -116,6 +119,112 @@ priv fn pl_has_distinct_u16(xs: [u16]) -> bool {
         }
     }
     true
+}
+
+priv fn pl_has_str(xs: [str], val: str) -> bool {
+    for i in 0u64..xs.len() {
+        if xs[i] == val {
+            return true
+        }
+    }
+    false
+}
+
+/// Extracts the availability zone identifier from a key-value locality string
+/// (e.g. `"region=us-east-1,zone=us-east-1a"` -> `"us-east-1a"`, bare `"az-a"` -> `"az-a"`,
+/// `""` -> `""`, or falls back to the trimmed string when `rack=`/`region=` has no `zone=`).
+pub fn pl_extract_zone(locality: str) -> str {
+    let trimmed = locality.trim()
+    if trimmed.is_empty() {
+        return ""
+    }
+    let parts = trimmed.split(",")
+    for i in 0u64..parts.len() {
+        let entry = parts[i].trim()
+        if entry.is_empty() {
+            continue
+        }
+        if (try std.text.split_once(entry, "=")) is .Ok(eq) {
+            let k = eq.before.trim()
+            let v = eq.after.trim()
+            if std.text.eq_ignore_ascii_case(k, "zone") && !v.is_empty() {
+                return v
+            }
+        }
+    }
+    trimmed
+}
+
+/// Counts distinct non-empty availability zones across all non-Failed, non-Left nodes.
+priv fn pl_distinct_active_zones(pt: PlacementTable) -> u64 {
+    let zones: Vec<str> = []
+    for i in 0u64..pt.nodes.len() {
+        let st = pt.nodes[i].status
+        if st == NodeStatus.Left || st == NodeStatus.Failed {
+            continue
+        }
+        let z = pl_extract_zone(pt.nodes[i].locality)
+        if !z.is_empty() && !pl_has_str(zones.view_of(), z) {
+            zones.push(move z)
+        }
+    }
+    zones.len()
+}
+
+/// Counts distinct non-empty availability zones represented in `voters`.
+priv fn pl_count_distinct_zones_in(pt: PlacementTable, voters: [u16]) -> u64 {
+    let zones: Vec<str> = []
+    for i in 0u64..voters.len() {
+        let z = pt.node_zone(voters[i])
+        if !z.is_empty() && !pl_has_str(zones.view_of(), z) {
+            zones.push(move z)
+        }
+    }
+    zones.len()
+}
+
+/// Counts distinct non-empty availability zones in `(voters \ {remove_node}) ∪ {add_node}`.
+priv fn pl_count_distinct_zones_with_swap(
+    pt: PlacementTable,
+    voters: [u16],
+    remove_node: u16,
+    add_node: u16,
+) -> u64 {
+    let zones: Vec<str> = []
+    for i in 0u64..voters.len() {
+        let v = voters[i]
+        if v == remove_node {
+            continue
+        }
+        let z = pt.node_zone(v)
+        if !z.is_empty() && !pl_has_str(zones.view_of(), z) {
+            zones.push(move z)
+        }
+    }
+    let az = pt.node_zone(add_node)
+    if !az.is_empty() && !pl_has_str(zones.view_of(), az) {
+        zones.push(move az)
+    }
+    zones.len()
+}
+
+/// Returns `true` if `node_id` has a non-empty zone that appears `>= 2` times in `voters`.
+priv fn pl_zone_is_duplicate_in(pt: PlacementTable, voters: [u16], node_id: u16) -> bool {
+    let target = pt.node_zone(node_id)
+    if target.is_empty() {
+        return false
+    }
+    let cnt: u64 = 0u64
+    for i in 0u64..voters.len() {
+        let vz = pt.node_zone(voters[i])
+        if vz == target {
+            cnt += 1u64
+            if cnt >= 2u64 {
+                return true
+            }
+        }
+    }
+    false
 }
 
 priv fn pl_find_node_index(pt: PlacementTable, node_id: u16) -> Option<u64> {
@@ -346,9 +455,26 @@ priv fn pl_schedule_drain_for_group(
         return false
     }
 
-    // Pick the least-loaded Active node not already in this group's voter set.
+    // Pick the least-loaded Active node not already in this group's voter set,
+    // preferring candidates whose zone is not already represented among remaining voters.
+    let locality_aware = pl_distinct_active_zones(pt) >= 2u64
+    let rem_zones: Vec<str> = []
+    if locality_aware {
+        for vi in 0u64..pt.groups[gidx].voters.len() {
+            let v = pt.groups[gidx].voters[vi]
+            if v == remove_node {
+                continue
+            }
+            let z = pt.node_zone(v)
+            if !z.is_empty() && !pl_has_str(rem_zones.view_of(), z) {
+                rem_zones.push(move z)
+            }
+        }
+    }
+
     let found_add: bool = false
     let add_node: u16 = 0u16
+    let best_fresh: bool = false
     let best_rep: u64 = std.u64.MAX
     let best_prim: u64 = std.u64.MAX
     for ni in 0u64..pt.nodes.len() {
@@ -359,15 +485,23 @@ priv fn pl_schedule_drain_for_group(
         if pl_has_u16(pt.groups[gidx].voters.view_of(), cand) {
             continue
         }
+        let fresh = if locality_aware {
+            let cz = pl_extract_zone(pt.nodes[ni].locality)
+            !cz.is_empty() && !pl_has_str(rem_zones.view_of(), cz)
+        } else {
+            false
+        }
         let rep = pl_projected_replica_count(pt, cand)
         let prim = pl_projected_primary_count(pt, cand)
         let better = !found_add
-            || rep < best_rep
-            || (rep == best_rep && prim < best_prim)
-            || (rep == best_rep && prim == best_prim && cand < add_node)
+            || (fresh && !best_fresh)
+            || (fresh == best_fresh && rep < best_rep)
+            || (fresh == best_fresh && rep == best_rep && prim < best_prim)
+            || (fresh == best_fresh && rep == best_rep && prim == best_prim && cand < add_node)
         if better {
             found_add = true
             add_node = cand
+            best_fresh = fresh
             best_rep = rep
             best_prim = prim
         }
@@ -392,6 +526,152 @@ priv fn pl_schedule_drain_for_group(
     true
 }
 
+/// Locality-aware variant of `pl_schedule_rebalance_for_group` used when `>= 2` distinct
+/// availability zones exist. Evaluates `(add_node, remove_node)` pairs to repair duplicate-zone
+/// groups, spread overloaded primaries, and equalize replica counts without reducing zone spread.
+priv fn pl_schedule_rebalance_for_group_locality(
+    mut pt: PlacementTable,
+    gidx: u64,
+    allow_balanced_primary_move: bool,
+    mut actions: Vec<PlacementAction>,
+) -> bool {
+    let active_count = pl_count_active_nodes(pt)
+    if active_count <= pt.replication_factor.to_u64() {
+        return false
+    }
+
+    let ideal_primaries = pt.num_groups.to_u64() / active_count
+    let cur_primary = pt.groups[gidx].primary_node
+    let old_dz = pl_count_distinct_zones_in(pt, pt.groups[gidx].voters.view_of())
+
+    let found: bool = false
+    let best_add: u16 = 0u16
+    let best_rem: u16 = 0u16
+    let best_repair: bool = false
+    let best_prim_spread: bool = false
+    let best_rem_dup: bool = false
+    let best_add_rep: u64 = std.u64.MAX
+    let best_rem_rep: u64 = 0u64
+    let best_add_prim: u64 = std.u64.MAX
+    let best_rem_prim: u64 = 0u64
+
+    for ni in 0u64..pt.nodes.len() {
+        if pt.nodes[ni].status != NodeStatus.Active {
+            continue
+        }
+        let cand = pt.nodes[ni].spec.node_id
+        if pl_has_u16(pt.groups[gidx].voters.view_of(), cand) {
+            continue
+        }
+        let add_rep = pl_projected_replica_count(pt, cand)
+        let add_prim = pl_projected_primary_count(pt, cand)
+
+        for vi in 0u64..pt.groups[gidx].voters.len() {
+            let v = pt.groups[gidx].voters[vi]
+            if !pl_is_node_active(pt, v) {
+                continue
+            }
+            let rem_rep = pl_projected_replica_count(pt, v)
+            let rem_prim = pl_projected_primary_count(pt, v)
+            let new_dz = pl_count_distinct_zones_with_swap(
+                pt,
+                pt.groups[gidx].voters.view_of(),
+                v,
+                cand,
+            )
+            if new_dz < old_dz {
+                continue
+            }
+
+            let is_repair = new_dz > old_dz
+            let is_load_move = rem_rep > add_rep + 1u64
+            if !is_repair && !is_load_move {
+                continue
+            }
+
+            let is_prim_spread = v == cur_primary
+                && is_load_move
+                && rem_prim > ideal_primaries
+                && add_prim < ideal_primaries
+            if !allow_balanced_primary_move && v == cur_primary && !is_prim_spread {
+                continue
+            }
+
+            let rem_dup = pl_zone_is_duplicate_in(pt, pt.groups[gidx].voters.view_of(), v)
+
+            let better = !found
+                || (is_repair && !best_repair)
+                || (is_repair == best_repair && is_prim_spread && !best_prim_spread)
+                || (is_repair == best_repair
+                    && is_prim_spread == best_prim_spread
+                    && rem_dup
+                    && !best_rem_dup)
+                || (is_repair == best_repair
+                    && is_prim_spread == best_prim_spread
+                    && rem_dup == best_rem_dup
+                    && add_rep < best_add_rep)
+                || (is_repair == best_repair
+                    && is_prim_spread == best_prim_spread
+                    && rem_dup == best_rem_dup
+                    && add_rep == best_add_rep
+                    && rem_rep > best_rem_rep)
+                || (is_repair == best_repair
+                    && is_prim_spread == best_prim_spread
+                    && rem_dup == best_rem_dup
+                    && add_rep == best_add_rep
+                    && rem_rep == best_rem_rep
+                    && add_prim < best_add_prim)
+                || (is_repair == best_repair
+                    && is_prim_spread == best_prim_spread
+                    && rem_dup == best_rem_dup
+                    && add_rep == best_add_rep
+                    && rem_rep == best_rem_rep
+                    && add_prim == best_add_prim
+                    && rem_prim > best_rem_prim)
+                || (is_repair == best_repair
+                    && is_prim_spread == best_prim_spread
+                    && rem_dup == best_rem_dup
+                    && add_rep == best_add_rep
+                    && rem_rep == best_rem_rep
+                    && add_prim == best_add_prim
+                    && rem_prim == best_rem_prim
+                    && (cand < best_add || (cand == best_add && v < best_rem)))
+
+            if better {
+                found = true
+                best_add = cand
+                best_rem = v
+                best_repair = is_repair
+                best_prim_spread = is_prim_spread
+                best_rem_dup = rem_dup
+                best_add_rep = add_rep
+                best_rem_rep = rem_rep
+                best_add_prim = add_prim
+                best_rem_prim = rem_prim
+            }
+        }
+    }
+
+    if !found {
+        return false
+    }
+
+    let gid = pt.groups[gidx].group_id
+    pt.groups[gidx].learner = .Some(best_add)
+    pt.groups[gidx].reconfig = GroupReconfig.CatchingUpLearner {
+        add_node: best_add,
+        remove_node: best_rem,
+        synced_ops: 0u64,
+        target_ops: 1u64,
+    }
+    actions.push(PlacementAction.StartLearnerSync {
+        group_id: gid,
+        from_primary: cur_primary,
+        learner_node: best_add,
+    })
+    true
+}
+
 /// Schedules one balanced replica swap on `pt.groups[gidx]` when `Active` replica counts differ
 /// by more than 1 (`proj_rep(remove) > proj_rep(add) + 1`), strictly decreasing load variance.
 priv fn pl_schedule_rebalance_for_group(
@@ -402,6 +682,14 @@ priv fn pl_schedule_rebalance_for_group(
 ) -> bool {
     if !(pt.groups[gidx].reconfig is .Stable) {
         return false
+    }
+    if pl_distinct_active_zones(pt) >= 2u64 {
+        return pl_schedule_rebalance_for_group_locality(
+            mut pt,
+            gidx,
+            allow_balanced_primary_move,
+            mut actions,
+        )
     }
     let active_count = pl_count_active_nodes(pt)
     if active_count <= pt.replication_factor.to_u64() {
@@ -702,6 +990,334 @@ pub fn PlacementTable.new_cluster(
     }
 }
 
+/// Sets the locality string for `node_id` in the placement table.
+pub fn PlacementTable.set_node_locality(mut pt: PlacementTable, node_id: u16, locality: str) {
+    if pl_find_node_index(pt, node_id) is .Some(idx) {
+        pt.nodes[idx].locality = locality.clone()
+    }
+}
+
+/// Returns the extracted availability zone for `node_id` (or `""` if unknown or unset).
+pub fn PlacementTable.node_zone(pt: PlacementTable, node_id: u16) -> str {
+    match pl_find_node_index(pt, node_id) {
+        .Some(idx) => pl_extract_zone(pt.nodes[idx].locality),
+        .None => "",
+    }
+}
+
+/// Recomputes initial group voter assignments to spread replicas across distinct availability
+/// zones while balancing primaries and per-pod replica counts.
+///
+/// When fewer than 2 distinct non-empty zones exist across active nodes (including when all
+/// localities are empty), this is a no-op that preserves exact ordinal-stride placement.
+pub fn PlacementTable.recompute_initial_voters_for_locality(mut pt: PlacementTable) {
+    if pl_distinct_active_zones(pt) < 2u64 {
+        return
+    }
+    let rf = pt.replication_factor.to_u64()
+    if rf == 0u64 || pt.groups.is_empty() {
+        return
+    }
+
+    let active_ids: Vec<u16> = []
+    let active_zones: Vec<str> = []
+    for i in 0u64..pt.nodes.len() {
+        if pt.nodes[i].status == NodeStatus.Active {
+            active_ids.push(pt.nodes[i].spec.node_id)
+            active_zones.push(pl_extract_zone(pt.nodes[i].locality))
+        }
+    }
+    let n = active_ids.len()
+    if n <= rf {
+        return
+    }
+
+    let ng = pt.groups.len()
+    let voter_counts: Vec<u64> = Vec.filled<u64>(n, 0u64)
+
+    // Pre-assign primaries round-robin across all Active nodes and pre-count them so follower
+    // selection balances total hosted voters cleanly across every pod and zone.
+    for g in 0u64..ng {
+        let pidx = g % n
+        voter_counts[pidx] += 1u64
+    }
+
+    for g in 0u64..ng {
+        let pidx = g % n
+        let primary_id = active_ids[pidx]
+        let voters: Vec<u16> = Vec.with_capacity<u16>(rf)
+        voters.push(primary_id)
+
+        let used_zones: Vec<str> = Vec.with_capacity<str>(rf)
+        if !active_zones[pidx].is_empty() {
+            used_zones.push(active_zones[pidx].clone())
+        }
+
+        for _ in 1u64..rf {
+            let found: bool = false
+            let best_ci: u64 = 0u64
+            let best_fresh: bool = false
+            let best_nonempty: bool = false
+            let best_cnt: u64 = std.u64.MAX
+
+            for step in 0u64..n {
+                // Start scan after primary index so ties preserve clockwise ordinal stride.
+                let ci = (pidx + 1u64 + step) % n
+                let cid = active_ids[ci]
+                if pl_has_u16(voters.view_of(), cid) {
+                    continue
+                }
+                let nonempty = !active_zones[ci].is_empty()
+                let fresh = nonempty && !pl_has_str(used_zones.view_of(), active_zones[ci])
+                let cnt = voter_counts[ci]
+
+                let better = !found
+                    || (fresh && !best_fresh)
+                    || (fresh == best_fresh && nonempty && !best_nonempty)
+                    || (fresh == best_fresh && nonempty == best_nonempty && cnt < best_cnt)
+                if better {
+                    found = true
+                    best_ci = ci
+                    best_fresh = fresh
+                    best_nonempty = nonempty
+                    best_cnt = cnt
+                }
+            }
+
+            if found {
+                voters.push(active_ids[best_ci])
+                voter_counts[best_ci] += 1u64
+                if !active_zones[best_ci].is_empty()
+                    && !pl_has_str(used_zones.view_of(), active_zones[best_ci])
+                {
+                    used_zones.push(active_zones[best_ci].clone())
+                }
+            }
+        }
+
+        pt.groups[g].primary_node = primary_id
+        pt.groups[g].voters = move voters
+        pt.groups[g].learner = .None
+        pt.groups[g].reconfig = GroupReconfig.Stable
+    }
+}
+
+/// Builds a multi-pod `PlacementTable` with per-node key-value locality strings
+/// (e.g. `"region=us-east-1,zone=us-east-1a"`). When `>= 2` distinct availability zones are
+/// present, distributes primaries round-robin and spreads each group's voters across distinct
+/// zones while balancing per-pod replica counts. When all zones are empty (or `< 2` distinct),
+/// preserves exact ordinal-stride placement.
+pub fn PlacementTable.new_with_localities(
+    peers: Vec<PeerSpec>,
+    localities: Vec<(u16, str)>,
+    num_groups: u32,
+    target_rf: u32,
+) -> PlacementTable {
+    let n = peers.len()
+    let g_u16 = if num_groups == 0u32 {
+        1u16
+    } else if num_groups > 65_535u32 {
+        65_535u16
+    } else {
+        num_groups.to_u16()
+    }
+    let eff_rf_u64 = if target_rf == 0u32 {
+        1u64
+    } else if target_rf.to_u64() > n {
+        n
+    } else {
+        target_rf.to_u64()
+    }
+    let rf_u8 = if eff_rf_u64 > 255u64 { 255u8 } else { eff_rf_u64.to_u8() }
+    if n == 0u64 || rf_u8 == 0u8 {
+        return PlacementTable {
+            epoch: 1u64,
+            replication_factor: rf_u8,
+            num_groups: g_u16,
+            nodes: [],
+            groups: [],
+        }
+    }
+
+    let pt = match try PlacementTable.new_cluster(g_u16, rf_u8, peers.clone()) {
+        .Ok(table) => table,
+        .Err(_) => {
+            let uniq: Vec<PeerSpec> = Vec.with_capacity<PeerSpec>(n)
+            for i in 0u64..n {
+                let dup: bool = for j in 0u64..uniq.len() {
+                    if uniq[j].node_id == peers[i].node_id {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if !dup {
+                    uniq.push(peers[i].clone())
+                }
+            }
+            let u_rf_u64 = if eff_rf_u64 > uniq.len() { uniq.len() } else { eff_rf_u64 }
+            let u_rf_u8 = if u_rf_u64 > 255u64 { 255u8 } else { u_rf_u64.to_u8() }
+            match try PlacementTable.new_cluster(g_u16, u_rf_u8, move uniq) {
+                .Ok(t2) => t2,
+                .Err(_) => return PlacementTable {
+                    epoch: 1u64,
+                    replication_factor: u_rf_u8,
+                    num_groups: g_u16,
+                    nodes: [],
+                    groups: [],
+                },
+            }
+        },
+    }
+
+    for i in 0u64..localities.len() {
+        pt.set_node_locality(localities[i].0, localities[i].1)
+    }
+    pt.recompute_initial_voters_for_locality()
+    pt
+}
+
+/// Computes the deterministic target voter list for every group across `target_nodes`.
+/// When `>= 2` distinct non-empty availability zones exist among `target_nodes`, selects voters
+/// across distinct zones while balancing primary and total replica counts (matching
+/// `recompute_initial_voters_for_locality`). Otherwise preserves ordinal-stride placement
+/// `target_nodes[(g * rf + k) % n_tgt]`.
+pub fn PlacementTable.target_voters_for_nodes(
+    pt: PlacementTable,
+    target_nodes: [u16],
+) -> Vec<Vec<u16>> {
+    let ng = pt.groups.len()
+    let rf = pt.replication_factor.to_u64()
+    let n_tgt = target_nodes.len()
+    let result: Vec<Vec<u16>> = Vec.with_capacity<Vec<u16>>(ng)
+    if n_tgt < rf || rf == 0u64 {
+        return result
+    }
+
+    let zones: Vec<str> = Vec.with_capacity<str>(n_tgt)
+    let distinct_zones: Vec<str> = []
+    for i in 0u64..n_tgt {
+        let z = pt.node_zone(target_nodes[i])
+        if !z.is_empty() && !pl_has_str(distinct_zones.view_of(), z) {
+            distinct_zones.push(z.clone())
+        }
+        zones.push(move z)
+    }
+
+    if distinct_zones.len() < 2u64 {
+        for g in 0u64..ng {
+            let want_v: Vec<u16> = Vec.with_capacity<u16>(rf)
+            for k in 0u64..rf {
+                want_v.push(target_nodes[(g * rf + k) % n_tgt])
+            }
+            result.push(move want_v)
+        }
+        return result
+    }
+
+    let voter_counts: Vec<u64> = Vec.filled<u64>(n_tgt, 0u64)
+    for g in 0u64..ng {
+        let pidx = g % n_tgt
+        voter_counts[pidx] += 1u64
+    }
+
+    for g in 0u64..ng {
+        let pidx = g % n_tgt
+        let primary_id = target_nodes[pidx]
+        let voters: Vec<u16> = Vec.with_capacity<u16>(rf)
+        voters.push(primary_id)
+
+        let used_zones: Vec<str> = Vec.with_capacity<str>(rf)
+        if !zones[pidx].is_empty() {
+            used_zones.push(zones[pidx].clone())
+        }
+
+        for _ in 1u64..rf {
+            let found: bool = false
+            let best_ci: u64 = 0u64
+            let best_fresh: bool = false
+            let best_nonempty: bool = false
+            let best_cnt: u64 = std.u64.MAX
+
+            for step in 0u64..n_tgt {
+                let ci = (pidx + 1u64 + step) % n_tgt
+                let cid = target_nodes[ci]
+                if pl_has_u16(voters.view_of(), cid) {
+                    continue
+                }
+                let nonempty = !zones[ci].is_empty()
+                let fresh = nonempty && !pl_has_str(used_zones.view_of(), zones[ci])
+                let cnt = voter_counts[ci]
+
+                let better = !found
+                    || (fresh && !best_fresh)
+                    || (fresh == best_fresh && nonempty && !best_nonempty)
+                    || (fresh == best_fresh && nonempty == best_nonempty && cnt < best_cnt)
+                    || (fresh == best_fresh
+                        && nonempty == best_nonempty
+                        && cnt == best_cnt
+                        && cid < target_nodes[best_ci])
+                if better {
+                    found = true
+                    best_ci = ci
+                    best_fresh = fresh
+                    best_nonempty = nonempty
+                    best_cnt = cnt
+                }
+            }
+
+            if found {
+                voters.push(target_nodes[best_ci])
+                voter_counts[best_ci] += 1u64
+                if !zones[best_ci].is_empty()
+                    && !pl_has_str(used_zones.view_of(), zones[best_ci])
+                {
+                    used_zones.push(zones[best_ci].clone())
+                }
+            }
+        }
+        result.push(move voters)
+    }
+    result
+}
+
+/// Counts Multi-VSR+ groups that currently have fewer than `replication_factor` `Active` voters.
+pub fn PlacementTable.underreplicated_group_count(pt: PlacementTable) -> u64 {
+    let target = pt.replication_factor.to_u64()
+    let count: u64 = 0u64
+    for gi in 0u64..pt.groups.len() {
+        let active_voters: u64 = 0u64
+        for vi in 0u64..pt.groups[gi].voters.len() {
+            if pl_is_node_active(pt, pt.groups[gi].voters[vi]) {
+                active_voters += 1u64
+            }
+        }
+        if active_voters < target {
+            count += 1u64
+        }
+    }
+    count
+}
+
+/// Counts Multi-VSR+ groups with an active non-`Stable` reconfiguration in progress.
+pub fn PlacementTable.reconfiguring_group_count(pt: PlacementTable) -> u64 {
+    let rf = pt.replication_factor.to_u64()
+    let is_cluster = pt.nodes.len() > 1u64
+    let count: u64 = 0u64
+    for gi in 0u64..pt.groups.len() {
+        if !(pt.groups[gi].reconfig is .Stable) {
+            count += 1u64
+        } else if is_cluster
+            && rf > 0u64
+            && !pt.groups[gi].voters.is_empty()
+            && pt.groups[gi].voters.len() != rf
+        {
+            count += 1u64
+        }
+    }
+    count
+}
+
 /// Maps a Redis CRC16 hash-slot (`0..16384`) to its owning Multi-VSR+ group ID.
 pub fn PlacementTable.group_for_slot(pt: PlacementTable, slot: u16) -> u16 {
     let g_count = if pt.num_groups == 0u16 { 1u16 } else { pt.num_groups }
@@ -807,11 +1423,12 @@ pub fn PlacementTable.all_slots_covered(pt: PlacementTable) -> bool {
     cursor == vsr.REDIS_HASH_SLOTS
 }
 
-/// Adds `new_peers` as `NodeStatus.Active` and plans balanced replica migrations so groups spread
-/// evenly across all active pods. Emits `PlacementAction.StartLearnerSync` for each scheduled group.
-pub fn PlacementTable.scale_up_add_nodes(
+/// Adds `new_peers` as `NodeStatus.Active`, applies per-node `localities`, and plans balanced
+/// locality-aware replica migrations so groups spread evenly across all active pods and zones.
+pub fn PlacementTable.scale_up_add_nodes_with_localities(
     mut pt: PlacementTable,
     move new_peers: Vec<PeerSpec>,
+    localities: Vec<(u16, str)>,
     mut actions: Vec<PlacementAction>,
 ) -> u64 fails { PlacementError } {
     // Fail-closed validation before mutating cluster state.
@@ -844,10 +1461,33 @@ pub fn PlacementTable.scale_up_add_nodes(
         }
     }
 
+    for i in 0u64..localities.len() {
+        pt.set_node_locality(localities[i].0, localities[i].1)
+    }
+
     if added_any {
         pt.epoch += 1u64
     }
 
+    pl_schedule_rebalance_steps(mut pt, mut actions)
+}
+
+/// Adds `new_peers` as `NodeStatus.Active` and plans balanced replica migrations so groups spread
+/// evenly across all active pods. Emits `PlacementAction.StartLearnerSync` for each scheduled group.
+pub fn PlacementTable.scale_up_add_nodes(
+    mut pt: PlacementTable,
+    move new_peers: Vec<PeerSpec>,
+    mut actions: Vec<PlacementAction>,
+) -> u64 fails { PlacementError } {
+    let empty_locs: Vec<(u16, str)> = []
+    pt.scale_up_add_nodes_with_localities(move new_peers, empty_locs, mut actions)?
+}
+
+/// Plans balanced replica migrations for all `Stable` groups when no nodes are draining.
+pub fn PlacementTable.plan_rebalance(
+    mut pt: PlacementTable,
+    mut actions: Vec<PlacementAction>,
+) -> u64 {
     pl_schedule_rebalance_steps(mut pt, mut actions)
 }
 
@@ -1156,6 +1796,15 @@ pub fn PlacementTable.format_cluster_nodes(pt: PlacementTable, self_node_id: u16
 
 /// Formats standard Valkey/Redis `CLUSTER INFO` key-value telemetry.
 pub fn PlacementTable.format_cluster_info(pt: PlacementTable) -> str {
+    pt.format_cluster_info_with_reconf(pt.reconfiguring_group_count())
+}
+
+/// Formats standard Valkey/Redis `CLUSTER INFO` key-value telemetry with an explicit
+/// `reconfiguring_groups` count (combining placement table and live reactor swap state).
+pub fn PlacementTable.format_cluster_info_with_reconf(
+    pt: PlacementTable,
+    reconfiguring_groups: u64,
+) -> str {
     let quorum = vsr.quorum_size(pt.replication_factor)
     let slots_assigned: u64 = 0u64
     let slots_ok: u64 = 0u64
@@ -1214,5 +1863,10 @@ pub fn PlacementTable.format_cluster_info(pt: PlacementTable) -> str {
     out.push("\r\ncluster_my_epoch:")
     std.text.push_u64(mut out, pt.epoch)
     out.push("\r\ncluster_stats_messages_sent:0\r\ncluster_stats_messages_received:0\r\n")
+    out.push("cluster_underreplicated_groups:")
+    std.text.push_u64(mut out, pt.underreplicated_group_count())
+    out.push("\r\ncluster_reconfiguring_groups:")
+    std.text.push_u64(mut out, reconfiguring_groups)
+    out.push("\r\n")
     out
 }

@@ -74,6 +74,13 @@ pub const ADMIN_OVR_KSE: u32 = 8u32
 pub const ADMIN_OVR_SLOWLOG: u32 = 16u32
 pub const ADMIN_OVR_TUNING: u32 = 32u32
 pub const ADMIN_OVR_FUNCS: u32 = 64u32
+pub const ADMIN_OVR_UPGRADE: u32 = 128u32
+
+/// Minimum supported cluster protocol/format version during rolling upgrades.
+pub const SOLEN_CLUSTER_VERSION_MIN: u32 = 1u32
+
+/// Maximum supported cluster protocol/format version (enabled via `CLUSTER UPGRADE FINALIZE`).
+pub const SOLEN_CLUSTER_VERSION_MAX: u32 = 2u32
 
 /// Rotating bucket scan budget per `on_tick` when `field_ttl_keys` reaches `ENG_MAX_FIELD_TTL_KEYS`.
 priv const ENG_FIELD_TTL_OVERFLOW_BUCKETS_PER_TICK: u64 = 4u64
@@ -271,6 +278,14 @@ pub struct SolenNode {
     pub total_expired: u64
     pub core_id: u64
     pub shard_cores: u64
+    pub disk_stalled: bool
+    pub epoch0_mismatch: bool
+    pub reactor_tick_lag_ms: u64
+    pub shed_streak: u64
+    pub shed_ticks_total: u64
+    pub live_reconfiguring_groups: u64
+    pub cluster_version: u32
+    pub preserve_downgrade_version: u32
     priv pending: Vec<PendingWaiter>
     priv pending_reads: Vec<PendingReadWaiter>
     priv multi_queues: Map<u64, Vec<RespCommand>>
@@ -320,6 +335,7 @@ priv fn eng_durability_to_commit_mode(d: DurabilityMode) -> vsr.CommitMode {
     }
 }
 
+@inline
 priv fn eng_is_expired(meta: EntryMeta, now_ms: u64) -> bool {
     meta.expire_at_ms > NO_EXPIRE && meta.expire_at_ms <= now_ms
 }
@@ -682,6 +698,7 @@ priv fn eng_table_hash(store: GroupStore, key: [u8]) -> u64 {
 }
 
 /// Touches SIEVE metadata only when eviction (`maxmemory`) is enabled.
+@inline
 priv fn eng_maybe_touch(mut node: SolenNode, gidx: u64, loc: (u64, u64, u64)) {
     if node.config.maxmemory_bytes > 0u64 {
         node.stores[gidx].table.touch(loc.0, loc.1, loc.2)
@@ -2389,6 +2406,7 @@ priv fn eng_read_string_at(store: GroupStore, loc: (u64, u64, u64)) -> Vec<u8> f
 }
 
 /// Writes substring `[start_i..=end_i]` of `bytes` directly as a RESP bulk string with zero allocation.
+@inline
 priv fn eng_write_getrange_bytes(bytes: [u8], start_i: i64, end_i: i64, mut out: std.bytes.Bytes) {
     let n = bytes.len()
     if n == 0u64 {
@@ -2408,6 +2426,7 @@ priv fn eng_write_getrange_bytes(bytes: [u8], start_i: i64, end_i: i64, mut out:
 }
 
 /// Writes `GETRANGE` slice directly from `store` at `loc` with zero allocation for `Str` values.
+@inline
 priv fn eng_write_getrange_at(
     store: GroupStore,
     loc: (u64, u64, u64),
@@ -7516,6 +7535,22 @@ priv fn eng_rf1_incrby_slice(
             eng_write_kv_err(mut reply_buf, KvError.WrongType)
             return ExecOutcome.Replied
         }
+        match node.stores[gidx].table.try_incr_int_at(loc.0, loc.1, loc.2, delta) {
+            .Ok { value: next_val } => {
+                if !node.watched_keys.is_empty() {
+                    eng_touch_key_version(mut node, key)
+                }
+                eng_maybe_observe_hotkey(mut node, key, kh)
+                eng_maybe_notify_mutated(mut node, KSE_STRING, "incrby", key, .None)
+                resp_write_int(mut reply_buf, next_val)
+                return ExecOutcome.Replied
+            },
+            .Overflow => {
+                eng_write_kv_err(mut reply_buf, KvError.NotInteger)
+                return ExecOutcome.Replied
+            },
+            .Fallback => {},
+        }
         let .Some(val) = node.stores[gidx].table.take_at_val(loc.0, loc.1, loc.2) else {
             eng_write_kv_err(mut reply_buf, KvError.InternalError)
             return ExecOutcome.Replied
@@ -7949,6 +7984,10 @@ priv fn eng_exec_getrange_slice(
     let meta = node.stores[gidx].table.get_at_meta(loc.0, loc.1, loc.2)
     if eng_is_expired(meta, now_ms) {
         resp_write_bulk(mut reply_buf, b"")
+        return ExecOutcome.Replied
+    }
+    if meta.val_type != ValueType.String {
+        eng_write_kv_err(mut reply_buf, KvError.WrongType)
         return ExecOutcome.Replied
     }
     eng_write_getrange_at(node.stores[gidx], loc, start_i, end_i, mut reply_buf)
@@ -9124,6 +9163,28 @@ priv fn eng_rf1_append_slice(
         if node.stores[gidx].table.get_at_meta(loc.0, loc.1, loc.2).val_type != ValueType.String {
             eng_write_kv_err(mut reply_buf, KvError.WrongType)
             return ExecOutcome.Replied
+        }
+        match node.stores[gidx].table.try_append_str_at(loc.0, loc.1, loc.2, extra) {
+            .Ok { new_len } => {
+                if !node.watched_keys.is_empty() {
+                    eng_touch_key_version(mut node, key)
+                }
+                eng_maybe_observe_hotkey(mut node, key, kh)
+                let add_len = extra.len()
+                if add_len > 0u64 {
+                    let new_bytes = 32u64 + new_len
+                    let old_bytes = new_bytes - add_len
+                    eng_track_key_put_cold(mut node, key, false, old_bytes, new_bytes, ValueType.String)
+                }
+                eng_maybe_notify_mutated(mut node, KSE_STRING, "append", key, .None)
+                resp_write_int(mut reply_buf, new_len.to_i64())
+                return ExecOutcome.Replied
+            },
+            .OutOfMemory => {
+                eng_write_kv_err(mut reply_buf, KvError.OutOfMemory)
+                return ExecOutcome.Replied
+            },
+            .Fallback => {},
         }
         let .Some(val) = node.stores[gidx].table.take_at_val(loc.0, loc.1, loc.2) else {
             eng_write_kv_err(mut reply_buf, KvError.InternalError)
@@ -12114,7 +12175,23 @@ priv fn eng_exec_single(
         }
         let sub = cmd.args[1u64].view_of()
         if cmd_eq_ascii(sub, "INFO") {
-            resp_write_bulk_str(mut reply_buf, node.placement.format_cluster_info())
+            let pt_reconf = node.placement.reconfiguring_group_count()
+            let info = if node.live_reconfiguring_groups > pt_reconf {
+                node.placement.format_cluster_info_with_reconf(node.live_reconfiguring_groups)
+            } else {
+                node.placement.format_cluster_info()
+            }
+            info.push("cluster_version:")
+            std.text.push_u64(mut info, node.cluster_version.to_u64())
+            info.push("\r\ncluster_preserve_downgrade_version:")
+            std.text.push_u64(mut info, node.preserve_downgrade_version.to_u64())
+            info.push("\r\ncluster_disk_stalled:")
+            if node.disk_stalled {
+                info.push("1\r\n")
+            } else {
+                info.push("0\r\n")
+            }
+            resp_write_bulk_str(mut reply_buf, info)
         } else if cmd_eq_ascii(sub, "NODES") {
             resp_write_bulk_str(mut reply_buf, node.placement.format_cluster_nodes(node.config.node_id))
         } else if cmd_eq_ascii(sub, "KEYSLOT") {
@@ -12151,8 +12228,12 @@ priv fn eng_exec_single(
                     return ExecOutcome.Replied
                 },
             }
-            let peers = try {
-                parse_peers_csv(csv)?
+            let (peers, locs): (Vec<PeerSpec>, Vec<(u16, str)>) = try {
+                if csv.contains("@") {
+                    parse_peers_csv_with_localities(csv)?
+                } else {
+                    (parse_peers_csv(csv)?, [])
+                }
             } catch {
                 ConfigError.InvalidFlag { detail }
                 | ConfigError.MalformedClusterConfig { detail } => {
@@ -12161,7 +12242,12 @@ priv fn eng_exec_single(
                 },
             }
             let acts: Vec<PlacementAction> = []
-            match try node.placement.scale_up_add_nodes(move peers, mut acts) {
+            let scale_res = if locs.is_empty() {
+                try node.placement.scale_up_add_nodes(move peers, mut acts)
+            } else {
+                try node.placement.scale_up_add_nodes_with_localities(move peers, locs, mut acts)
+            }
+            match scale_res {
                 .Ok(_) => resp_write_int(mut reply_buf, acts.len().to_i64()),
                 .Err(err) => resp_write_error(mut reply_buf, "ERR placement error: $err"),
             }
@@ -12234,10 +12320,60 @@ priv fn eng_exec_single(
             node.placement.on_pod_recovered(nid_u64.to_u16())
             resp_write_ok(mut reply_buf)
         } else if cmd_eq_ascii(sub, "READY") {
-            if node.is_ready(now_ms) {
+            if node.disk_stalled {
+                resp_write_error(mut reply_buf, "ERR disk stalled")
+            } else if node.epoch0_mismatch {
+                resp_write_error(mut reply_buf, "ERR epoch-0 voter mismatch")
+            } else if node.is_ready(now_ms) {
                 resp_write_ok(mut reply_buf)
             } else {
                 resp_write_error(mut reply_buf, "LOADING Cluster groups recovering")
+            }
+        } else if cmd_eq_ascii(sub, "UPGRADE") {
+            if cmd.args.len() != 3u64 {
+                eng_write_kv_err(mut reply_buf, KvError.InvalidArgs)
+                return ExecOutcome.Replied
+            }
+            let usub = cmd.args[2u64].view_of()
+            if cmd_eq_ascii(usub, "STATUS") {
+                let underrep = node.placement.underreplicated_group_count()
+                let reconf = node.effective_reconfiguring_group_count()
+                resp_write_array_header(mut reply_buf, 12u64)
+                resp_write_bulk_str(mut reply_buf, "cluster_version")
+                resp_write_bulk_i64(mut reply_buf, node.cluster_version.to_i64())
+                resp_write_bulk_str(mut reply_buf, "preserve_downgrade_version")
+                resp_write_bulk_i64(mut reply_buf, node.preserve_downgrade_version.to_i64())
+                resp_write_bulk_str(mut reply_buf, "binary_min_version")
+                resp_write_bulk_i64(mut reply_buf, SOLEN_CLUSTER_VERSION_MIN.to_i64())
+                resp_write_bulk_str(mut reply_buf, "binary_max_version")
+                resp_write_bulk_i64(mut reply_buf, SOLEN_CLUSTER_VERSION_MAX.to_i64())
+                resp_write_bulk_str(mut reply_buf, "underreplicated_groups")
+                resp_write_bulk_i64(mut reply_buf, underrep.to_i64())
+                resp_write_bulk_str(mut reply_buf, "reconfiguring_groups")
+                resp_write_bulk_i64(mut reply_buf, reconf.to_i64())
+            } else if cmd_eq_ascii(usub, "FINALIZE") {
+                let underrep = node.placement.underreplicated_group_count()
+                let reconf = node.effective_reconfiguring_group_count()
+                if underrep > 0u64 || reconf > 0u64 {
+                    resp_write_error(
+                        mut reply_buf,
+                        "ERR cannot finalize upgrade while groups are underreplicated or reconfiguring",
+                    )
+                } else {
+                    if node.cluster_version < SOLEN_CLUSTER_VERSION_MAX
+                        || node.preserve_downgrade_version < SOLEN_CLUSTER_VERSION_MAX
+                        || (node.admin_override_mask & ADMIN_OVR_UPGRADE) == 0u32
+                    {
+                        node.cluster_version = SOLEN_CLUSTER_VERSION_MAX
+                        node.preserve_downgrade_version = SOLEN_CLUSTER_VERSION_MAX
+                        node.admin_override_mask = node.admin_override_mask | ADMIN_OVR_UPGRADE
+                        node.admin_epoch += 1u64
+                        node.admin_state_dirty = true
+                    }
+                    resp_write_ok(mut reply_buf)
+                }
+            } else {
+                resp_write_error(mut reply_buf, "ERR unknown CLUSTER UPGRADE subcommand")
             }
         } else if cmd_eq_ascii(sub, "REBOOT-VOLATILE") {
             let dvs: Vec<u64> = Vec.with_capacity<u64>(node.vsr_node.groups.len())
@@ -13512,23 +13648,71 @@ pub fn SolenNode.new(cfg: ServerConfig) -> SolenNode fails { PlacementError } {
         PlacementTable.new_standalone(self_spec, cfg.num_groups)
     } else {
         let rf = if cfg.replication_factor == 0u8 { 1u8 } else { cfg.replication_factor }
-        if cfg.join_cluster && cfg.peers.len() > rf.to_u64() {
+        if !cfg.peer_localities.is_empty() {
+            // Fail closed on partial peer localities or conflicting self `--locality` so pods
+            // can never compute divergent initial voter tables.
+            if cfg.peer_localities.len() != cfg.peers.len() {
+                fail PlacementError.InvalidLocality
+            }
+            for pi in 0u64..cfg.peers.len() {
+                let pnid = cfg.peers[pi].node_id
+                let found_loc = for pli in 0u64..cfg.peer_localities.len() {
+                    if cfg.peer_localities[pli].0 == pnid && !cfg.peer_localities[pli].1.trim().is_empty() {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if !found_loc {
+                    fail PlacementError.InvalidLocality
+                }
+            }
+            if !cfg.locality.is_empty() {
+                for pli in 0u64..cfg.peer_localities.len() {
+                    if cfg.peer_localities[pli].0 == cfg.node_id && cfg.peer_localities[pli].1 != cfg.locality {
+                        fail PlacementError.InvalidLocality
+                    }
+                }
+            }
+        }
+        let pt = if cfg.join_cluster && cfg.peers.len() > rf.to_u64() {
             // Joining pod starts non-voting (`retired = true` on all groups) while tracking all peers.
             let seed_peers: Vec<PeerSpec> = Vec.with_capacity<PeerSpec>(rf.to_u64())
             for i in 0u64..rf.to_u64() {
                 seed_peers.push(cfg.peers[i].clone())
             }
-            let pt = PlacementTable.new_cluster(cfg.num_groups, rf, move seed_peers)?
+            let pt_join = PlacementTable.new_cluster(cfg.num_groups, rf, move seed_peers)?
             for i in rf.to_u64()..cfg.peers.len() {
-                pt.nodes.push(ClusterNode {
+                pt_join.nodes.push(ClusterNode {
                     spec: cfg.peers[i].clone(),
                     status: NodeStatus.Active,
                 })
             }
-            pt
+            for pli in 0u64..cfg.peer_localities.len() {
+                pt_join.set_node_locality(cfg.peer_localities[pli].0, cfg.peer_localities[pli].1)
+            }
+            if !cfg.locality.is_empty() {
+                pt_join.set_node_locality(cfg.node_id, cfg.locality)
+            }
+            pt_join
         } else {
-            PlacementTable.new_cluster(cfg.num_groups, rf, cfg.peers.clone())?
+            let validated = PlacementTable.new_cluster(cfg.num_groups, rf, cfg.peers.clone())?
+            if !cfg.peer_localities.is_empty() || !cfg.locality.is_empty() {
+                let locs = cfg.peer_localities.clone()
+                if !cfg.locality.is_empty() {
+                    locs.push((cfg.node_id, cfg.locality.clone()))
+                }
+                PlacementTable.new_with_localities(
+                    cfg.peers,
+                    locs,
+                    cfg.num_groups.to_u32(),
+                    rf.to_u32(),
+                )
+            } else {
+                validated
+            }
         }
+        pt
     }
 
     let g_count = placement.num_groups
@@ -13602,6 +13786,14 @@ pub fn SolenNode.new(cfg: ServerConfig) -> SolenNode fails { PlacementError } {
         total_expired: 0u64,
         core_id: 0u64,
         shard_cores: 1u64,
+        disk_stalled: false,
+        epoch0_mismatch: false,
+        reactor_tick_lag_ms: 0u64,
+        shed_streak: 0u64,
+        shed_ticks_total: 0u64,
+        live_reconfiguring_groups: 0u64,
+        cluster_version: SOLEN_CLUSTER_VERSION_MIN,
+        preserve_downgrade_version: SOLEN_CLUSTER_VERSION_MIN,
         pending: [],
         pending_reads: [],
         multi_queues: Map.new(),
@@ -14038,47 +14230,48 @@ pub fn eng_fast_op_is_readonly(fast_op: u8) -> bool {
 }
 
 /// Classifies a single-key command (key strictly at `arg[1]`) into a compact `u8` fast opcode once,
-/// using SWAR `u32`/`u64` compares for 3–8-byte opcodes and eliminating duplicate matching across cores.
+/// using a `match nlen` jump table + SWAR `u32`/`u64` compares for 3–8-byte opcodes and eliminating
+/// duplicate matching across cores.
 pub fn eng_classify_fast_single_key_op(op: [u8], argc: u64) -> u8 {
     let nlen = op.len()
-    if nlen == 3u64 {
-        let w3: u32 = (op[0u64] | 32u8).to_u32()
-            | ((op[1u64] | 32u8).to_u32() << 8u32)
-            | ((op[2u64] | 32u8).to_u32() << 16u32)
-        return match w3 {
-            0x746567u32 => if argc == 2u64 { ENG_FAST_GET } else { ENG_FAST_NONE },
-            0x746573u32 => if argc == 3u64 { ENG_FAST_SET } else if argc > 3u64 { ENG_FAST_FALLBACK } else { ENG_FAST_NONE },
-            0x6c6564u32 => if argc == 2u64 { ENG_FAST_DEL } else { ENG_FAST_NONE },
-            0x6c7474u32 => if argc == 2u64 { ENG_FAST_TTL } else { ENG_FAST_NONE },
-            _ => ENG_FAST_NONE,
-        }
-    }
-    if nlen == 4u64 {
-        let w4: u32 = std.bytes.load_u32_le(op, 0u64) | 0x2020_2020u32
-        return match w4 {
-            0x74657368u32 => if argc == 4u64 { ENG_FAST_HSET } else if argc > 4u64 { ENG_FAST_FALLBACK } else { ENG_FAST_NONE },
-            0x74656768u32 => if argc == 3u64 { ENG_FAST_HGET } else { ENG_FAST_NONE },
-            0x6e656c68u32 => if argc == 2u64 { ENG_FAST_HLEN } else { ENG_FAST_NONE },
-            0x6c656468u32 => if argc == 3u64 { ENG_FAST_HDEL } else if argc > 3u64 { ENG_FAST_FALLBACK } else { ENG_FAST_NONE },
-            0x6e656c6cu32 => if argc == 2u64 { ENG_FAST_LLEN } else { ENG_FAST_NONE },
-            0x706f706cu32 => if argc == 2u64 { ENG_FAST_LPOP } else if argc == 3u64 { ENG_FAST_FALLBACK } else { ENG_FAST_NONE },
-            0x706f7072u32 => if argc == 2u64 { ENG_FAST_RPOP } else if argc == 3u64 { ENG_FAST_FALLBACK } else { ENG_FAST_NONE },
-            0x64646173u32 => if argc == 3u64 { ENG_FAST_SADD } else if argc > 3u64 { ENG_FAST_FALLBACK } else { ENG_FAST_NONE },
-            0x6d657273u32 => if argc == 3u64 { ENG_FAST_SREM } else if argc > 3u64 { ENG_FAST_FALLBACK } else { ENG_FAST_NONE },
-            0x706f7073u32 => if argc == 2u64 || argc == 3u64 { ENG_FAST_SPOP } else { ENG_FAST_NONE },
-            0x6e656c78u32 => if argc == 2u64 { ENG_FAST_XLEN } else { ENG_FAST_NONE },
-            0x64646178u32 => if argc == 5u64 { ENG_FAST_XADD } else if argc > 5u64 { ENG_FAST_FALLBACK } else { ENG_FAST_NONE },
-            0x72636e69u32 => if argc == 2u64 { ENG_FAST_INCR } else if argc > 2u64 { ENG_FAST_FALLBACK } else { ENG_FAST_NONE },
-            0x72636564u32 => if argc == 2u64 { ENG_FAST_DECR } else { ENG_FAST_NONE },
-            0x6464617au32 => if argc == 4u64 { ENG_FAST_ZADD } else if argc > 4u64 { ENG_FAST_FALLBACK } else { ENG_FAST_NONE },
-            0x6d65727au32 => if argc >= 3u64 { ENG_FAST_FALLBACK } else { ENG_FAST_NONE },
-            0x65707974u32 => if argc == 2u64 { ENG_FAST_TYPE } else { ENG_FAST_NONE },
-            0x6c747470u32 => if argc == 2u64 { ENG_FAST_PTTL } else { ENG_FAST_NONE },
-            _ => ENG_FAST_NONE,
-        }
-    }
-    if nlen == 5u64 {
-        return match eng_swar_lower_5(op) {
+    match nlen {
+        3u64 => {
+            let w3: u32 = (op[0u64] | 32u8).to_u32()
+                | ((op[1u64] | 32u8).to_u32() << 8u32)
+                | ((op[2u64] | 32u8).to_u32() << 16u32)
+            match w3 {
+                0x746567u32 => if argc == 2u64 { ENG_FAST_GET } else { ENG_FAST_NONE },
+                0x746573u32 => if argc == 3u64 { ENG_FAST_SET } else if argc > 3u64 { ENG_FAST_FALLBACK } else { ENG_FAST_NONE },
+                0x6c6564u32 => if argc == 2u64 { ENG_FAST_DEL } else { ENG_FAST_NONE },
+                0x6c7474u32 => if argc == 2u64 { ENG_FAST_TTL } else { ENG_FAST_NONE },
+                _ => ENG_FAST_NONE,
+            }
+        },
+        4u64 => {
+            let w4: u32 = std.bytes.load_u32_le(op, 0u64) | 0x2020_2020u32
+            match w4 {
+                0x74657368u32 => if argc == 4u64 { ENG_FAST_HSET } else if argc > 4u64 { ENG_FAST_FALLBACK } else { ENG_FAST_NONE },
+                0x74656768u32 => if argc == 3u64 { ENG_FAST_HGET } else { ENG_FAST_NONE },
+                0x6e656c68u32 => if argc == 2u64 { ENG_FAST_HLEN } else { ENG_FAST_NONE },
+                0x6c656468u32 => if argc == 3u64 { ENG_FAST_HDEL } else if argc > 3u64 { ENG_FAST_FALLBACK } else { ENG_FAST_NONE },
+                0x6e656c6cu32 => if argc == 2u64 { ENG_FAST_LLEN } else { ENG_FAST_NONE },
+                0x706f706cu32 => if argc == 2u64 { ENG_FAST_LPOP } else if argc == 3u64 { ENG_FAST_FALLBACK } else { ENG_FAST_NONE },
+                0x706f7072u32 => if argc == 2u64 { ENG_FAST_RPOP } else if argc == 3u64 { ENG_FAST_FALLBACK } else { ENG_FAST_NONE },
+                0x64646173u32 => if argc == 3u64 { ENG_FAST_SADD } else if argc > 3u64 { ENG_FAST_FALLBACK } else { ENG_FAST_NONE },
+                0x6d657273u32 => if argc == 3u64 { ENG_FAST_SREM } else if argc > 3u64 { ENG_FAST_FALLBACK } else { ENG_FAST_NONE },
+                0x706f7073u32 => if argc == 2u64 || argc == 3u64 { ENG_FAST_SPOP } else { ENG_FAST_NONE },
+                0x6e656c78u32 => if argc == 2u64 { ENG_FAST_XLEN } else { ENG_FAST_NONE },
+                0x64646178u32 => if argc == 5u64 { ENG_FAST_XADD } else if argc > 5u64 { ENG_FAST_FALLBACK } else { ENG_FAST_NONE },
+                0x72636e69u32 => if argc == 2u64 { ENG_FAST_INCR } else if argc > 2u64 { ENG_FAST_FALLBACK } else { ENG_FAST_NONE },
+                0x72636564u32 => if argc == 2u64 { ENG_FAST_DECR } else { ENG_FAST_NONE },
+                0x6464617au32 => if argc == 4u64 { ENG_FAST_ZADD } else if argc > 4u64 { ENG_FAST_FALLBACK } else { ENG_FAST_NONE },
+                0x6d65727au32 => if argc >= 3u64 { ENG_FAST_FALLBACK } else { ENG_FAST_NONE },
+                0x65707974u32 => if argc == 2u64 { ENG_FAST_TYPE } else { ENG_FAST_NONE },
+                0x6c747470u32 => if argc == 2u64 { ENG_FAST_PTTL } else { ENG_FAST_NONE },
+                _ => ENG_FAST_NONE,
+            }
+        },
+        5u64 => match eng_swar_lower_5(op) {
             0x687375706cu64 => if argc == 3u64 { ENG_FAST_LPUSH } else if argc > 3u64 { ENG_FAST_FALLBACK } else { ENG_FAST_NONE },
             0x6873757072u64 => if argc == 3u64 { ENG_FAST_RPUSH } else if argc > 3u64 { ENG_FAST_FALLBACK } else { ENG_FAST_NONE },
             0x7465676d68u64 => if argc >= 3u64 { ENG_FAST_HMGET } else { ENG_FAST_NONE },
@@ -14090,10 +14283,8 @@ pub fn eng_classify_fast_single_key_op(op: [u8], argc: u64) -> u8 {
             0x736c617668u64 => if argc == 2u64 { ENG_FAST_HVALS } else { ENG_FAST_NONE },
             0x78656c6564u64 => if argc >= 2u64 { ENG_FAST_FALLBACK } else { ENG_FAST_NONE },
             _ => ENG_FAST_NONE,
-        }
-    }
-    if nlen == 6u64 {
-        return match eng_swar_lower_6(op) {
+        },
+        6u64 => match eng_swar_lower_6(op) {
             0x6e656c727473u64 => if argc == 2u64 { ENG_FAST_STRLEN } else { ENG_FAST_NONE },
             0x746962746573u64 => if argc == 4u64 { ENG_FAST_SETBIT } else { ENG_FAST_NONE },
             0x737473697865u64 => if argc == 2u64 { ENG_FAST_EXISTS } else { ENG_FAST_NONE },
@@ -14107,10 +14298,8 @@ pub fn eng_classify_fast_single_key_op(op: [u8], argc: u64) -> u8 {
             0x746962746567u64 => if argc == 3u64 { ENG_FAST_GETBIT } else { ENG_FAST_NONE },
             0x65676e617278u64 => if argc == 4u64 || argc == 6u64 { ENG_FAST_XRANGE } else { ENG_FAST_NONE },
             _ => ENG_FAST_NONE,
-        }
-    }
-    if nlen == 7u64 {
-        return match eng_swar_lower_7(op) {
+        },
+        7u64 => match eng_swar_lower_7(op) {
             0x6c6c6174656768u64 => if argc == 2u64 { ENG_FAST_HGETALL } else { ENG_FAST_NONE },
             0x796272636e6968u64 => if argc == 4u64 { ENG_FAST_HINCRBY } else { ENG_FAST_NONE },
             0x65726970786568u64 => if argc == 6u64 { ENG_FAST_HEXPIRE } else if argc > 6u64 { ENG_FAST_FALLBACK } else { ENG_FAST_NONE },
@@ -14120,21 +14309,23 @@ pub fn eng_classify_fast_single_key_op(op: [u8], argc: u64) -> u8 {
             0x746e756f636670u64 => if argc == 2u64 { ENG_FAST_PFCOUNT } else { ENG_FAST_NONE },
             0x65726970786570u64 => if argc == 3u64 { ENG_FAST_PEXPIRE } else if argc > 3u64 { ENG_FAST_FALLBACK } else { ENG_FAST_NONE },
             _ => ENG_FAST_NONE,
-        }
-    }
-    if nlen == 8u64 {
-        return match eng_swar_lower_8(op) {
+        },
+        8u64 => match eng_swar_lower_8(op) {
             0x65676e6172746567u64 => if argc == 4u64 { ENG_FAST_GETRANGE } else { ENG_FAST_NONE },
             0x65676e6172746573u64 => if argc == 4u64 { ENG_FAST_SETRANGE } else { ENG_FAST_NONE },
             0x737265626d656d73u64 => if argc == 2u64 { ENG_FAST_SMEMBERS } else { ENG_FAST_NONE },
             0x746e756f63746962u64 => if argc == 2u64 { ENG_FAST_BITCOUNT } else if argc >= 3u64 && argc <= 5u64 { ENG_FAST_FALLBACK } else { ENG_FAST_NONE },
             _ => ENG_FAST_NONE,
-        }
+        },
+        9u64 => {
+            if argc == 3u64 && (op[0u64] | 32u8) == 's' && cmd_eq_ascii(op, "SISMEMBER") {
+                ENG_FAST_SISMEMBER
+            } else {
+                ENG_FAST_NONE
+            }
+        },
+        _ => ENG_FAST_NONE,
     }
-    if nlen == 9u64 && argc == 3u64 && (op[0u64] | 32u8) == 's' && cmd_eq_ascii(op, "SISMEMBER") {
-        return ENG_FAST_SISMEMBER
-    }
-    ENG_FAST_NONE
 }
 
 /// Dispatches an already-classified single-key fast opcode via jump table (zero ASCII comparisons).
@@ -14749,6 +14940,18 @@ pub fn SolenNode.on_tick(
     mut vsr_effects: Vec<vsr.Effect>,
     mut completed: Vec<CompletedReply>,
 ) {
+    node.on_tick_opts(now_ms, false, mut vsr_effects, mut completed)
+}
+
+/// Drives Multi-VSR+ heartbeats, leases, and view changes across all groups, optionally deferring
+/// background TTL and field-TTL sweeps when `shed_elastic` is `true` under reactor tick lag.
+pub fn SolenNode.on_tick_opts(
+    mut node: SolenNode,
+    now_ms: u64,
+    shed_elastic: bool,
+    mut vsr_effects: Vec<vsr.Effect>,
+    mut completed: Vec<CompletedReply>,
+) {
     let raw_effects: Vec<vsr.Effect> = []
     if node.shard_cores <= 1u64 {
         node.vsr_node.on_tick(now_ms, mut raw_effects)
@@ -14813,6 +15016,20 @@ pub fn SolenNode.on_tick(
         let _ = node.drain_replicated_evictions(now_ms, mut vsr_effects)
     }
 
+    let force_shed_ttl: bool = false
+    if shed_elastic {
+        node.shed_streak += 1u64
+        node.shed_ticks_total += 1u64
+        // Never starve active TTL expiry indefinitely under sustained lag: force a bounded
+        // minimum sweep every 10 consecutive shed ticks.
+        if (node.shed_streak % 10u64) != 0u64 {
+            return
+        }
+        force_shed_ttl = true
+    } else {
+        node.shed_streak = 0u64
+    }
+
     let n_stores = node.stores.len()
     if n_stores == 0u64 {
         return
@@ -14822,7 +15039,7 @@ pub fn SolenNode.on_tick(
         // Cluster-mode active key expiry: on each locally owned primary-Normal group, collect up to
         // 32 expired keys and propose ONE batched replicated `ENG_OP_EXPIRE_DEL` op through VSR.
         // Apply-time `eng_is_expired(meta, ts_ms)` guarantees concurrent `PERSIST` is never clobbered.
-        let budget = ENG_TICK_TTL_BUDGET
+        let budget = if force_shed_ttl { 16u64 } else { ENG_TICK_TTL_BUDGET }
         let expired_refs: Vec<TtlRef> = Vec.with_capacity<TtlRef>(32u64)
         let checked: u64 = 0u64
         while checked < n_stores && budget > 0u64 {
@@ -14887,16 +15104,18 @@ pub fn SolenNode.on_tick(
             }
         }
         node.ttl_sweep_group = (node.ttl_sweep_group + 1u64) % n_stores
-        if !node.field_ttl_keys.is_empty() {
-            eng_sweep_field_ttl_tick_cluster(mut node, now_ms, mut vsr_effects, mut completed)
-        }
-        if node.field_ttl_keys.len() >= ENG_MAX_FIELD_TTL_KEYS {
-            eng_sweep_field_ttl_overflow_scan(mut node, now_ms, true, mut vsr_effects, mut completed)
+        if !force_shed_ttl {
+            if !node.field_ttl_keys.is_empty() {
+                eng_sweep_field_ttl_tick_cluster(mut node, now_ms, mut vsr_effects, mut completed)
+            }
+            if node.field_ttl_keys.len() >= ENG_MAX_FIELD_TTL_KEYS {
+                eng_sweep_field_ttl_overflow_scan(mut node, now_ms, true, mut vsr_effects, mut completed)
+            }
         }
         return
     }
 
-    let budget = ENG_TICK_TTL_BUDGET
+    let budget = if force_shed_ttl { 16u64 } else { ENG_TICK_TTL_BUDGET }
     let expired_refs: Vec<TtlRef> = Vec.with_capacity<TtlRef>(budget)
     let checked: u64 = 0u64
     while checked < n_stores && budget > 0u64 {
@@ -15001,8 +15220,28 @@ pub fn SolenNode.on_client_disconnect(mut node: SolenNode, conn_id: u64) {
     }
 }
 
-/// Returns `true` when every actively hosted (non-retired) consensus group is `Normal`.
+/// Updates the node's local disk-stall readiness gate (`CLUSTER READY` / `CLUSTER INFO`).
+pub fn SolenNode.set_disk_stalled(mut node: SolenNode, stalled: bool) {
+    node.disk_stalled = stalled
+}
+
+/// Returns the effective count of groups undergoing reconfiguration, taking the max of
+/// `PlacementTable.reconfiguring_group_count()` and live reactor swap/voter-count state.
+pub fn SolenNode.effective_reconfiguring_group_count(node: SolenNode) -> u64 {
+    let pt_cnt = node.placement.reconfiguring_group_count()
+    if node.live_reconfiguring_groups > pt_cnt {
+        node.live_reconfiguring_groups
+    } else {
+        pt_cnt
+    }
+}
+
+/// Returns `true` when the local disk is healthy and every actively hosted (non-retired)
+/// consensus group is `Normal`.
 pub fn SolenNode.is_ready(node: SolenNode, _now_ms: u64) -> bool {
+    if node.disk_stalled || node.epoch0_mismatch {
+        return false
+    }
     if node.vsr_node.router.num_nodes <= 1u8 {
         return true
     }
@@ -15789,7 +16028,7 @@ pub fn SolenNode.build_telemetry_snapshot(
     s3_errs: u64,
 ) -> TelemetrySnapshot {
     let rep = build_telemetry_report(node.hotkey, node.bigkey_tracker, node.prefix_tracker, 16u64)
-    telemetry_report_to_snapshot(
+    let tel = telemetry_report_to_snapshot(
         rep,
         node.tracking.client_count(),
         node.tracking.tracked_entry_count(),
@@ -15798,6 +16037,10 @@ pub fn SolenNode.build_telemetry_snapshot(
         s3_last_ts,
         s3_errs,
     )
+    tel.wal_disk_stalled = node.disk_stalled
+    tel.reactor_tick_lag_ms = node.reactor_tick_lag_ms
+    tel.reactor_shed_ticks_total = node.shed_ticks_total
+    tel
 }
 
 /// Drains all queued outbound Pub/Sub push deliveries from `node` into `out` (expanding zero-clone
@@ -16211,6 +16454,16 @@ pub fn SolenNode.encode_admin_state(node: SolenNode) -> Vec<u8> {
         }
     }
 
+    // Backward-compatible optional tail for cluster upgrade versions: omitted when still at v1
+    // without ADMIN_OVR_UPGRADE so v1 peers decode AdminSync payloads cleanly during rolling upgrades.
+    if (node.admin_override_mask & ADMIN_OVR_UPGRADE) != 0u32
+        || node.cluster_version > SOLEN_CLUSTER_VERSION_MIN
+        || node.preserve_downgrade_version > SOLEN_CLUSTER_VERSION_MIN
+    {
+        out.push_u32_le(node.cluster_version)
+        out.push_u32_le(node.preserve_downgrade_version)
+    }
+
     let crc = std.hash.crc32c(out.view_of())
     out.push_u32_le(crc)
     std.bytes.Bytes.into_vec(move out)
@@ -16362,7 +16615,23 @@ pub fn SolenNode.apply_admin_state(mut node: SolenNode, data: [u8]) -> bool {
         shadow_funcs.insert(ext_bytes_to_str_lossy(fk.view_of()), move fv)
     }
 
-    if r.remaining() != 0u64 {
+    let in_cluster_version: u32 = SOLEN_CLUSTER_VERSION_MIN
+    let in_preserve_downgrade: u32 = SOLEN_CLUSTER_VERSION_MIN
+    let has_upgrade_tail: bool = false
+    if r.remaining() == 8u64 {
+        let .Some(cv) = r.u32_le() else { return false }
+        let .Some(pdv) = r.u32_le() else { return false }
+        if cv < SOLEN_CLUSTER_VERSION_MIN
+            || cv > SOLEN_CLUSTER_VERSION_MAX
+            || pdv < SOLEN_CLUSTER_VERSION_MIN
+            || pdv > cv
+        {
+            return false
+        }
+        in_cluster_version = cv
+        in_preserve_downgrade = pdv
+        has_upgrade_tail = true
+    } else if r.remaining() != 0u64 {
         return false
     }
 
@@ -16403,6 +16672,14 @@ pub fn SolenNode.apply_admin_state(mut node: SolenNode, data: [u8]) -> bool {
     if (in_mask & ADMIN_OVR_FUNCS) != 0u32 {
         node.functions = move shadow_funcs
         eng_ext_rebuild_func_index(mut node)
+    }
+    if has_upgrade_tail && (in_mask & ADMIN_OVR_UPGRADE) != 0u32 {
+        if in_cluster_version > node.cluster_version {
+            node.cluster_version = in_cluster_version
+        }
+        if in_preserve_downgrade > node.preserve_downgrade_version {
+            node.preserve_downgrade_version = in_preserve_downgrade
+        }
     }
     true
 }

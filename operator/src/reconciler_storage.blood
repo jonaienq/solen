@@ -11,12 +11,34 @@ priv const STORAGE_EIB: u64 = 1_152_921_504_606_846_976u64
 /// Upper float bound safely convertible to `u64` without overflow.
 priv const STORAGE_MAX_SAFE_F64: f64 = 18_446_744_073_709_549_568.0
 
+/// Minimum cooldown between proactive expansions on the same PVC (10 minutes).
+/// Bypassed for emergency ENOSPC recovery (`wal_io_failed && !wal_disk_stalled`), which
+/// instead honors the shorter `STORAGE_EMERGENCY_COOLDOWN_MS`.
+pub const STORAGE_EXPAND_COOLDOWN_MS: u64 = 600_000u64
+
+/// Short cooldown after an expansion completes before another emergency ENOSPC expansion (30 seconds),
+/// preventing back-to-back double expansions during the server's 5s WAL recovery probe window.
+pub const STORAGE_EMERGENCY_COOLDOWN_MS: u64 = 30_000u64
+
+/// Per-cluster PVC auto-expansion cooldown tracker.
+pub struct StorageTracker {
+    priv last_expanded_ms: Map<str, u64>
+}
+
+/// Creates an empty `StorageTracker`.
+pub fn StorageTracker.new() -> StorageTracker {
+    StorageTracker {
+        last_expanded_ms: Map.new<str, u64>(),
+    }
+}
+
 /// Parsed disk and WAL durability metrics scraped from a Solen pod's `/metrics` endpoint.
 @derive(Copy, Eq, Show)
 pub struct PodDiskMetrics {
     pub disk_free_bytes: Option<u64> = .None
     pub disk_total_bytes: Option<u64> = .None
     pub wal_io_failed: bool = false
+    pub wal_disk_stalled: bool = false
 }
 
 /// Outcome of online PVC auto-expansion reconciliation for a cluster or individual PVC.
@@ -25,6 +47,7 @@ pub enum StorageOutcome {
     Disabled,
     Healthy,
     ExpansionInProgress { pvc_name: str, requested: str, capacity: str },
+    CooldownActive { pvc_name: str, remaining_ms: u64 },
     Expanded { pvc_name: str, from_size: str, to_size: str, reason: str },
     AtMaxSize { pvc_name: str, current_size: str },
     SkippedQuorumGuard { pvc_name: str, ready_replicas: u32, quorum_floor: u32 },
@@ -208,12 +231,13 @@ priv fn storage_parse_prom_u64(val_str: str) -> Option<u64> {
     }
 }
 
-/// Parses `solen_disk_free_bytes`, optional `solen_disk_total_bytes`, and `solen_wal_io_failed`
-/// from Prometheus/OpenMetrics text exposition returned by a pod's `/metrics` endpoint.
+/// Parses `solen_disk_free_bytes`, optional `solen_disk_total_bytes`, `solen_wal_io_failed`,
+/// and `solen_wal_disk_stalled` from Prometheus/OpenMetrics text returned by a pod's `/metrics`.
 pub fn parse_pod_disk_metrics(prom_text: str) -> PodDiskMetrics {
     let disk_free: Option<u64> = .None
     let disk_total: Option<u64> = .None
     let wal_failed = false
+    let wal_stalled = false
 
     let lines = prom_text.lines()
     for i in 0u64..lines.len() {
@@ -238,6 +262,7 @@ pub fn parse_pod_disk_metrics(prom_text: str) -> PodDiskMetrics {
         if metric_name != "solen_disk_free_bytes"
             && metric_name != "solen_disk_total_bytes"
             && metric_name != "solen_wal_io_failed"
+            && metric_name != "solen_wal_disk_stalled"
         {
             continue
         }
@@ -278,6 +303,10 @@ pub fn parse_pod_disk_metrics(prom_text: str) -> PodDiskMetrics {
             if val >= 1u64 {
                 wal_failed = true
             }
+        } else if metric_name == "solen_wal_disk_stalled" {
+            if val >= 1u64 {
+                wal_stalled = true
+            }
         }
     }
 
@@ -285,6 +314,7 @@ pub fn parse_pod_disk_metrics(prom_text: str) -> PodDiskMetrics {
         disk_free_bytes: disk_free,
         disk_total_bytes: disk_total,
         wal_io_failed: wal_failed,
+        wal_disk_stalled: wal_stalled,
     }
 }
 
@@ -316,15 +346,36 @@ priv struct StoragePodCandidate {
 ///
 /// Safety guarantees:
 /// - Never shrinks a PVC (`next_bytes > current_bytes` enforced).
-/// - Idempotent while CSI resize is in flight (`spec.resources.requests.storage > status.capacity.storage`).
+/// - Idempotent while CSI resize is in flight (`spec.resources.requests.storage > status.capacity.storage`
+///   OR PVC `status.conditions` reports `Resizing == "True"` / `FileSystemResizePending == "True"`).
+/// - Enforces a per-PVC 10-minute (`600_000` ms) cooldown for proactive expansions, bypassed ONLY
+///   when `wal_io_failed == true` emergency recovery is required.
 /// - Quorum-safe: throttles proactive threshold expansions to at most 1 PVC at a time for `RF > 1`
 ///   and gates them on `ready_replicas >= quorum_floor`; emergency `wal_io_failed == 1` (`ENOSPC`)
 ///   bypasses both cluster-wide throttles to unblock disk-full pods immediately while still
 ///   honoring per-PVC in-flight expansion idempotency (`cand.expanding`).
-pub fn reconcile_storage(
+pub fn StorageTracker.reconcile_storage(
+    mut tracker: StorageTracker,
     cluster: SolenCluster,
     pods: [Pod],
+    now_ms: u64,
 ) -> Vec<StorageOutcome> needs { K8sApi, SolenAdmin } {
+    // Prune expired cooldown entries to keep tracker memory bounded.
+    let expired_pvcs: Vec<str> = []
+    let tracked_keys = tracker.last_expanded_ms.keys_view()
+    for i in 0u64..tracked_keys.len() {
+        let k = tracked_keys[i]
+        if tracker.last_expanded_ms.lookup(k) is .Some(ts)
+            && now_ms >= ts
+            && (now_ms - ts) >= STORAGE_EXPAND_COOLDOWN_MS
+        {
+            expired_pvcs.push(k.clone())
+        }
+    }
+    for i in 0u64..expired_pvcs.len() {
+        let _ = tracker.last_expanded_ms.remove(expired_pvcs[i])
+    }
+
     if !cluster.spec.storage.enabled || !cluster.spec.storage.autoExpand.enabled {
         return [StorageOutcome.Disabled]
     }
@@ -392,7 +443,8 @@ pub fn reconcile_storage(
         }
         let req_bytes = parse_k8s_storage_bytes(pvc.spec.resources.requests.storage) ?? 0u64
         let cap_bytes = parse_k8s_storage_bytes(pvc.status.capacity.storage) ?? req_bytes
-        let expanding = req_bytes > 0u64 && cap_bytes > 0u64 && req_bytes > cap_bytes
+        let expanding = (req_bytes > 0u64 && cap_bytes > 0u64 && req_bytes > cap_bytes)
+            || pvc_is_resizing(pvc)
         if expanding {
             in_flight_expansions += 1u32
         }
@@ -413,6 +465,7 @@ pub fn reconcile_storage(
     for i in 0u64..candidates.len() {
         let cand = candidates[i]
         if cand.expanding {
+            tracker.last_expanded_ms.insert(cand.pvc_name.clone(), now_ms)
             outcomes.push(StorageOutcome.ExpansionInProgress {
                 pvc_name: cand.pvc_name.clone(),
                 requested: cand.pvc.spec.resources.requests.storage.clone(),
@@ -438,20 +491,29 @@ pub fn reconcile_storage(
             .Err(_) => continue,
         }
         let m = parse_pod_disk_metrics(prom_text)
+        // A stalled/hung disk (`wal_disk_stalled == true`) cannot be cured by PVC expansion;
+        // only take the emergency `wal_io_failed` bypass for genuine ENOSPC (`!wal_disk_stalled`).
+        let emergency_enospc = m.wal_io_failed && !m.wal_disk_stalled
         let total_bytes = match m.disk_total_bytes {
             .Some(mt) if mt > 0u64 => mt,
             _ => if cand.capacity_bytes > 0u64 { cand.capacity_bytes } else { current_bytes },
         }
-        let used_pct: u32 = match m.disk_free_bytes {
+        // Treat omitted OR `0` `solen_disk_free_bytes` as unknown when not in emergency ENOSPC
+        // (Solen emits `0` when statvfs is unavailable or unpopulated, so `0` must NOT expand healthy PVCs).
+        let known_free_bytes: Option<u64> = match m.disk_free_bytes {
+            .Some(free_b) if free_b > 0u64 => .Some(free_b),
+            _ => .None,
+        }
+        let used_pct: u32 = match known_free_bytes {
             .Some(free_b) => storage_used_percent(total_bytes, free_b),
             .None => 0u32,
         }
-        let threshold_hit = m.disk_free_bytes.is_some() && used_pct >= threshold_pct
-        if !m.wal_io_failed && !threshold_hit {
+        let threshold_hit = known_free_bytes.is_some() && used_pct >= threshold_pct
+        if !emergency_enospc && !threshold_hit {
             continue
         }
 
-        let trigger_reason = if m.wal_io_failed {
+        let trigger_reason = if emergency_enospc {
             "solen_wal_io_failed=1"
         } else {
             "disk usage $used_pct% >= threshold $threshold_pct%"
@@ -465,11 +527,32 @@ pub fn reconcile_storage(
             continue
         }
 
+        // Per-PVC cooldown guard:
+        // - Proactive expansions enforce a 10-minute cooldown (`STORAGE_EXPAND_COOLDOWN_MS`).
+        // - Genuine ENOSPC emergency expansions (`wal_io_failed && !wal_disk_stalled`) bypass the
+        //   10-minute window but still enforce a short 30s cooldown (`STORAGE_EMERGENCY_COOLDOWN_MS`)
+        //   so the server's 5s WAL recovery probe window cannot trigger a back-to-back double expansion.
+        let cooldown_ms = if emergency_enospc {
+            STORAGE_EMERGENCY_COOLDOWN_MS
+        } else {
+            STORAGE_EXPAND_COOLDOWN_MS
+        }
+        if tracker.last_expanded_ms.lookup(cand.pvc_name) is .Some(last_ms) {
+            let elapsed_ms = if now_ms >= last_ms { now_ms - last_ms } else { 0u64 }
+            if elapsed_ms < cooldown_ms {
+                outcomes.push(StorageOutcome.CooldownActive {
+                    pvc_name: cand.pvc_name.clone(),
+                    remaining_ms: cooldown_ms - elapsed_ms,
+                })
+                continue
+            }
+        }
+
         // Quorum-safe guard: throttle proactive threshold expansions to 1 PVC at a time in RF > 1
-        // clusters and gate them on quorum health. Emergency `wal_io_failed == 1` (ENOSPC) bypasses
-        // both guards so a stuck normal expansion on another pod never blocks disk-full recovery
+        // clusters and gate them on quorum health. Emergency ENOSPC (`wal_io_failed == 1 && !wal_disk_stalled`)
+        // bypasses both guards so a stuck normal expansion on another pod never blocks disk-full recovery
         // (per-PVC `cand.expanding` above still prevents duplicate patches on the same PVC).
-        if rf > 1u32 && !m.wal_io_failed {
+        if rf > 1u32 && !emergency_enospc {
             if in_flight_expansions > 0u32 || ready_replicas < quorum_floor {
                 outcomes.push(StorageOutcome.SkippedQuorumGuard {
                     pvc_name: cand.pvc_name.clone(),
@@ -489,6 +572,7 @@ pub fn reconcile_storage(
 
         match try K8sApi.patch_pvc_storage(ns, cand.pvc_name, to_size) {
             .Ok(_) => {
+                tracker.last_expanded_ms.insert(cand.pvc_name.clone(), now_ms)
                 in_flight_expansions += 1u32
                 resp_emit_k8s_event(K8sEvent {
                     r#namespace: ns.clone(),

@@ -23,6 +23,18 @@ pub const WAL_SNAP_VERSION: u8 = 2u8
 /// Streaming chunked disk snapshot format version (v3: `u64` lengths, 64 KiB buffered I/O, running CRC32C).
 pub const WAL_SNAP_VERSION_V3: u8 = 3u8
 
+/// Lowest supported `"ASNP"` disk snapshot envelope version (v2 buffered, v3 streaming).
+pub const WAL_SNAP_VERSION_MIN: u32 = 2u32
+
+/// Highest supported `"ASNP"` disk snapshot envelope version (v3 streaming).
+pub const WAL_SNAP_VERSION_MAX: u32 = 3u32
+
+/// Returns `true` when `"ASNP"` snapshot format version `ver` lies within the supported
+/// compatibility range `[WAL_SNAP_VERSION_MIN, WAL_SNAP_VERSION_MAX]`.
+pub fn wal_snap_version_supported(ver: u32) -> bool {
+    ver >= WAL_SNAP_VERSION_MIN && ver <= WAL_SNAP_VERSION_MAX
+}
+
 /// Fixed `"ASNP"` v3 header size in bytes (`magic:4, ver:1, flags:1, gid:2, op:8, view:8, ck:8, rsv:8, hcrc:4, pad:4`).
 pub const WAL_SNAP_V3_HEADER_BYTES: u64 = 48u64
 
@@ -46,6 +58,18 @@ pub const WAL_ADMIN_STATE_MAGIC: u32 = 0x4d44_4141u32
 
 /// Current binary format version for `<wal_dir>/admin-state.bin`.
 pub const WAL_ADMIN_STATE_VERSION: u8 = 1u8
+
+/// Lowest supported `<wal_dir>/admin-state.bin` format version.
+pub const WAL_ADMIN_STATE_VERSION_MIN: u32 = 1u32
+
+/// Highest supported `<wal_dir>/admin-state.bin` format version.
+pub const WAL_ADMIN_STATE_VERSION_MAX: u32 = 1u32
+
+/// Returns `true` when `admin-state.bin` format version `ver` lies within
+/// `[WAL_ADMIN_STATE_VERSION_MIN, WAL_ADMIN_STATE_VERSION_MAX]`.
+pub fn wal_admin_state_version_supported(ver: u32) -> bool {
+    ver >= WAL_ADMIN_STATE_VERSION_MIN && ver <= WAL_ADMIN_STATE_VERSION_MAX
+}
 
 /// Maximum allowed node-wide admin-state payload size (16 MiB — Never-OOM fail-closed cap).
 priv const WAL_ADMIN_STATE_MAX_BYTES: u64 = 16_777_216u64
@@ -290,7 +314,7 @@ priv fn wal_decode_snap_v2(buf: [u8], expected_group_id: u16) -> Option<WalSnapV
     let r = std.bytes.Reader.new(buf[0u64..WAL_SNAP_HEADER_BYTES])
     let .Some(_) = r.u32_le() else { return .None }
     let .Some(ver) = r.u8() else { return .None }
-    if ver != WAL_SNAP_VERSION {
+    if !wal_snap_version_supported(ver.to_u32()) || ver != WAL_SNAP_VERSION {
         return .None
     }
     let .Some(reserved) = r.u8() else { return .None }
@@ -556,6 +580,49 @@ pub fn WalSnapWriter.finish(mut w: WalSnapWriter) -> u64 needs { std.sys.Fs } fa
     WAL_SNAP_V3_HEADER_BYTES + w.payload_bytes + WAL_SNAP_V3_TRAILER_BYTES
 }
 
+/// Writes the EOF trailer + running CRC32C, flushes buffered bytes, closes, and renames
+/// `tmp_path` -> `final_path` WITHOUT calling `SyncMode.Stable` or parent-dir fsync.
+/// Used exclusively for disposable off-thread S3 upload staging files whose durability is
+/// guaranteed by the CRC32C-verified S3 object + manifest PUT and deleted immediately after upload.
+pub fn WalSnapWriter.finish_ephemeral(mut w: WalSnapWriter) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    if w.finished || w.fd_raw < 0i32 {
+        fail std.sys.io_of(std.os.EIO, w.tmp_path)
+    }
+    let trailer_prefix = std.bytes.Bytes.with_capacity(17u64)
+    trailer_prefix.push_byte(WAL_SNAP_V3_REC_EOF)
+    trailer_prefix.push_u64_le(w.entry_count)
+    trailer_prefix.push_u64_le(w.payload_bytes)
+    let stream_err: Option<std.sys.IoError> = try {
+        wal_snap_writer_stream(mut w, trailer_prefix.view_of())?
+        w.buf.push_u32_le(w.running_crc)
+        wal_snap_writer_flush(mut w)?
+        .None
+    } catch {
+        err => .Some(err),
+    }
+    if stream_err is .Some(err) {
+        w.abort()
+        fail err
+    }
+
+    let fd = std.os.from_raw(w.fd_raw)
+    w.fd_raw = -1i32
+    std.sys.Fs.close_quiet(move fd)
+
+    let rename_err: Option<std.sys.IoError> = try {
+        std.sys.Fs.rename(w.tmp_path, w.final_path)?
+        .None
+    } catch {
+        err => .Some(err),
+    }
+    w.finished = true
+    if rename_err is .Some(err) {
+        let _ = wal_remove_best_effort(w.tmp_path)
+        fail err
+    }
+    WAL_SNAP_V3_HEADER_BYTES + w.payload_bytes + WAL_SNAP_V3_TRAILER_BYTES
+}
+
 /// Streaming `"ASNP"` v3 disk snapshot reader using 64 KiB chunked buffered reads and running CRC32C verification.
 pub struct WalSnapReader {
     pub path: str
@@ -711,7 +778,8 @@ pub fn WalSnapReader.open(path: str) -> WalSnapReader needs { std.sys.Fs } fails
     let want_hcrc = std.bytes.load_u32_le(hview, 40u64)
     let pad_u32 = std.bytes.load_u32_le(hview, 44u64)
     if magic != WAL_SNAP_MAGIC
-        || ver != WAL_SNAP_VERSION_V3
+        || !wal_snap_version_supported(ver.to_u32())
+        || ver < WAL_SNAP_VERSION_V3
         || flags != 0u8
         || rsv_u64 != 0u64
         || pad_u32 != 0u32
@@ -995,6 +1063,86 @@ priv struct WalParsedMeta {
 // WalStore
 // ---------------------------------------------------------------------------
 
+/// Disk stall classification returned by `wal_evaluate_disk_stall`.
+@derive(Copy, Eq, Show)
+pub enum DiskStallState {
+    Ok,
+    Stalled,
+    Fatal,
+}
+
+/// Evaluates whether an in-flight blocking `Fs.sync` started at monotonic timestamp
+/// `start_mono_ns` has exceeded `warn_ms` (`Stalled`) or `fatal_ms` (`Fatal`) as of `now_mono_ns`.
+///
+/// - `start_mono_ns == 0u64` (idle) or `now_mono_ns <= start_mono_ns` returns `DiskStallState.Ok`.
+/// - `fatal_ms > 0u64` and `elapsed_ms >= fatal_ms` returns `DiskStallState.Fatal`.
+/// - `fatal_ms == 0u64` disables fatal escalation (returns at most `DiskStallState.Stalled`).
+/// - `warn_ms > 0u64` and `elapsed_ms >= warn_ms` returns `DiskStallState.Stalled`.
+pub fn wal_evaluate_disk_stall(
+    start_mono_ns: u64,
+    now_mono_ns: u64,
+    warn_ms: u64,
+    fatal_ms: u64,
+) -> DiskStallState {
+    if start_mono_ns == 0u64 || now_mono_ns <= start_mono_ns {
+        return DiskStallState.Ok
+    }
+    let elapsed_ms = (now_mono_ns - start_mono_ns) / 1_000_000u64
+    if fatal_ms > 0u64 && elapsed_ms >= fatal_ms {
+        return DiskStallState.Fatal
+    }
+    if warn_ms > 0u64 && elapsed_ms >= warn_ms {
+        return DiskStallState.Stalled
+    }
+    DiskStallState.Ok
+}
+
+/// Creates a lock-free cross-thread `Fs.sync` start-timestamp handle initialized to `0u64` (idle).
+/// Share into a watchdog thread (`fork { ... }`) via `handle.share()` and release every handle
+/// with `wal_sync_watch_release(move handle)`.
+pub fn wal_sync_watch_new() -> Shared<Atomic<u64>> {
+    Shared.new_atomic(0u64)
+}
+
+/// Releases one reference to a `wal_sync_watch_new()` handle.
+pub fn wal_sync_watch_release(move handle: Shared<Atomic<u64>>) {
+    Shared.release_atomic(move handle)
+}
+
+/// Records the monotonic start timestamp (in nanoseconds) of an in-flight blocking `Fs.sync`.
+/// Clamps `0u64` to `1u64` so `0u64` strictly represents the idle (no sync in flight) sentinel.
+pub fn wal_sync_watch_enter(handle: Shared<Atomic<u64>>, mono_ns: u64) {
+    let ts = if mono_ns == 0u64 { 1u64 } else { mono_ns }
+    handle.with { a => a.store(ts, std.sync.Ordering.Release) }
+}
+
+/// Clears the in-flight `Fs.sync` monotonic timestamp back to `0u64` (idle) right after `Fs.sync` returns.
+pub fn wal_sync_watch_exit(handle: Shared<Atomic<u64>>) {
+    handle.with { a => a.store(0u64, std.sync.Ordering.Release) }
+}
+
+/// Reads the current in-flight `Fs.sync` monotonic start timestamp (`0u64` when idle).
+/// Named function avoids Blood's inline-closure restriction inside `fork { ... }` watchdog threads.
+pub fn wal_sync_watch_load(handle: Shared<Atomic<u64>>) -> u64 {
+    handle.with { a => a.load(std.sync.Ordering.Acquire) }
+}
+
+/// Wraps a blocking `std.sys.Fs.sync` call with lock-free start/clear tracking on `sync_watch`,
+/// guaranteeing the timestamp resets to `0u64` immediately after `Fs.sync` returns (ok or error).
+pub fn wal_fs_sync_tracked(
+    fd: std.os.Fd,
+    mode: std.os.SyncMode,
+    sync_watch: Shared<Atomic<u64>>,
+) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    wal_sync_watch_enter(sync_watch, std.sys.Clock.now())
+    let res = try std.sys.Fs.sync(fd, mode)
+    wal_sync_watch_exit(sync_watch)
+    match res {
+        .Ok(_) => {},
+        .Err(err) => fail err,
+    }
+}
+
 /// Segmented, CRC32C-verified, group-committed disk WAL + durable checkpoint manager.
 /// Uses pure `std.sys.Fs` (`fdatasync` / `F_BARRIERFSYNC` via `SyncMode.Ordered` for WAL appends,
 /// `SyncMode.Stable` + parent-directory `sync_dir_os` for segments, snapshots, and ping-pong superblocks).
@@ -1007,6 +1155,7 @@ pub struct WalStore {
     pub cluster_id: u64
     pub meta_gen: u64
     pub io_failed: bool
+    pub disk_stalled: bool
     pub ballast_bytes: u64
     pub ballast_released: bool
     pub last_io_err: Option<str>
@@ -1038,6 +1187,7 @@ pub fn WalStore.disabled() -> WalStore {
         cluster_id: 0u64,
         meta_gen: 0u64,
         io_failed: false,
+        disk_stalled: false,
         ballast_bytes: 0u64,
         ballast_released: false,
         last_io_err: .None,
@@ -1125,6 +1275,7 @@ pub fn WalStore.open(
         cluster_id: 0u64,
         meta_gen: 0u64,
         io_failed: false,
+        disk_stalled: false,
         ballast_bytes: 0u64,
         ballast_released: false,
         last_io_err: .None,
@@ -1154,11 +1305,12 @@ pub fn WalStore.open_with_ballast(
     durability: DurabilityMode,
     num_groups: u16,
     ballast_bytes: u64,
-) -> WalStore needs { std.sys.Fs } fails { std.sys.IoError } {
+) -> WalStore needs { std.sys.Fs, OpenSslTls } fails { std.sys.IoError } {
     let wal = WalStore.open(data_dir, node_id, durability, num_groups)?
     if wal.enabled && ballast_bytes > 0u64 {
+        let free = wal.probe_free_bytes()
         let _ = try {
-            wal.ensure_ballast(ballast_bytes)?
+            wal_ensure_ballast_with_free(mut wal, ballast_bytes, free)?
         } catch {
             std.sys.IoError { .. } => 0u64,
         }
@@ -1180,19 +1332,36 @@ pub fn WalStore.close(mut wal: WalStore) needs { std.sys.Fs } {
     }
 }
 
-/// Returns `true` if `wal` latched an oversize record error or sticky disk I/O failure.
+/// Returns `true` if `wal` latched an oversize record error, disk stall, or sticky disk I/O failure.
 pub fn WalStore.has_io_err(wal: WalStore) -> bool {
-    wal.last_io_err.is_some() || wal.io_failed
+    wal.last_io_err.is_some() || wal.io_failed || wal.disk_stalled
 }
 
-/// Returns `true` if `wal` latched a sticky disk I/O failure (`ENOSPC` / `EIO` during write/sync/rotate).
+/// Returns `true` if `wal` latched a sticky disk I/O failure (`ENOSPC` / `EIO` / disk stall).
 pub fn WalStore.is_io_failed(wal: WalStore) -> bool {
     wal.io_failed
 }
 
-/// Clears the sticky `io_failed` latch and `last_io_err` once operator/GC has restored disk headroom.
+/// Returns `true` if the disk stall watchdog has latched `disk_stalled = true`.
+pub fn WalStore.is_disk_stalled(wal: WalStore) -> bool {
+    wal.disk_stalled
+}
+
+/// Latches `disk_stalled = true` AND sticky `io_failed = true` so subsequent WAL flushes and
+/// outgoing VSR frames fail closed until recovery clears disk stall/I/O failure state.
+pub fn WalStore.mark_disk_stalled(mut wal: WalStore) {
+    wal.disk_stalled = true
+    wal.io_failed = true
+    if wal.last_io_err.is_none() {
+        wal.last_io_err = .Some("WAL fsync disk stall detected")
+    }
+}
+
+/// Clears the sticky `io_failed` and `disk_stalled` latches and `last_io_err` once operator/GC
+/// has restored disk health and headroom.
 pub fn WalStore.clear_io_failed(mut wal: WalStore) {
     wal.io_failed = false
+    wal.disk_stalled = false
     wal.last_io_err = .None
 }
 
@@ -1201,11 +1370,9 @@ pub fn WalStore.take_last_err(mut wal: WalStore) -> Option<str> {
     std.mem.replace(mut wal.last_io_err, Option<str>.None)
 }
 
-/// Probes free bytes available on the volume hosting `wal.wal_dir`.
-/// Blood 0.0.26 `std.sys.Fs` does not expose `statvfs(2)`, so this verifies `wal.wal_dir` exists
-/// and returns `0u64` as the safe "unknown/unavailable" sentinel (callers rely on `.solen-ballast`
-/// and `ENOSPC` handling when `0u64` is returned).
-pub fn WalStore.probe_free_bytes(wal: WalStore) -> u64 needs { std.sys.Fs } {
+/// Probes available free bytes on the volume hosting `wal.wal_dir` via POSIX `statvfs(2)`.
+/// Returns `0u64` when WAL is disabled, `wal.wal_dir` is empty/missing, or `statvfs(2)` fails.
+pub fn WalStore.probe_free_bytes(wal: WalStore) -> u64 needs { std.sys.Fs, OpenSslTls } {
     if !wal.enabled || wal.wal_dir.is_empty() {
         return 0u64
     }
@@ -1217,23 +1384,20 @@ pub fn WalStore.probe_free_bytes(wal: WalStore) -> u64 needs { std.sys.Fs } {
     if !ok {
         return 0u64
     }
-    0u64
+    fs_free_bytes(wal.wal_dir)
 }
 
-/// Preallocates non-sparse emergency disk headroom in `<wal_dir>/.solen-ballast` up to
-/// `min(max_bytes, WAL_BALLAST_MAX_BYTES)` (and `min(free / 20, cap)` when `probe_free_bytes() > 0`).
-/// Returns the allocated size in bytes.
-pub fn WalStore.ensure_ballast(
+fn wal_ensure_ballast_with_free(
     mut wal: WalStore,
     max_bytes: u64,
+    free_bytes: u64,
 ) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
     if !wal.enabled || max_bytes == 0u64 {
         return 0u64
     }
     let target = if max_bytes > WAL_BALLAST_MAX_BYTES { WAL_BALLAST_MAX_BYTES } else { max_bytes }
-    let free = wal.probe_free_bytes()
-    if free > 0u64 {
-        let five_pct = free / 20u64
+    if free_bytes > 0u64 {
+        let five_pct = free_bytes / 20u64
         if five_pct < target {
             target = five_pct
         }
@@ -1283,6 +1447,32 @@ pub fn WalStore.ensure_ballast(
     wal.ballast_bytes = written
     wal.ballast_released = false
     written
+}
+
+/// Preallocates non-sparse emergency ballast using live `statvfs` free-space probing plus any
+/// existing ballast file size so recovery on small volumes respects the 5% free-space cap and
+/// never truncates an existing healthy smaller ballast into an `ENOSPC` loop.
+pub fn WalStore.ensure_ballast_capped(
+    mut wal: WalStore,
+    max_bytes: u64,
+) -> u64 needs { std.sys.Fs, OpenSslTls } fails { std.sys.IoError } {
+    if !wal.enabled || max_bytes == 0u64 {
+        return 0u64
+    }
+    let bpath = wal_ballast_path(wal.wal_dir)
+    let existing_len: u64 = try {
+        let st = std.sys.Fs.stat(bpath)?
+        st.len
+    } catch {
+        std.sys.IoError { .. } => 0u64,
+    }
+    let free_now = wal.probe_free_bytes()
+    let eff_free: u64 = if free_now > 0u64 {
+        if free_now > std.u64.MAX - existing_len { std.u64.MAX } else { free_now + existing_len }
+    } else {
+        0u64
+    }
+    wal_ensure_ballast_with_free(mut wal, max_bytes, eff_free)?
 }
 
 /// Releases `<wal_dir>/.solen-ballast` to reclaim emergency disk space on `ENOSPC`.
@@ -1488,7 +1678,7 @@ priv fn wal_flush_impl(
     mut wal: WalStore,
     do_sync: bool,
 ) -> Vec<(u16, u64)> needs { std.sys.Fs } fails { std.sys.IoError } {
-    if wal.io_failed || wal.last_io_err.is_some() {
+    if wal.io_failed || wal.disk_stalled || wal.last_io_err.is_some() {
         fail std.sys.io_of(std.os.EIO, wal.wal_dir)
     }
     if !wal.enabled {
@@ -1541,6 +1731,74 @@ priv fn wal_flush_impl(
         } else {
             wal.io_failed = true
             wal.last_io_err = .Some(if do_sync { "WAL flush_sync I/O failure" } else { "WAL flush_nosync I/O failure" })
+            fail err
+        }
+    } else {
+        wal.fd_raw = std.os.into_raw(move fd)
+    }
+
+    wal.active_bytes += wal.write_buf.len()
+    wal.write_buf.clear()
+    wal.total_flushes += 1u64
+    wal_maybe_rotate(mut wal)?
+    std.mem.take(mut wal.pending_ops)
+}
+
+/// Writes buffered WAL records and calls `SyncMode.Ordered` (`fdatasync`) while recording
+/// monotonic ns start/clear timestamps in lock-free `sync_watch` for the disk stall watchdog.
+/// Zero clock/atomic overhead when `!wal.enabled` (RF=1 / `quorum-ram`) or `write_buf.is_empty()`.
+pub fn WalStore.flush_sync_tracked(
+    mut wal: WalStore,
+    sync_watch: Shared<Atomic<u64>>,
+) -> Vec<(u16, u64)> needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    if wal.io_failed || wal.disk_stalled || wal.last_io_err.is_some() {
+        fail std.sys.io_of(std.os.EIO, wal.wal_dir)
+    }
+    if !wal.enabled {
+        wal.write_buf.clear()
+        return std.mem.take(mut wal.pending_ops)
+    }
+    if wal.fd_raw < 0i32 {
+        wal.io_failed = true
+        wal.last_io_err = .Some("WAL active descriptor closed")
+        fail std.sys.io_of(std.os.EIO, wal.wal_dir)
+    }
+    if wal.write_buf.is_empty() {
+        return std.mem.take(mut wal.pending_ops)
+    }
+
+    let last_good_off = wal.active_bytes
+    let fd = std.os.from_raw(wal.fd_raw)
+    let write_res: Option<std.sys.IoError> = try {
+        std.sys.Fs.write_all(fd, wal.write_buf.view_of())?
+        wal_fs_sync_tracked(fd, std.os.SyncMode.Ordered, sync_watch)?
+        .None
+    } catch {
+        err => .Some(err),
+    }
+    if write_res is .Some(err) {
+        let _ = wal_rollback_fd_best_effort(fd, last_good_off)
+        wal.fd_raw = std.os.into_raw(move fd)
+        if wal_is_enospc(err) && wal.release_ballast() {
+            let fd2 = std.os.from_raw(wal.fd_raw)
+            let retry_res: Option<std.sys.IoError> = try {
+                std.sys.Fs.write_all(fd2, wal.write_buf.view_of())?
+                wal_fs_sync_tracked(fd2, std.os.SyncMode.Ordered, sync_watch)?
+                .None
+            } catch {
+                err2 => .Some(err2),
+            }
+            if retry_res is .Some(err2) {
+                let _ = wal_rollback_fd_best_effort(fd2, last_good_off)
+                wal.fd_raw = std.os.into_raw(move fd2)
+                wal.io_failed = true
+                wal.last_io_err = .Some("WAL flush ENOSPC after ballast release")
+                fail err2
+            }
+            wal.fd_raw = std.os.into_raw(move fd2)
+        } else {
+            wal.io_failed = true
+            wal.last_io_err = .Some("WAL flush_sync I/O failure")
             fail err
         }
     } else {
@@ -1868,9 +2126,10 @@ pub fn WalStore.clear_group_recovery_flag(
 }
 
 /// Streams a self-describing `"ASNP"` v3 CRC32C-verified forkless checkpoint for `group_id`
-/// directly to disk in 64 KiB chunks (eliminating full-table RAM spikes and `u32` 4 GiB caps),
-/// then updates dual ping-pong superblocks (`meta-a.bin` / `meta-b.bin`).
-pub fn WalStore.persist_group_snapshot_v3(
+/// directly to disk in 64 KiB chunks (eliminating full-table RAM spikes and `u32` 4 GiB caps)
+/// without writing ping-pong superblocks (`meta-a.bin` / `meta-b.bin`). Multi-group callers call
+/// `wal.persist_meta(node)` once after persisting all groups in the batch.
+pub fn WalStore.persist_group_snapshot_v3_no_meta(
     mut wal: WalStore,
     mut node: SolenNode,
     group_id: u16,
@@ -2006,9 +2265,22 @@ pub fn WalStore.persist_group_snapshot_v3(
         wal.disk_cp_view[gidx] = cp_view
         wal.disk_cp_ck[gidx] = cp_ck
     }
-    wal.persist_meta(node)?
     if !(node.vsr_node.groups[gidx].status is .Recovering) {
         wal.clear_group_recovery_flag(group_id)?
+    }
+}
+
+/// Atomically persists a streaming `"ASNP"` v3 disk snapshot for `group_id` alongside dual
+/// ping-pong superblocks (`meta-a.bin` / `meta-b.bin`).
+pub fn WalStore.persist_group_snapshot_v3(
+    mut wal: WalStore,
+    mut node: SolenNode,
+    group_id: u16,
+    now_ms: u64,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    wal.persist_group_snapshot_v3_no_meta(mut node, group_id, now_ms)?
+    if wal.enabled {
+        wal.persist_meta(node)?
     }
 }
 
@@ -2575,7 +2847,11 @@ pub fn WalStore.recover_into_node_detailed(
                 }
             } else {
                 let peek = wal_peek_snap_magic_ver(spath)
-                if peek is .Some(mv) && mv.0 == WAL_SNAP_MAGIC && mv.1 == WAL_SNAP_VERSION_V3 {
+                if peek is .Some(mv)
+                    && mv.0 == WAL_SNAP_MAGIC
+                    && wal_snap_version_supported(mv.1.to_u32())
+                    && mv.1 >= WAL_SNAP_VERSION_V3
+                {
                     if wal_install_snap_v3_into_node(spath, mut node, gid, now_ms) is .Some(hdr) {
                         snap_loaded = true
                         states[g].cp_op = hdr.cp_op
@@ -2818,6 +3094,7 @@ pub fn WalStore.recover_into_node_detailed(
     wal.active_seg = reopen_seg
     wal.active_seg_max_op = if quarantined_last_seg { 0u64 } else { last_seg_max_op }
     wal.io_failed = false
+    wal.disk_stalled = false
     wal.last_io_err = .None
     wal.last_recovery_corrupted_groups = needs_recovery_groups.clone()
 
@@ -3114,7 +3391,7 @@ pub fn wal_load_admin_state(wal_dir: str) -> Option<Vec<u8>> needs { std.sys.Fs 
     if magic != WAL_ADMIN_STATE_MAGIC {
         return .None
     }
-    if buf[4u64] != WAL_ADMIN_STATE_VERSION
+    if !wal_admin_state_version_supported(buf[4u64].to_u32())
         || buf[5u64] != 0u8
         || buf[6u64] != 0u8
         || buf[7u64] != 0u8

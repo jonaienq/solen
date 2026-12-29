@@ -684,7 +684,7 @@ test "wal_asnp_v3_streaming_snapshot_roundtrip_and_crc_check" {
 }
 
 test "wal_ballast_create_release_and_sticky_io_failed_latch" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, OpenSslTls } {
     let tmp = std.r#test.TempDir.with_prefix("solen-wal-bal-")?
     let dir = tmp.path()
     defer std.r#test.TempDir.close(move tmp) ?? ()
@@ -695,10 +695,10 @@ test "wal_ballast_create_release_and_sticky_io_failed_latch" {
     assert !wal.ballast_released
     assert std.sys.Fs.exists(bpath)?
     assert std.sys.Fs.stat(bpath)?.len == 131_072u64
-    // Idempotent ensure_ballast keeps existing reserve intact.
-    assert wal.ensure_ballast(131_072u64)? == 131_072u64
-    // probe_free_bytes returns safe fallback without panicking or failing.
-    assert wal.probe_free_bytes() == 0u64
+    // Idempotent ensure_ballast_capped keeps existing reserve intact.
+    assert wal.ensure_ballast_capped(131_072u64)? == 131_072u64
+    // probe_free_bytes returns real POSIX statvfs(2) free bytes on a mounted filesystem.
+    assert wal.probe_free_bytes() > 0u64
 
     // release_ballast unlinks .solen-ballast and flips ballast_released; second call returns false.
     assert wal.release_ballast()
@@ -1536,5 +1536,237 @@ test "wal_healthy_sibling_uncommitted_prepares_survive_quarantine_reload_p1_3" {
     assert node0_b3.stores[0u64].table.locate(b_p3.view_of(), eng_table_hash(node0_b3.stores[0u64], b_p3.view_of())).is_none()
     assert node0_b3.stores[0u64].table.locate(b_p4.view_of(), eng_table_hash(node0_b3.stores[0u64], b_p4.view_of())).is_none()
     wal0_b3.close()
+    }
+}
+
+test "wal_disk_stall_detector_states_latch_and_tracked_sync" {
+    provide { std.sys.Host } {
+    let base_ns: u64 = 1_000_000_000_000u64
+    let ms_ns: u64 = 1_000_000u64
+    let warn_ms: u64 = 10_000u64
+    let fatal_ms: u64 = 20_000u64
+
+    // 1. Idle (start == 0) and non-advancing clocks are always Ok.
+    assert wal_evaluate_disk_stall(0u64, base_ns + 60_000u64 * ms_ns, warn_ms, fatal_ms) == DiskStallState.Ok
+    assert wal_evaluate_disk_stall(base_ns, base_ns, warn_ms, fatal_ms) == DiskStallState.Ok
+    assert wal_evaluate_disk_stall(base_ns + 5_000u64 * ms_ns, base_ns, warn_ms, fatal_ms) == DiskStallState.Ok
+
+    // 2. Below warn threshold (< 10s) -> Ok.
+    assert wal_evaluate_disk_stall(base_ns, base_ns + 9_999u64 * ms_ns, warn_ms, fatal_ms) == DiskStallState.Ok
+
+    // 3. Warn threshold (>= 10s, < 20s) -> Stalled.
+    assert wal_evaluate_disk_stall(base_ns, base_ns + 10_000u64 * ms_ns, warn_ms, fatal_ms) == DiskStallState.Stalled
+    assert wal_evaluate_disk_stall(base_ns, base_ns + 19_999u64 * ms_ns, warn_ms, fatal_ms) == DiskStallState.Stalled
+
+    // 4. Fatal threshold (>= 20s) -> Fatal.
+    assert wal_evaluate_disk_stall(base_ns, base_ns + 20_000u64 * ms_ns, warn_ms, fatal_ms) == DiskStallState.Fatal
+    assert wal_evaluate_disk_stall(base_ns, base_ns + 60_000u64 * ms_ns, warn_ms, fatal_ms) == DiskStallState.Fatal
+
+    // 5. fatal_ms == 0 disables fatal abort (stays Stalled indefinitely).
+    assert wal_evaluate_disk_stall(base_ns, base_ns + 120_000u64 * ms_ns, warn_ms, 0u64) == DiskStallState.Stalled
+    assert wal_evaluate_disk_stall(base_ns, base_ns + 120_000u64 * ms_ns, 0u64, 0u64) == DiskStallState.Ok
+
+    // 6. Lock-free shared sync-watch handle enter/load/exit + 0-sentinel clamping,
+    //    plus WalStore.flush_sync_tracked and mark_disk_stalled latching.
+    let tmp = std.r#test.TempDir.with_prefix("solen-wal-stall-")?
+    let dir = tmp.path()
+    defer std.r#test.TempDir.close(move tmp) ?? ()
+
+    let wal = WalStore.open(dir, 0u16, DurabilityMode.QuorumDurable, 2u16)?
+    assert !wal.is_disk_stalled()
+    assert !wal.is_io_failed()
+
+    let watch = wal_sync_watch_new()
+    let peer_watch = watch.share()
+    assert wal_sync_watch_load(peer_watch) == 0u64
+    wal_sync_watch_enter(watch, 0u64)
+    assert wal_sync_watch_load(peer_watch) == 1u64
+    wal_sync_watch_enter(watch, base_ns)
+    assert wal_sync_watch_load(peer_watch) == base_ns
+    wal_sync_watch_exit(watch)
+    assert wal_sync_watch_load(peer_watch) == 0u64
+
+    wal.record_commit(0u16, 1u64)
+    let r1 = try wal.flush_sync_tracked(watch)
+    assert r1.is_ok()
+    assert wal_sync_watch_load(peer_watch) == 0u64
+    assert !wal.is_disk_stalled()
+    assert !wal.is_io_failed()
+
+    wal.mark_disk_stalled()
+    assert wal.is_disk_stalled()
+    assert wal.is_io_failed()
+    assert wal.has_io_err()
+    wal.record_commit(0u16, 2u64)
+    assert (try wal.flush_sync()).is_err()
+    assert (try wal.flush_sync_tracked(watch)).is_err()
+    assert wal_sync_watch_load(peer_watch) == 0u64
+
+    wal.clear_io_failed()
+    assert !wal.is_disk_stalled()
+    assert !wal.is_io_failed()
+    assert !wal.has_io_err()
+    let r2 = try wal.flush_sync_tracked(watch)
+    assert r2.is_ok()
+    assert wal_sync_watch_load(peer_watch) == 0u64
+
+    wal.close()
+    wal_sync_watch_release(move peer_watch)
+    wal_sync_watch_release(move watch)
+    }
+}
+
+test "wal_snapshot_and_admin_version_range_compatibility" {
+    provide { std.sys.Host } {
+    // 1. Version range predicate checks.
+    assert WAL_SNAP_VERSION_MIN == 2u32
+    assert WAL_SNAP_VERSION_MAX == 3u32
+    assert !wal_snap_version_supported(0u32)
+    assert !wal_snap_version_supported(1u32)
+    assert wal_snap_version_supported(2u32)
+    assert wal_snap_version_supported(3u32)
+    assert !wal_snap_version_supported(4u32)
+    assert !wal_snap_version_supported(99u32)
+
+    assert WAL_ADMIN_STATE_VERSION_MIN == 1u32
+    assert WAL_ADMIN_STATE_VERSION_MAX == 1u32
+    assert !wal_admin_state_version_supported(0u32)
+    assert wal_admin_state_version_supported(1u32)
+    assert !wal_admin_state_version_supported(2u32)
+    assert !wal_admin_state_version_supported(99u32)
+
+    // 2. WalSnapReader accepts v3 and rejects out-of-range / non-v3 header versions even with valid hcrc.
+    let tmp = std.r#test.TempDir.with_prefix("solen-wal-ver-")?
+    let dir = tmp.path()
+    defer std.r#test.TempDir.close(move tmp) ?? ()
+
+    let spath = "$dir/snap-g0.bin"
+    let writer = WalSnapWriter.create(spath, 0u16, 10u64, 1u64, 123u64)?
+    writer.write_entry(0u64, 0u16, b"k1", b"v1")?
+    let _ = writer.finish()?
+
+    let ok_reader = WalSnapReader.open(spath)?
+    let e_opt = ok_reader.next_entry()?
+    assert e_opt is .Some(_)
+    assert ok_reader.next_entry()?.is_none()
+    ok_reader.close()
+
+    let orig = std.sys.Fs.read(spath)?
+    let bad_vers: [u8; 4] = [0u8, 2u8, 4u8, 99u8]
+    for vi in 0u64..4u64 {
+        let mut_raw = orig.clone()
+        mut_raw[4u64] = bad_vers[vi]
+        let hcrc = std.hash.crc32c(mut_raw.view_of()[0u64..40u64])
+        mut_raw[40u64] = (hcrc & 0xffu32).to_u8()
+        mut_raw[41u64] = ((hcrc >> 8u32) & 0xffu32).to_u8()
+        mut_raw[42u64] = ((hcrc >> 16u32) & 0xffu32).to_u8()
+        mut_raw[43u64] = ((hcrc >> 24u32) & 0xffu32).to_u8()
+        let bpath = "$dir/snap-bad-$vi.bin"
+        std.sys.Fs.write(bpath, mut_raw)?
+        assert (try WalSnapReader.open(bpath)).is_err()
+    }
+
+    // 3. wal_load_admin_state rejects out-of-range version bytes even with valid CRC32C.
+    let wdir = "$dir/node-0"
+    let ablob = std.bytes.of_str("epoch=1;acl=ok")
+    assert wal_persist_admin_state(wdir, ablob.view_of()) == .Ok(())
+    assert wal_load_admin_state(wdir) == .Some(ablob)
+
+    let apath = wal_admin_state_path(wdir)
+    let aorig = std.sys.Fs.read(apath)?
+    let bad_admin_vers: [u8; 2] = [0u8, 2u8]
+    for ai in 0u64..2u64 {
+        let amut = aorig.clone()
+        amut[4u64] = bad_admin_vers[ai]
+        let body_end = amut.len() - 4u64
+        let acrc = std.hash.crc32c(amut.view_of()[0u64..body_end])
+        amut[body_end] = (acrc & 0xffu32).to_u8()
+        amut[body_end + 1u64] = ((acrc >> 8u32) & 0xffu32).to_u8()
+        amut[body_end + 2u64] = ((acrc >> 16u32) & 0xffu32).to_u8()
+        amut[body_end + 3u64] = ((acrc >> 24u32) & 0xffu32).to_u8()
+        std.sys.Fs.write(apath, amut)?
+        assert wal_load_admin_state(wdir).is_none()
+    }
+    }
+}
+
+test "wal_admin_state_persists_cluster_version_and_loads_legacy_v1_without_tail" {
+    provide { std.sys.Host } {
+    let tmp = std.r#test.TempDir.with_prefix("solen-admin-ver-")?
+    let dir = tmp.path()
+    defer std.r#test.TempDir.close(move tmp) ?? ()
+
+    // 1. Legacy v1 admin-state.bin (without 8-byte upgrade tail) loads cleanly with cluster_version == 1.
+    let n_old = SolenNode.new(ServerConfig { num_groups: 2u16 })?
+    n_old.admin_epoch = 1u64
+    n_old.admin_override_mask = ADMIN_OVR_MAXMEM
+    n_old.config.maxmemory_bytes = 65_536u64
+    // cluster_version == 1 and ADMIN_OVR_UPGRADE unset -> omits optional 8-byte upgrade tail!
+    let legacy_blob = n_old.encode_admin_state()
+    let dir_v1 = "$dir/legacy-v1"
+    assert wal_persist_admin_state(dir_v1, legacy_blob.view_of()) == .Ok(())
+    let .Some(loaded_v1) = wal_load_admin_state(dir_v1) else {
+        assert false
+        return
+    }
+    let restored_v1 = SolenNode.new(ServerConfig { num_groups: 2u16 })?
+    assert restored_v1.apply_admin_state(loaded_v1.view_of())
+    assert restored_v1.cluster_version == SOLEN_CLUSTER_VERSION_MIN
+    assert restored_v1.preserve_downgrade_version == SOLEN_CLUSTER_VERSION_MIN
+    assert restored_v1.config.maxmemory_bytes == 65_536u64
+
+    // 2. After CLUSTER UPGRADE FINALIZE, admin-state.bin round-trips cluster_version == 2 across restart.
+    let n_upg = SolenNode.new(ServerConfig { num_groups: 2u16 })?
+    let out = std.bytes.Bytes.new()
+    let fx: Vec<vsr.Effect> = []
+    let _ = n_upg.exec_command(
+        1u64,
+        false,
+        RespCommand { args: [std.bytes.of_str("CLUSTER"), std.bytes.of_str("UPGRADE"), std.bytes.of_str("FINALIZE")] },
+        1_000u64,
+        mut out,
+        mut fx,
+    )
+    assert std.text.from_utf8(std.bytes.Bytes.into_vec(move out))? == "+OK\r\n"
+    let .Some(sync_pair) = n_upg.take_admin_sync_payload() else {
+        assert false
+        return
+    }
+    let (upg_epoch, upg_blob) = move sync_pair
+    assert upg_epoch >= 1u64
+    // Finalized blob includes the 8-byte upgrade tail so it is larger than an otherwise-identical v1 blob.
+    assert upg_blob.len() == legacy_blob.len() + 8u64
+
+    let dir_v2 = "$dir/upgraded-v2"
+    assert wal_persist_admin_state(dir_v2, upg_blob.view_of()) == .Ok(())
+    let .Some(loaded_v2) = wal_load_admin_state(dir_v2) else {
+        assert false
+        return
+    }
+    let restored_v2 = SolenNode.new(ServerConfig { num_groups: 2u16 })?
+    assert restored_v2.cluster_version == 1u32
+    assert restored_v2.apply_admin_state(loaded_v2.view_of())
+    assert restored_v2.cluster_version == 2u32
+    assert restored_v2.preserve_downgrade_version == 2u32
+    assert restored_v2.admin_epoch == upg_epoch
+    }
+}
+
+test "wal_statvfs_probe_free_bytes_real_and_missing_paths" {
+    provide { std.sys.Host, OpenSslTls } {
+        assert fs_free_bytes("/tmp") > 0u64
+        assert fs_free_bytes("/nonexistent/path/solen_missing") == 0u64
+        assert fs_free_bytes("") == 0u64
+
+        let tmp = std.r#test.TempDir.with_prefix("solen-wal-statvfs-")?
+        let dir = tmp.path()
+        defer std.r#test.TempDir.close(move tmp) ?? ()
+
+        let wal = WalStore.open(dir, 0u16, DurabilityMode.QuorumDurable, 1u16)?
+        assert wal.probe_free_bytes() > 0u64
+        wal.close()
+
+        let disabled = WalStore.disabled()
+        assert disabled.probe_free_bytes() == 0u64
     }
 }

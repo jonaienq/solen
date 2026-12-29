@@ -26,6 +26,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/statvfs.h>
 
 #include <openssl/err.h>
 #include <openssl/ssl.h>
@@ -581,4 +582,23 @@ int32_t solen_tls_pin_cpu(uint64_t core_id, uint64_t num_cores) {
     (void)num_cores;
     return 0;
 #endif
+}
+
+uint64_t solen_fs_free_bytes(const char *path) {
+    if (path == NULL || path[0] == '\0') {
+        return 0;
+    }
+    struct statvfs st;
+    if (statvfs(path, &st) != 0) {
+        return 0;
+    }
+    uint64_t avail = (uint64_t)st.f_bavail;
+    uint64_t bsize = (uint64_t)(st.f_frsize ? st.f_frsize : st.f_bsize);
+    if (bsize == 0) {
+        return 0;
+    }
+    if (avail > UINT64_MAX / bsize) {
+        return UINT64_MAX;
+    }
+    return avail * bsize;
 }
