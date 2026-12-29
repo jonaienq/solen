@@ -37,6 +37,7 @@ pub struct ReactorLimits {
     pub snapshot_interval_secs: u64 = 0u64
     pub wal_ballast_bytes: u64 = 0u64
     pub cluster_id: u64 = 0u64
+    pub cgroup_memory_limit_bytes: u64 = 0u64
 }
 
 /// Returns default `ReactorLimits` (`maxclients = 10_000`, `idle_timeout_sec = 0`, no TLS/secret files, S3 disabled).
@@ -58,6 +59,7 @@ pub fn ReactorLimits.default() -> ReactorLimits {
         snapshot_interval_secs: 0u64,
         wal_ballast_bytes: 0u64,
         cluster_id: 0u64,
+        cgroup_memory_limit_bytes: 0u64,
     }
 }
 
@@ -1139,9 +1141,33 @@ pub fn resolve_config_secret_files(mut full: FullServerConfig) needs { std.sys.F
     }
 }
 
-/// Reads Linux cgroup v2 `/sys/fs/cgroup/memory.max` and returns 85% of the hard memory limit
-/// (15% safety headroom) when bounded, or `0` on non-Linux / unbounded cgroups.
-priv fn cfg_read_cgroup_memory_budget() -> u64 needs { std.sys.Fs } {
+/// Computes a strictly monotonic, headroom-aware logical `maxmemory_bytes` data budget from a
+/// Linux container's hard cgroup v2 `memory.max` limit and reactor core count.
+/// Reserves `min(64 MiB + 32 MiB * clamp(num_cores, 1, 16), 30% of limit)` for fixed runtime,
+/// VSR rings, and checkpoint buffers, then budgets 70% of the remainder (`49%..70%` monotonically
+/// increasing with container size: ~260 MiB on a 500 MiB 2-core pod, ~69% on a 16 GiB pod).
+pub fn cfg_cgroup_budget_for_limit(limit: u64, num_cores: u64) -> u64 {
+    if limit == 0u64 {
+        return 0u64
+    }
+    let eff_cores = if num_cores == 0u64 {
+        1u64
+    } else if num_cores > 16u64 {
+        16u64
+    } else {
+        num_cores
+    }
+    let fixed_reserve = 67_108_864u64 + 33_554_432u64 * eff_cores
+    let max_reserve = (limit / 100u64) * 30u64 + ((limit % 100u64) * 30u64) / 100u64
+    let eff_reserve = if fixed_reserve < max_reserve { fixed_reserve } else { max_reserve }
+    let rem = limit - eff_reserve
+    let budget = (rem / 100u64) * 70u64 + ((rem % 100u64) * 70u64) / 100u64
+    if budget == 0u64 { 1u64 } else { budget }
+}
+
+/// Reads Linux cgroup v2 `/sys/fs/cgroup/memory.max` and returns the raw hard memory limit in bytes,
+/// or `0` on non-Linux / unbounded cgroups.
+pub fn cfg_read_cgroup_memory_limit() -> u64 needs { std.sys.Fs } {
     let text = try {
         std.sys.Fs.read_text("/sys/fs/cgroup/memory.max")?
     } catch {
@@ -1152,12 +1178,57 @@ priv fn cfg_read_cgroup_memory_budget() -> u64 needs { std.sys.Fs } {
     if trimmed.is_empty() || std.text.eq_ignore_ascii_case(trimmed, "max") {
         return 0u64
     }
-    let .Some(limit) = cfg_parse_u64_strict(trimmed) else { return 0u64 }
-    if limit == 0u64 {
-        return 0u64
+    cfg_parse_u64_strict(trimmed) ?? 0u64
+}
+
+/// Parses Kubernetes-equivalent `container_memory_working_set_bytes` (`memory.current - inactive_file`)
+/// from cgroup v2 `/sys/fs/cgroup/memory.current` and `/sys/fs/cgroup/memory.stat` text.
+/// Returns `.None` when `memory.current` is invalid or `memory.stat` is missing/malformed so callers
+/// preserve previous pressure state instead of falsely clearing pressure or counting page cache as RSS.
+pub fn cfg_parse_cgroup_working_set(current_text: str, stat_text: str) -> Option<u64> {
+    let .Some(cur) = cfg_parse_u64_strict(current_text.trim()) else { return .None }
+    if stat_text.trim().is_empty() {
+        return .None
     }
-    // Compute floor(limit * 85 / 100) without overflowing u64.
-    (limit / 100u64) * 85u64 + ((limit % 100u64) * 85u64) / 100u64
+    let found_stat: bool = false
+    let inactive_file: u64 = 0u64
+    let lines = stat_text.lines()
+    for i in 0u64..lines.len() {
+        let ln = lines[i].trim()
+        if ln.starts_with("inactive_file ") {
+            let tail = ln[14u64..ln.len()]
+            if cfg_parse_u64_strict(tail.trim()) is .Some(v) {
+                inactive_file = v
+                found_stat = true
+                break
+            }
+            return .None
+        } else if ln.starts_with("anon ") {
+            found_stat = true
+        }
+    }
+    if !found_stat {
+        return .None
+    }
+    .Some(if cur > inactive_file { cur - inactive_file } else { 0u64 })
+}
+
+/// Reads live Linux cgroup v2 working-set bytes (`memory.current - inactive_file`), or `.None`
+/// on non-Linux or transient read/parse errors so callers retain their previous pressure state.
+pub fn cfg_read_cgroup_working_set() -> Option<u64> needs { std.sys.Fs } {
+    let cur_text = try {
+        std.sys.Fs.read_text("/sys/fs/cgroup/memory.current")?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+        std.Malformed { .. } => return .None,
+    }
+    let stat_text = try {
+        std.sys.Fs.read_text("/sys/fs/cgroup/memory.stat")?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+        std.Malformed { .. } => return .None,
+    }
+    cfg_parse_cgroup_working_set(cur_text, stat_text)
 }
 
 /// Returns `true` when `val` is a Kubernetes `enableServiceLinks` URI (`tcp://...` or `udp://...`)
@@ -1190,8 +1261,8 @@ priv fn cfg_push_env_flag_fallback(
 }
 
 /// Loads `FullServerConfig` from process CLI arguments, `SOLEN_*` / `POD_NAME` environment variables,
-/// secret files (`--requirepass-file`, `--cluster-secret-file`), and Linux cgroup v2 memory auto-sizing
-/// (subtracting 15% headroom when `maxmemory_bytes == 0`).
+/// secret files (`--requirepass-file`, `--cluster-secret-file`), and headroom-aware Linux cgroup v2
+/// memory auto-sizing (reserving runtime/per-core/checkpoint headroom when `maxmemory_bytes == 0`).
 pub fn load_server_config_with_limits() -> FullServerConfig needs { std.sys.Env, std.sys.Fs } fails { ConfigError } {
     let raw_args = std.os.args()
     let combined_args: Vec<str> = Vec.with_capacity<str>(raw_args.len() + 54u64)
@@ -1273,8 +1344,10 @@ pub fn load_server_config_with_limits() -> FullServerConfig needs { std.sys.Env,
 
     resolve_config_secret_files(mut full)?
 
-    if full.server.maxmemory_bytes == 0u64 {
-        let auto_budget = cfg_read_cgroup_memory_budget()
+    let cg_limit = cfg_read_cgroup_memory_limit()
+    full.limits.cgroup_memory_limit_bytes = cg_limit
+    if full.server.maxmemory_bytes == 0u64 && cg_limit > 0u64 {
+        let auto_budget = cfg_cgroup_budget_for_limit(cg_limit, full.server.num_cores.to_u64())
         if auto_budget > 0u64 {
             full.server.maxmemory_bytes = auto_budget
         }
@@ -1283,7 +1356,7 @@ pub fn load_server_config_with_limits() -> FullServerConfig needs { std.sys.Env,
 }
 
 /// Loads `ServerConfig` from process CLI arguments, `SOLEN_*` / `POD_NAME` environment variables,
-/// secret files, and Linux cgroup v2 memory auto-sizing (subtracting 15% headroom when `maxmemory_bytes == 0`).
+/// secret files, and headroom-aware Linux cgroup v2 memory auto-sizing when `maxmemory_bytes == 0`.
 priv fn load_server_config() -> ServerConfig needs { std.sys.Env, std.sys.Fs } fails { ConfigError } {
     load_server_config_with_limits()?.server
 }

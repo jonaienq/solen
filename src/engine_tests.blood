@@ -3803,5 +3803,374 @@ test "engine_live_reconfiguring_groups_surfaces_in_cluster_info_and_blocks_final
     assert node.take_admin_sync_payload().is_some()
 }
 
+test "engine_cgroup_pressure_hysteresis_and_proactive_tick_eviction" {
+    // 1. 3-pod RF=3 cluster: load 16 keys under 20 KiB budget, then trip cgroup RSS pressure (>80%)
+    //    and verify proactive tick eviction replicates ENG_OP_EVICT_DEL across all 3 pods, respects
+    //    the 50% floor even across 50 sustained high-RSS samples, ignores temporary checkpoint
+    //    reassembly spikes, handles skewed cores proportionally, and recovers cleanly under noeviction.
+    let peers = et_make_peers(0u16, 3u16)
+    let pods: Vec<SolenNode> = []
+    for i in 0u16..3u16 {
+        pods.push(SolenNode.new(ServerConfig {
+            node_id: i,
+            role: NodeRole.Cluster,
+            num_groups: 1u16,
+            replication_factor: 3u8,
+            maxmemory_bytes: 20_000u64,
+            eviction: EvictionPolicy.Sieve,
+            peers: peers.clone(),
+        })?)
+    }
+    let alive: [bool; 3] = [true, true, true]
+    let disk_views: Vec<Vec<u64>> = [[0u64], [0u64], [0u64]]
+    let bus: Vec<EtPacket> = []
+    let need_cps: Vec<EtNeedCp> = []
+    let completed: Vec<(u8, CompletedReply)> = []
+    let t: u64 = 1000u64
+    et_tick_cluster(mut pods, alive, t, mut disk_views, mut bus, mut need_cps, mut completed)
+    et_tick_cluster(mut pods, alive, t + 50u64, mut disk_views, mut bus, mut need_cps, mut completed)
+    t += 50u64
+
+    let prim: u64 = for p in 0u64..3u64 {
+        if pods[p].vsr_node.groups[0u64].is_primary() { break p }
+    } else {
+        0u64
+    }
+
+    let val1k: str = ""
+    for _ in 0u64..1024u64 { val1k.push("x") }
+    for i in 0u64..16u64 {
+        let k = et_key_str("pg:", i)
+        let (_, _, fx) = et_exec(mut pods[prim], 10u64 + i, false, ["SET", k, val1k.clone()], t)
+        et_enqueue_effects(prim.to_u8(), move fx, mut disk_views, mut bus, mut need_cps)
+        et_drain_bus(mut pods, alive, t, mut disk_views, mut bus, mut need_cps, mut completed)
+        t += 10u64
+    }
+    let mem_before = pods[prim].total_memory_bytes()
+    assert mem_before > 15_000u64
+    assert pods[prim].total_evictions == 0u64
+
+    // Below 80% of cgroup limit (100_000): no pressure.
+    assert !pods[prim].update_cgroup_pressure(75_000u64, 100_000u64, mem_before, 0u64, false)
+    assert pods[prim].cgroup_pressure_limit_bytes == 0u64
+
+    // Active checkpoint reassembly MUST suppress tightening during transient chunk spikes (up to 90%)
+    // while still returning `true` so QuorumRam ring compaction runs.
+    assert pods[prim].update_cgroup_pressure(86_000u64, 100_000u64, mem_before, 0u64, true)
+    assert pods[prim].cgroup_pressure_limit_bytes == 0u64
+
+    // Core skew check: if pod holds 500_000 B across sibling cores while this core holds only mem_before (~17 KiB),
+    // proportional share is only ~440 B (NOT 13 KiB), so this core keeps nearly all its data!
+    assert pods[prim].update_cgroup_pressure(85_000u64, 100_000u64, 500_000u64, 0u64, false)
+    let skewed_lim = pods[prim].cgroup_pressure_limit_bytes
+    assert skewed_lim >= mem_before - 1_000u64
+    assert !pods[prim].update_cgroup_pressure(70_000u64, 100_000u64, 500_000u64, 0u64, false)
+    assert pods[prim].cgroup_pressure_limit_bytes == 0u64
+
+    // Full-pod pressure (>80%): trips pressure, enforces 50% floor (10_000 B) even across 50 sustained samples!
+    let floor_bytes = pods[prim].config.maxmemory_bytes / 2u64
+    for s in 0u64..50u64 {
+        assert pods[prim].update_cgroup_pressure(85_000u64, 100_000u64, pods[prim].total_memory_bytes(), s, false)
+        assert pods[prim].cgroup_pressure_limit_bytes >= floor_bytes
+        et_tick_cluster(mut pods, alive, t + 50u64, mut disk_views, mut bus, mut need_cps, mut completed)
+        t += 50u64
+    }
+    assert pods[prim].total_evictions > 0u64
+    assert pods[prim].total_memory_bytes() <= pods[prim].cgroup_pressure_limit_bytes
+    assert pods[prim].total_keys(t) >= 8u64
+    let ev_p = pods[prim].total_evictions
+    let mem_p = pods[prim].total_memory_bytes()
+    for p in 0u64..3u64 {
+        assert pods[p].total_evictions == ev_p
+        assert pods[p].total_memory_bytes() == mem_p
+    }
+
+    // Hysteresis band (75%): stays latched until <= 72%, then clears cleanly.
+    let latched_lim = pods[prim].cgroup_pressure_limit_bytes
+    assert pods[prim].update_cgroup_pressure(75_000u64, 100_000u64, mem_p, 51u64, false)
+    assert pods[prim].cgroup_pressure_limit_bytes == latched_lim
+    assert !pods[prim].update_cgroup_pressure(70_000u64, 100_000u64, mem_p, 52u64, false)
+    assert pods[prim].cgroup_pressure_limit_bytes == 0u64
+
+    // 2. Non-evictable policy (NoEviction) + volatile-lru with 0 TTL keys:
+    //    - NoEviction does NOT latch at 75% after an 89% spike; clears immediately below 85% so writes recover.
+    let node_ne = SolenNode.new(ServerConfig {
+        maxmemory_bytes: 50_000u64,
+        eviction: EvictionPolicy.NoEviction,
+    })?
+    let (_, r1, _) = et_exec(mut node_ne, 1u64, false, ["SET", "ne:1", val1k.clone()], 100u64)
+    assert r1 == "+OK\r\n"
+    assert !node_ne.update_cgroup_pressure(82_000u64, 100_000u64, node_ne.total_memory_bytes(), 0u64, false)
+    assert node_ne.update_cgroup_pressure(89_000u64, 100_000u64, node_ne.total_memory_bytes(), 0u64, false)
+    assert !node_ne.update_cgroup_pressure(75_000u64, 100_000u64, node_ne.total_memory_bytes(), 1u64, false)
+    assert node_ne.cgroup_pressure_limit_bytes == 0u64
+    let (_, r2, _) = et_exec(mut node_ne, 1u64, false, ["SET", "ne:2", val1k.clone()], 110u64)
+    assert r2 == "+OK\r\n"
+
+    //    - volatile-lru over budget with 0 TTL keys skips scanning in O(1) and backs off without evicting persistent keys.
+    let node_vl = SolenNode.new(ServerConfig {
+        maxmemory_bytes: 50_000u64,
+        eviction: EvictionPolicy.VolatileSieve,
+    })?
+    let (_, r3, _) = et_exec(mut node_vl, 1u64, false, ["SET", "perm:1", val1k.clone()], 100u64)
+    assert r3 == "+OK\r\n"
+    node_vl.config.maxmemory_bytes = 512u64
+    let fx_vl: Vec<vsr.Effect> = []
+    assert node_vl.evict_over_budget_tick(1_000u64, mut fx_vl) == 0u64
+    assert node_vl.evict_tick_backoff_until_ms == 2_000u64
+    assert node_vl.evict_over_budget_tick(1_500u64, mut fx_vl) == 0u64
+    assert node_vl.total_evictions == 0u64
+    assert node_vl.total_keys(1_500u64) == 1u64
+}
+
+test "engine_quorum_ram_byte_bounded_ring_compaction_preserves_repair_tail" {
+    let peers = et_make_peers(0u16, 3u16)
+    let pods: Vec<SolenNode> = []
+    for i in 0u16..3u16 {
+        pods.push(SolenNode.new(ServerConfig {
+            node_id: i,
+            role: NodeRole.Cluster,
+            num_groups: 1u16,
+            replication_factor: 3u8,
+            durability: DurabilityMode.QuorumRam,
+            peers: peers.clone(),
+        })?)
+    }
+    let alive: [bool; 3] = [true, true, true]
+    let disk_views: Vec<Vec<u64>> = [[0u64], [0u64], [0u64]]
+    let bus: Vec<EtPacket> = []
+    let need_cps: Vec<EtNeedCp> = []
+    let completed: Vec<(u8, CompletedReply)> = []
+    let t: u64 = 1000u64
+    et_tick_cluster(mut pods, alive, t, mut disk_views, mut bus, mut need_cps, mut completed)
+    et_tick_cluster(mut pods, alive, t + 50u64, mut disk_views, mut bus, mut need_cps, mut completed)
+    t += 50u64
+
+    let prim: u64 = for p in 0u64..3u64 {
+        if pods[p].vsr_node.groups[0u64].is_primary() { break p }
+    } else {
+        0u64
+    }
+    let lag: u64 = (prim + 2u64) % 3u64
+
+    // Write 18 x 128 KiB payloads (> 2 MiB) so byte-bounded compaction advances checkpoint_op while
+    // retaining 16 trailing ops (`checkpoint_op <= commit_op - 16`).
+    let big_val: str = ""
+    for _ in 0u64..131_072u64 { big_val.push("b") }
+    for i in 0u64..18u64 {
+        // Isolate `lag` for ops 17..18 so it misses Prepares right as byte compaction fires!
+        if i >= 16u64 {
+            alive[lag] = false
+        }
+        let k = et_key_str("ring:", i)
+        let (_, _, fx) = et_exec(mut pods[prim], 100u64 + i, false, ["SET", k, big_val.clone()], t)
+        et_enqueue_effects(prim.to_u8(), move fx, mut disk_views, mut bus, mut need_cps)
+        et_drain_bus(mut pods, alive, t, mut disk_views, mut bus, mut need_cps, mut completed)
+        t += 10u64
+    }
+    let c_op = pods[prim].vsr_node.groups[0u64].commit_op
+    let cp_op = pods[prim].vsr_node.groups[0u64].checkpoint_op
+    assert c_op >= 18u64
+    assert cp_op >= 1u64
+    assert cp_op <= c_op - ENG_CHECKPOINT_MIN_REPAIR_OPS
+
+    // Reconnect lagging backup: it MUST catch up via lightweight VSR log repair with ZERO NeedCheckpoint!
+    alive[lag] = true
+    need_cps.clear()
+    for _ in 0u64..6u64 {
+        et_tick_cluster(mut pods, alive, t + 50u64, mut disk_views, mut bus, mut need_cps, mut completed)
+        t += 50u64
+    }
+    assert need_cps.is_empty()
+    assert pods[lag].vsr_node.groups[0u64].commit_op == c_op
+    assert pods[lag].total_keys(t) == 18u64
+
+    // Direct test for `compact_ram_rings_under_pressure`: retains 16 trailing ops and exact bytes.
+    let _ = pods[prim].compact_ram_rings_under_pressure()
+    assert pods[prim].vsr_node.groups[0u64].checkpoint_op <= c_op - ENG_CHECKPOINT_MIN_REPAIR_OPS
+}
+
+test "engine_cgroup_volatile_backup_no_latch_standalone_ttl_fallback_and_post_trim_gate" {
+    // 1. P1-A (Cluster): volatile-lru pod whose PRIMARY holds only persistent keys while a BACKUP group
+    //    holds TTL keys MUST classify as non-evictable (no 72%..80% write-rejection latch!).
+    let peers = et_make_peers(0u16, 3u16)
+    let pods: Vec<SolenNode> = []
+    for i in 0u16..3u16 {
+        pods.push(SolenNode.new(ServerConfig {
+            node_id: i,
+            role: NodeRole.Cluster,
+            num_groups: 2u16,
+            replication_factor: 3u8,
+            maxmemory_bytes: 50_000u64,
+            eviction: EvictionPolicy.VolatileSieve,
+            peers: peers.clone(),
+        })?)
+    }
+    let alive: [bool; 3] = [true, true, true]
+    let disk_views: Vec<Vec<u64>> = [[0u64, 0u64], [0u64, 0u64], [0u64, 0u64]]
+    let bus: Vec<EtPacket> = []
+    let need_cps: Vec<EtNeedCp> = []
+    let completed: Vec<(u8, CompletedReply)> = []
+    let t: u64 = 1000u64
+    et_tick_cluster(mut pods, alive, t, mut disk_views, mut bus, mut need_cps, mut completed)
+    et_tick_cluster(mut pods, alive, t + 50u64, mut disk_views, mut bus, mut need_cps, mut completed)
+    t += 50u64
+
+    let p0 = et_find_vsr_primary(pods, alive, 3u64, 0u16) ?? 0u64
+    let p1 = et_find_vsr_primary(pods, alive, 3u64, 1u16) ?? 1u64
+    assert p0 != p1
+    let k_g0: str = for ki in 0u64..1000u64 {
+        let cand = et_key_str("vg0:", ki)
+        if pods[p0].placement.group_for_slot(vsr.redis_hash_slot(std.bytes.of_str(cand).view_of())) == 0u16 {
+            break cand
+        }
+    } else {
+        "vg0:0"
+    }
+    let k_g1: str = for ki in 0u64..1000u64 {
+        let cand = et_key_str("vg1:", ki)
+        if pods[p1].placement.group_for_slot(vsr.redis_hash_slot(std.bytes.of_str(cand).view_of())) == 1u16 {
+            break cand
+        }
+    } else {
+        "vg1:0"
+    }
+    let (_, _, fx0) = et_exec(mut pods[p0], 1u64, false, ["SET", k_g0, "persist"], t)
+    et_enqueue_effects(p0.to_u8(), move fx0, mut disk_views, mut bus, mut need_cps)
+    let (_, _, fx1) = et_exec(mut pods[p1], 2u64, false, ["SET", k_g1, "ephemeral", "EX", "300"], t)
+    et_enqueue_effects(p1.to_u8(), move fx1, mut disk_views, mut bus, mut need_cps)
+    et_drain_bus(mut pods, alive, t, mut disk_views, mut bus, mut need_cps, mut completed)
+    et_tick_cluster(mut pods, alive, t + 50u64, mut disk_views, mut bus, mut need_cps, mut completed)
+    t += 50u64
+
+    // Pod `p0` has TTL key ONLY in backup group 1 (0 TTL keys in its primary group 0):
+    // at 82% it MUST NOT latch (non-evictable critical threshold is 88%/85%).
+    assert pods[p0].stores[1u64].ttl.tracked == 1u64
+    assert pods[p0].stores[0u64].ttl.tracked == 0u64
+    assert !pods[p0].update_cgroup_pressure(82_000u64, 100_000u64, pods[p0].total_memory_bytes(), 0u64, false)
+    assert pods[p0].cgroup_pressure_limit_bytes == 0u64
+
+    // 2. P1-A (Standalone volatile-ttl): single-store table with 3,000 persistent keys + a volatile key
+    //    placed strictly past the 1,024-slot TTL peek window (PROVEN by `peek_evict_volatile_ttl_with_exp().is_none()`):
+    //    BOTH `eng_ensure_memory` (write path) and `evict_over_budget_tick` (tick path) MUST fall back to
+    //    `evict_one_volatile_sieve`, evict the volatile key, preserve all persistent keys, and return +OK!
+    let node_st = SolenNode.new(ServerConfig {
+        num_groups: 1u16,
+        maxmemory_bytes: 4_000_000u64,
+        eviction: EvictionPolicy.VolatileTtl,
+    })?
+    let v128: str = "pppppppppppppppp"
+    for _ in 0u64..3u64 { v128.push(v128.clone()) }
+    let v512: str = v128.clone()
+    v512.push(v128)
+    v512.push(v128)
+    v512.push(v128)
+    for i in 0u64..1_600u64 {
+        let (_, r, _) = et_exec(mut node_st, 1u64, false, ["SET", et_key_str("pers:", i), v128.clone()], 100u64)
+        assert r == "+OK\r\n"
+    }
+    let far_vol_key: str = ""
+    for ki in 0u64..200u64 {
+        let cand = et_key_str("farvol:", ki)
+        let (_, r, _) = et_exec(mut node_st, 1u64, false, ["SET", cand.clone(), v512.clone(), "EX", "300"], 100u64)
+        assert r == "+OK\r\n"
+        if node_st.stores[0u64].table.peek_evict_volatile_ttl_with_exp().is_none() {
+            far_vol_key = move cand
+            break
+        }
+        let (_, _, _) = et_exec(mut node_st, 1u64, false, ["DEL", cand], 100u64)
+    }
+    assert !far_vol_key.is_empty()
+    assert node_st.stores[0u64].ttl.tracked == 1u64
+    assert node_st.stores[0u64].table.peek_evict_volatile_ttl_with_exp().is_none()
+
+    // Write path (`eng_ensure_memory`): must evict `far_vol_key` (512B > 128B+80B est) via SIEVE fallback,
+    // return +OK, and preserve all 1,600 persistent keys!
+    node_st.config.maxmemory_bytes = node_st.total_memory_bytes()
+    let (_, r_ok, _) = et_exec(mut node_st, 1u64, false, ["SET", "pers:added", v128.clone()], 110u64)
+    assert r_ok == "+OK\r\n"
+    assert node_st.total_evictions == 1u64
+    let (_, r_gone, _) = et_exec(mut node_st, 1u64, false, ["GET", far_vol_key], 110u64)
+    assert r_gone == "$-1\r\n"
+    assert node_st.total_keys(110u64) == 1_601u64
+
+    // Tick path (`evict_over_budget_tick`): place another volatile key strictly past the 1,024-slot window,
+    // lower maxmemory slightly below current memory, and verify proactive tick fallback evicts it!
+    node_st.config.maxmemory_bytes = 4_000_000u64
+    let far_vol_tick: str = ""
+    for ki in 200u64..400u64 {
+        let cand = et_key_str("farvol:", ki)
+        let (_, r, _) = et_exec(mut node_st, 1u64, false, ["SET", cand.clone(), v512.clone(), "EX", "300"], 120u64)
+        assert r == "+OK\r\n"
+        if node_st.stores[0u64].table.peek_evict_volatile_ttl_with_exp().is_none() {
+            far_vol_tick = move cand
+            break
+        }
+        let (_, _, _) = et_exec(mut node_st, 1u64, false, ["DEL", cand], 120u64)
+    }
+    assert !far_vol_tick.is_empty()
+    assert node_st.stores[0u64].table.peek_evict_volatile_ttl_with_exp().is_none()
+    node_st.config.maxmemory_bytes = node_st.total_memory_bytes() - 64u64
+    let fx_vt: Vec<vsr.Effect> = []
+    assert node_st.evict_over_budget_tick(200u64, mut fx_vt) == 1u64
+    let (_, r_tgone, _) = et_exec(mut node_st, 1u64, false, ["GET", far_vol_tick], 200u64)
+    assert r_tgone == "$-1\r\n"
+
+    // 3. P1-B (Post-trim gate strictly ABOVE the 50% floor):
+    //    maxmemory=20 MiB (floor=10 MiB), ~18 MiB data (72 x 256 KiB), cgroup=100 MiB, working_set=81 MiB,
+    //    pod_data = 10 * cur_mem -> lim1 ~= 17.1 MiB (strictly > 10 MiB floor!).
+    //    Advancing epoch 0 -> 1 BEFORE eviction reaches lim1 MUST NOT unlock a second step-down when eviction finishes;
+    //    a genuine post-eviction trim (epoch 1 -> 2) MUST step down to lim2 < lim1 while staying >= 10 MiB floor!
+    let mib = 1_048_576u64
+    let node_pt = SolenNode.new(ServerConfig {
+        num_groups: 1u16,
+        maxmemory_bytes: 20u64 * mib,
+        eviction: EvictionPolicy.Sieve,
+    })?
+    let v256k: str = "tttttttttttttttt"
+    for _ in 0u64..14u64 { v256k.push(v256k.clone()) }
+    for i in 0u64..72u64 {
+        let (_, r, _) = et_exec(mut node_pt, 1u64, false, ["SET", et_key_str("pt:", i), v256k.clone()], 100u64)
+        assert r == "+OK\r\n"
+    }
+    let m_pt = node_pt.total_memory_bytes()
+    assert m_pt >= 18u64 * mib
+    let floor_pt = 10u64 * mib
+    // Step 1 at epoch 0: limit engages strictly above the 10 MiB floor (~17.1 MiB).
+    assert node_pt.update_cgroup_pressure(81u64 * mib, 100u64 * mib, m_pt * 10u64, 0u64, false)
+    let lim1 = node_pt.cgroup_pressure_limit_bytes
+    assert lim1 > floor_pt + 4u64 * mib && lim1 < m_pt
+    // Simulate a trim finishing (epoch 1) BEFORE eviction finishes (`cur_mem > lim1`):
+    assert node_pt.update_cgroup_pressure(81u64 * mib, 100u64 * mib, m_pt * 10u64, 1u64, false)
+    assert node_pt.cgroup_pressure_limit_bytes == lim1
+    // Evict down to <= lim1, then observe SAME epoch 1: MUST NOT step down again!
+    let fx_pt: Vec<vsr.Effect> = []
+    let _ = node_pt.evict_over_budget_tick(200u64, mut fx_pt)
+    assert node_pt.total_memory_bytes() <= lim1
+    assert node_pt.update_cgroup_pressure(81u64 * mib, 100u64 * mib, node_pt.total_memory_bytes() * 10u64, 1u64, false)
+    assert node_pt.cgroup_pressure_limit_bytes == lim1
+    // Genuine post-eviction trim+sample (epoch 2): MUST now step down strictly below `lim1` while staying >= floor!
+    assert node_pt.update_cgroup_pressure(81u64 * mib, 100u64 * mib, node_pt.total_memory_bytes() * 10u64, 2u64, false)
+    let lim2 = node_pt.cgroup_pressure_limit_bytes
+    assert lim2 < lim1 && lim2 >= floor_pt
+
+    // 4. P2-2 (Reassembly freeze critical override > 90%):
+    //    At 85% with reassembly active -> no tighten; at 92% with reassembly active -> overrides freeze!
+    let v1k: str = ""
+    for _ in 0u64..1024u64 { v1k.push("t") }
+    let node_rf = SolenNode.new(ServerConfig {
+        maxmemory_bytes: 20_000u64,
+        eviction: EvictionPolicy.Sieve,
+    })?
+    for i in 0u64..16u64 {
+        let (_, r, _) = et_exec(mut node_rf, 1u64, false, ["SET", et_key_str("rf:", i), v1k.clone()], 100u64)
+        assert r == "+OK\r\n"
+    }
+    assert node_rf.update_cgroup_pressure(85_000u64, 100_000u64, node_rf.total_memory_bytes(), 0u64, true)
+    assert node_rf.cgroup_pressure_limit_bytes == 0u64
+    assert node_rf.update_cgroup_pressure(92_000u64, 100_000u64, node_rf.total_memory_bytes(), 0u64, true)
+    assert node_rf.cgroup_pressure_limit_bytes > 0u64
+}
+
 
 

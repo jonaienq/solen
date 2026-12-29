@@ -1264,6 +1264,303 @@ priv fn rx_metrics_conn_new(fd: i32, now_ms: u64) -> RxMetricsConn {
     }
 }
 
+/// Per-core pod-wide telemetry snapshot published lock-lightly every 100ms so `/metrics` on Core 0
+/// reports exact pod-wide totals across all reactor cores instead of only Core 0's shard.
+@derive(Eq, Show)
+priv struct RxCoreMetrics {
+    pub memory_bytes: u64 = 0u64
+    pub maxmemory_bytes: u64 = 0u64
+    pub keys: u64 = 0u64
+    pub evictions: u64 = 0u64
+    pub expired: u64 = 0u64
+    pub total_commands: u64 = 0u64
+    pub groups_total: u64 = 0u64
+    pub groups_ready: u64 = 0u64
+    pub wal_synced_ops: u64 = 0u64
+    pub wal_io_failed: bool = false
+    pub wal_disk_stalled: bool = false
+    pub tick_lag_ms: u64 = 0u64
+}
+
+/// Shared cgroup v2 working-set and adaptive background `malloc_trim` tracker.
+/// Used identically by single-core and multi-core reactors so trim rate-limiting,
+/// post-trim sample epoch tracking, and low-gain backoff stay in one place.
+priv const RX_TELEMETRY_INTERVAL_MS: u64 = 100u64
+priv const RX_MALLOC_TRIM_BASE_MS: u64 = 2_000u64
+priv const RX_MALLOC_TRIM_BACKOFF_MS: u64 = 10_000u64
+priv const RX_MALLOC_TRIM_MIN_GAIN_BYTES: u64 = 4u64 * 1024u64 * 1024u64
+
+@derive(Copy)
+priv struct RxCgroupTrimTracker {
+    pub working_set: u64 = 0u64
+    pub limit: u64 = 0u64
+    pub last_trim_ms: u64 = 0u64
+    pub cooldown_ms: u64 = RX_MALLOC_TRIM_BASE_MS
+    pub pre_trim_ws: u64 = 0u64
+    pub observed_trim_done: u64 = 0u64
+    pub sample_after_trim_epoch: u64 = 0u64
+    pub trim_in_flight: bool = false
+}
+
+priv struct RxPodTelemetry {
+    pub cores: Vec<RxCoreMetrics>
+    pub cgroup: RxCgroupTrimTracker
+}
+
+/// Off-reactor-thread memory trim worker so `malloc_trim(0)` heap walks run off event-loop
+/// polling threads. Spawned only when bounded by a Linux cgroup v2 `memory.max`.
+priv fn rx_malloc_trim_worker_loop(
+    trim_ch: std.sync.Channel<u64>,
+    trim_done: Shared<Atomic<u64>>,
+    trim_stop: Shared<Atomic<u32>>,
+) needs { OpenSslTls } {
+    loop {
+        let .Ok(cmd) = try std.sync.Channel.recv(trim_ch) else { break }
+        if cmd == 0u64 || rx_flag_load(trim_stop) {
+            break
+        }
+        let _ = fs_malloc_trim()
+        trim_done.with { a =>
+            let _ = a.fetch_add(1u64, std.sync.Ordering.Release)
+        }
+    }
+}
+
+/// Advances `tr` with an optional fresh working-set sample (`Option.None` preserves prior state),
+/// updates `sample_after_trim_epoch` + adaptive cooldown when a background trim completed before
+/// this sample, and returns `true` when a rate-limited background trim should be dispatched.
+priv fn rx_cgroup_tracker_step(
+    mut tr: RxCgroupTrimTracker,
+    sample_opt: Option<u64>,
+    done_now: u64,
+    now_ms: u64,
+    force_hint: bool,
+) -> bool {
+    if tr.limit == 0u64 {
+        return false
+    }
+    if sample_opt is .Some(fresh_ws) {
+        if done_now > tr.observed_trim_done {
+            tr.observed_trim_done = done_now
+            tr.trim_in_flight = false
+            tr.sample_after_trim_epoch += 1u64
+            if tr.pre_trim_ws > fresh_ws && (tr.pre_trim_ws - fresh_ws) >= RX_MALLOC_TRIM_MIN_GAIN_BYTES {
+                tr.cooldown_ms = RX_MALLOC_TRIM_BASE_MS
+            } else {
+                tr.cooldown_ms = RX_MALLOC_TRIM_BACKOFF_MS
+            }
+        }
+        tr.working_set = fresh_ws
+    } else if done_now > tr.observed_trim_done {
+        // Wait for a fresh sample before advancing `sample_after_trim_epoch`, but allow future dispatches.
+        tr.trim_in_flight = false
+    }
+    if force_hint {
+        tr.cooldown_ms = RX_MALLOC_TRIM_BASE_MS
+    }
+    let high_water = (tr.limit / 100u64) * 80u64 + ((tr.limit % 100u64) * 80u64) / 100u64
+    let cooldown_ok = tr.last_trim_ms == 0u64 || now_ms >= tr.last_trim_ms + tr.cooldown_ms
+    if !tr.trim_in_flight && (force_hint || tr.working_set >= high_water) && cooldown_ok {
+        tr.trim_in_flight = true
+        tr.last_trim_ms = now_ms
+        tr.pre_trim_ws = tr.working_set
+        return true
+    }
+    false
+}
+
+priv fn rx_try_dispatch_bg_trim(trim_ch: std.sync.Channel<u64>) -> bool {
+    std.Result.is_ok(std.sync.Channel.try_send(trim_ch, 1u64))
+}
+
+priv fn rx_pod_telemetry_new(num_cores: u64, cgroup_limit: u64) -> Shared<Mutex<RxPodTelemetry>> {
+    let n = if num_cores == 0u64 { 1u64 } else { num_cores }
+    let cores: Vec<RxCoreMetrics> = Vec.with_capacity<RxCoreMetrics>(n)
+    for _ in 0u64..n {
+        cores.push(RxCoreMetrics {})
+    }
+    Shared.new_mutex(RxPodTelemetry {
+        cores: move cores,
+        cgroup: RxCgroupTrimTracker { limit: cgroup_limit },
+    })
+}
+
+priv fn rx_build_core_metrics(node: SolenNode, wal_io_failed: bool) -> RxCoreMetrics {
+    let keys: u64 = 0u64
+    let groups_total: u64 = 0u64
+    let groups_ready: u64 = 0u64
+    let wal_synced_ops: u64 = 0u64
+    let wal_enabled = !(node.config.durability is .QuorumRam) && !node.config.data_dir.is_empty()
+    let is_cluster = node.vsr_node.router.num_nodes > 1u8
+    for g in 0u64..node.stores.len() {
+        if !node.owns_group(g) {
+            continue
+        }
+        if is_cluster && g < node.vsr_node.groups.len() && node.vsr_node.groups[g].retired {
+            continue
+        }
+        keys += node.stores[g].table.len()
+        groups_total += 1u64
+        if !is_cluster || (g < node.vsr_node.groups.len() && (node.vsr_node.groups[g].status is .Normal)) {
+            groups_ready += 1u64
+        }
+        if wal_enabled && g < node.vsr_node.groups.len() {
+            wal_synced_ops += node.vsr_node.groups[g].commit_op
+        }
+    }
+    RxCoreMetrics {
+        memory_bytes: node.total_memory_bytes(),
+        maxmemory_bytes: node.config.maxmemory_bytes,
+        keys,
+        evictions: node.total_evictions,
+        expired: node.total_expired,
+        total_commands: node.total_commands,
+        groups_total,
+        groups_ready,
+        wal_synced_ops,
+        wal_io_failed,
+        wal_disk_stalled: node.disk_stalled,
+        tick_lag_ms: node.reactor_tick_lag_ms,
+    }
+}
+
+priv fn rx_pod_telemetry_init_core(
+    core_id: u64,
+    node: SolenNode,
+    pod_tel: Shared<Mutex<RxPodTelemetry>>,
+) {
+    let slot = rx_build_core_metrics(node, false)
+    pod_tel.with_mutex { mut pt =>
+        if core_id < pt.cores.len() {
+            pt.cores[core_id] = move slot
+        }
+    }
+}
+
+priv fn rx_pod_telemetry_collect_others(
+    pod_tel: Shared<Mutex<RxPodTelemetry>>,
+    self_core: u64,
+) -> (RxCoreMetrics, u64, u64) {
+    let acc = RxCoreMetrics {}
+    let cg_ws: u64 = 0u64
+    let cg_lim: u64 = 0u64
+    pod_tel.with_mutex { mut pt =>
+        cg_ws = pt.cgroup.working_set
+        cg_lim = pt.cgroup.limit
+        for ci in 0u64..pt.cores.len() {
+            if ci == self_core {
+                continue
+            }
+            let ci_m = pt.cores[ci].memory_bytes
+            acc.memory_bytes += ci_m
+            acc.maxmemory_bytes += pt.cores[ci].maxmemory_bytes
+            acc.keys += pt.cores[ci].keys
+            acc.evictions += pt.cores[ci].evictions
+            acc.expired += pt.cores[ci].expired
+            acc.total_commands += pt.cores[ci].total_commands
+            acc.groups_total += pt.cores[ci].groups_total
+            acc.groups_ready += pt.cores[ci].groups_ready
+            acc.wal_synced_ops += pt.cores[ci].wal_synced_ops
+            if pt.cores[ci].wal_io_failed {
+                acc.wal_io_failed = true
+            }
+            if pt.cores[ci].wal_disk_stalled {
+                acc.wal_disk_stalled = true
+            }
+            if pt.cores[ci].tick_lag_ms > acc.tick_lag_ms {
+                acc.tick_lag_ms = pt.cores[ci].tick_lag_ms
+            }
+        }
+    }
+    (acc, cg_ws, cg_lim)
+}
+
+priv fn rx_pod_telemetry_publish_and_guard(
+    core_id: u64,
+    mut node: SolenNode,
+    wal_io_failed: bool,
+    cgroup_limit: u64,
+    cp_reassembly_active: bool,
+    force_trim_hint: bool,
+    now_ms: u64,
+    pod_tel: Shared<Mutex<RxPodTelemetry>>,
+    trim_ch: std.sync.Channel<u64>,
+    trim_done: Shared<Atomic<u64>>,
+) needs { std.sys.Fs } {
+    let slot = rx_build_core_metrics(node, wal_io_failed)
+    // Load `trim_done` strictly BEFORE sampling `memory.{current,stat}` so a trim completing
+    // during the sysfs read can never attribute a pre-trim sample as post-trim.
+    let done_now: u64 = if cgroup_limit > 0u64 {
+        trim_done.with { a => a.load(std.sync.Ordering.Acquire) }
+    } else {
+        0u64
+    }
+    let sample_opt: Option<u64> = if core_id == 0u64 && cgroup_limit > 0u64 {
+        cfg_read_cgroup_working_set()
+    } else {
+        .None
+    }
+    let cur_ws: u64 = 0u64
+    let cur_lim: u64 = 0u64
+    let pod_data_mem: u64 = 0u64
+    let post_trim_epoch: u64 = 0u64
+    let do_trim: bool = false
+    pod_tel.with_mutex { mut pt =>
+        if core_id < pt.cores.len() {
+            pt.cores[core_id] = move slot
+        }
+        for ci in 0u64..pt.cores.len() {
+            pod_data_mem += pt.cores[ci].memory_bytes
+        }
+        if core_id == 0u64 || force_trim_hint {
+            do_trim = rx_cgroup_tracker_step(mut pt.cgroup, sample_opt, done_now, now_ms, force_trim_hint)
+        }
+        cur_ws = pt.cgroup.working_set
+        cur_lim = pt.cgroup.limit
+        post_trim_epoch = pt.cgroup.sample_after_trim_epoch
+    }
+    if cur_lim > 0u64 {
+        if node.update_cgroup_pressure(cur_ws, cur_lim, pod_data_mem, post_trim_epoch, cp_reassembly_active) {
+            let _ = node.compact_ram_rings_under_pressure()
+        }
+        if do_trim && !rx_try_dispatch_bg_trim(trim_ch) {
+            pod_tel.with_mutex { mut pt => pt.cgroup.trim_in_flight = false }
+        }
+    }
+}
+
+priv fn rx_single_cgroup_guard(
+    mut node: SolenNode,
+    mut tracker: RxCgroupTrimTracker,
+    cp_reassembly_active: bool,
+    force_trim_hint: bool,
+    now_ms: u64,
+    trim_ch: std.sync.Channel<u64>,
+    trim_done: Shared<Atomic<u64>>,
+) needs { std.sys.Fs } {
+    if tracker.limit == 0u64 {
+        return
+    }
+    // Load `trim_done` strictly BEFORE sampling `memory.{current,stat}` so a pre-trim sample is
+    // never counted as post-trim.
+    let done_now = trim_done.with { a => a.load(std.sync.Ordering.Acquire) }
+    let sample_opt = cfg_read_cgroup_working_set()
+    let do_trim = rx_cgroup_tracker_step(mut tracker, sample_opt, done_now, now_ms, force_trim_hint)
+    let cur_mem = node.total_memory_bytes()
+    if node.update_cgroup_pressure(
+        tracker.working_set,
+        tracker.limit,
+        cur_mem,
+        tracker.sample_after_trim_epoch,
+        cp_reassembly_active,
+    ) {
+        let _ = node.compact_ram_rings_under_pressure()
+    }
+    if do_trim && !rx_try_dispatch_bg_trim(trim_ch) {
+        tracker.trim_in_flight = false
+    }
+}
+
 /// Advances one non-blocking `/metrics` connection without ever blocking the main Redis reactor.
 /// Returns `true` if the connection needs further non-blocking I/O, or `false` when ready to close.
 priv fn rx_metrics_step_conn(
@@ -1275,6 +1572,9 @@ priv fn rx_metrics_step_conn(
     disk_free_bytes: u64,
     s3_last_backup_ts: u64,
     s3_backup_errors: u64,
+    pod_extra: RxCoreMetrics,
+    cgroup_ws: u64,
+    cgroup_limit: u64,
     now_ms: u64,
 ) -> bool needs { std.sys.Net } {
     if now_ms >= mc.deadline_ms {
@@ -1308,12 +1608,29 @@ priv fn rx_metrics_step_conn(
             let uptime_s: u64 = if now_ms >= boot_ms { (now_ms - boot_ms) / 1000u64 } else { 0u64 }
             let resp_vec: Vec<u8> = if is_http_metrics_get(mc.req_buf.view_of()) {
                 let snap = node.metrics_snapshot(uptime_s, connected_clients, now_ms)
+                snap.memory_bytes += pod_extra.memory_bytes
+                snap.maxmemory_bytes += pod_extra.maxmemory_bytes
+                snap.keys += pod_extra.keys
+                snap.evictions += pod_extra.evictions
+                snap.expired += pod_extra.expired
+                snap.total_commands += pod_extra.total_commands
+                snap.groups_total += pod_extra.groups_total
+                snap.groups_ready += pod_extra.groups_ready
+                snap.wal_synced_ops += pod_extra.wal_synced_ops
                 let tel = node.build_telemetry_snapshot(
-                    wal_io_failed,
+                    wal_io_failed || pod_extra.wal_io_failed,
                     disk_free_bytes,
                     s3_last_backup_ts,
                     s3_backup_errors,
                 )
+                if pod_extra.wal_disk_stalled {
+                    tel.wal_disk_stalled = true
+                }
+                if pod_extra.tick_lag_ms > tel.reactor_tick_lag_ms {
+                    tel.reactor_tick_lag_ms = pod_extra.tick_lag_ms
+                }
+                tel.cgroup_memory_current_bytes = cgroup_ws
+                tel.cgroup_memory_limit_bytes = cgroup_limit
                 format_prometheus_metrics_extended(snap, node.metrics, tel)
             } else {
                 format_http_404()
@@ -1347,6 +1664,9 @@ priv fn rx_metrics_poll_accept(
     disk_free_bytes: u64,
     s3_last_backup_ts: u64,
     s3_backup_errors: u64,
+    pod_extra: RxCoreMetrics,
+    cgroup_ws: u64,
+    cgroup_limit: u64,
     now_ms: u64,
 ) needs { std.sys.Net, std.sys.Poll } {
     if listen_raw < 0i32 {
@@ -1370,6 +1690,9 @@ priv fn rx_metrics_poll_accept(
             disk_free_bytes,
             s3_last_backup_ts,
             s3_backup_errors,
+            pod_extra,
+            cgroup_ws,
+            cgroup_limit,
             now_ms,
         ) {
             rx_close_fd(cfd)
@@ -1400,6 +1723,9 @@ priv fn rx_metrics_poll_event(
     disk_free_bytes: u64,
     s3_last_backup_ts: u64,
     s3_backup_errors: u64,
+    pod_extra: RxCoreMetrics,
+    cgroup_ws: u64,
+    cgroup_limit: u64,
     now_ms: u64,
 ) needs { std.sys.Net, std.sys.Poll } {
     let .Some(mc) = conns.remove(mid) else { return }
@@ -1414,6 +1740,9 @@ priv fn rx_metrics_poll_event(
             disk_free_bytes,
             s3_last_backup_ts,
             s3_backup_errors,
+            pod_extra,
+            cgroup_ws,
+            cgroup_limit,
             now_ms,
         )
     if keep {
@@ -1464,6 +1793,9 @@ priv fn rx_metrics_uring_accept(
     disk_free_bytes: u64,
     s3_last_backup_ts: u64,
     s3_backup_errors: u64,
+    pod_extra: RxCoreMetrics,
+    cgroup_ws: u64,
+    cgroup_limit: u64,
     now_ms: u64,
 ) needs { std.sys.Net } {
     let f_nb = std.os.from_raw(cfd)
@@ -1488,6 +1820,9 @@ priv fn rx_metrics_uring_accept(
         disk_free_bytes,
         s3_last_backup_ts,
         s3_backup_errors,
+        pod_extra,
+        cgroup_ws,
+        cgroup_limit,
         now_ms,
     ) {
         conns.push(move mc)
@@ -1505,6 +1840,9 @@ priv fn rx_metrics_uring_tick(
     disk_free_bytes: u64,
     s3_last_backup_ts: u64,
     s3_backup_errors: u64,
+    pod_extra: RxCoreMetrics,
+    cgroup_ws: u64,
+    cgroup_limit: u64,
     now_ms: u64,
 ) needs { std.sys.Net } {
     if conns.is_empty() {
@@ -1522,6 +1860,9 @@ priv fn rx_metrics_uring_tick(
             disk_free_bytes,
             s3_last_backup_ts,
             s3_backup_errors,
+            pod_extra,
+            cgroup_ws,
+            cgroup_limit,
             now_ms,
         ) {
             conns.push(move mc)
@@ -4762,6 +5103,8 @@ priv fn rx_run_standalone_poll(
     }
 
     let last_tick_ms = init_ms
+    let last_cgroup_ms: u64 = init_ms
+    let cg_tracker = RxCgroupTrimTracker { limit: limits.cgroup_memory_limit_bytes }
     let n_groups = node.vsr_node.groups.len()
     let last_snap_op: Vec<u64> = Vec.with_capacity<u64>(n_groups)
     let last_s3_snap_op: Vec<u64> = Vec.with_capacity<u64>(n_groups)
@@ -4797,6 +5140,9 @@ priv fn rx_run_standalone_poll(
     let sync_watch = wal_sync_watch_new()
     let stall_state = Shared.new_atomic(0u64)
     let wd_stop_flag = Shared.new_atomic(0u32)
+    let trim_ch = std.sync.Channel.new<u64>(2u64)
+    let trim_done = Shared.new_atomic(0u64)
+    let trim_stop = Shared.new_atomic(0u32)
 
     scope {
         let wd_task: Option<std.tasks.Task<(), std.tasks.NoError>> = if wal.enabled {
@@ -4804,6 +5150,13 @@ priv fn rx_run_standalone_poll(
             let fatal_ms = cfg.disk_stall_fatal_ms
             .Some(fork {
                 rx_disk_stall_watchdog_loop(sync_watch, stall_state, wd_stop_flag, warn_ms, fatal_ms)
+            })
+        } else {
+            .None
+        }
+        let trim_task: Option<std.tasks.Task<(), std.tasks.NoError>> = if limits.cgroup_memory_limit_bytes > 0u64 {
+            .Some(fork {
+                rx_malloc_trim_worker_loop(trim_ch, trim_done, trim_stop)
             })
         } else {
             .None
@@ -4852,6 +5205,9 @@ priv fn rx_run_standalone_poll(
                     wal.probe_free_bytes(),
                     s3_last_backup_ts,
                     s3_backup_errors,
+                    RxCoreMetrics {},
+                    cg_tracker.working_set,
+                    limits.cgroup_memory_limit_bytes,
                     now_ms,
                 )
             } else if (tok & RX_TOK_MASK) == RX_TOK_METRICS_CONN {
@@ -4868,6 +5224,9 @@ priv fn rx_run_standalone_poll(
                     wal.probe_free_bytes(),
                     s3_last_backup_ts,
                     s3_backup_errors,
+                    RxCoreMetrics {},
+                    cg_tracker.working_set,
+                    limits.cgroup_memory_limit_bytes,
                     now_ms,
                 )
             } else if tok == RX_TOK_CLIENT_LISTEN {
@@ -5608,6 +5967,18 @@ priv fn rx_run_standalone_poll(
                 sync_watch,
             )
             rx_metrics_poll_sweep(mut poll, mut metrics_conns, now_ms)
+            if limits.cgroup_memory_limit_bytes > 0u64 && now_ms >= last_cgroup_ms + RX_TELEMETRY_INTERVAL_MS {
+                last_cgroup_ms = now_ms
+                rx_single_cgroup_guard(
+                    mut node,
+                    mut cg_tracker,
+                    false,
+                    false,
+                    now_ms,
+                    trim_ch,
+                    trim_done,
+                )
+            }
             if idle_timeout_ms > 0u64 && !clients.is_empty() {
                 let cids = clients.keys()
                 for ci in 0u64..cids.len() {
@@ -5823,7 +6194,15 @@ priv fn rx_run_standalone_poll(
         if move wd_task is .Some(wt) {
             std.tasks.Task.join_ok(move wt)
         }
+        rx_flag_set(trim_stop)
+        std.sync.Channel.close(trim_ch)
+        if move trim_task is .Some(tt) {
+            std.tasks.Task.join_ok(move tt)
+        }
     }
+    Shared.release_atomic(move trim_stop)
+    Shared.release_atomic(move trim_done)
+    std.sync.Channel.release(move trim_ch)
     Shared.release_atomic(move wd_stop_flag)
     Shared.release_atomic(move stall_state)
     wal_sync_watch_release(move sync_watch)
@@ -6132,7 +6511,7 @@ priv fn rx_run_standalone_uring(
     limits: ReactorLimits,
     listen_raw: i32,
     move init_ring: std.sys.Uring,
-) -> u8 needs { std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Signals, std.sys.Stdio, std.sys.Random } {
+) -> u8 needs { std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Signals, std.tasks.Tasks, std.sys.Stdio, std.sys.Random, OpenSslTls } {
     let ring = move init_ring
     let node = try {
         SolenNode.new(cfg)?
@@ -6177,6 +6556,8 @@ priv fn rx_run_standalone_uring(
     let acl_file_fp = rx_file_sha256_or_zero(limits.acl_file)
     let requirepass_file_fp = rx_file_sha256_or_zero(limits.requirepass_file)
     let last_tick_ms = boot_ms
+    let last_cgroup_ms: u64 = boot_ms
+    let cg_tracker = RxCgroupTrimTracker { limit: limits.cgroup_memory_limit_bytes }
     let next_conn_id: u64 = 1u64
     let clients: Map<u64, RxUringConn> = Map.new()
     let metrics_conns: Vec<RxMetricsConn> = []
@@ -6191,7 +6572,18 @@ priv fn rx_run_standalone_uring(
     let draining: bool = false
     let drain_start_ms: u64 = 0u64
     let drain_deadline_ms: u64 = 0u64
+    let trim_ch = std.sync.Channel.new<u64>(2u64)
+    let trim_done = Shared.new_atomic(0u64)
+    let trim_stop = Shared.new_atomic(0u32)
 
+    scope {
+        let trim_task: Option<std.tasks.Task<(), std.tasks.NoError>> = if limits.cgroup_memory_limit_bytes > 0u64 {
+            .Some(fork {
+                rx_malloc_trim_worker_loop(trim_ch, trim_done, trim_stop)
+            })
+        } else {
+            .None
+        }
     loop {
         let _ = ring.submit_and_wait(1u32)
         let now_ms = rx_clock_now_ms(clk)
@@ -6322,6 +6714,9 @@ priv fn rx_run_standalone_uring(
                             0u64,
                             0u64,
                             0u64,
+                            RxCoreMetrics {},
+                            cg_tracker.working_set,
+                            limits.cgroup_memory_limit_bytes,
                             now_ms,
                         )
                     } else {
@@ -6809,8 +7204,23 @@ priv fn rx_run_standalone_uring(
                 0u64,
                 0u64,
                 0u64,
+                RxCoreMetrics {},
+                cg_tracker.working_set,
+                limits.cgroup_memory_limit_bytes,
                 now_ms,
             )
+            if limits.cgroup_memory_limit_bytes > 0u64 && now_ms >= last_cgroup_ms + RX_TELEMETRY_INTERVAL_MS {
+                last_cgroup_ms = now_ms
+                rx_single_cgroup_guard(
+                    mut node,
+                    mut cg_tracker,
+                    false,
+                    false,
+                    now_ms,
+                    trim_ch,
+                    trim_done,
+                )
+            }
             if !limits.acl_file.is_empty() || !limits.requirepass_file.is_empty() {
                 tls_reload_ticks += 1u64
                 if tls_reload_ticks >= RX_TLS_RELOAD_TICKS {
@@ -6875,6 +7285,15 @@ priv fn rx_run_standalone_uring(
             }
         }
     }
+        rx_flag_set(trim_stop)
+        std.sync.Channel.close(trim_ch)
+        if move trim_task is .Some(tt) {
+            std.tasks.Task.join_ok(move tt)
+        }
+    }
+    Shared.release_atomic(move trim_stop)
+    Shared.release_atomic(move trim_done)
+    std.sync.Channel.release(move trim_ch)
 
     for mc in move metrics_conns {
         rx_close_fd(mc.fd)
@@ -18832,6 +19251,9 @@ priv fn rx_run_mc_worker(
     pubsub_active: Shared<Atomic<u32>>,
     xblock_active: Shared<Atomic<u32>>,
     active_clients: Shared<Atomic<u64>>,
+    pod_tel: Shared<Mutex<RxPodTelemetry>>,
+    trim_ch: std.sync.Channel<u64>,
+    trim_done: Shared<Atomic<u64>>,
 ) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.sys.Random, OpenSslTls } {
     tls_pin_core_thread(core_id, num_cores)
     let core_cfg = cfg.clone()
@@ -18852,6 +19274,7 @@ priv fn rx_run_mc_worker(
     node.core_id = core_id
     node.shard_cores = num_cores
     node.reseed_tables(rx_random_seed())
+    rx_pod_telemetry_init_core(core_id, node, pod_tel)
     if !rx_load_acl_file_if_set(mut node, limits.acl_file) {
         rx_flag_set(startup_err)
         rx_mc_publish_and_wait(core_id, RxWake.None, wakers_slot, ready_barrier)
@@ -18929,6 +19352,7 @@ priv fn rx_run_mc_worker(
                     let clk = rx_clock_new()
                     let boot_ms = rx_clock_now_ms(clk)
                     let last_tick_ms = boot_ms
+                    let last_tel_ms: u64 = boot_ms
                     let next_conn_id: u64 = 1u64
                     let core_has_subs: bool = false
                     let draining: bool = false
@@ -19093,6 +19517,7 @@ priv fn rx_run_mc_worker(
                                 if cqe.res >= 0i32 {
                                     if !draining && !rx_flag_load(stop_flag) {
                                         let cur_active = active_clients.with { a => a.load(std.sync.Ordering.Relaxed) }
+                                        let (pod_extra, cg_ws, cg_lim) = rx_pod_telemetry_collect_others(pod_tel, core_id)
                                         rx_metrics_uring_accept(
                                             cqe.res,
                                             mut metrics_conns,
@@ -19103,6 +19528,9 @@ priv fn rx_run_mc_worker(
                                             0u64,
                                             0u64,
                                             0u64,
+                                            pod_extra,
+                                            cg_ws,
+                                            cg_lim,
                                             now_ms,
                                         )
                                     } else {
@@ -19430,6 +19858,7 @@ priv fn rx_run_mc_worker(
                         was_backpressured = now_backpressured
                         if !metrics_conns.is_empty() {
                             let cur_active = active_clients.with { a => a.load(std.sync.Ordering.Relaxed) }
+                            let (pod_extra, cg_ws, cg_lim) = rx_pod_telemetry_collect_others(pod_tel, core_id)
                             rx_metrics_uring_tick(
                                 mut metrics_conns,
                                 node,
@@ -19439,6 +19868,9 @@ priv fn rx_run_mc_worker(
                                 0u64,
                                 0u64,
                                 0u64,
+                                pod_extra,
+                                cg_ws,
+                                cg_lim,
                                 now_ms,
                             )
                         }
@@ -19459,6 +19891,21 @@ priv fn rx_run_mc_worker(
                             node.reactor_tick_lag_ms = tick_lag_ms
                             let shed_elastic: bool = cfg.tick_lag_shed_ms > 0u64 && tick_lag_ms >= cfg.tick_lag_shed_ms
                             last_tick_ms = now_ms
+                            if now_ms >= last_tel_ms + RX_TELEMETRY_INTERVAL_MS {
+                                last_tel_ms = now_ms
+                                rx_pod_telemetry_publish_and_guard(
+                                    core_id,
+                                    mut node,
+                                    false,
+                                    limits.cgroup_memory_limit_bytes,
+                                    false,
+                                    false,
+                                    now_ms,
+                                    pod_tel,
+                                    trim_ch,
+                                    trim_done,
+                                )
+                            }
                             if rx_mc_sweep_stale_move_locks(mut move_st, now_ms) {
                                 let loc_reps = rx_mc_drain_move_deferred(
                                     core_id,
@@ -19813,6 +20260,7 @@ priv fn rx_run_mc_worker(
     let clk = rx_clock_new()
     let boot_ms = rx_clock_now_ms(clk)
     let last_tick_ms = boot_ms
+    let last_tel_ms: u64 = boot_ms
     let next_conn_id: u64 = 1u64
     let next_metrics_id: u64 = 1u64
     let core_has_subs: bool = false
@@ -19880,6 +20328,7 @@ priv fn rx_run_mc_worker(
             } else if tok == RX_TOK_METRICS_LISTEN {
                 if !draining && !rx_flag_load(stop_flag) {
                     let cur_active = active_clients.with { a => a.load(std.sync.Ordering.Relaxed) }
+                    let (pod_extra, cg_ws, cg_lim) = rx_pod_telemetry_collect_others(pod_tel, core_id)
                     rx_metrics_poll_accept(
                         mut poll,
                         metrics_listen_raw,
@@ -19892,12 +20341,16 @@ priv fn rx_run_mc_worker(
                         0u64,
                         0u64,
                         0u64,
+                        pod_extra,
+                        cg_ws,
+                        cg_lim,
                         now_ms,
                     )
                 }
             } else if (tok & RX_TOK_MASK) == RX_TOK_METRICS_CONN {
                 let mid = tok & RX_TOK_ID_MASK
                 let cur_active = active_clients.with { a => a.load(std.sync.Ordering.Relaxed) }
+                let (pod_extra, cg_ws, cg_lim) = rx_pod_telemetry_collect_others(pod_tel, core_id)
                 rx_metrics_poll_event(
                     mut poll,
                     mut metrics_conns,
@@ -19910,6 +20363,9 @@ priv fn rx_run_mc_worker(
                     0u64,
                     0u64,
                     0u64,
+                    pod_extra,
+                    cg_ws,
+                    cg_lim,
                     now_ms,
                 )
             } else if tok == RX_TOK_CLIENT_LISTEN {
@@ -20344,6 +20800,21 @@ priv fn rx_run_mc_worker(
             let shed_elastic: bool = cfg.tick_lag_shed_ms > 0u64 && tick_lag_ms >= cfg.tick_lag_shed_ms
             last_tick_ms = now_ms
             rx_metrics_poll_sweep(mut poll, mut metrics_conns, now_ms)
+            if now_ms >= last_tel_ms + RX_TELEMETRY_INTERVAL_MS {
+                last_tel_ms = now_ms
+                rx_pod_telemetry_publish_and_guard(
+                    core_id,
+                    mut node,
+                    false,
+                    limits.cgroup_memory_limit_bytes,
+                    false,
+                    false,
+                    now_ms,
+                    pod_tel,
+                    trim_ch,
+                    trim_done,
+                )
+            }
             if rx_mc_sweep_stale_move_locks(mut move_st, now_ms) {
                 let auth_req_sw = node.acl_is_auth_required()
                 let loc_reps = rx_mc_drain_move_deferred(
@@ -20661,10 +21132,21 @@ priv fn rx_run_standalone_multicore(
     let pubsub_active = Shared.new_atomic(0u32)
     let xblock_active = Shared.new_atomic(0u32)
     let active_clients = Shared.new_atomic(0u64)
+    let pod_tel = rx_pod_telemetry_new(num_cores, limits.cgroup_memory_limit_bytes)
+    let trim_ch = std.sync.Channel.new<u64>(2u64)
+    let trim_done = Shared.new_atomic(0u64)
+    let trim_stop = Shared.new_atomic(0u32)
     let workers_done = Shared.new_atomic(0u32)
     let sig_watcher = rx_open_signals()
 
     let codes: Vec<u8> = scope {
+        let trim_task: Option<std.tasks.Task<(), std.tasks.NoError>> = if limits.cgroup_memory_limit_bytes > 0u64 {
+            .Some(fork {
+                rx_malloc_trim_worker_loop(trim_ch, trim_done, trim_stop)
+            })
+        } else {
+            .None
+        }
         let wt = fork {
             let res = std.tasks.run_workers(num_cores) { core_id =>
                 rx_run_mc_worker(
@@ -20686,6 +21168,9 @@ priv fn rx_run_standalone_multicore(
                     pubsub_active,
                     xblock_active,
                     active_clients,
+                    pod_tel,
+                    trim_ch,
+                    trim_done,
                 )
             }
             rx_flag_set(workers_done)
@@ -20707,7 +21192,13 @@ priv fn rx_run_standalone_multicore(
                 }
             }
         }
-        std.tasks.Task.join_ok(move wt)
+        let res_codes = std.tasks.Task.join_ok(move wt)
+        rx_flag_set(trim_stop)
+        std.sync.Channel.close(trim_ch)
+        if move trim_task is .Some(tt) {
+            std.tasks.Task.join_ok(move tt)
+        }
+        res_codes
     }
 
     rx_close_signal_opt(move sig_watcher)
@@ -20721,6 +21212,10 @@ priv fn rx_run_standalone_multicore(
     Shared.release_atomic(move pubsub_active)
     Shared.release_atomic(move xblock_active)
     Shared.release_atomic(move active_clients)
+    Shared.release_mutex_with(move pod_tel) { move _ => {} }
+    Shared.release_atomic(move trim_stop)
+    Shared.release_atomic(move trim_done)
+    std.sync.Channel.release(move trim_ch)
     Shared.release_atomic(move workers_done)
     std.sync.Channel.release(move sync_lua_resp_ch)
     std.Vec.drain_with(move req_recycle) { move ch => std.sync.Channel.release(move ch) }
@@ -21188,6 +21683,7 @@ priv struct RxClusterState {
     requirepass_file_fp: [u8; 32]
     tls_reload_ticks: u64
     wal_io_failed: bool
+    trim_requested: bool = false
     last_drain_reconcile_ms: u64
     last_leader_rebalance_ms: u64
     last_gossip_ms: u64
@@ -23150,6 +23646,9 @@ priv fn rx_cluster_handle_checkpoint_chunk_ack(
         let _ = rx_cluster_send_group_checkpoint(mut st, mut poll, opt_tune_ring, group_id, tgt, now_ms)
     } else if done {
         let _ = st.outbound_cp_transfers.remove(tx_key)
+        if st.limits.cgroup_memory_limit_bytes > 0u64 {
+            st.trim_requested = true
+        }
     } else {
         let _ = rx_cluster_pump_cp_transfer(mut st, mut poll, opt_tune_ring, tx_key, now_ms)
     }
@@ -23360,6 +23859,10 @@ priv fn rx_cluster_install_received_checkpoint(
                 let raw_fx: Vec<vsr.Effect> = []
                 st.node.vsr_node.groups[gidx].install_checkpoint(cp_op, cp_view, cp_checksum, now_ms, mut raw_fx)
             }
+            let _ = st.node.evict_over_budget_tick(now_ms, mut vsr_effects)
+            if st.limits.cgroup_memory_limit_bytes > 0u64 {
+                st.trim_requested = true
+            }
             if st.wal.enabled {
                 match try st.wal.persist_meta(st.node) {
                     .Ok(_) => rx_wal_gc_for_node(mut st.wal, st.node),
@@ -23448,6 +23951,10 @@ priv fn rx_cluster_install_received_checkpoint(
     )
     if installed {
         let _ = st.pending_cp.remove(group_id)
+        let _ = st.node.evict_over_budget_tick(now_ms, mut vsr_effects)
+        if st.limits.cgroup_memory_limit_bytes > 0u64 {
+            st.trim_requested = true
+        }
         if st.wal.enabled {
             match try st.wal.persist_meta(st.node) {
                 .Ok(_) => rx_wal_gc_for_node(mut st.wal, st.node),
@@ -23593,8 +24100,10 @@ priv fn rx_cluster_handle_checkpoint_chunk(
         for i in 0u64..state.chunks.len() {
             out.push_bytes(state.chunks[i].view_of())
         }
-        state.buf = std.bytes.Bytes.into_vec(move out)
-        if state.buf.len() == state.total_bytes {
+        // Release raw chunk buffers BEFORE installing the shadow DashTable to avoid 3x peak RAM.
+        state.chunks.clear()
+        let joined = std.bytes.Bytes.into_vec(move out)
+        if joined.len() == state.total_bytes {
             rx_cluster_install_received_checkpoint(
                 mut st,
                 mut poll,
@@ -23605,10 +24114,14 @@ priv fn rx_cluster_handle_checkpoint_chunk(
                 cp_op,
                 cp_view,
                 cp_checksum,
-                state.buf.view_of(),
+                joined.view_of(),
                 now_ms,
                 mut vsr_effects,
             )
+        }
+        joined.clear()
+        if st.limits.cgroup_memory_limit_bytes > 0u64 {
+            st.trim_requested = true
         }
     } else {
         st.cp_reassembly.insert(group_id, move state)
@@ -30377,6 +30890,8 @@ priv fn rx_run_cluster_poll(
     }
 
     let last_tick_ms = init_ms
+    let last_cgroup_ms: u64 = init_ms
+    let cg_tracker = RxCgroupTrimTracker { limit: limits.cgroup_memory_limit_bytes }
     let n_groups = node.vsr_node.groups.len()
     let init_snap_ops: Vec<u64> = Vec.with_capacity<u64>(n_groups)
     let init_s3_snap_ops: Vec<u64> = Vec.with_capacity<u64>(n_groups)
@@ -30508,6 +31023,9 @@ priv fn rx_run_cluster_poll(
         rx_cluster_drain_outputs(mut st, mut poll, opt_tune_ring, client_listen_raw, init_ms, mut vsr_effects, mut completed, sync_watch)
     }
     let exit_code: u8 = 0u8
+    let trim_ch = std.sync.Channel.new<u64>(2u64)
+    let trim_done = Shared.new_atomic(0u64)
+    let trim_stop = Shared.new_atomic(0u32)
 
     scope {
         let s3_task = fork {
@@ -30518,6 +31036,13 @@ priv fn rx_run_cluster_poll(
             let fatal_ms = cfg.disk_stall_fatal_ms
             .Some(fork {
                 rx_disk_stall_watchdog_loop(sync_watch, stall_state, wd_stop_flag, warn_ms, fatal_ms)
+            })
+        } else {
+            .None
+        }
+        let trim_task: Option<std.tasks.Task<(), std.tasks.NoError>> = if st.limits.cgroup_memory_limit_bytes > 0u64 {
+            .Some(fork {
+                rx_malloc_trim_worker_loop(trim_ch, trim_done, trim_stop)
             })
         } else {
             .None
@@ -30569,6 +31094,9 @@ priv fn rx_run_cluster_poll(
                         st.wal.probe_free_bytes(),
                         st.s3_last_backup_ts,
                         st.s3_backup_errors,
+                        RxCoreMetrics {},
+                        cg_tracker.working_set,
+                        st.limits.cgroup_memory_limit_bytes,
                         now_ms,
                     )
                 }
@@ -30586,6 +31114,9 @@ priv fn rx_run_cluster_poll(
                     st.wal.probe_free_bytes(),
                     st.s3_last_backup_ts,
                     st.s3_backup_errors,
+                    RxCoreMetrics {},
+                    cg_tracker.working_set,
+                    st.limits.cgroup_memory_limit_bytes,
                     now_ms,
                 )
             } else if tok == RX_TOK_CLIENT_LISTEN {
@@ -31062,6 +31593,22 @@ priv fn rx_run_cluster_poll(
             last_tick_ms = now_ms
             rx_sync_disk_stall_latch(mut st.wal, mut st.node, stall_state, sync_watch)
             rx_metrics_poll_sweep(mut poll, mut st.metrics_conns, now_ms)
+            if st.limits.cgroup_memory_limit_bytes > 0u64
+                && (st.trim_requested || now_ms >= last_cgroup_ms + RX_TELEMETRY_INTERVAL_MS)
+            {
+                let force_trim = st.trim_requested
+                st.trim_requested = false
+                last_cgroup_ms = now_ms
+                rx_single_cgroup_guard(
+                    mut st.node,
+                    mut cg_tracker,
+                    !st.cp_reassembly.is_empty(),
+                    force_trim,
+                    now_ms,
+                    trim_ch,
+                    trim_done,
+                )
+            }
             rx_cluster_sweep_idle_clients(mut st, mut poll, now_ms)
             if shed_elastic {
                 st.node.on_tick_opts(now_ms, true, mut vsr_effects, mut completed)
@@ -31317,8 +31864,16 @@ priv fn rx_run_cluster_poll(
         if move wd_task is .Some(wt) {
             std.tasks.Task.join_ok(move wt)
         }
+        rx_flag_set(trim_stop)
+        std.sync.Channel.close(trim_ch)
+        if move trim_task is .Some(tt) {
+            std.tasks.Task.join_ok(move tt)
+        }
         std.tasks.Task.join_ok(move s3_task)
     }
+    Shared.release_atomic(move trim_stop)
+    Shared.release_atomic(move trim_done)
+    std.sync.Channel.release(move trim_ch)
     Shared.release_atomic(move wd_stop_flag)
     Shared.release_atomic(move stall_state)
     wal_sync_watch_release(move sync_watch)
@@ -31701,6 +32256,9 @@ priv fn rx_run_cluster_mc_worker(
     startup_err: Shared<Atomic<u32>>,
     ready_barrier: std.sync.Barrier,
     active_clients: Shared<Atomic<u64>>,
+    pod_tel: Shared<Mutex<RxPodTelemetry>>,
+    trim_ch: std.sync.Channel<u64>,
+    trim_done: Shared<Atomic<u64>>,
 ) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.tasks.Tasks, std.sys.Process, std.sys.Stdio, std.sys.Random, OpenSslTls } {
     tls_pin_core_thread(core_id, num_cores)
     let core_cluster_port = cfg.cluster_port + core_id.to_u16()
@@ -31729,6 +32287,7 @@ priv fn rx_run_cluster_mc_worker(
     node.core_id = core_id
     node.shard_cores = num_cores
     node.reseed_tables(rx_random_seed())
+    rx_pod_telemetry_init_core(core_id, node, pod_tel)
     if !rx_load_acl_file_if_set(mut node, limits.acl_file) {
         rx_flag_set(startup_err)
         rx_mc_publish_and_wait(core_id, RxWake.None, wakers_slot, ready_barrier)
@@ -32197,6 +32756,7 @@ priv fn rx_run_cluster_mc_worker(
     let wd_stop_flag = Shared.new_atomic(0u32)
 
     let last_tick_ms = init_ms
+    let last_tel_ms: u64 = init_ms
     let was_backpressured: bool = false
     let ready: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(std.sys.POLL_BATCH)
     let span_cmds: Vec<RespSliceCmd> = Vec.with_capacity<RespSliceCmd>(64u64)
@@ -32254,6 +32814,7 @@ priv fn rx_run_cluster_mc_worker(
             } else if tok == RX_TOK_METRICS_LISTEN {
                 if !st.draining {
                     let cur_active = active_clients.with { a => a.load(std.sync.Ordering.Relaxed) }
+                    let (pod_extra, cg_ws, cg_lim) = rx_pod_telemetry_collect_others(pod_tel, core_id)
                     rx_metrics_poll_accept(
                         mut poll,
                         metrics_listen_raw,
@@ -32266,12 +32827,16 @@ priv fn rx_run_cluster_mc_worker(
                         st.wal.probe_free_bytes(),
                         st.s3_last_backup_ts,
                         st.s3_backup_errors,
+                        pod_extra,
+                        cg_ws,
+                        cg_lim,
                         now_ms,
                     )
                 }
             } else if (tok & RX_TOK_MASK) == RX_TOK_METRICS_CONN {
                 let mid = tok & RX_TOK_ID_MASK
                 let cur_active = active_clients.with { a => a.load(std.sync.Ordering.Relaxed) }
+                let (pod_extra, cg_ws, cg_lim) = rx_pod_telemetry_collect_others(pod_tel, core_id)
                 rx_metrics_poll_event(
                     mut poll,
                     mut st.metrics_conns,
@@ -32284,6 +32849,9 @@ priv fn rx_run_cluster_mc_worker(
                     st.wal.probe_free_bytes(),
                     st.s3_last_backup_ts,
                     st.s3_backup_errors,
+                    pod_extra,
+                    cg_ws,
+                    cg_lim,
                     now_ms,
                 )
             } else if tok == RX_TOK_CLIENT_LISTEN {
@@ -32887,6 +33455,23 @@ priv fn rx_run_cluster_mc_worker(
             last_tick_ms = now_ms
             rx_sync_disk_stall_latch(mut st.wal, mut st.node, stall_state, sync_watch)
             rx_metrics_poll_sweep(mut poll, mut st.metrics_conns, now_ms)
+            if st.trim_requested || now_ms >= last_tel_ms + RX_TELEMETRY_INTERVAL_MS {
+                let force_trim = st.trim_requested
+                st.trim_requested = false
+                last_tel_ms = now_ms
+                rx_pod_telemetry_publish_and_guard(
+                    core_id,
+                    mut st.node,
+                    st.wal_io_failed,
+                    st.limits.cgroup_memory_limit_bytes,
+                    !st.cp_reassembly.is_empty(),
+                    force_trim,
+                    now_ms,
+                    pod_tel,
+                    trim_ch,
+                    trim_done,
+                )
+            }
             rx_cluster_sweep_idle_clients(mut st, mut poll, now_ms)
             if shed_elastic {
                 st.node.on_tick_opts(now_ms, true, mut vsr_effects, mut completed)
@@ -33208,10 +33793,21 @@ priv fn rx_run_cluster_multicore(
     let startup_err = Shared.new_atomic(0u32)
     let ready_barrier = std.sync.Barrier.new(num_cores)
     let active_clients = Shared.new_atomic(0u64)
+    let pod_tel = rx_pod_telemetry_new(num_cores, limits.cgroup_memory_limit_bytes)
+    let trim_ch = std.sync.Channel.new<u64>(2u64)
+    let trim_done = Shared.new_atomic(0u64)
+    let trim_stop = Shared.new_atomic(0u32)
     let workers_done = Shared.new_atomic(0u32)
     let sig_watcher = rx_open_signals()
 
     let codes: Vec<u8> = scope {
+        let trim_task: Option<std.tasks.Task<(), std.tasks.NoError>> = if limits.cgroup_memory_limit_bytes > 0u64 {
+            .Some(fork {
+                rx_malloc_trim_worker_loop(trim_ch, trim_done, trim_stop)
+            })
+        } else {
+            .None
+        }
         let wt = fork {
             let res = std.tasks.run_workers(num_cores) { core_id =>
                 rx_run_cluster_mc_worker(
@@ -33227,6 +33823,9 @@ priv fn rx_run_cluster_multicore(
                     startup_err,
                     ready_barrier,
                     active_clients,
+                    pod_tel,
+                    trim_ch,
+                    trim_done,
                 )
             }
             rx_flag_set(workers_done)
@@ -33248,7 +33847,13 @@ priv fn rx_run_cluster_multicore(
                 }
             }
         }
-        std.tasks.Task.join_ok(move wt)
+        let res_codes = std.tasks.Task.join_ok(move wt)
+        rx_flag_set(trim_stop)
+        std.sync.Channel.close(trim_ch)
+        if move trim_task is .Some(tt) {
+            std.tasks.Task.join_ok(move tt)
+        }
+        res_codes
     }
 
     rx_close_signal_opt(move sig_watcher)
@@ -33258,6 +33863,10 @@ priv fn rx_run_cluster_multicore(
     Shared.release_atomic(move stop_flag)
     Shared.release_atomic(move startup_err)
     Shared.release_atomic(move active_clients)
+    Shared.release_mutex_with(move pod_tel) { move _ => {} }
+    Shared.release_atomic(move trim_stop)
+    Shared.release_atomic(move trim_done)
+    std.sync.Channel.release(move trim_ch)
     Shared.release_atomic(move workers_done)
     std.sync.Channel.release(move sync_lua_resp_ch)
     std.Vec.drain_with(move channels) { move ch => std.sync.Channel.release(move ch) }
@@ -34088,4 +34697,39 @@ test "reactor_sustained_tick_lag_shedding_bounds_ttl_and_periodic_deferral" {
     assert !rx_periodic_due(119_999u64, 0u64, 60u64, true)
     assert rx_periodic_due(120_000u64, 0u64, 60u64, true)
     assert rx_periodic_due(60_000u64, 0u64, 60u64, false)
+}
+
+test "reactor_cgroup_trim_tracker_backoff_none_and_force_hint" {
+    let lim = 500u64 * 1_048_576u64
+    let tr = RxCgroupTrimTracker { limit: lim }
+
+    // Below 80% -> no trim dispatch.
+    assert !rx_cgroup_tracker_step(mut tr, .Some(350u64 * 1_048_576u64), 0u64, 1_000u64, false)
+    assert tr.working_set == 350u64 * 1_048_576u64
+    assert !tr.trim_in_flight
+
+    // Transient `.None` read error preserves prior working set without clearing pressure!
+    assert !rx_cgroup_tracker_step(mut tr, .None, 0u64, 1_100u64, false)
+    assert tr.working_set == 350u64 * 1_048_576u64
+
+    // Crossing 80% dispatches first trim and latches `trim_in_flight`.
+    assert rx_cgroup_tracker_step(mut tr, .Some(410u64 * 1_048_576u64), 0u64, 2_000u64, false)
+    assert tr.trim_in_flight
+    assert !rx_cgroup_tracker_step(mut tr, .Some(410u64 * 1_048_576u64), 0u64, 2_100u64, false)
+
+    // Trim finishes with tiny gain (< 4 MiB): advances post-trim epoch and backs off cooldown to 10s!
+    assert !rx_cgroup_tracker_step(mut tr, .Some(409u64 * 1_048_576u64), 1u64, 2_500u64, false)
+    assert tr.sample_after_trim_epoch == 1u64
+    assert !tr.trim_in_flight
+    assert tr.cooldown_ms == RX_MALLOC_TRIM_BACKOFF_MS
+    assert !rx_cgroup_tracker_step(mut tr, .Some(409u64 * 1_048_576u64), 1u64, 6_000u64, false)
+
+    // Force hint (e.g. post-checkpoint buffer drop) resets cooldown to 2s and allows dispatch after 2s.
+    assert rx_cgroup_tracker_step(mut tr, .Some(409u64 * 1_048_576u64), 1u64, 6_100u64, true)
+    assert tr.cooldown_ms == RX_MALLOC_TRIM_BASE_MS
+
+    // Trim frees 20 MiB (>= 4 MiB): resets cooldown to 2s and advances epoch.
+    assert !rx_cgroup_tracker_step(mut tr, .Some(389u64 * 1_048_576u64), 2u64, 6_300u64, false)
+    assert tr.sample_after_trim_epoch == 2u64
+    assert tr.cooldown_ms == RX_MALLOC_TRIM_BASE_MS
 }

@@ -19,6 +19,9 @@
 #endif
 #include <pthread.h>
 #include <sched.h>
+#ifdef __GLIBC__
+#include <malloc.h>
+#endif
 #endif
 
 #include <errno.h>
@@ -601,4 +604,12 @@ uint64_t solen_fs_free_bytes(const char *path) {
         return UINT64_MAX;
     }
     return avail * bsize;
+}
+
+uint64_t solen_fs_malloc_trim(void) {
+#if defined(__linux__) && defined(__GLIBC__)
+    return malloc_trim(0) ? 1u : 0u;
+#else
+    return 0u;
+#endif
 }

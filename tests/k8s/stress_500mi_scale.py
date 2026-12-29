@@ -595,7 +595,21 @@ spec:
     if max_evicted_overall <= 0:
         print("FAIL: expected LRU eviction to trigger under 500Mi saturation", file=sys.stderr)
         sys.exit(1)
-    print("PASS: 500Mi cgroup memory saturation + 3->5->3 live Service stress test PASSED!", flush=True)
+    # Guard against cache-wipe regressions: final steady 3-pod phase must retain both hot keys and live data!
+    final_hot = psumm.get("6_steady_3pods_final", {}).get("hot_hit_pct", 0.0)
+    final_samples = [s for s in pod_telemetry_samples if s["phase"] == "6_steady_3pods_final"]
+    min_final_keys = 0
+    if final_samples:
+        last_pods = final_samples[-1].get("pods", {})
+        ks = [int(p.get("keys_total") or 0) for p in last_pods.values() if p.get("ready")]
+        min_final_keys = min(ks) if ks else 0
+    if final_hot < 80.0:
+        print(f"FAIL: hot-key hit ratio collapsed to {final_hot}% (< 80%) after 3->5->3 saturation", file=sys.stderr)
+        sys.exit(1)
+    if min_final_keys < 500:
+        print(f"FAIL: final surviving pod retained only {min_final_keys} keys (< 500); possible over-eviction/wipe", file=sys.stderr)
+        sys.exit(1)
+    print(f"PASS: 500Mi cgroup memory saturation + 3->5->3 live Service stress test PASSED! (final_hot={final_hot:.1f}%, min_final_keys={min_final_keys})", flush=True)
 
 
 if __name__ == "__main__":
