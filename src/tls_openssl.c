@@ -28,6 +28,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/statvfs.h>
 
@@ -573,7 +574,13 @@ int32_t solen_tls_pin_cpu(uint64_t core_id, uint64_t num_cores) {
             cpus[count++] = (uint64_t)c;
         }
     }
-    if (count < num_cores) {
+    // Only pin 1:1 when the container owns an exclusive cpuset matching `num_cores`
+    // (e.g. Docker `--cpuset-cpus` or Kubernetes Static CPU Manager Guaranteed pods),
+    // unless explicitly forced via `SOLEN_PIN_CPUS=1`. Pinning on a shared multi-pod
+    // node (`count > num_cores`) collides every co-located pod onto CPUs 0..num_cores-1.
+    const char *force_pin = getenv("SOLEN_PIN_CPUS");
+    int force = (force_pin != NULL && force_pin[0] == '1' && force_pin[1] == '\0');
+    if (count < num_cores || (!force && count != num_cores)) {
         return 0;
     }
     cpu_set_t target;

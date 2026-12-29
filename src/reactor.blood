@@ -21650,6 +21650,7 @@ priv struct RxClusterState {
     pending_cp: Map<u16, RxPendingCp>
     cp_reassembly: Map<u16, RxCpReassembly>
     outbound_cp_transfers: Map<u64, RxOutboundCpTransfer>
+    pod_cp_tx_active: Shared<Atomic<u64>>
     group_swaps: Map<u16, RxGroupSwap>
     core_reconfiguring_counts: Vec<u64>
     last_local_reconf_count: u64
@@ -23475,7 +23476,83 @@ priv fn rx_cluster_broadcast_group_config(
     }
 }
 
-/// Pumps up to `RX_CP_WINDOW_CHUNKS` (8 MiB) in-flight `BusFrame.CheckpointChunk` frames for one
+/// Effective checkpoint sliding-window size: capped to 2 MiB under a cgroup memory limit
+/// (8 MiB otherwise) so outbound checkpoint bursts stay well inside tight container limits.
+priv fn rx_cp_effective_window(cgroup_limit: u64) -> u32 {
+    if cgroup_limit > 0u64 { 2u32 } else { RX_CP_WINDOW_CHUNKS }
+}
+
+/// Effective per-peer low-priority bulk socket cap: 2 MiB under a cgroup memory limit.
+priv fn rx_cp_effective_bulk_cap(cgroup_limit: u64) -> u64 {
+    if cgroup_limit > 0u64 { 2u64 * 1024u64 * 1024u64 } else { RX_PEER_BULK_SOFT_CAP }
+}
+
+/// Atomically reserves a pod-wide outbound checkpoint transfer slot (`0 -> 1`) when bounded
+/// by a Linux cgroup memory limit, serializing multi-group scale-up transfers across cores.
+priv fn rx_cp_tx_try_reserve_raw(
+    pod_active: Shared<Atomic<u64>>,
+    cgroup_limit: u64,
+    local_active_count: u64,
+) -> bool {
+    if cgroup_limit == 0u64 {
+        return local_active_count < 2u64
+    }
+    pod_active.with { a =>
+        let (_, ok) = a.compare_exchange(
+            0u64,
+            1u64,
+            std.sync.Ordering.AcqRel,
+            std.sync.Ordering.Acquire,
+        )
+        ok
+    }
+}
+
+/// Releases one pod-wide outbound checkpoint transfer slot (saturating at 0).
+priv fn rx_cp_tx_release_raw(pod_active: Shared<Atomic<u64>>, cgroup_limit: u64) {
+    if cgroup_limit == 0u64 {
+        return
+    }
+    pod_active.with { a =>
+        loop {
+            let cur = a.load(std.sync.Ordering.Acquire)
+            if cur == 0u64 {
+                break
+            }
+            let (_, ok) = a.compare_exchange(
+                cur,
+                cur - 1u64,
+                std.sync.Ordering.AcqRel,
+                std.sync.Ordering.Acquire,
+            )
+            if ok {
+                break
+            }
+        }
+    }
+}
+
+priv fn rx_cp_tx_try_reserve(st: RxClusterState, tx_key: u64) -> bool {
+    if st.outbound_cp_transfers.contains(tx_key) {
+        return true
+    }
+    rx_cp_tx_try_reserve_raw(
+        st.pod_cp_tx_active,
+        st.limits.cgroup_memory_limit_bytes,
+        st.outbound_cp_transfers.len(),
+    )
+}
+
+priv fn rx_cp_tx_finish_entry(mut st: RxClusterState, tx_key: u64) {
+    if st.outbound_cp_transfers.remove(tx_key).is_some() {
+        rx_cp_tx_release_raw(st.pod_cp_tx_active, st.limits.cgroup_memory_limit_bytes)
+        if st.limits.cgroup_memory_limit_bytes > 0u64 {
+            st.trim_requested = true
+        }
+    }
+}
+
+/// Pumps up to `rx_cp_effective_window` in-flight `BusFrame.CheckpointChunk` frames for one
 /// active outbound checkpoint transfer, respecting write-buffer headroom so peer sockets never overflow.
 priv fn rx_cluster_pump_cp_transfer(
     mut st: RxClusterState,
@@ -23489,12 +23566,18 @@ priv fn rx_cluster_pump_cp_transfer(
     }
     let tx = move tx_raw
     if tx.acked_idx >= tx.total_chunks {
+        rx_cp_tx_release_raw(st.pod_cp_tx_active, st.limits.cgroup_memory_limit_bytes)
+        if st.limits.cgroup_memory_limit_bytes > 0u64 {
+            st.trim_requested = true
+        }
         return true
     }
     let total_bytes = tx.payload.len()
     let max_c = BUS_CHECKPOINT_CHUNK_MAX_BYTES
-    let win_limit = if tx.acked_idx + RX_CP_WINDOW_CHUNKS < tx.total_chunks {
-        tx.acked_idx + RX_CP_WINDOW_CHUNKS
+    let win_chunks = rx_cp_effective_window(st.limits.cgroup_memory_limit_bytes)
+    let bulk_cap = rx_cp_effective_bulk_cap(st.limits.cgroup_memory_limit_bytes)
+    let win_limit = if tx.acked_idx + win_chunks < tx.total_chunks {
+        tx.acked_idx + win_chunks
     } else {
         tx.total_chunks
     }
@@ -23505,13 +23588,13 @@ priv fn rx_cluster_pump_cp_transfer(
         let headroom_ok = if use_outbound {
             match st.peers.get_view(tx.target_node_id) {
                 .Some(pv) => pv.state == RxPeerState.Connected
-                    && rx_peer_bulk_pending_write(pv) < RX_PEER_BULK_SOFT_CAP
+                    && rx_peer_bulk_pending_write(pv) < bulk_cap
                     && rx_peer_pending_write(pv) + max_c + 1024u64 <= max_buf_budget,
                 .None => false,
             }
         } else if tx.inbound_id_opt is .Some(inb_id) {
             match st.inbound_peers.get_view(inb_id) {
-                .Some(iv) => rx_inbound_bulk_pending_write(iv) < RX_PEER_BULK_SOFT_CAP
+                .Some(iv) => rx_inbound_bulk_pending_write(iv) < bulk_cap
                     && rx_inbound_pending_write(iv) + max_c + 1024u64 <= max_buf_budget,
                 .None => false,
             }
@@ -23600,6 +23683,7 @@ priv fn rx_cluster_tick_outbound_cp_transfers(
     if st.outbound_cp_transfers.is_empty() {
         return
     }
+    let win_chunks = rx_cp_effective_window(st.limits.cgroup_memory_limit_bytes)
     let ks = st.outbound_cp_transfers.keys()
     for i in 0u64..ks.len() {
         let k = ks[i]
@@ -23609,7 +23693,7 @@ priv fn rx_cluster_tick_outbound_cp_transfers(
                     1u8
                 } else if now_ms >= tx.last_activity_ms + RX_CP_TX_RETRANSMIT_MS {
                     2u8
-                } else if tx.next_send_idx < tx.total_chunks && tx.next_send_idx < tx.acked_idx + RX_CP_WINDOW_CHUNKS {
+                } else if tx.next_send_idx < tx.total_chunks && tx.next_send_idx < tx.acked_idx + win_chunks {
                     3u8
                 } else {
                     0u8
@@ -23618,7 +23702,7 @@ priv fn rx_cluster_tick_outbound_cp_transfers(
             .None => 0u8,
         }
         if action == 1u8 {
-            let _ = st.outbound_cp_transfers.remove(k)
+            rx_cp_tx_finish_entry(mut st, k)
         } else if action == 2u8 {
             if st.outbound_cp_transfers.index_of_opt(k) is .Some(idx) {
                 st.outbound_cp_transfers.with_value_mut(idx) { mut tx =>
@@ -23718,13 +23802,10 @@ priv fn rx_cluster_handle_checkpoint_chunk_ack(
         }
     }
     if restart_fresh_target is .Some(tgt) {
-        let _ = st.outbound_cp_transfers.remove(tx_key)
+        rx_cp_tx_finish_entry(mut st, tx_key)
         let _ = rx_cluster_send_group_checkpoint(mut st, mut poll, opt_tune_ring, group_id, tgt, now_ms)
     } else if done {
-        let _ = st.outbound_cp_transfers.remove(tx_key)
-        if st.limits.cgroup_memory_limit_bytes > 0u64 {
-            st.trim_requested = true
-        }
+        rx_cp_tx_finish_entry(mut st, tx_key)
     } else {
         let _ = rx_cluster_pump_cp_transfer(mut st, mut poll, opt_tune_ring, tx_key, now_ms)
     }
@@ -23732,7 +23813,9 @@ priv fn rx_cluster_handle_checkpoint_chunk_ack(
 
 /// Streams a serialized group checkpoint `data` over the cluster bus:
 /// uses a single `BusFrame.CheckpointData` when `data.len() <= BUS_CHECKPOINT_CHUNK_MAX_BYTES`,
-/// otherwise registers a sliding-window (`WINDOW = 8`) resumable transfer in `st.outbound_cp_transfers`.
+/// otherwise registers a sliding-window resumable transfer in `st.outbound_cp_transfers`.
+/// When `slot_reserved` is true, either transfers ownership of the reserved pod-wide slot into
+/// the new `outbound_cp_transfers` entry or releases it on single-frame / existing-transfer paths.
 priv fn rx_cluster_send_checkpoint_payload(
     mut st: RxClusterState,
     mut poll: std.sys.Poller,
@@ -23745,6 +23828,7 @@ priv fn rx_cluster_send_checkpoint_payload(
     cp_view: u64,
     cp_checksum: u64,
     move data: Vec<u8>,
+    slot_reserved: bool,
     now_ms: u64,
 ) -> bool needs { std.sys.Poll, std.sys.Net, std.sys.Dns, OpenSslTls } {
     if data.len() <= BUS_CHECKPOINT_CHUNK_MAX_BYTES {
@@ -23755,14 +23839,18 @@ priv fn rx_cluster_send_checkpoint_payload(
             cp_checksum,
             data: move data,
         }
-        if prefer_outbound {
-            return rx_enqueue_peer_vsr_frame(mut st, mut poll, opt_tune_ring, target_node_id, frame, now_ms)
-        }
-        if inbound_id_opt is .Some(inb_id) {
+        let ok = if prefer_outbound {
+            rx_enqueue_peer_vsr_frame(mut st, mut poll, opt_tune_ring, target_node_id, frame, now_ms)
+        } else if inbound_id_opt is .Some(inb_id) {
             rx_enqueue_inbound_frame(mut st, inb_id, frame)
-            return true
+            true
+        } else {
+            rx_enqueue_peer_vsr_frame(mut st, mut poll, opt_tune_ring, target_node_id, frame, now_ms)
         }
-        return rx_enqueue_peer_vsr_frame(mut st, mut poll, opt_tune_ring, target_node_id, frame, now_ms)
+        if slot_reserved {
+            rx_cp_tx_release_raw(st.pod_cp_tx_active, st.limits.cgroup_memory_limit_bytes)
+        }
+        return ok
     }
 
     let total_bytes = data.len()
@@ -23782,9 +23870,15 @@ priv fn rx_cluster_send_checkpoint_payload(
         .None => (false, false),
     }
     if keep_pinned {
+        if slot_reserved {
+            rx_cp_tx_release_raw(st.pod_cp_tx_active, st.limits.cgroup_memory_limit_bytes)
+        }
         return rx_cluster_pump_cp_transfer(mut st, mut poll, opt_tune_ring, tx_key, now_ms)
     }
     if resume_existing {
+        if slot_reserved {
+            rx_cp_tx_release_raw(st.pod_cp_tx_active, st.limits.cgroup_memory_limit_bytes)
+        }
         if st.outbound_cp_transfers.index_of_opt(tx_key) is .Some(idx) {
             st.outbound_cp_transfers.with_value_mut(idx) { mut tx =>
                 tx.prefer_outbound = prefer_outbound
@@ -23796,6 +23890,9 @@ priv fn rx_cluster_send_checkpoint_payload(
             }
         }
     } else {
+        if st.outbound_cp_transfers.contains(tx_key) {
+            rx_cp_tx_finish_entry(mut st, tx_key)
+        }
         st.outbound_cp_transfers.insert(tx_key, RxOutboundCpTransfer {
             target_node_id,
             inbound_id_opt,
@@ -23816,7 +23913,9 @@ priv fn rx_cluster_send_checkpoint_payload(
 }
 
 /// Encodes and sends a verified checkpoint (`CheckpointData` or `<= 1 MiB` `CheckpointChunk`s)
-/// for `group_id` to `target_node_id`.
+/// for `group_id` to `target_node_id`. Checks existing active/pinned transfers and pod-wide
+/// checkpoint pacing BEFORE allocating/encoding snapshot bytes so retries and multi-group
+/// scale-ups cannot spike RAM under tight container memory limits.
 priv fn rx_cluster_send_group_checkpoint(
     mut st: RxClusterState,
     mut poll: std.sys.Poller,
@@ -23832,6 +23931,40 @@ priv fn rx_cluster_send_group_checkpoint(
     let cp_op = st.node.vsr_node.groups[gidx].commit_op
     let cp_view = st.node.vsr_node.groups[gidx].view
     let cp_ck = st.node.vsr_node.groups[gidx].last_committed_checksum
+    let tx_key = rx_cp_tx_key(target_node_id, group_id)
+    let existing_action: u8 = match st.outbound_cp_transfers.get_view(tx_key) {
+        .Some(cur) => {
+            let same = cur.snapshot_op == cp_op && cur.snapshot_view == cp_view && cur.cp_checksum == cp_ck
+            let pinned = cur.acked_idx < cur.total_chunks && now_ms < cur.last_progress_ms + 15_000u64
+            if same {
+                1u8
+            } else if pinned {
+                2u8
+            } else {
+                3u8
+            }
+        },
+        .None => 0u8,
+    }
+    if existing_action == 1u8 {
+        if st.outbound_cp_transfers.index_of_opt(tx_key) is .Some(idx) {
+            st.outbound_cp_transfers.with_value_mut(idx) { mut tx =>
+                tx.prefer_outbound = true
+                tx.next_send_idx = tx.acked_idx
+                tx.last_activity_ms = now_ms
+            }
+        }
+        return rx_cluster_pump_cp_transfer(mut st, mut poll, opt_tune_ring, tx_key, now_ms)
+    }
+    if existing_action == 2u8 {
+        return rx_cluster_pump_cp_transfer(mut st, mut poll, opt_tune_ring, tx_key, now_ms)
+    }
+    if existing_action == 3u8 {
+        rx_cp_tx_finish_entry(mut st, tx_key)
+    }
+    if !rx_cp_tx_try_reserve(st, tx_key) {
+        return false
+    }
     let data = st.node.encode_group_checkpoint(group_id, now_ms)
     rx_cluster_send_checkpoint_payload(
         mut st,
@@ -23845,6 +23978,7 @@ priv fn rx_cluster_send_group_checkpoint(
         cp_view,
         cp_ck,
         move data,
+        true,
         now_ms,
     )
 }
@@ -24410,16 +24544,16 @@ priv fn rx_cluster_plan_and_dispatch_swaps(
             total_swaps += 1u64
             let add0 = to_add[0u64]
             if prim == st.self_node_id {
+                let sent = rx_cluster_send_group_checkpoint(mut st, mut poll, opt_tune_ring, gid, add0, now_ms)
                 let sw = RxGroupSwap {
                     group_id: gid,
                     add_node: add0,
                     remove_node: RX_SWAP_NO_REMOVE,
                     stage: RxSwapStage.SyncingLearner,
                     stage_since_ms: now_ms,
-                    last_action_ms: now_ms,
+                    last_action_ms: if sent { now_ms } else { 0u64 },
                     queued_swaps: std.VecDeque.new<(u16, u16)>(),
                 }
-                let _ = rx_cluster_send_group_checkpoint(mut st, mut poll, opt_tune_ring, gid, add0, now_ms)
                 st.group_swaps.insert(gid, move sw)
             } else {
                 let args: Vec<Vec<u8>> = [
@@ -24442,16 +24576,16 @@ priv fn rx_cluster_plan_and_dispatch_swaps(
             for pi in 1u64..pairs {
                 q.push_back((to_add[pi], to_rem[pi]))
             }
+            let sent = rx_cluster_send_group_checkpoint(mut st, mut poll, opt_tune_ring, gid, to_add[0u64], now_ms)
             let sw = RxGroupSwap {
                 group_id: gid,
                 add_node: to_add[0u64],
                 remove_node: to_rem[0u64],
                 stage: RxSwapStage.SyncingLearner,
                 stage_since_ms: now_ms,
-                last_action_ms: now_ms,
+                last_action_ms: if sent { now_ms } else { 0u64 },
                 queued_swaps: move q,
             }
-            let _ = rx_cluster_send_group_checkpoint(mut st, mut poll, opt_tune_ring, gid, to_add[0u64], now_ms)
             st.group_swaps.insert(gid, move sw)
         } else {
             let args: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(3u64 + pairs * 2u64)
@@ -24749,16 +24883,16 @@ priv fn rx_cluster_try_handle_admin(
                 q.push_back((a.to_u16(), r.to_u16()))
             }
         }
+        let sent = rx_cluster_send_group_checkpoint(mut st, mut poll, opt_tune_ring, gid, first_add, now_ms)
         let sw = RxGroupSwap {
             group_id: gid,
             add_node: first_add,
             remove_node: first_rem,
             stage: RxSwapStage.SyncingLearner,
             stage_since_ms: now_ms,
-            last_action_ms: now_ms,
+            last_action_ms: if sent { now_ms } else { 0u64 },
             queued_swaps: move q,
         }
-        let _ = rx_cluster_send_group_checkpoint(mut st, mut poll, opt_tune_ring, gid, first_add, now_ms)
         st.group_swaps.insert(gid, move sw)
         rx_cluster_sync_live_reconfiguring_groups(mut st)
         return .Some(rx_vec_copy(b"+OK\r\n"))
@@ -24805,16 +24939,16 @@ priv fn rx_cluster_try_handle_admin(
         // Never shrink a group below RF (e.g. if a concurrent REMOVEVOTER already brought voters to RF).
         if !grp.retired && (grp.voters.len() <= rf_u64 || !rx_vec_contains_u16(grp.voters.view_of(), rem_nid)) {
             if q.pop_front() is .Some(next_pair) {
+                let sent = rx_cluster_send_group_checkpoint(mut st, mut poll, opt_tune_ring, gid, next_pair.0, now_ms)
                 let sw = RxGroupSwap {
                     group_id: gid,
                     add_node: next_pair.0,
                     remove_node: next_pair.1,
                     stage: RxSwapStage.SyncingLearner,
                     stage_since_ms: now_ms,
-                    last_action_ms: now_ms,
+                    last_action_ms: if sent { now_ms } else { 0u64 },
                     queued_swaps: move q,
                 }
-                let _ = rx_cluster_send_group_checkpoint(mut st, mut poll, opt_tune_ring, gid, next_pair.0, now_ms)
                 st.group_swaps.insert(gid, move sw)
             }
             return .Some(rx_vec_copy(b"+OK\r\n"))
@@ -25206,8 +25340,8 @@ priv fn rx_cluster_drive_swaps(
                     sw.remove_node = next_pair.1
                     sw.stage = RxSwapStage.SyncingLearner
                     sw.stage_since_ms = now_ms
-                    sw.last_action_ms = now_ms
-                    let _ = rx_cluster_send_group_checkpoint(mut st, mut poll, opt_tune_ring, gid, sw.add_node, now_ms)
+                    let sent = rx_cluster_send_group_checkpoint(mut st, mut poll, opt_tune_ring, gid, sw.add_node, now_ms)
+                    sw.last_action_ms = if sent { now_ms } else { 0u64 }
                     st.group_swaps.insert(gid, move sw)
                 }
                 continue
@@ -25336,16 +25470,18 @@ priv fn rx_cluster_drive_swaps(
                 }
                 sw.stage_since_ms = now_ms
                 sw.last_action_ms = 0u64
-            } else if now_ms >= sw.last_action_ms + RX_CP_RETRY_MS {
+            } else if sw.last_action_ms == 0u64 || now_ms >= sw.last_action_ms + RX_CP_RETRY_MS {
                 let tx_key = rx_cp_tx_key(sw.add_node, gid)
                 let has_pinned_tx = match st.outbound_cp_transfers.get_view(tx_key) {
                     .Some(tx) => tx.acked_idx < tx.total_chunks && now_ms < tx.last_progress_ms + 15_000u64,
                     .None => false,
                 }
-                if !has_pinned_tx {
-                    let _ = rx_cluster_send_group_checkpoint(mut st, mut poll, opt_tune_ring, gid, sw.add_node, now_ms)
+                if has_pinned_tx {
+                    sw.last_action_ms = now_ms
+                } else {
+                    let sent = rx_cluster_send_group_checkpoint(mut st, mut poll, opt_tune_ring, gid, sw.add_node, now_ms)
+                    sw.last_action_ms = if sent { now_ms } else { 0u64 }
                 }
-                sw.last_action_ms = now_ms
             }
             st.group_swaps.insert(gid, move sw)
         } else if sw.stage == RxSwapStage.AddingVoter {
@@ -25403,8 +25539,8 @@ priv fn rx_cluster_drive_swaps(
                         sw.remove_node = next_pair.1
                         sw.stage = RxSwapStage.SyncingLearner
                         sw.stage_since_ms = now_ms
-                        sw.last_action_ms = now_ms
-                        let _ = rx_cluster_send_group_checkpoint(mut st, mut poll, opt_tune_ring, gid, sw.add_node, now_ms)
+                        let sent = rx_cluster_send_group_checkpoint(mut st, mut poll, opt_tune_ring, gid, sw.add_node, now_ms)
+                        sw.last_action_ms = if sent { now_ms } else { 0u64 }
                         st.group_swaps.insert(gid, move sw)
                     }
                     continue
@@ -25434,8 +25570,8 @@ priv fn rx_cluster_drive_swaps(
                     sw.remove_node = next_pair.1
                     sw.stage = RxSwapStage.SyncingLearner
                     sw.stage_since_ms = now_ms
-                    sw.last_action_ms = now_ms
-                    let _ = rx_cluster_send_group_checkpoint(mut st, mut poll, opt_tune_ring, gid, sw.add_node, now_ms)
+                    let sent = rx_cluster_send_group_checkpoint(mut st, mut poll, opt_tune_ring, gid, sw.add_node, now_ms)
+                    sw.last_action_ms = if sent { now_ms } else { 0u64 }
                     st.group_swaps.insert(gid, move sw)
                 }
             } else if sw.remove_node == st.self_node_id {
@@ -28172,18 +28308,9 @@ priv fn rx_cluster_drive_client(
             match mc_route {
                 .Single { core } => {
                     if core != st.core_id && core < st.out_reqs.len() {
-                        rx_cluster_flush_write_batcher(
-                            mut st,
-                            mut poll,
-                            opt_tune_ring,
-                            client_listen_raw,
-                            mut c,
-                            mut first_op_cmds,
-                            mut batch_seen_groups,
-                            now_ms,
-                            mut tmp_reply,
-                            mut vsr_effects,
-                        )
+                        // Target core owns a strictly disjoint set of groups (`g % num_cores == core`),
+                        // and `c.pending_slots` preserves FIFO RESP order across mixed local/remote ops,
+                        // so do not shatter local pipelined VSR write batches here.
                         let seq = c.next_seq
                         c.next_seq += 1u64
                         c.pending_slots.push(RxReplySlot.Pending { seq })
@@ -29980,7 +30107,10 @@ priv fn rx_cluster_handle_bus_frames(
                     continue
                 }
                 if tx_state == 2u8 {
-                    let _ = st.outbound_cp_transfers.remove(tx_key)
+                    rx_cp_tx_finish_entry(mut st, tx_key)
+                }
+                if !rx_cp_tx_try_reserve(st, tx_key) {
+                    continue
                 }
                 let data = st.node.encode_group_checkpoint(group_id, now_ms)
                 let _ = rx_cluster_send_checkpoint_payload(
@@ -29995,6 +30125,7 @@ priv fn rx_cluster_handle_bus_frames(
                     cp_view,
                     cp_ck,
                     move data,
+                    true,
                     now_ms,
                 )
             },
@@ -31126,6 +31257,7 @@ priv fn rx_run_cluster_poll(
         pending_cp: Map.new(),
         cp_reassembly: Map.new(),
         outbound_cp_transfers: Map.new(),
+        pod_cp_tx_active: Shared.new_atomic(0u64),
         group_swaps: Map.new(),
         core_reconfiguring_counts: Vec.filled<u64>(1u64, 0u64),
         last_local_reconf_count: 0u64,
@@ -32089,6 +32221,10 @@ priv fn rx_run_cluster_poll(
     rx_tls_client_ctx_close_opt(mut st.cluster_tls_cli_ctx)
     rx_tls_server_ctx_close_opt(mut st.cluster_tls_srv_ctx)
     rx_tls_server_ctx_close_opt(mut st.client_tls_ctx)
+    for (_, _) in move st.outbound_cp_transfers.into_entries() {
+        rx_cp_tx_release_raw(st.pod_cp_tx_active, st.limits.cgroup_memory_limit_bytes)
+    }
+    Shared.release_atomic(move st.pod_cp_tx_active)
     std.sync.Channel.release(move s3_job_ch)
     std.sync.Channel.release(move s3_result_ch)
     std.sys.Waker.release(move s3_waker)
@@ -32444,6 +32580,7 @@ priv fn rx_run_cluster_mc_worker(
     pod_tel: Shared<Mutex<RxPodTelemetry>>,
     trim_ch: std.sync.Channel<u64>,
     trim_done: Shared<Atomic<u64>>,
+    pod_cp_tx_active: Shared<Atomic<u64>>,
 ) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.tasks.Tasks, std.sys.Process, std.sys.Stdio, std.sys.Random, OpenSslTls } {
     tls_pin_core_thread(core_id, num_cores)
     let core_cluster_port = cfg.cluster_port + core_id.to_u16()
@@ -32853,6 +32990,7 @@ priv fn rx_run_cluster_mc_worker(
         pending_cp: Map.new(),
         cp_reassembly: Map.new(),
         outbound_cp_transfers: Map.new(),
+        pod_cp_tx_active: pod_cp_tx_active.share(),
         group_swaps: Map.new(),
         core_reconfiguring_counts: Vec.filled<u64>(num_cores, 0u64),
         last_local_reconf_count: 0u64,
@@ -33941,6 +34079,10 @@ priv fn rx_run_cluster_mc_worker(
     rx_tls_client_ctx_close_opt(mut st.cluster_tls_cli_ctx)
     rx_tls_server_ctx_close_opt(mut st.cluster_tls_srv_ctx)
     rx_tls_server_ctx_close_opt(mut st.client_tls_ctx)
+    for (_, _) in move st.outbound_cp_transfers.into_entries() {
+        rx_cp_tx_release_raw(st.pod_cp_tx_active, st.limits.cgroup_memory_limit_bytes)
+    }
+    Shared.release_atomic(move st.pod_cp_tx_active)
     std.sync.Channel.release(move s3_job_ch)
     std.sync.Channel.release(move s3_result_ch)
     std.sys.Waker.release(move s3_waker)
@@ -33982,6 +34124,7 @@ priv fn rx_run_cluster_multicore(
     let trim_ch = std.sync.Channel.new<u64>(2u64)
     let trim_done = Shared.new_atomic(0u64)
     let trim_stop = Shared.new_atomic(0u32)
+    let pod_cp_tx_active = Shared.new_atomic(0u64)
     let workers_done = Shared.new_atomic(0u32)
     let sig_watcher = rx_open_signals()
 
@@ -34011,6 +34154,7 @@ priv fn rx_run_cluster_multicore(
                     pod_tel,
                     trim_ch,
                     trim_done,
+                    pod_cp_tx_active,
                 )
             }
             rx_flag_set(workers_done)
@@ -34051,6 +34195,7 @@ priv fn rx_run_cluster_multicore(
     Shared.release_mutex_with(move pod_tel) { move _ => {} }
     Shared.release_atomic(move trim_stop)
     Shared.release_atomic(move trim_done)
+    Shared.release_atomic(move pod_cp_tx_active)
     std.sync.Channel.release(move trim_ch)
     Shared.release_atomic(move workers_done)
     std.sync.Channel.release(move sync_lua_resp_ch)
@@ -34947,4 +35092,27 @@ test "reactor_resolve_moved_node_id_matches_host_and_port" {
     assert rx_resolve_moved_node_id(pt_k8s, b"-MOVED 12182 solen-9.svc:6379\r\n") == .None
     assert rx_resolve_moved_node_id(pt_k8s, b"-MOVED 12182 solen-1.solen-headless.default.svc:99999\r\n") == .None
     assert rx_resolve_moved_node_id(pt_k8s, b"-MOVED 12182 nocolon\r\n") == .None
+}
+
+test "reactor_cp_tx_pacing_serializes_under_cgroup_without_leak" {
+    let active = Shared.new_atomic(0u64)
+    let lim = 500u64 * 1_048_576u64
+    assert rx_cp_effective_window(lim) == 2u32
+    assert rx_cp_effective_window(0u64) == RX_CP_WINDOW_CHUNKS
+    assert rx_cp_effective_bulk_cap(lim) == 2u64 * 1024u64 * 1024u64
+
+    // Under a cgroup limit, only 1 outbound checkpoint transfer may run pod-wide at a time.
+    assert rx_cp_tx_try_reserve_raw(active, lim, 0u64)
+    assert !rx_cp_tx_try_reserve_raw(active, lim, 0u64)
+    rx_cp_tx_release_raw(active, lim)
+    // Extra release saturates cleanly at 0 and next reserve succeeds.
+    rx_cp_tx_release_raw(active, lim)
+    assert rx_cp_tx_try_reserve_raw(active, lim, 0u64)
+    rx_cp_tx_release_raw(active, lim)
+
+    // Without a cgroup limit, up to 2 transfers per core are allowed concurrently.
+    assert rx_cp_tx_try_reserve_raw(active, 0u64, 0u64)
+    assert rx_cp_tx_try_reserve_raw(active, 0u64, 1u64)
+    assert !rx_cp_tx_try_reserve_raw(active, 0u64, 2u64)
+    Shared.release_atomic(move active)
 }
