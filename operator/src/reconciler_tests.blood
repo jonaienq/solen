@@ -12,6 +12,8 @@ priv struct MockK8sState {
     applied_servicemonitors: Map<str, str>
     applied_statefulsets: Map<str, str>
     deleted_pods: Vec<str>
+    pvcs: Map<str, PersistentVolumeClaim>
+    pvc_patches: Vec<(str, str)>
     secrets: Map<str, Secret>
     backup_statuses: Map<str, SolenBackupStatus>
     events: Vec<K8sEvent>
@@ -26,6 +28,8 @@ priv fn mock_k8s_state_new() -> MockK8sState {
         applied_servicemonitors: Map.new(),
         applied_statefulsets: Map.new(),
         deleted_pods: [],
+        pvcs: Map.new(),
+        pvc_patches: [],
         secrets: Map.new(),
         backup_statuses: Map.new(),
         events: [],
@@ -83,6 +87,27 @@ priv layer K8sApi.Mock(move state: Shared<Mutex<MockK8sState>>): K8sApi {
     fn delete_pod(_ns: str, name: str) fails { K8sError } {
         state.with_mutex { s =>
             s.deleted_pods.push(name.clone())
+        }
+    }
+
+    fn get_pvc(_ns: str, name: str) -> Option<PersistentVolumeClaim> fails { K8sError } {
+        state.with_mutex { s => s.pvcs.lookup(name) }
+    }
+
+    fn patch_pvc_storage(_ns: str, name: str, size: str) fails { K8sError } {
+        state.with_mutex { s =>
+            s.pvc_patches.push((name.clone(), size.clone()))
+            if s.pvcs.lookup(name) is .Some(existing) {
+                s.pvcs.insert(name.clone(), PersistentVolumeClaim {
+                    metadata: existing.metadata.clone(),
+                    spec: PvcSpecView {
+                        resources: PvcResourcesView {
+                            requests: PvcStorageMap { storage: size.clone() },
+                        },
+                    },
+                    status: existing.status.clone(),
+                })
+            }
         }
     }
 
@@ -152,6 +177,9 @@ priv struct MockSolenState {
     acl_load_hosts: Vec<str>
     bgsave_hosts: Vec<str>
     bgsave_reply: str
+    bgsave_s3_calls: Vec<(str, str)>
+    fail_bgsave_s3: bool
+    pod_metrics: Map<str, str>
     fail_nodes_hosts: Set<str>
     fail_acl_hosts: Set<str>
     fail_drain_hosts: Set<str>
@@ -188,6 +216,9 @@ priv fn mock_solen_state_new(active_count: u32, cluster_name: str, ns: str) -> M
         acl_load_hosts: [],
         bgsave_hosts: [],
         bgsave_reply: "Background saving started",
+        bgsave_s3_calls: [],
+        fail_bgsave_s3: false,
+        pod_metrics: Map.new(),
         fail_nodes_hosts: Set.new(),
         fail_acl_hosts: Set.new(),
         fail_drain_hosts: Set.new(),
@@ -327,6 +358,25 @@ priv layer SolenAdmin.Mock(move state: Shared<Mutex<MockSolenState>>): SolenAdmi
         state.with_mutex { s =>
             s.bgsave_hosts.push(ep.host.clone())
             s.bgsave_reply.clone()
+        }
+    }
+
+    fn bgsave_s3(ep: SolenEndpoint, target_uri: str) -> str fails { AdminError } {
+        state.with_mutex { s =>
+            if s.fail_bgsave_s3 {
+                fail AdminError { message: "S3 upload refused for $target_uri" }
+            }
+            s.bgsave_s3_calls.push((ep.host.clone(), target_uri.clone()))
+            "S3 snapshot uploaded: $target_uri"
+        }
+    }
+
+    fn fetch_pod_metrics(host: str, _port: u16) -> str fails { AdminError } {
+        state.with_mutex { s =>
+            match s.pod_metrics.lookup(host) {
+                .Some(body) => body,
+                .None => fail AdminError { message: "no metrics for $host" },
+            }
         }
     }
 }
@@ -573,6 +623,7 @@ test "reconcile_topology emits valid SSA JSON with security hardening and preser
     assert sts_json.contains("\"allowPrivilegeEscalation\":false")
     assert sts_json.contains("\"drop\":[\"ALL\"]")
     assert sts_json.contains("\"type\":\"RuntimeDefault\"")
+    assert sts_json.contains("\"startupProbe\":{\"exec\":{\"command\":[\"/usr/local/bin/solen\",\"--check-ready\",\"127.0.0.1:6379\"]},\"periodSeconds\":5,\"timeoutSeconds\":3,\"failureThreshold\":60}")
     assert sts_json.contains("\"--check-ready\",\"127.0.0.1:6379\"]},\"initialDelaySeconds\":2,\"periodSeconds\":3,\"timeoutSeconds\":4,\"failureThreshold\":2")
     assert sts_json.contains("\"--check-live\",\"127.0.0.1:6379\"]},\"initialDelaySeconds\":5,\"periodSeconds\":5,\"timeoutSeconds\":4,\"failureThreshold\":3")
     assert sts_json.contains("\"--send-drain\",\"127.0.0.1:6379\"")
@@ -867,10 +918,26 @@ test "reconcile_health honors 30s NotReady grace window and drains voluntary evi
         assert o3 == [HealOutcome.AllHealthy]
         assert healer_not_ready_count(tracker) == 0u64
 
-        // Prolonged NotReady exceeding 30s grace -> emits Warning event!
+        // Prolonged NotReady exceeding 30s grace with quorum preserved (2 ready >= quorum 2) -> deletes stuck pod & emits HealerRecreatedStuckPod!
         let _ = tracker.reconcile_health(cluster, pods_nr.view_of(), 100_000u64, "", .None, .None, .None)
         let o4 = tracker.reconcile_health(cluster, pods_nr.view_of(), 135_000u64, "", .None, .None, .None)
-        assert o4 == [HealOutcome.GraceExceededWarning { pod_name: "demo-1", elapsed_sec: 35u64 }]
+        assert o4 == [HealOutcome.StuckPodRecreated { pod_name: "demo-1", reason: "NotReady", elapsed_sec: 35u64 }]
+        assert k8s_state.with_mutex { s => s.deleted_pods == ["demo-1"] }
+        assert healer_not_ready_count(tracker) == 0u64
+
+        // Prolonged NotReady when 2 of 3 pods are NotReady (1 ready < quorum 2) -> NEVER deletes, emits PodNotReadyGraceExceeded!
+        let pods_two_nr: Vec<Pod> = [
+            mock_make_pod("demo", "prod", 0u32, "rev-1", "True", .None),
+            mock_make_pod("demo", "prod", 1u32, "rev-1", "False", .None),
+            mock_make_pod("demo", "prod", 2u32, "rev-1", "False", .None),
+        ]
+        let _ = tracker.reconcile_health(cluster, pods_two_nr.view_of(), 200_000u64, "", .None, .None, .None)
+        let o4b = tracker.reconcile_health(cluster, pods_two_nr.view_of(), 235_000u64, "", .None, .None, .None)
+        assert o4b == [
+            HealOutcome.GraceExceededWarning { pod_name: "demo-1", elapsed_sec: 35u64 },
+            HealOutcome.GraceExceededWarning { pod_name: "demo-2", elapsed_sec: 35u64 },
+        ]
+        assert k8s_state.with_mutex { s => s.deleted_pods == ["demo-1"] }
 
         // Voluntary eviction (deletionTimestamp set) -> issues CLUSTER DRAIN exactly once!
         let pods_evict: Vec<Pod> = [
@@ -878,13 +945,22 @@ test "reconcile_health honors 30s NotReady grace window and drains voluntary evi
             mock_make_pod("demo", "prod", 1u32, "rev-1", "True", .None),
             mock_make_pod("demo", "prod", 2u32, "rev-1", "True", .Some("2026-12-28T18:00:00Z")),
         ]
-        let o5 = tracker.reconcile_health(cluster, pods_evict.view_of(), 140_000u64, "", .None, .None, .None)
+        let o5 = tracker.reconcile_health(cluster, pods_evict.view_of(), 240_000u64, "", .None, .None, .None)
         assert o5 == [HealOutcome.VoluntaryDrainIssued { pod_name: "demo-2" }]
-        let o6 = tracker.reconcile_health(cluster, pods_evict.view_of(), 141_000u64, "", .None, .None, .None)
+        let o6 = tracker.reconcile_health(cluster, pods_evict.view_of(), 241_000u64, "", .None, .None, .None)
         assert o6 == [HealOutcome.AllHealthy]
     }
 
     assert solen_state.with_mutex { s => s.drain_hosts.len() } == 1u64
+    let has_recreated_ev = k8s_state.with_mutex { s =>
+        for i in 0u64..s.events.len() {
+            if s.events[i].reason == "HealerRecreatedStuckPod" && s.events[i].r#type == "Warning" {
+                break true
+            }
+        } else {
+            false
+        }
+    }
     let has_grace_warn = k8s_state.with_mutex { s =>
         for i in 0u64..s.events.len() {
             if s.events[i].reason == "PodNotReadyGraceExceeded" && s.events[i].r#type == "Warning" {
@@ -894,6 +970,7 @@ test "reconcile_health honors 30s NotReady grace window and drains voluntary evi
             false
         }
     }
+    assert has_recreated_ev
     assert has_grace_warn
 }
 
@@ -1471,8 +1548,13 @@ priv fn mock_tcp_resp_serve_loop(listener_raw: i32, max_conns: u64) needs { std.
                 mock_resp_send_all(conn, b"+OK\r\n")
                 break
             } else if std.text.eq_ignore_ascii_case(op, "BGSAVE") {
-                // Force fallback to SAVE on next connection!
-                mock_resp_send_all(conn, b"-ERR BGSAVE unavailable\r\n")
+                if std.text.eq_ignore_ascii_case(sub, "S3") {
+                    let msg = "+S3 uploaded $arg2\r\n"
+                    mock_resp_send_all(conn, std.bytes.of_str(msg).view_of())
+                } else {
+                    // Force fallback to SAVE on next connection!
+                    mock_resp_send_all(conn, b"-ERR BGSAVE unavailable\r\n")
+                }
                 break
             } else if std.text.eq_ignore_ascii_case(op, "SAVE") {
                 mock_resp_send_all(conn, b"+OK\r\n")
@@ -1503,7 +1585,7 @@ test "SolenAdmin.Live executes AUTH and all 10 RESP2 commands over loopback TCP"
         let bad_ep = SolenEndpoint { host: "127.0.0.1", port, password: "wrong" }
 
         scope {
-            let srv = fork { mock_tcp_resp_serve_loop(lraw, 13u64) }
+            let srv = fork { mock_tcp_resp_serve_loop(lraw, 14u64) }
             let live_res = try {
                 provide { SolenAdmin.Live(3_000u64) } {
                     assert SolenAdmin.ping(good_ep)?
@@ -1521,12 +1603,45 @@ test "SolenAdmin.Live executes AUTH and all 10 RESP2 commands over loopback TCP"
                     // BGSAVE fails with -ERR -> falls back transparently to SAVE (+OK) (2 connections)!
                     let save_rep = SolenAdmin.bgsave(good_ep)?
                     assert save_rep == "OK"
+                    // BGSAVE S3 <uri> uploads snapshot cleanly!
+                    let s3_rep = SolenAdmin.bgsave_s3(good_ep, "s3://solen-dr/prod/snap-1/demo-0")?
+                    assert s3_rep == "S3 uploaded s3://solen-dr/prod/snap-1/demo-0"
                     // Wrong password fails closed with AdminError!
                     assert (try SolenAdmin.ping(bad_ep)).is_err()
                 }
             }
             let _ = srv.join()
             live_res?
+        }
+    }
+}
+
+test "SolenAdmin.Live fetch_pod_metrics reads Prometheus text over loopback HTTP" {
+    provide { std.sys.Host, std.tasks.PoolTasks, OpenSslTls } {
+        let (lraw, port) = mock_open_loopback_listener()?
+        let prom_body = "# HELP solen_disk_free_bytes Free bytes\nsolen_disk_free_bytes 3221225472\nsolen_wal_io_failed 0\n"
+        scope {
+            let srv = fork {
+                let lfd = std.os.from_raw(lraw)
+                if (try std.sys.Net.accept(lfd)) is .Ok(conn) {
+                    let rx = std.bytes.Bytes.with_capacity(1_024u64)
+                    let _ = try std.sys.Net.recv_upto(conn, mut rx, 1_024u64)
+                    let wire = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: ${prom_body.len()}\r\nConnection: close\r\n\r\n$prom_body"
+                    mock_resp_send_all(conn, std.bytes.of_str(wire).view_of())
+                    std.sys.Net.close_quiet(move conn)
+                }
+                std.sys.Net.close_quiet(move lfd)
+            }
+            let got_res = try {
+                provide { SolenAdmin.Live(3_000u64) } {
+                    SolenAdmin.fetch_pod_metrics("127.0.0.1", port)?
+                }
+            }
+            let _ = srv.join()
+            let body = got_res?
+            let parsed = parse_pod_disk_metrics(body)
+            assert parsed.disk_free_bytes == .Some(3_221_225_472u64)
+            assert !parsed.wal_io_failed
         }
     }
 }
@@ -1558,4 +1673,406 @@ test "reconcile_scale re-drives CLUSTER SCALEUP when active ordinal hosts zero v
     assert calls == 1u64
     Shared.release_mutex(move k8s_st)
     Shared.release_mutex(move admin_st)
+}
+
+// ============================================================================
+// 10. Track B & Track C5 Tests: startupProbe, S3 Wiring, Online PVC Auto-Expand,
+//     Stuck-Pod Healer Quorum Guard, and S3 On-Demand Backups
+// ============================================================================
+
+test "reconcile_topology emits startupProbe with custom port and wires spec.backup.s3 flags and secretKeyRef env vars" {
+    let cluster = mock_make_cluster("prod-kv", "cache", 3u32, 3u32)
+    cluster.spec.clientPort = 6380u16
+    cluster.spec.backup = SolenBackupConfigSpec {
+        s3: SolenS3BackupSpec {
+            enabled: true,
+            endpoint: "http://minio.storage.svc:9000",
+            bucket: "solen-snapshots",
+            prefix: "prod/kv-a",
+            r#region: "eu-central-1",
+            credentialsSecretRef: "solen-s3-creds",
+            intervalSeconds: 900u64,
+            autoRestoreOnColdStart: true,
+            forcePathStyle: true,
+        },
+    }
+
+    let create_json = build_statefulset_json(cluster, 3u32, false)
+    let update_json = build_statefulset_json(cluster, 3u32, true)
+    assert (try std.json.format_pretty(create_json)).is_ok()
+    assert (try std.json.format_pretty(update_json)).is_ok()
+
+    // startupProbe uses configured clientPort with 5s * 60 = 5-minute startup grace window!
+    assert create_json.contains("\"startupProbe\":{\"exec\":{\"command\":[\"/usr/local/bin/solen\",\"--check-ready\",\"127.0.0.1:6380\"]},\"periodSeconds\":5,\"timeoutSeconds\":3,\"failureThreshold\":60}")
+    assert update_json.contains("\"startupProbe\":{\"exec\":{\"command\":[\"/usr/local/bin/solen\",\"--check-ready\",\"127.0.0.1:6380\"]},\"periodSeconds\":5,\"timeoutSeconds\":3,\"failureThreshold\":60}")
+
+    // S3 CLI flags properly emitted & shell-quoted!
+    assert create_json.contains("--s3-bucket 'solen-snapshots'")
+    assert create_json.contains("--s3-endpoint 'http://minio.storage.svc:9000'")
+    assert create_json.contains("--s3-prefix 'prod/kv-a'")
+    assert create_json.contains("--s3-region 'eu-central-1'")
+    assert create_json.contains("--s3-interval 900")
+    assert create_json.contains("--s3-auto-restore")
+    assert create_json.contains("--s3-force-path-style")
+
+    // S3 credentials Secret wired via secretKeyRef (`accessKeyId` / `secretAccessKey`)!
+    assert create_json.contains("{\"name\":\"SOLEN_S3_ACCESS_KEY\",\"valueFrom\":{\"secretKeyRef\":{\"name\":\"solen-s3-creds\",\"key\":\"accessKeyId\"}}}")
+    assert create_json.contains("{\"name\":\"SOLEN_S3_SECRET_KEY\",\"valueFrom\":{\"secretKeyRef\":{\"name\":\"solen-s3-creds\",\"key\":\"secretAccessKey\"}}}")
+
+    // Verify JSON round-trip of CRD fields including `r#region` -> JSON `"region"` and `storage.autoExpand`.
+    let raw_cr = r#"{"apiVersion":"solen.io/v1alpha1","kind":"SolenCluster","metadata":{"name":"c","namespace":"n"},"spec":{"storage":{"enabled":true,"size":"20Gi","autoExpand":{"enabled":true,"thresholdPercent":85,"incrementPercent":50,"maxSize":"100Gi"}},"backup":{"s3":{"enabled":true,"endpoint":"https://s3.example","bucket":"bkt","prefix":"p","region":"us-west-2","credentialsSecretRef":"s3-sec","intervalSeconds":1800,"autoRestoreOnColdStart":true,"forcePathStyle":true}}}}"#
+    let decoded = std.json.decode<SolenCluster>(raw_cr)?
+    assert decoded.spec.storage.autoExpand.enabled
+    assert decoded.spec.storage.autoExpand.thresholdPercent == 85u32
+    assert decoded.spec.storage.autoExpand.incrementPercent == 50u32
+    assert decoded.spec.storage.autoExpand.maxSize == "100Gi"
+    assert decoded.spec.backup.s3.enabled
+    assert decoded.spec.backup.s3.bucket == "bkt"
+    assert decoded.spec.backup.s3.r#region == "us-west-2"
+    assert decoded.spec.backup.s3.credentialsSecretRef == "s3-sec"
+    assert decoded.spec.backup.s3.intervalSeconds == 1800u64
+    assert decoded.spec.backup.s3.autoRestoreOnColdStart
+    assert decoded.spec.backup.s3.forcePathStyle
+}
+
+test "reconcile_storage computes exact PVC sizes, enforces quorum-safe 1-at-a-time expansion, idempotency, and WAL IO emergency recovery" {
+    // 1. Storage quantity parsing, formatting, and ceiling size formula.
+    let gi: u64 = 1_073_741_824u64
+    assert parse_k8s_storage_bytes("20Gi") == .Some(20u64 * gi)
+    assert parse_k8s_storage_bytes("512Mi") == .Some(512u64 * 1_048_576u64)
+    assert parse_k8s_storage_bytes("1.5Gi") == .Some(1_610_612_736u64)
+    assert parse_k8s_storage_bytes("100G") == .Some(100_000_000_000u64)
+    assert parse_k8s_storage_bytes("") == .None
+    assert parse_k8s_storage_bytes("not-a-size") == .None
+
+    assert format_k8s_storage_bytes(30u64 * gi) == "30Gi"
+    assert format_k8s_storage_bytes(69_120u64 * 1_048_576u64) == "69120Mi"
+
+    // Exact formula: min(maxSize, ceil(current * (100 + incrementPercent) / 100))
+    assert compute_next_pvc_bytes(20u64 * gi, 50u32, 100u64 * gi) == .Some(30u64 * gi)
+    assert compute_next_pvc_bytes(30u64 * gi, 50u32, 100u64 * gi) == .Some(45u64 * gi)
+    assert compute_next_pvc_bytes(70u64 * gi, 50u32, 100u64 * gi) == .Some(100u64 * gi)
+    assert compute_next_pvc_bytes(100u64 * gi, 50u32, 100u64 * gi) == .None
+    assert compute_next_pvc_bytes(120u64 * gi, 50u32, 100u64 * gi) == .None
+    // Ceiling check on non-divisible integer: ceil(101 * 150 / 100) = 152
+    assert compute_next_pvc_bytes(101u64, 50u32, 1_000u64) == .Some(152u64)
+
+    // 2. Prometheus disk/WAL metrics parser (comments, labels, scientific notation).
+    let sample_prom = "# TYPE solen_disk_free_bytes gauge\nsolen_disk_free_bytes{mount=\"/var/lib/solen\"} 2.147483648e+09\nsolen_wal_io_failed 1\n"
+    let pm = parse_pod_disk_metrics(sample_prom)
+    assert pm.disk_free_bytes == .Some(2_147_483_648u64)
+    assert pm.wal_io_failed
+
+    // 3. Quorum-safe online PVC expansion across 3-node RF=3 cluster.
+    let cluster = mock_make_cluster("demo", "prod", 3u32, 3u32)
+    cluster.spec.storage = SolenStorageSpec {
+        enabled: true,
+        size: "20Gi",
+        autoExpand: SolenStorageAutoExpandSpec {
+            enabled: true,
+            thresholdPercent: 80u32,
+            incrementPercent: 50u32,
+            maxSize: "100Gi",
+        },
+    }
+    let pods3 = mock_make_ready_pods("demo", "prod", 3u32, "rev-1")
+
+    let k8s_state = Shared.new_mutex(mock_k8s_state_new())
+    let solen_state = Shared.new_mutex(mock_solen_state_new(3u32, "demo", "prod"))
+    k8s_state.with_mutex { s =>
+        for ord in 0u32..3u32 {
+            let pvc_name = "data-demo-$ord"
+            s.pvcs.insert(pvc_name.clone(), PersistentVolumeClaim {
+                metadata: ObjectMeta { name: pvc_name, r#namespace: "prod" },
+                spec: PvcSpecView { resources: PvcResourcesView { requests: PvcStorageMap { storage: "20Gi" } } },
+                status: PvcStatusView { phase: "Bound", capacity: PvcStorageMap { storage: "20Gi" } },
+            })
+        }
+    }
+    // All 3 pods report 85% full (3Gi free of 20Gi = 3221225472 bytes free).
+    let low_disk_prom = "solen_disk_free_bytes 3221225472\nsolen_wal_io_failed 0\n"
+    solen_state.with_mutex { s =>
+        for ord in 0u32..3u32 {
+            s.pod_metrics.insert(cluster_pod_fqdn(cluster, ord), low_disk_prom.clone())
+        }
+    }
+
+    let k8s_h = k8s_state.share()
+    let solen_h = solen_state.share()
+    defer Shared.release_mutex(move k8s_state)
+    defer Shared.release_mutex(move solen_state)
+
+    provide { K8sApi.Mock(move k8s_h), SolenAdmin.Mock(move solen_h) } {
+        // Tick 1: Expands ONLY data-demo-0 (20Gi -> 30Gi); pods 1 & 2 deferred by quorum 1-at-a-time guard!
+        let r1 = reconcile_storage(cluster, pods3.view_of())
+        assert r1.len() == 3u64
+        assert r1[0u64] is StorageOutcome.Expanded { pvc_name: "data-demo-0", from_size: "20Gi", to_size: "30Gi", .. }
+        assert r1[1u64] is StorageOutcome.SkippedQuorumGuard { pvc_name: "data-demo-1", .. }
+        assert r1[2u64] is StorageOutcome.SkippedQuorumGuard { pvc_name: "data-demo-2", .. }
+
+        // Tick 2 (idempotent while CSI resize is still in flight: spec=30Gi > status.capacity=20Gi): ZERO new patches!
+        let r2 = reconcile_storage(cluster, pods3.view_of())
+        assert r2[0u64] is StorageOutcome.ExpansionInProgress { pvc_name: "data-demo-0", requested: "30Gi", capacity: "20Gi" }
+        assert r2[1u64] is StorageOutcome.SkippedQuorumGuard { pvc_name: "data-demo-1", .. }
+        assert k8s_state.with_mutex { s => s.pvc_patches == [("data-demo-0", "30Gi")] }
+
+        // Tick 3: CSI finishes resizing data-demo-0 (capacity=30Gi), AND 2 of 3 pods go NotReady (quorum lost!).
+        // Proactive threshold expansion on data-demo-1 MUST be skipped to preserve quorum!
+        k8s_state.with_mutex { s =>
+            s.pvcs.insert("data-demo-0", PersistentVolumeClaim {
+                metadata: ObjectMeta { name: "data-demo-0", r#namespace: "prod" },
+                spec: PvcSpecView { resources: PvcResourcesView { requests: PvcStorageMap { storage: "30Gi" } } },
+                status: PvcStatusView { phase: "Bound", capacity: PvcStorageMap { storage: "30Gi" } },
+            })
+        }
+        solen_state.with_mutex { s =>
+            // pod-0 now has 13Gi free (< 80% used)
+            s.pod_metrics.insert(cluster_pod_fqdn(cluster, 0u32), "solen_disk_free_bytes 13958643712\nsolen_wal_io_failed 0\n")
+        }
+        let degraded_pods: Vec<Pod> = [
+            mock_make_pod("demo", "prod", 0u32, "rev-1", "True", .None),
+            mock_make_pod("demo", "prod", 1u32, "rev-1", "False", .None),
+            mock_make_pod("demo", "prod", 2u32, "rev-1", "False", .None),
+        ]
+        let r3 = reconcile_storage(cluster, degraded_pods.view_of())
+        assert r3.len() == 2u64
+        assert r3[0u64] is StorageOutcome.SkippedQuorumGuard { pvc_name: "data-demo-1", ready_replicas: 1u32, quorum_floor: 2u32 }
+        assert k8s_state.with_mutex { s => s.pvc_patches.len() == 1u64 }
+
+        // Tick 4: Pod 1 reports emergency `solen_wal_io_failed 1` -> expands data-demo-1 immediately to unblock ENOSPC!
+        solen_state.with_mutex { s =>
+            s.pod_metrics.insert(cluster_pod_fqdn(cluster, 1u32), "solen_disk_free_bytes 10737418240\nsolen_wal_io_failed 1\n")
+        }
+        let r4 = reconcile_storage(cluster, degraded_pods.view_of())
+        assert r4[0u64] is StorageOutcome.Expanded { pvc_name: "data-demo-1", from_size: "20Gi", to_size: "30Gi", .. }
+        assert k8s_state.with_mutex { s => s.pvc_patches == [("data-demo-0", "30Gi"), ("data-demo-1", "30Gi")] }
+
+        // Verify `PvcExpanded` events were emitted!
+        let pvc_ev_count = k8s_state.with_mutex { s =>
+            let n: u64 = 0u64
+            for i in 0u64..s.events.len() {
+                if s.events[i].reason == "PvcExpanded" && s.events[i].r#type == "Normal" {
+                    n += 1u64
+                }
+            }
+            n
+        }
+        assert pvc_ev_count == 2u64
+
+        // Tick 5: PVC already at maxSize ("100Gi") -> AtMaxSize, never shrinks or over-expands!
+        k8s_state.with_mutex { s =>
+            s.pvcs.insert("data-demo-2", PersistentVolumeClaim {
+                metadata: ObjectMeta { name: "data-demo-2", r#namespace: "prod" },
+                spec: PvcSpecView { resources: PvcResourcesView { requests: PvcStorageMap { storage: "100Gi" } } },
+                status: PvcStatusView { phase: "Bound", capacity: PvcStorageMap { storage: "100Gi" } },
+            })
+            s.pvcs.insert("data-demo-1", PersistentVolumeClaim {
+                metadata: ObjectMeta { name: "data-demo-1", r#namespace: "prod" },
+                spec: PvcSpecView { resources: PvcResourcesView { requests: PvcStorageMap { storage: "30Gi" } } },
+                status: PvcStatusView { phase: "Bound", capacity: PvcStorageMap { storage: "30Gi" } },
+            })
+        }
+        solen_state.with_mutex { s =>
+            s.pod_metrics.insert(cluster_pod_fqdn(cluster, 1u32), "solen_disk_free_bytes 21474836480\nsolen_wal_io_failed 0\n")
+        }
+        let r5 = reconcile_storage(cluster, pods3.view_of())
+        assert r5 == [StorageOutcome.AtMaxSize { pvc_name: "data-demo-2", current_size: "100Gi" }]
+    }
+}
+
+test "reconcile_health remediates CrashLoopBackOff, Evicted, Failed pods with quorum guard, preserves PVCs, and respects startupProbe" {
+    let cluster3 = mock_make_cluster("demo", "prod", 3u32, 3u32)
+    let tracker = HealerTracker.new()
+
+    let k8s_state = Shared.new_mutex(mock_k8s_state_new())
+    let solen_state = Shared.new_mutex(mock_solen_state_new(3u32, "demo", "prod"))
+    k8s_state.with_mutex { s =>
+        s.pvcs.insert("data-demo-1", PersistentVolumeClaim {
+            metadata: ObjectMeta { name: "data-demo-1", r#namespace: "prod" },
+            spec: PvcSpecView { resources: PvcResourcesView { requests: PvcStorageMap { storage: "20Gi" } } },
+            status: PvcStatusView { phase: "Bound", capacity: PvcStorageMap { storage: "20Gi" } },
+        })
+    }
+
+    let k8s_h = k8s_state.share()
+    let solen_h = solen_state.share()
+    defer Shared.release_mutex(move k8s_state)
+    defer Shared.release_mutex(move solen_state)
+
+    provide { K8sApi.Mock(move k8s_h), SolenAdmin.Mock(move solen_h) } {
+        // 1. Pod actively inside initial startupProbe (`started: false`, `restartCount: 0`, `Running`) -> NOT killed!
+        let starting_pod = Pod {
+            metadata: ObjectMeta { name: "demo-1", r#namespace: "prod" },
+            status: PodStatusView {
+                phase: "Running",
+                conditions: [PodCondition { r#type: "Ready", status: "False" }],
+                containerStatuses: [ContainerStatusView {
+                    name: "solen",
+                    ready: false,
+                    started: .Some(false),
+                    restartCount: 0u32,
+                }],
+            },
+        }
+        let pods_boot: Vec<Pod> = [
+            mock_make_pod("demo", "prod", 0u32, "rev-1", "True", .None),
+            starting_pod,
+            mock_make_pod("demo", "prod", 2u32, "rev-1", "True", .None),
+        ]
+        assert tracker.reconcile_health(cluster3, pods_boot.view_of(), 0u64, "", .None, .None, .None) == [HealOutcome.AllHealthy]
+        assert tracker.reconcile_health(cluster3, pods_boot.view_of(), 120_000u64, "", .None, .None, .None) == [HealOutcome.AllHealthy]
+        assert k8s_state.with_mutex { s => s.deleted_pods.is_empty() }
+
+        // 2. CrashLoopBackOff beyond 30s grace -> deleted (PVC untouched!) & emits HealerRecreatedStuckPod!
+        let crash_pod = Pod {
+            metadata: ObjectMeta { name: "demo-1", r#namespace: "prod" },
+            status: PodStatusView {
+                phase: "Running",
+                conditions: [PodCondition { r#type: "Ready", status: "False" }],
+                containerStatuses: [ContainerStatusView {
+                    name: "solen",
+                    ready: false,
+                    started: .Some(false),
+                    restartCount: 4u32,
+                    state: ContainerStateView {
+                        waiting: .Some(ContainerStateWaiting { reason: "CrashLoopBackOff" }),
+                    },
+                }],
+            },
+        }
+        let pods_crash: Vec<Pod> = [
+            mock_make_pod("demo", "prod", 0u32, "rev-1", "True", .None),
+            crash_pod,
+            mock_make_pod("demo", "prod", 2u32, "rev-1", "True", .None),
+        ]
+        let _ = tracker.reconcile_health(cluster3, pods_crash.view_of(), 10_000u64, "", .None, .None, .None)
+        let r_crash = tracker.reconcile_health(cluster3, pods_crash.view_of(), 45_000u64, "", .None, .None, .None)
+        assert r_crash == [HealOutcome.StuckPodRecreated { pod_name: "demo-1", reason: "CrashLoopBackOff", elapsed_sec: 35u64 }]
+        assert k8s_state.with_mutex { s => s.deleted_pods == ["demo-1"] && s.pvcs.contains("data-demo-1") }
+
+        // 3. Evicted pod beyond grace -> deleted with reason "Evicted"!
+        let evicted_pod = Pod {
+            metadata: ObjectMeta { name: "demo-2", r#namespace: "prod" },
+            status: PodStatusView {
+                phase: "Failed",
+                reason: "Evicted",
+                conditions: [PodCondition { r#type: "Ready", status: "False" }],
+            },
+        }
+        let pods_evicted: Vec<Pod> = [
+            mock_make_pod("demo", "prod", 0u32, "rev-1", "True", .None),
+            mock_make_pod("demo", "prod", 1u32, "rev-1", "True", .None),
+            evicted_pod,
+        ]
+        let _ = tracker.reconcile_health(cluster3, pods_evicted.view_of(), 50_000u64, "", .None, .None, .None)
+        let r_ev = tracker.reconcile_health(cluster3, pods_evicted.view_of(), 85_000u64, "", .None, .None, .None)
+        assert r_ev == [HealOutcome.StuckPodRecreated { pod_name: "demo-2", reason: "Evicted", elapsed_sec: 35u64 }]
+
+        // 4. RF=1 sole Failed pod -> NEVER deleted (quorum_floor=1, ready=0 < 1)!
+        let cluster1 = mock_make_cluster("solo", "prod", 1u32, 1u32)
+        let failed_solo = Pod {
+            metadata: ObjectMeta { name: "solo-0", r#namespace: "prod" },
+            status: PodStatusView { phase: "Failed" },
+        }
+        let solo_tracker = HealerTracker.new()
+        let _ = solo_tracker.reconcile_health(cluster1, [failed_solo.clone()], 0u64, "", .None, .None, .None)
+        let r_solo = solo_tracker.reconcile_health(cluster1, [failed_solo], 60_000u64, "", .None, .None, .None)
+        assert r_solo == [HealOutcome.GraceExceededWarning { pod_name: "solo-0", elapsed_sec: 60u64 }]
+        assert k8s_state.with_mutex { s => s.deleted_pods == ["demo-1", "demo-2"] }
+
+        // 5. RF=5 cluster with 2 Failed pods (3 ready >= quorum 3) -> deletes AT MOST 1 stuck pod per tick!
+        let cluster5 = mock_make_cluster("ha5", "prod", 5u32, 5u32)
+        let pods5: Vec<Pod> = [
+            mock_make_pod("ha5", "prod", 0u32, "rev-1", "True", .None),
+            mock_make_pod("ha5", "prod", 1u32, "rev-1", "True", .None),
+            mock_make_pod("ha5", "prod", 2u32, "rev-1", "True", .None),
+            Pod { metadata: ObjectMeta { name: "ha5-3", r#namespace: "prod" }, status: PodStatusView { phase: "Failed" } },
+            Pod { metadata: ObjectMeta { name: "ha5-4", r#namespace: "prod" }, status: PodStatusView { phase: "Failed" } },
+        ]
+        let t5 = HealerTracker.new()
+        let _ = t5.reconcile_health(cluster5, pods5.view_of(), 0u64, "", .None, .None, .None)
+        let r5 = t5.reconcile_health(cluster5, pods5.view_of(), 40_000u64, "", .None, .None, .None)
+        assert r5 == [
+            HealOutcome.StuckPodRecreated { pod_name: "ha5-3", reason: "Failed", elapsed_sec: 40u64 },
+            HealOutcome.GraceExceededWarning { pod_name: "ha5-4", elapsed_sec: 40u64 },
+        ]
+    }
+}
+
+test "reconcile_backup runs BGSAVE plus S3 upload when SolenBackup or SolenCluster configures S3 target" {
+    let cluster = mock_make_cluster("demo", "prod", 6u32, 3u32)
+    cluster.spec.storage = SolenStorageSpec { enabled: true, size: "20Gi" }
+    cluster.spec.durability = "quorum-ram-wal"
+    cluster.spec.backup = SolenBackupConfigSpec {
+        s3: SolenS3BackupSpec {
+            enabled: true,
+            endpoint: "http://minio:9000",
+            bucket: "cluster-dr",
+            prefix: "/prod/daily/",
+            r#region: "us-east-1",
+        },
+    }
+    let pods6 = mock_make_ready_pods("demo", "prod", 6u32, "rev-1")
+
+    let k8s_state = Shared.new_mutex(mock_k8s_state_new())
+    let solen_state = Shared.new_mutex(mock_solen_state_new(6u32, "demo", "prod"))
+    solen_state.with_mutex { s =>
+        s.slots = [
+            SlotGroupInfo { slot_start: 0u16, slot_end: 8191u16, primary_id: 0u32, voter_ids: [0u32, 1u32, 2u32] },
+            SlotGroupInfo { slot_start: 8192u16, slot_end: 16_383u16, primary_id: 3u32, voter_ids: [3u32, 4u32, 5u32] },
+        ]
+    }
+
+    let k8s_h = k8s_state.share()
+    let solen_h = solen_state.share()
+    defer Shared.release_mutex(move k8s_state)
+    defer Shared.release_mutex(move solen_state)
+
+    provide { K8sApi.Mock(move k8s_h), SolenAdmin.Mock(move solen_h) } {
+        // 1. On-demand backup inheriting cluster S3 target uploads covering pods demo-0 & demo-3.
+        let bk1 = SolenBackup {
+            metadata: ObjectMeta { name: "s3-inherited", r#namespace: "prod", uid: "bk-s3-1" },
+            spec: SolenBackupSpec { clusterName: "demo", schedule: "", retentionCount: 5u32 },
+        }
+        let r1 = reconcile_backup(bk1, cluster, pods6.view_of(), 1_700_000_000u64, "", .None, .None, .None)
+        assert r1 == BackupOutcome.Completed { snapshot_id: "demo-1700000000", pruned: 0u32 }
+
+        let s3_calls1 = solen_state.with_mutex { s => s.bgsave_s3_calls.clone() }
+        assert s3_calls1 == [
+            (cluster_pod_fqdn(cluster, 0u32), "s3://cluster-dr/prod/daily/demo-1700000000/demo-0"),
+            (cluster_pod_fqdn(cluster, 3u32), "s3://cluster-dr/prod/daily/demo-1700000000/demo-3"),
+        ]
+        let saved1 = k8s_state.with_mutex { s => s.backup_statuses.lookup("s3-inherited") }
+        assert saved1 is .Some(st)
+            && st.history.len() == 1u64
+            && st.history[0u64].s3Uri == "s3://cluster-dr/prod/daily/demo-1700000000"
+
+        // 2. On-demand backup overriding S3 bucket & prefix explicitly on SolenBackup.spec.s3.
+        solen_state.with_mutex { s => s.bgsave_s3_calls.clear() }
+        let bk2 = SolenBackup {
+            metadata: ObjectMeta { name: "s3-override", r#namespace: "prod", uid: "bk-s3-2" },
+            spec: SolenBackupSpec {
+                clusterName: "demo",
+                schedule: "",
+                retentionCount: 5u32,
+                s3: SolenS3BackupSpec {
+                    enabled: true,
+                    bucket: "adhoc-bucket",
+                    prefix: "manual",
+                },
+            },
+        }
+        let r2 = reconcile_backup(bk2, cluster, pods6.view_of(), 1_700_000_500u64, "", .None, .None, .None)
+        assert r2 == BackupOutcome.Completed { snapshot_id: "demo-1700000500", pruned: 0u32 }
+        let s3_calls2 = solen_state.with_mutex { s => s.bgsave_s3_calls.clone() }
+        assert s3_calls2 == [
+            (cluster_pod_fqdn(cluster, 0u32), "s3://adhoc-bucket/manual/demo-1700000500/demo-0"),
+            (cluster_pod_fqdn(cluster, 3u32), "s3://adhoc-bucket/manual/demo-1700000500/demo-3"),
+        ]
+
+        // 3. S3 upload error fails closed and marks backup Failed!
+        solen_state.with_mutex { s => s.fail_bgsave_s3 = true }
+        let r3 = reconcile_backup(bk2, cluster, pods6.view_of(), 1_700_000_900u64, "", .None, .None, .None)
+        assert r3 is BackupOutcome.Failed { detail } && detail.contains("S3 upload failed")
+    }
 }

@@ -1,0 +1,801 @@
+namespace solen
+
+/// HeavyKeeper sketch depth (number of hash rows).
+pub const HK_DEPTH: u64 = 4u64
+
+/// HeavyKeeper sketch width (buckets per row; power of 2 for bitmask indexing).
+pub const HK_WIDTH: u64 = 256u64
+
+/// Total fixed HeavyKeeper buckets (`4 * 256 = 1024` buckets * `16B` = `16 KiB` flat array).
+pub const HK_TOTAL_BUCKETS: u64 = 1024u64
+
+/// Default Top-K heavy hitters tracked by `HeavyKeeper`.
+pub const HK_DEFAULT_TOP_K: u64 = 16u64
+
+/// Hard ceiling on `HeavyKeeper` Top-K size (Never-OOM).
+pub const HK_MAX_TOP_K: u64 = 64u64
+
+/// Hard ceiling on key bytes retained inside Top-K hot-key / big-key entries (Never-OOM).
+pub const HK_MAX_KEY_BYTES: u64 = 256u64
+
+/// Maximum key prefix bytes extracted by `extract_key_prefix`.
+pub const HK_MAX_PREFIX_BYTES: u64 = 32u64
+
+/// Hard ceiling on distinct key prefixes retained by `PrefixTracker` (constant bounded memory).
+pub const MAX_PREFIX_TRACKER_ENTRIES: u64 = 64u64
+
+/// Default Top-K entries retained by `BigKeyTracker`.
+pub const BIG_KEY_DEFAULT_TOP_K: u64 = 16u64
+
+/// Hard ceiling on `BigKeyTracker` Top-K entries (Never-OOM).
+pub const BIG_KEY_MAX_TOP_K: u64 = 64u64
+
+/// One 16-byte flat HeavyKeeper sketch bucket (`fp: u64` + `count: u32` + `_pad: u32`).
+@derive(Copy, Eq, Show)
+pub struct HkBucket {
+    pub fp: u64
+    pub count: u32
+    pub _pad: u32
+}
+
+/// One candidate entry maintained inside the bounded HeavyKeeper Top-K table.
+@derive(Eq, Show)
+priv struct HkTopEntry {
+    fp: u64
+    count: u64
+    key: Vec<u8>
+}
+
+/// Constant-memory HeavyKeeper Top-K hot-key detector (`16 KiB` fixed flat bucket table).
+///
+/// Uses deterministic integer fixed-point exponential decay (`b = 1.08`, zero floats, zero `pow()`)
+/// and optional power-of-two sampling stride (`sample_mask`: `0` = every op, `15` = 1-in-16).
+pub struct HeavyKeeper {
+    pub sample_mask: u64
+    pub max_k: u64
+    pub total_ops: u64
+    pub sampled_ops: u64
+    priv buckets: Vec<HkBucket>
+    priv top: Vec<HkTopEntry>
+    priv min_top_count: u64
+    priv min_top_idx: u64
+    priv rng_state: u64
+}
+
+/// Aggregated key count and estimated byte usage for one extracted key prefix.
+@derive(Eq, Show)
+pub struct PrefixStats {
+    pub prefix: Vec<u8>
+    pub key_count: u64
+    pub total_bytes: u64
+}
+
+/// Mutable bucket stored per prefix inside `PrefixTracker`.
+@derive(Copy, Eq, Show)
+priv struct PtBucket {
+    key_count: u64
+    total_bytes: u64
+}
+
+/// Constant-memory prefix aggregator capped to `max_prefixes` (default 64) distinct prefixes.
+pub struct PrefixTracker {
+    pub max_prefixes: u64
+    pub other_key_count: u64
+    pub other_total_bytes: u64
+    priv entries: Map<Vec<u8>, PtBucket>
+}
+
+/// One top big-key entry ranked by estimated byte size.
+@derive(Eq, Show)
+pub struct BigKeyEntry {
+    pub key: Vec<u8>
+    pub size_bytes: u64
+    pub val_type: ValueType = ValueType.String
+}
+
+/// Constant-memory Top-K big-key tracker (default `max_k = 16`).
+pub struct BigKeyTracker {
+    pub max_k: u64
+    priv entries: Vec<BigKeyEntry>
+    priv min_size_bytes: u64
+    priv min_idx: u64
+}
+
+/// Combined zero-sidecar telemetry snapshot aggregating hot keys, big keys, and prefix usage.
+@derive(Eq, Show)
+pub struct TelemetryReport {
+    pub hot_keys: Vec<(Vec<u8>, u64)>
+    pub big_keys: Vec<BigKeyEntry>
+    pub prefixes: Vec<PrefixStats>
+    pub total_ops_observed: u64
+    pub sampled_ops: u64
+}
+
+priv fn hk_sat_add_u64(a: u64, b: u64) -> u64 {
+    if a > std.u64.MAX - b {
+        std.u64.MAX
+    } else {
+        a + b
+    }
+}
+
+priv fn hk_sub_u64(a: u64, b: u64) -> u64 {
+    if a > b { a - b } else { 0u64 }
+}
+
+/// Deterministic fast xorshift64 PRNG for HeavyKeeper probabilistic exponential decay.
+@overflow(wrap)
+priv fn hk_xorshift64(mut state: u64) -> u64 {
+    let x = if state == 0u64 { 0x243f_6a88_85a3_08d3u64 } else { state }
+    x = x ^ (x << 13u64)
+    x = x ^ (x >> 7u64)
+    x = x ^ (x << 17u64)
+    state = x
+    x
+}
+
+/// Derives an independent row hash for row `r` (`0..4`) from `key_hash`.
+@overflow(wrap)
+priv fn hk_row_col(key_hash: u64, row: u64) -> u64 {
+    let salt: u64 = if row == 0u64 {
+        0x9e37_79b9_7f4a_7c15u64
+    } else if row == 1u64 {
+        0xbf58_476d_1ce4_e5b9u64
+    } else if row == 2u64 {
+        0x94d0_49bb_1331_11ebu64
+    } else {
+        0x517c_c1b7_2722_0a95u64
+    }
+    std.hash.mix64(key_hash ^ salt) & 255u64
+}
+
+/// Fixed-point threshold for `1.08^(-rem)` scaled to `u64` (`rem` in `0..=8`).
+/// Since `1.08^9 = 1.9990046...` (~2.0 within 0.05%), `1.08^(-c) ~= base[c % 9] >> (c / 9)`
+/// using pure integer arithmetic with zero floating-point operations or `pow()`.
+priv fn hk_decay_base_threshold(rem: u32) -> u64 {
+    if rem == 0u32 {
+        0xffff_ffff_ffff_ffffu64
+    } else if rem == 1u32 {
+        0xed09_7b42_5ed0_97b4u64
+    } else if rem == 2u32 {
+        0xdb7b_a19a_2f0c_fd4bu64
+    } else if rem == 3u32 {
+        0xcb38_42d6_b920_b964u64
+    } else if rem == 4u32 {
+        0xbc29_7c4f_c8ca_2f9du64
+    } else if rem == 5u32 {
+        0xae3b_5b71_3d31_26d6u64
+    } else if rem == 6u32 {
+        0xa151_8f78_dc6d_e2e0u64
+    } else if rem == 7u32 {
+        0x955f_c765_a800_bbddu64
+    } else {
+        0x8a4e_9d11_6685_b6fau64
+    }
+}
+
+/// Evaluates HeavyKeeper exponential decay trial with probability `1.08^(-count)`.
+priv fn hk_should_decay(count: u32, mut rng_state: u64) -> bool {
+    let shifts = count / 9u32
+    if shifts >= 64u32 {
+        return false
+    }
+    let rem = count - shifts * 9u32
+    let thresh = hk_decay_base_threshold(rem) >> shifts.to_u64()
+    hk_xorshift64(mut rng_state) < thresh
+}
+
+/// Copies at most `HK_MAX_KEY_BYTES` of `key` into a bounded `Vec<u8>`.
+priv fn hk_bounded_key_copy(key: [u8]) -> Vec<u8> {
+    let n = if key.len() > HK_MAX_KEY_BYTES { HK_MAX_KEY_BYTES } else { key.len() }
+    std.slice.to_vec(key[0u64..n])
+}
+
+/// Compares `stored` against the bounded prefix of `key` (zero allocation).
+priv fn hk_bounded_key_eq(stored: [u8], key: [u8]) -> bool {
+    let n = if key.len() > HK_MAX_KEY_BYTES { HK_MAX_KEY_BYTES } else { key.len() }
+    std.bytes.eq(stored, key[0u64..n])
+}
+
+/// Recomputes `hk.min_top_count` and `hk.min_top_idx` across the `<= 64` entries in `hk.top`.
+priv fn hk_recompute_min(mut hk: HeavyKeeper) {
+    if hk.top.is_empty() {
+        hk.min_top_count = 0u64
+        hk.min_top_idx = 0u64
+        return
+    }
+    let best_c = hk.top[0u64].count
+    let best_i: u64 = 0u64
+    for i in 1u64..hk.top.len() {
+        if hk.top[i].count < best_c {
+            best_c = hk.top[i].count
+            best_i = i
+        }
+    }
+    hk.min_top_count = best_c
+    hk.min_top_idx = best_i
+}
+
+/// Creates a new `HeavyKeeper` with default Top-16 tracking and every-op sampling (`sample_mask = 0`).
+pub fn HeavyKeeper.new() -> HeavyKeeper {
+    HeavyKeeper.with_config(HK_DEFAULT_TOP_K, 0u64)
+}
+
+/// Creates a new `HeavyKeeper` with Top-`max_k` (clamped to `1..=64`) and bitmask stride `sample_mask`
+/// (`0` = observe every op, `15` = observe 1-in-16 ops).
+pub fn HeavyKeeper.with_config(max_k: u64, sample_mask: u64) -> HeavyKeeper {
+    let clamped_k = if max_k == 0u64 {
+        1u64
+    } else if max_k > HK_MAX_TOP_K {
+        HK_MAX_TOP_K
+    } else {
+        max_k
+    }
+    HeavyKeeper {
+        sample_mask,
+        max_k: clamped_k,
+        total_ops: 0u64,
+        sampled_ops: 0u64,
+        buckets: Vec.filled<HkBucket>(HK_TOTAL_BUCKETS, HkBucket { fp: 0u64, count: 0u32, _pad: 0u32 }),
+        top: Vec.with_capacity<HkTopEntry>(clamped_k),
+        min_top_count: 0u64,
+        min_top_idx: 0u64,
+        rng_state: 0x243f_6a88_85a3_08d3u64,
+    }
+}
+
+/// Updates the hot-path sampling bitmask (`0` = every op, `15` = 1-in-16, `63` = 1-in-64).
+pub fn HeavyKeeper.set_sample_mask(mut hk: HeavyKeeper, sample_mask: u64) {
+    hk.sample_mask = sample_mask
+}
+
+/// Returns the fixed byte footprint of the flat bucket table (`1024 * 16B = 16,384` bytes).
+pub fn HeavyKeeper.bucket_bytes(hk: HeavyKeeper) -> u64 {
+    hk.buckets.len() * 16u64
+}
+
+/// Observes one access to `key` with precomputed 64-bit `key_hash`.
+/// Performs ZERO heap allocations for non-heavy-hitter keys once the Top-K list is populated.
+pub fn HeavyKeeper.observe(mut hk: HeavyKeeper, key: [u8], key_hash: u64) {
+    hk.total_ops = hk_sat_add_u64(hk.total_ops, 1u64)
+    if hk.sample_mask != 0u64 && (hk.total_ops & hk.sample_mask) != 0u64 {
+        return
+    }
+    hk.sampled_ops = hk_sat_add_u64(hk.sampled_ops, 1u64)
+
+    let fp = if key_hash == 0u64 { 1u64 } else { key_hash }
+    let max_count: u32 = 0u32
+
+    for r in 0u64..HK_DEPTH {
+        let idx = r * HK_WIDTH + hk_row_col(key_hash, r)
+        let b = hk.buckets[idx]
+        if b.count == 0u32 {
+            hk.buckets[idx] = HkBucket { fp, count: 1u32, _pad: 0u32 }
+            if 1u32 > max_count {
+                max_count = 1u32
+            }
+        } else if b.fp == fp {
+            let next_c = if b.count < 0xffff_ffffu32 { b.count + 1u32 } else { b.count }
+            hk.buckets[idx] = HkBucket { fp, count: next_c, _pad: 0u32 }
+            if next_c > max_count {
+                max_count = next_c
+            }
+        } else if hk_should_decay(b.count, mut hk.rng_state) {
+            let dec = b.count - 1u32
+            if dec == 0u32 {
+                hk.buckets[idx] = HkBucket { fp, count: 1u32, _pad: 0u32 }
+                if 1u32 > max_count {
+                    max_count = 1u32
+                }
+            } else {
+                hk.buckets[idx] = HkBucket { fp: b.fp, count: dec, _pad: 0u32 }
+            }
+        }
+    }
+
+    let est = max_count.to_u64()
+    if est == 0u64 {
+        return
+    }
+
+    // Fast scan of <= max_k entries (fingerprint check avoids byte compares on non-matches).
+    for i in 0u64..hk.top.len() {
+        if hk.top[i].fp == fp && hk_bounded_key_eq(hk.top[i].key.view_of(), key) {
+            if est > hk.top[i].count {
+                hk.top[i].count = est
+                if i == hk.min_top_idx {
+                    hk_recompute_min(mut hk)
+                }
+            }
+            return
+        }
+    }
+
+    if hk.top.len() < hk.max_k {
+        hk.top.push(HkTopEntry {
+            fp,
+            count: est,
+            key: hk_bounded_key_copy(key),
+        })
+        hk_recompute_min(mut hk)
+        return
+    }
+
+    if est > hk.min_top_count {
+        let slot = hk.min_top_idx
+        hk.top[slot] = HkTopEntry {
+            fp,
+            count: est,
+            key: hk_bounded_key_copy(key),
+        }
+        hk_recompute_min(mut hk)
+    }
+}
+
+/// Returns up to `limit` top hot keys sorted descending by estimated access count
+/// (with deterministic lexicographic tie-breaking by key).
+pub fn HeavyKeeper.top_k(hk: HeavyKeeper, limit: u64) -> Vec<(Vec<u8>, u64)> {
+    if limit == 0u64 || hk.top.is_empty() {
+        return []
+    }
+    let out: Vec<(Vec<u8>, u64)> = Vec.with_capacity<(Vec<u8>, u64)>(hk.top.len())
+    for i in 0u64..hk.top.len() {
+        out.push((std.slice.to_vec(hk.top[i].key.view_of()), hk.top[i].count))
+    }
+    out.sort_by { a, b =>
+        if a.1 > b.1 {
+            Ordering.Less
+        } else if a.1 < b.1 {
+            Ordering.Greater
+        } else {
+            std.bytes.cmp(a.0.view_of(), b.0.view_of())
+        }
+    }
+    if out.len() > limit {
+        out.truncate(limit)
+    }
+    out
+}
+
+/// Resets all HeavyKeeper buckets, Top-K entries, and op counters in place without reallocating.
+pub fn HeavyKeeper.reset(mut hk: HeavyKeeper) {
+    let zero = HkBucket { fp: 0u64, count: 0u32, _pad: 0u32 }
+    for i in 0u64..hk.buckets.len() {
+        hk.buckets[i] = zero
+    }
+    hk.top.clear()
+    hk.min_top_count = 0u64
+    hk.min_top_idx = 0u64
+    hk.total_ops = 0u64
+    hk.sampled_ops = 0u64
+}
+
+// ---------------------------------------------------------------------------
+// Key Prefix Extraction & Bounded PrefixTracker
+// ---------------------------------------------------------------------------
+
+/// Returns the byte length of `key`'s prefix before the first `:`, `/`, or `.` delimiter
+/// (clamped to `HK_MAX_PREFIX_BYTES = 32`), or `.None` if no delimiter is present (or at byte 0).
+pub fn extract_key_prefix_len(key: [u8]) -> Option<u64> {
+    let n = key.len()
+    let scan_head = if n < HK_MAX_PREFIX_BYTES { n } else { HK_MAX_PREFIX_BYTES }
+    for i in 0u64..scan_head {
+        let c = key[i]
+        if c == ':' || c == '/' || c == '.' {
+            if i == 0u64 {
+                return .None
+            }
+            return .Some(i)
+        }
+    }
+    for i in scan_head..n {
+        let c = key[i]
+        if c == ':' || c == '/' || c == '.' {
+            return .Some(HK_MAX_PREFIX_BYTES)
+        }
+    }
+    .None
+}
+
+/// Extracts `key`'s prefix splitting on the first `:`, `/`, or `.` (up to 32 bytes),
+/// falling back to `"<no-prefix>"` when no prefix delimiter is present.
+priv fn extract_key_prefix(key: [u8]) -> Vec<u8> {
+    if extract_key_prefix_len(key) is .Some(plen) {
+        std.slice.to_vec(key[0u64..plen])
+    } else {
+        std.slice.to_vec(b"<no-prefix>")
+    }
+}
+
+/// Extracts `key`'s prefix as a lossy UTF-8 `str` suitable for Prometheus labels and diagnostics.
+priv fn extract_key_prefix_str(key: [u8]) -> str {
+    if extract_key_prefix_len(key) is .Some(plen) {
+        std.text.from_utf8_lossy(key[0u64..plen])
+    } else {
+        "<no-prefix>"
+    }
+}
+
+/// Creates a new `PrefixTracker` capped to `MAX_PREFIX_TRACKER_ENTRIES` (64) distinct prefixes.
+pub fn PrefixTracker.new() -> PrefixTracker {
+    PrefixTracker.with_cap(MAX_PREFIX_TRACKER_ENTRIES)
+}
+
+/// Creates a new `PrefixTracker` capped to `max_prefixes` (clamped to `1..=64`).
+pub fn PrefixTracker.with_cap(max_prefixes: u64) -> PrefixTracker {
+    let clamped = if max_prefixes == 0u64 {
+        1u64
+    } else if max_prefixes > MAX_PREFIX_TRACKER_ENTRIES {
+        MAX_PREFIX_TRACKER_ENTRIES
+    } else {
+        max_prefixes
+    }
+    PrefixTracker {
+        max_prefixes: clamped,
+        other_key_count: 0u64,
+        other_total_bytes: 0u64,
+        entries: Map.new<Vec<u8>, PtBucket>(),
+    }
+}
+
+/// Returns the number of distinct prefixes currently tracked (always `<= max_prefixes`).
+pub fn PrefixTracker.len(pt: PrefixTracker) -> u64 {
+    pt.entries.len()
+}
+
+priv fn pt_add_prefix_slice(mut pt: PrefixTracker, prefix: [u8], size_bytes: u64) {
+    if pt.entries.index_of_slice_opt(prefix) is .Some(idx) {
+        pt.entries.with_value_mut(idx) { mut b =>
+            b.key_count = hk_sat_add_u64(b.key_count, 1u64)
+            b.total_bytes = hk_sat_add_u64(b.total_bytes, size_bytes)
+        }
+        return
+    }
+    if pt.entries.len() < pt.max_prefixes {
+        pt.entries.insert(
+            std.slice.to_vec(prefix),
+            PtBucket { key_count: 1u64, total_bytes: size_bytes },
+        )
+        return
+    }
+    // At hard cap: replace the smallest-byte tracked prefix if this new prefix carries more bytes;
+    // fold the displaced (or incoming) stats into overflow counters so total bytes stay accurate.
+    let pkeys = pt.entries.keys_view()
+    let pvals = pt.entries.values_view()
+    let min_i: u64 = 0u64
+    let min_bytes = pvals[0u64].total_bytes
+    let min_keys = pvals[0u64].key_count
+    for i in 1u64..pvals.len() {
+        let vb = pvals[i].total_bytes
+        let vk = pvals[i].key_count
+        if vb < min_bytes || (vb == min_bytes && vk < min_keys) {
+            min_bytes = vb
+            min_keys = vk
+            min_i = i
+        }
+    }
+    if size_bytes > min_bytes {
+        let victim = std.slice.to_vec(pkeys[min_i].view_of())
+        if pt.entries.remove(victim) is .Some(old) {
+            pt.other_key_count = hk_sat_add_u64(pt.other_key_count, old.key_count)
+            pt.other_total_bytes = hk_sat_add_u64(pt.other_total_bytes, old.total_bytes)
+        }
+        pt.entries.insert(
+            std.slice.to_vec(prefix),
+            PtBucket { key_count: 1u64, total_bytes: size_bytes },
+        )
+    } else {
+        pt.other_key_count = hk_sat_add_u64(pt.other_key_count, 1u64)
+        pt.other_total_bytes = hk_sat_add_u64(pt.other_total_bytes, size_bytes)
+    }
+}
+
+priv fn pt_update_prefix_slice(mut pt: PrefixTracker, prefix: [u8], old_bytes: u64, new_bytes: u64) {
+    if pt.entries.index_of_slice_opt(prefix) is .Some(idx) {
+        pt.entries.with_value_mut(idx) { mut b =>
+            let dec = hk_sub_u64(b.total_bytes, old_bytes)
+            b.total_bytes = hk_sat_add_u64(dec, new_bytes)
+        }
+    } else {
+        let dec = hk_sub_u64(pt.other_total_bytes, old_bytes)
+        pt.other_total_bytes = hk_sat_add_u64(dec, new_bytes)
+    }
+}
+
+priv fn pt_delete_prefix_slice(mut pt: PrefixTracker, prefix: [u8], size_bytes: u64) {
+    if pt.entries.index_of_slice_opt(prefix) is .Some(idx) {
+        let remove_entry: bool = false
+        pt.entries.with_value_mut(idx) { mut b =>
+            b.key_count = hk_sub_u64(b.key_count, 1u64)
+            b.total_bytes = hk_sub_u64(b.total_bytes, size_bytes)
+            if b.key_count == 0u64 {
+                remove_entry = true
+            }
+        }
+        if remove_entry {
+            let _ = pt.entries.remove(std.slice.to_vec(prefix))
+        }
+    } else {
+        pt.other_key_count = hk_sub_u64(pt.other_key_count, 1u64)
+        pt.other_total_bytes = hk_sub_u64(pt.other_total_bytes, size_bytes)
+    }
+}
+
+/// Records addition of a new key of `size_bytes` into its extracted prefix bucket.
+pub fn PrefixTracker.on_key_add(mut pt: PrefixTracker, key: [u8], size_bytes: u64) {
+    if extract_key_prefix_len(key) is .Some(plen) {
+        pt_add_prefix_slice(mut pt, key[0u64..plen], size_bytes)
+    } else {
+        pt_add_prefix_slice(mut pt, b"<no-prefix>", size_bytes)
+    }
+}
+
+/// Adjusts byte usage when an existing key is overwritten from `old_bytes` to `new_bytes`.
+pub fn PrefixTracker.on_key_update(
+    mut pt: PrefixTracker,
+    key: [u8],
+    old_bytes: u64,
+    new_bytes: u64,
+) {
+    if extract_key_prefix_len(key) is .Some(plen) {
+        pt_update_prefix_slice(mut pt, key[0u64..plen], old_bytes, new_bytes)
+    } else {
+        pt_update_prefix_slice(mut pt, b"<no-prefix>", old_bytes, new_bytes)
+    }
+}
+
+/// Records deletion/expiration/eviction of a key of `size_bytes` from its prefix bucket.
+pub fn PrefixTracker.on_key_delete(mut pt: PrefixTracker, key: [u8], size_bytes: u64) {
+    if extract_key_prefix_len(key) is .Some(plen) {
+        pt_delete_prefix_slice(mut pt, key[0u64..plen], size_bytes)
+    } else {
+        pt_delete_prefix_slice(mut pt, b"<no-prefix>", size_bytes)
+    }
+}
+
+/// Returns up to `limit` top prefixes sorted descending by `total_bytes`, then `key_count`,
+/// then lexicographically by prefix bytes.
+pub fn PrefixTracker.top_prefixes(pt: PrefixTracker, limit: u64) -> Vec<PrefixStats> {
+    if limit == 0u64 || pt.entries.is_empty() {
+        return []
+    }
+    let pkeys = pt.entries.keys_view()
+    let pvals = pt.entries.values_view()
+    let out: Vec<PrefixStats> = Vec.with_capacity<PrefixStats>(pkeys.len())
+    for i in 0u64..pkeys.len() {
+        out.push(PrefixStats {
+            prefix: std.slice.to_vec(pkeys[i].view_of()),
+            key_count: pvals[i].key_count,
+            total_bytes: pvals[i].total_bytes,
+        })
+    }
+    out.sort_by { a, b =>
+        if a.total_bytes > b.total_bytes {
+            Ordering.Less
+        } else if a.total_bytes < b.total_bytes {
+            Ordering.Greater
+        } else if a.key_count > b.key_count {
+            Ordering.Less
+        } else if a.key_count < b.key_count {
+            Ordering.Greater
+        } else {
+            std.bytes.cmp(a.prefix.view_of(), b.prefix.view_of())
+        }
+    }
+    if out.len() > limit {
+        out.truncate(limit)
+    }
+    out
+}
+
+/// Clears all tracked prefixes and overflow counters.
+pub fn PrefixTracker.reset(mut pt: PrefixTracker) {
+    pt.entries.clear()
+    pt.other_key_count = 0u64
+    pt.other_total_bytes = 0u64
+}
+
+// ---------------------------------------------------------------------------
+// Bounded Top-K BigKeyTracker
+// ---------------------------------------------------------------------------
+
+priv fn bk_recompute_min(mut bk: BigKeyTracker) {
+    if bk.entries.is_empty() {
+        bk.min_size_bytes = 0u64
+        bk.min_idx = 0u64
+        return
+    }
+    let best_sz = bk.entries[0u64].size_bytes
+    let best_i: u64 = 0u64
+    for i in 1u64..bk.entries.len() {
+        if bk.entries[i].size_bytes < best_sz {
+            best_sz = bk.entries[i].size_bytes
+            best_i = i
+        }
+    }
+    bk.min_size_bytes = best_sz
+    bk.min_idx = best_i
+}
+
+/// Creates a new `BigKeyTracker` retaining the top `BIG_KEY_DEFAULT_TOP_K` (16) largest keys.
+pub fn BigKeyTracker.new() -> BigKeyTracker {
+    BigKeyTracker.with_cap(BIG_KEY_DEFAULT_TOP_K)
+}
+
+/// Creates a new `BigKeyTracker` retaining the top `max_k` (clamped to `1..=64`) largest keys.
+pub fn BigKeyTracker.with_cap(max_k: u64) -> BigKeyTracker {
+    let clamped = if max_k == 0u64 {
+        1u64
+    } else if max_k > BIG_KEY_MAX_TOP_K {
+        BIG_KEY_MAX_TOP_K
+    } else {
+        max_k
+    }
+    BigKeyTracker {
+        max_k: clamped,
+        entries: Vec.with_capacity<BigKeyEntry>(clamped),
+        min_size_bytes: 0u64,
+        min_idx: 0u64,
+    }
+}
+
+/// Returns the number of entries currently held in `bk` (always `<= max_k`).
+pub fn BigKeyTracker.len(bk: BigKeyTracker) -> u64 {
+    bk.entries.len()
+}
+
+/// Records `key` with byte footprint `size_bytes` (defaulting `val_type` to `ValueType.String`).
+pub fn BigKeyTracker.observe(mut bk: BigKeyTracker, key: [u8], size_bytes: u64) {
+    bk.observe_typed(key, size_bytes, ValueType.String)
+}
+
+/// Records `key` with byte footprint `size_bytes` and `val_type` into the bounded Top-K list.
+/// Performs ZERO heap allocations when `bk` is full and `size_bytes <= min_size_bytes` for an unseen key.
+pub fn BigKeyTracker.observe_typed(
+    mut bk: BigKeyTracker,
+    key: [u8],
+    size_bytes: u64,
+    val_type: ValueType,
+) {
+    if size_bytes == 0u64 {
+        return
+    }
+    for i in 0u64..bk.entries.len() {
+        if hk_bounded_key_eq(bk.entries[i].key.view_of(), key) {
+            bk.entries[i].size_bytes = size_bytes
+            bk.entries[i].val_type = val_type
+            bk_recompute_min(mut bk)
+            return
+        }
+    }
+    if bk.entries.len() < bk.max_k {
+        bk.entries.push(BigKeyEntry {
+            key: hk_bounded_key_copy(key),
+            size_bytes,
+            val_type,
+        })
+        bk_recompute_min(mut bk)
+        return
+    }
+    if size_bytes > bk.min_size_bytes {
+        let slot = bk.min_idx
+        bk.entries[slot] = BigKeyEntry {
+            key: hk_bounded_key_copy(key),
+            size_bytes,
+            val_type,
+        }
+        bk_recompute_min(mut bk)
+    }
+}
+
+/// Removes `key` from `bk` if present (e.g. on `DEL`/expiry/eviction).
+pub fn BigKeyTracker.remove(mut bk: BigKeyTracker, key: [u8]) {
+    let i: u64 = 0u64
+    while i < bk.entries.len() {
+        if hk_bounded_key_eq(bk.entries[i].key.view_of(), key) {
+            let last = bk.entries.len() - 1u64
+            if i != last {
+                bk.entries.swap(i, last)
+            }
+            let _ = bk.entries.try_pop()
+            bk_recompute_min(mut bk)
+            return
+        }
+        i += 1u64
+    }
+}
+
+/// Returns up to `limit` top big keys sorted descending by `size_bytes` (tie-breaking by key).
+pub fn BigKeyTracker.top_k(bk: BigKeyTracker, limit: u64) -> Vec<BigKeyEntry> {
+    if limit == 0u64 || bk.entries.is_empty() {
+        return []
+    }
+    let out: Vec<BigKeyEntry> = Vec.with_capacity<BigKeyEntry>(bk.entries.len())
+    for i in 0u64..bk.entries.len() {
+        out.push(BigKeyEntry {
+            key: std.slice.to_vec(bk.entries[i].key.view_of()),
+            size_bytes: bk.entries[i].size_bytes,
+            val_type: bk.entries[i].val_type,
+        })
+    }
+    out.sort_by { a, b =>
+        if a.size_bytes > b.size_bytes {
+            Ordering.Less
+        } else if a.size_bytes < b.size_bytes {
+            Ordering.Greater
+        } else {
+            std.bytes.cmp(a.key.view_of(), b.key.view_of())
+        }
+    }
+    if out.len() > limit {
+        out.truncate(limit)
+    }
+    out
+}
+
+/// Clears all tracked big-key entries.
+pub fn BigKeyTracker.reset(mut bk: BigKeyTracker) {
+    bk.entries.clear()
+    bk.min_size_bytes = 0u64
+    bk.min_idx = 0u64
+}
+
+// ---------------------------------------------------------------------------
+// Combined TelemetryReport & Prometheus TelemetrySnapshot Bridge
+// ---------------------------------------------------------------------------
+
+/// Builds a combined `TelemetryReport` taking up to `limit` entries from each tracker.
+pub fn build_telemetry_report(
+    hk: HeavyKeeper,
+    bk: BigKeyTracker,
+    pt: PrefixTracker,
+    limit: u64,
+) -> TelemetryReport {
+    TelemetryReport {
+        hot_keys: hk.top_k(limit),
+        big_keys: bk.top_k(limit),
+        prefixes: pt.top_prefixes(limit),
+        total_ops_observed: hk.total_ops,
+        sampled_ops: hk.sampled_ops,
+    }
+}
+
+/// Converts a `TelemetryReport` plus tracking/WAL/disk/S3 health gauges into a `TelemetrySnapshot`
+/// ready for `metrics_render_extended` or `format_prometheus_metrics_extended`.
+pub fn telemetry_report_to_snapshot(
+    rep: TelemetryReport,
+    tracking_clients: u64,
+    tracking_entries: u64,
+    wal_io_failed: bool,
+    disk_free_bytes: u64,
+    s3_last_backup_ts: u64,
+    s3_backup_errors: u64,
+) -> TelemetrySnapshot {
+    let hot_keys: Vec<(str, u64)> = Vec.with_capacity<(str, u64)>(rep.hot_keys.len())
+    for i in 0u64..rep.hot_keys.len() {
+        hot_keys.push((std.text.from_utf8_lossy(rep.hot_keys[i].0.view_of()), rep.hot_keys[i].1))
+    }
+    let big_keys: Vec<(str, u64)> = Vec.with_capacity<(str, u64)>(rep.big_keys.len())
+    for i in 0u64..rep.big_keys.len() {
+        big_keys.push((std.text.from_utf8_lossy(rep.big_keys[i].key.view_of()), rep.big_keys[i].size_bytes))
+    }
+    let prefixes: Vec<(str, u64, u64)> = Vec.with_capacity<(str, u64, u64)>(rep.prefixes.len())
+    for i in 0u64..rep.prefixes.len() {
+        prefixes.push((
+            std.text.from_utf8_lossy(rep.prefixes[i].prefix.view_of()),
+            rep.prefixes[i].key_count,
+            rep.prefixes[i].total_bytes,
+        ))
+    }
+    TelemetrySnapshot {
+        hot_keys: move hot_keys,
+        big_keys: move big_keys,
+        prefixes: move prefixes,
+        tracking_clients,
+        tracking_entries,
+        wal_io_failed,
+        disk_free_bytes,
+        s3_last_backup_ts,
+        s3_backup_errors,
+    }
+}

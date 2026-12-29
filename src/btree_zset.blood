@@ -25,8 +25,9 @@ pub struct ZLeaf {
     pub entries: Vec<ZEntry>
 }
 
-/// Cache-aligned B+Tree Sorted Set (`T2 ZSET`) with an O(1) `member -> score` map
-/// and compact parallel parent directory arrays (`leaf_counts`, `leaf_max_scores`, `leaf_max_members`).
+/// Cache-aligned B+Tree Sorted Set (`T2 ZSET`) with an O(1) `member -> score` map,
+/// compact parallel parent directory arrays (`leaf_counts`, `leaf_max_scores`, `leaf_max_members`),
+/// and optional cold per-member TTL tracking (`has_ttl == false` -> 0% hot-path cost).
 pub struct BTreeZSet {
     priv leaves: Vec<ZLeaf>
     priv leaf_counts: Vec<u64>
@@ -35,6 +36,8 @@ pub struct BTreeZSet {
     priv scores: Map<Vec<u8>, f64>
     priv total_member_bytes: u64
     pub len: u64
+    pub has_ttl: bool
+    priv expiries: Map<Vec<u8>, u64>
 }
 
 /// Canonicalizes `-0.0` to `+0.0` so score comparisons and bit representations agree.
@@ -301,6 +304,8 @@ pub fn BTreeZSet.new() -> BTreeZSet {
         scores: Map.new(),
         total_member_bytes: 0u64,
         len: 0u64,
+        has_ttl: false,
+        expiries: Map.new(),
     }
 }
 
@@ -366,6 +371,14 @@ pub fn BTreeZSet.remove(mut z: BTreeZSet, member: [u8]) -> bool {
         z.total_member_bytes -= mlen
     } else {
         z.total_member_bytes = 0u64
+    }
+    if z.has_ttl {
+        if z.expiries.index_of_slice_opt(member).is_some() {
+            let _ = z.expiries.remove(std.slice.to_vec(member))
+            if z.expiries.is_empty() {
+                z.has_ttl = false
+            }
+        }
     }
     true
 }
@@ -623,7 +636,8 @@ pub fn BTreeZSet.zscan(z: BTreeZSet, cursor: u64, count: u64) -> (u64, Vec<(Vec<
 
 /// Approximate heap memory usage in bytes (O(1)).
 pub fn BTreeZSet.approx_bytes(z: BTreeZSet) -> u64 {
-    192u64 + z.leaves.len() * 96u64 + z.len * 64u64 + z.total_member_bytes * 2u64
+    let exp_bytes = if z.has_ttl { z.expiries.len() * 48u64 } else { 0u64 }
+    192u64 + z.leaves.len() * 96u64 + z.len * 64u64 + z.total_member_bytes * 2u64 + exp_bytes
 }
 
 /// Returns all entries in sorted `(score, member)` order for forkless snapshot serialization.
@@ -1278,4 +1292,444 @@ pub fn BTreeZSet.rem_range_by_lex(mut z: BTreeZSet, min_b: LexBound, max_b: LexB
         }
     }
     removed
+}
+
+// ---------------------------------------------------------------------------
+// Per-Member TTL Operations (0% hot-path cost when `has_ttl == false`)
+// ---------------------------------------------------------------------------
+
+/// Returns `true` if `member` carries an expired per-member TTL at `now_ms`.
+priv fn btree_member_is_expired(z: BTreeZSet, member: [u8], now_ms: u64) -> bool {
+    if !z.has_ttl {
+        return false
+    }
+    if z.expiries.index_of_slice_opt(member) is .Some(idx) {
+        let exp = z.expiries.values_view()[idx]
+        exp != NO_EXPIRE && now_ms >= exp
+    } else {
+        false
+    }
+}
+
+/// Returns read-only views of the per-member expiry table for snapshot encoding.
+priv fn btree_expiries_keys_view(z: BTreeZSet) -> [Vec<u8>] {
+    z.expiries.keys_view()
+}
+
+/// Returns read-only views of the per-member expiry timestamps for snapshot encoding.
+priv fn btree_expiries_vals_view(z: BTreeZSet) -> [u64] {
+    z.expiries.values_view()
+}
+
+/// Sets a raw per-member expiry timestamp during snapshot decoding.
+priv fn btree_set_raw_expiry(mut z: BTreeZSet, move member: Vec<u8>, expire_at_ms: u64) {
+    if expire_at_ms != NO_EXPIRE && z.scores.index_of_slice_opt(member.view_of()).is_some() {
+        z.expiries.insert(move member, expire_at_ms)
+        z.has_ttl = true
+    }
+}
+
+/// Number of live (non-expired) members at `now_ms` (O(1) when `!z.has_ttl`).
+priv fn btree_len_at(z: BTreeZSet, now_ms: u64) -> u64 {
+    if !z.has_ttl {
+        return z.len
+    }
+    let vals = z.expiries.values_view()
+    let expired: u64 = 0u64
+    for i in 0u64..vals.len() {
+        let exp = vals[i]
+        if exp != NO_EXPIRE && now_ms >= exp {
+            expired += 1u64
+        }
+    }
+    if z.len >= expired { z.len - expired } else { 0u64 }
+}
+
+/// Returns the score of `member` if present and live at `now_ms`, else `.None`.
+priv fn btree_score_at(z: BTreeZSet, member: [u8], now_ms: u64) -> Option<f64> {
+    if !z.has_ttl {
+        return BTreeZSet.score(z, member)
+    }
+    if btree_member_is_expired(z, member, now_ms) {
+        return .None
+    }
+    BTreeZSet.score(z, member)
+}
+
+/// Adds or updates `member` at `now_ms`, clearing any stale expired TTL so re-adding an expired
+/// member behaves identically to inserting a new member.
+priv fn btree_add_at(mut z: BTreeZSet, score: f64, move member: Vec<u8>, now_ms: u64) -> bool {
+    if !z.has_ttl {
+        return BTreeZSet.add(mut z, score, move member)
+    }
+    let was_expired = btree_member_is_expired(z, member.view_of(), now_ms)
+    if was_expired {
+        let _ = z.expiries.remove(std.slice.to_vec(member.view_of()))
+        if z.expiries.is_empty() {
+            z.has_ttl = false
+        }
+        let _ = BTreeZSet.add(mut z, score, move member)
+        return true
+    }
+    BTreeZSet.add(mut z, score, move member)
+}
+
+/// Removes `member` at `now_ms`, returning `true` only if a live (non-expired) member was removed.
+priv fn btree_remove_at(mut z: BTreeZSet, member: [u8], now_ms: u64) -> bool {
+    if !z.has_ttl {
+        return BTreeZSet.remove(mut z, member)
+    }
+    let was_expired = btree_member_is_expired(z, member, now_ms)
+    let removed = BTreeZSet.remove(mut z, member)
+    removed && !was_expired
+}
+
+/// Purges all members whose per-member TTL has elapsed at `now_ms`, returning count removed.
+priv fn btree_prune_expired(mut z: BTreeZSet, now_ms: u64) -> u64 {
+    if !z.has_ttl {
+        return 0u64
+    }
+    let stale: Vec<Vec<u8>> = []
+    let keys = z.expiries.keys_view()
+    let vals = z.expiries.values_view()
+    for i in 0u64..keys.len() {
+        let exp = vals[i]
+        if exp != NO_EXPIRE && now_ms >= exp {
+            stale.push(keys[i].clone())
+        }
+    }
+    let removed: u64 = 0u64
+    for i in 0u64..stale.len() {
+        if BTreeZSet.remove(mut z, stale[i].view_of()) {
+            removed += 1u64
+        }
+    }
+    removed
+}
+
+/// Sets per-member expiration (`ZEXPIRE`/`ZPEXPIRE`/`ZEXPIREAT`/`ZPEXPIREAT`) with `NX`/`XX`/`GT`/`LT`.
+/// Returns `-2` (missing/expired), `0` (condition unmet), `1` (updated), `2` (deleted immediately).
+priv fn btree_expire_member(
+    mut z: BTreeZSet,
+    member: [u8],
+    expire_at_ms: u64,
+    cond: HExpireCond,
+    now_ms: u64,
+) -> i64 {
+    if z.scores.index_of_slice_opt(member).is_none() {
+        return -2i64
+    }
+    let cur_exp: u64 = if z.has_ttl {
+        if z.expiries.index_of_slice_opt(member) is .Some(idx) {
+            z.expiries.values_view()[idx]
+        } else {
+            NO_EXPIRE
+        }
+    } else {
+        NO_EXPIRE
+    }
+    if cur_exp != NO_EXPIRE && now_ms >= cur_exp {
+        let _ = BTreeZSet.remove(mut z, member)
+        return -2i64
+    }
+    if !hv_expire_cond_allows(cond, cur_exp, expire_at_ms) {
+        return 0i64
+    }
+    if expire_at_ms <= now_ms {
+        let _ = BTreeZSet.remove(mut z, member)
+        return 2i64
+    }
+    z.expiries.insert(std.slice.to_vec(member), expire_at_ms)
+    z.has_ttl = true
+    1i64
+}
+
+/// Returns remaining millisecond TTL for `member` (`-2` missing/expired, `-1` persistent, `>= 0` ms).
+priv fn btree_pttl_member(z: BTreeZSet, member: [u8], now_ms: u64) -> i64 {
+    if z.scores.index_of_slice_opt(member).is_none() {
+        return -2i64
+    }
+    if !z.has_ttl {
+        return -1i64
+    }
+    let .Some(idx) = z.expiries.index_of_slice_opt(member) else {
+        return -1i64
+    }
+    let exp = z.expiries.values_view()[idx]
+    if exp == NO_EXPIRE {
+        return -1i64
+    }
+    if now_ms >= exp {
+        return -2i64
+    }
+    let rem = exp - now_ms
+    let max_i64_u = (std.i64.MAX).to_u64()
+    if rem > max_i64_u { std.i64.MAX } else { rem.to_i64() }
+}
+
+/// Removes per-member TTL (`ZPERSIST`): returns `-2` missing/expired, `-1` persistent, `1` cleared.
+priv fn btree_persist_member(mut z: BTreeZSet, member: [u8], now_ms: u64) -> i64 {
+    if z.scores.index_of_slice_opt(member).is_none() {
+        return -2i64
+    }
+    if !z.has_ttl {
+        return -1i64
+    }
+    let .Some(idx) = z.expiries.index_of_slice_opt(member) else {
+        return -1i64
+    }
+    let exp = z.expiries.values_view()[idx]
+    if exp != NO_EXPIRE && now_ms >= exp {
+        let _ = BTreeZSet.remove(mut z, member)
+        return -2i64
+    }
+    if exp == NO_EXPIRE {
+        return -1i64
+    }
+    let _ = z.expiries.remove(std.slice.to_vec(member))
+    if z.expiries.is_empty() {
+        z.has_ttl = false
+    }
+    1i64
+}
+
+/// Returns ascending 0-based rank among live members at `now_ms`.
+priv fn btree_rank_at(z: BTreeZSet, member: [u8], now_ms: u64) -> Option<u64> {
+    if !z.has_ttl {
+        return BTreeZSet.rank(z, member)
+    }
+    let .Some(target_sc) = btree_score_at(z, member, now_ms) else {
+        return .None
+    }
+    let rank: u64 = 0u64
+    for li in 0u64..z.leaves.len() {
+        let entries = z.leaves[li].entries.view_of()
+        for ei in 0u64..entries.len() {
+            let mem = entries[ei].member.view_of()
+            if btree_member_is_expired(z, mem, now_ms) {
+                continue
+            }
+            let cmp = zentry_cmp(entries[ei].score, mem, target_sc, member)
+            if cmp is .Equal {
+                return .Some(rank)
+            }
+            if cmp is .Greater {
+                return .None
+            }
+            rank += 1u64
+        }
+    }
+    .None
+}
+
+/// Returns descending 0-based rank among live members at `now_ms`.
+priv fn btree_rev_rank_at(z: BTreeZSet, member: [u8], now_ms: u64) -> Option<u64> {
+    if !z.has_ttl {
+        return BTreeZSet.rev_rank(z, member)
+    }
+    let .Some(r) = btree_rank_at(z, member, now_ms) else {
+        return .None
+    }
+    let live = btree_len_at(z, now_ms)
+    if live == 0u64 || r >= live {
+        return .None
+    }
+    .Some((live - 1u64) - r)
+}
+
+/// Returns inclusive `[start..=stop]` range of live `(member, score)` pairs at `now_ms`.
+priv fn btree_range_at(
+    z: BTreeZSet,
+    start: i64,
+    stop: i64,
+    rev: bool,
+    now_ms: u64,
+) -> Vec<(Vec<u8>, f64)> {
+    if !z.has_ttl {
+        return BTreeZSet.range(z, start, stop, rev)
+    }
+    let all_live: Vec<(Vec<u8>, f64)> = Vec.with_capacity<(Vec<u8>, f64)>(z.len)
+    for li in 0u64..z.leaves.len() {
+        let entries = z.leaves[li].entries.view_of()
+        for ei in 0u64..entries.len() {
+            let mem = entries[ei].member.view_of()
+            if !btree_member_is_expired(z, mem, now_ms) {
+                all_live.push((entries[ei].member.clone(), entries[ei].score))
+            }
+        }
+    }
+    let live_n = all_live.len()
+    let .Some(bounds) = btree_normalize_range(live_n, start, stop) else { return [] }
+    let lo = bounds.0
+    let hi = bounds.1
+    let count = hi - lo + 1u64
+    let out: Vec<(Vec<u8>, f64)> = Vec.with_capacity<(Vec<u8>, f64)>(count)
+    if !rev {
+        for i in lo..=hi {
+            out.push((all_live[i].0.clone(), all_live[i].1))
+        }
+        return out
+    }
+    let asc_hi = (live_n - 1u64) - lo
+    let asc_lo = (live_n - 1u64) - hi
+    let i = asc_hi
+    loop {
+        out.push((all_live[i].0.clone(), all_live[i].1))
+        if i == asc_lo {
+            break
+        }
+        i -= 1u64
+    }
+    out
+}
+
+/// Writes inclusive `[start..=stop]` range of live members directly into `out`.
+priv fn btree_zset_write_range_resp_at(
+    z: BTreeZSet,
+    start: i64,
+    stop: i64,
+    rev: bool,
+    withscores: bool,
+    resp3: bool,
+    now_ms: u64,
+    mut out: std.bytes.Bytes,
+) {
+    if !z.has_ttl {
+        btree_zset_write_range_resp(z, start, stop, rev, withscores, resp3, mut out)
+        return
+    }
+    let pairs = btree_range_at(z, start, stop, rev, now_ms)
+    if withscores && !resp3 {
+        resp_write_array_header(mut out, pairs.len() * 2u64)
+    } else {
+        resp_write_array_header(mut out, pairs.len())
+    }
+    for i in 0u64..pairs.len() {
+        if withscores {
+            if resp3 {
+                resp_write_array_header(mut out, 2u64)
+            }
+            resp_write_bulk(mut out, pairs[i].0.view_of())
+            resp_write_double(mut out, pairs[i].1, resp3)
+        } else {
+            resp_write_bulk(mut out, pairs[i].0.view_of())
+        }
+    }
+}
+
+/// Returns live `(member, score)` pairs within `[min_b, max_b]` at `now_ms`.
+priv fn btree_range_by_score_ext_at(
+    z: BTreeZSet,
+    min_b: ScoreBound,
+    max_b: ScoreBound,
+    dir: ZRangeDir,
+    offset: u64,
+    count: Option<u64>,
+    now_ms: u64,
+) -> Vec<(Vec<u8>, f64)> {
+    if !z.has_ttl {
+        return BTreeZSet.range_by_score_ext(z, min_b, max_b, dir, offset, count)
+    }
+    let raw = BTreeZSet.range_by_score_ext(z, min_b, max_b, dir, 0u64, .None)
+    let has_limit = false
+    let limit: u64 = 0u64
+    if count is .Some(lim) {
+        if lim == 0u64 {
+            return []
+        }
+        has_limit = true
+        limit = lim
+    }
+    let out: Vec<(Vec<u8>, f64)> = []
+    let skipped: u64 = 0u64
+    for i in 0u64..raw.len() {
+        if btree_member_is_expired(z, raw[i].0.view_of(), now_ms) {
+            continue
+        }
+        if skipped < offset {
+            skipped += 1u64
+            continue
+        }
+        out.push((raw[i].0.clone(), raw[i].1))
+        if has_limit && out.len() >= limit {
+            break
+        }
+    }
+    out
+}
+
+/// Counts live members within `[min_b, max_b]` at `now_ms`.
+priv fn btree_zcount_bounds_at(
+    z: BTreeZSet,
+    min_b: ScoreBound,
+    max_b: ScoreBound,
+    now_ms: u64,
+) -> u64 {
+    if !z.has_ttl {
+        return BTreeZSet.zcount_bounds(z, min_b, max_b)
+    }
+    let raw = BTreeZSet.range_by_score_ext(z, min_b, max_b, ZRangeDir.Asc, 0u64, .None)
+    let live: u64 = 0u64
+    for i in 0u64..raw.len() {
+        if !btree_member_is_expired(z, raw[i].0.view_of(), now_ms) {
+            live += 1u64
+        }
+    }
+    live
+}
+
+/// Returns live members within lexicographical range `[min_b, max_b]` at `now_ms`.
+priv fn btree_range_by_lex_at(
+    z: BTreeZSet,
+    min_b: LexBound,
+    max_b: LexBound,
+    dir: ZRangeDir,
+    offset: u64,
+    count: Option<u64>,
+    now_ms: u64,
+) -> Vec<Vec<u8>> {
+    if !z.has_ttl {
+        return BTreeZSet.range_by_lex(z, min_b, max_b, dir, offset, count)
+    }
+    let raw = BTreeZSet.range_by_lex(z, min_b, max_b, dir, 0u64, .None)
+    let has_limit = false
+    let limit: u64 = 0u64
+    if count is .Some(lim) {
+        if lim == 0u64 {
+            return []
+        }
+        has_limit = true
+        limit = lim
+    }
+    let out: Vec<Vec<u8>> = []
+    let skipped: u64 = 0u64
+    for i in 0u64..raw.len() {
+        if btree_member_is_expired(z, raw[i].view_of(), now_ms) {
+            continue
+        }
+        if skipped < offset {
+            skipped += 1u64
+            continue
+        }
+        out.push(raw[i].clone())
+        if has_limit && out.len() >= limit {
+            break
+        }
+    }
+    out
+}
+
+/// Counts live members within lexicographical range `[min_b, max_b]` at `now_ms`.
+priv fn btree_lex_count_at(z: BTreeZSet, min_b: LexBound, max_b: LexBound, now_ms: u64) -> u64 {
+    if !z.has_ttl {
+        return BTreeZSet.lex_count(z, min_b, max_b)
+    }
+    let raw = BTreeZSet.range_by_lex(z, min_b, max_b, ZRangeDir.Asc, 0u64, .None)
+    let live: u64 = 0u64
+    for i in 0u64..raw.len() {
+        if !btree_member_is_expired(z, raw[i].view_of(), now_ms) {
+            live += 1u64
+        }
+    }
+    live
 }

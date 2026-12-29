@@ -8,6 +8,7 @@ pub struct OperatorMetrics {
     pub scale_ops_total: metrics.Counter
     pub upgrades_total: metrics.Counter
     pub backups_total: metrics.Counter
+    pub pvc_expansions_total: metrics.Counter
     pub clusters_managed: metrics.Gauge
     pub leader_active: metrics.Gauge
 }
@@ -54,6 +55,11 @@ pub fn OperatorMetrics.new() -> OperatorMetrics {
         "solen_operator_backups_total",
         "Total completed SolenBackup snapshots",
     )
+    let pvc_expansions = reg_counter_or_fallback(
+        reg,
+        "solen_operator_pvc_expansions_total",
+        "Total online PersistentVolumeClaim auto-expansions issued",
+    )
     let managed = reg_gauge_or_fallback(
         reg,
         "solen_operator_clusters_managed",
@@ -71,6 +77,7 @@ pub fn OperatorMetrics.new() -> OperatorMetrics {
         scale_ops_total: move scale_ops,
         upgrades_total: move upgrades,
         backups_total: move backups,
+        pvc_expansions_total: move pvc_expansions,
         clusters_managed: move managed,
         leader_active: move leader,
     }
@@ -83,6 +90,7 @@ pub fn OperatorMetrics.close(move m: OperatorMetrics) {
     m.scale_ops_total.close()
     m.upgrades_total.close()
     m.backups_total.close()
+    m.pvc_expansions_total.close()
     m.clusters_managed.close()
     m.leader_active.close()
     m.registry.close()
@@ -110,6 +118,7 @@ pub struct ClusterReconcileSummary {
     pub upgrade_outcome: UpgradeOutcome
     pub secret_sync: SecretSyncResult
     pub heal_outcomes: Vec<HealOutcome>
+    pub storage_outcomes: Vec<StorageOutcome> = []
 }
 
 /// Summary of one full resync sweep across all clusters and backups.
@@ -188,21 +197,6 @@ priv fn resolve_cluster_password(cluster: SolenCluster) -> str needs { K8sApi } 
     }
 }
 
-priv fn controller_safe_path_token(raw: str) -> str {
-    let out = std.bytes.Bytes.with_capacity(raw.len())
-    let bs = std.bytes.of_str(raw)
-    for i in 0u64..bs.len() {
-        let b = bs[i]
-        let ok = (b >= 'a' && b <= 'z')
-            || (b >= 'A' && b <= 'Z')
-            || (b >= '0' && b <= '9')
-            || b == '-'
-            || b == '_'
-        out.push_byte(if ok { b } else { '_' })
-    }
-    std.bytes.Bytes.into_str_lossy(move out)
-}
-
 priv fn controller_read_secret_key(
     ns: str,
     secret_name: str,
@@ -228,24 +222,19 @@ priv fn controller_read_secret_key(
     }
 }
 
-priv fn controller_write_pem_file(path: str, pem: str) -> bool needs { std.sys.Fs } {
-    try {
-        std.sys.Fs.write(path, std.bytes.of_str("$pem\n"))?
-        true
-    } catch {
-        std.sys.IoError { .. } => false,
-    }
-}
-
 /// Resolves TLS CA / optional client cert+key paths for operator -> Solen pod admin connections.
 /// Honors static `ControllerConfig.pod_tls_*_path` overrides when set, and otherwise materializes
-/// per-cluster Secret data (`caSecretName` / `secretName`) into `tls_cache_dir` so multi-cluster
-/// TLS and mTLS clusters work out of the box without mounting per-cluster Secrets on the operator.
+/// per-cluster Secret data (`caSecretName` / `secretName`) into `tls_cache_dir` using deterministic
+/// atomic overwrites and explicit cleanup of stale files whenever TLS/mTLS is disabled or removed.
 priv fn resolve_cluster_tls_paths(
     cluster: SolenCluster,
     cfg: ControllerConfig,
 ) -> (Option<str>, Option<str>, Option<str>) needs { K8sApi, std.sys.Fs } {
+    let ns = if cluster.metadata.r#namespace.is_empty() { "default" } else { cluster.metadata.r#namespace }
     if !cluster.spec.tls.enabled {
+        if !cfg.tls_cache_dir.is_empty() {
+            let _ = k8s_tls_cache_cleanup_cluster(cfg.tls_cache_dir, ns, cluster.metadata.name)
+        }
         return (.None, .None, .None)
     }
     if cfg.pod_tls_ca_path.is_some() || cfg.pod_tls_cert_path.is_some() {
@@ -268,8 +257,10 @@ priv fn resolve_cluster_tls_paths(
         return (.None, .None, .None)
     }
 
-    let ns = if cluster.metadata.r#namespace.is_empty() { "default" } else { cluster.metadata.r#namespace }
-    let prefix = "${cfg.tls_cache_dir}/${controller_safe_path_token(ns)}_${controller_safe_path_token(cluster.metadata.name)}"
+    let prefix = k8s_tls_cache_prefix(cfg.tls_cache_dir, ns, cluster.metadata.name)
+    let ca_file = "${prefix}_ca.crt"
+    let cert_file = "${prefix}_tls.crt"
+    let key_file = "${prefix}_tls.key"
 
     let ca_pem: Option<str> = if !cluster.spec.tls.caSecretName.is_empty() {
         controller_read_secret_key(ns, cluster.spec.tls.caSecretName, "ca.crt")
@@ -282,10 +273,17 @@ priv fn resolve_cluster_tls_paths(
 
     let ca_path: Option<str> = match ca_pem {
         .Some(pem) => {
-            let p = "${prefix}_ca.crt"
-            if controller_write_pem_file(p, pem) { .Some(p) } else { .None }
+            if k8s_tls_cache_write_pem(ca_file, pem) {
+                .Some(ca_file)
+            } else {
+                let _ = k8s_tls_cache_unlink_quiet(ca_file)
+                .None
+            }
         },
-        .None => .None,
+        .None => {
+            let _ = k8s_tls_cache_unlink_quiet(ca_file)
+            .None
+        },
     }
 
     let cert_path: Option<str> = .None
@@ -294,13 +292,20 @@ priv fn resolve_cluster_tls_paths(
         let c_opt = controller_read_secret_key(ns, cluster.spec.tls.secretName, "tls.crt")
         let k_opt = controller_read_secret_key(ns, cluster.spec.tls.secretName, "tls.key")
         if c_opt is .Some(cpem) && k_opt is .Some(kpem) {
-            let cp = "${prefix}_tls.crt"
-            let kp = "${prefix}_tls.key"
-            if controller_write_pem_file(cp, cpem) && controller_write_pem_file(kp, kpem) {
-                cert_path = .Some(cp)
-                key_path = .Some(kp)
+            if k8s_tls_cache_write_pem(cert_file, cpem) && k8s_tls_cache_write_pem(key_file, kpem) {
+                cert_path = .Some(cert_file)
+                key_path = .Some(key_file)
+            } else {
+                let _ = k8s_tls_cache_unlink_quiet(cert_file)
+                let _ = k8s_tls_cache_unlink_quiet(key_file)
             }
+        } else {
+            let _ = k8s_tls_cache_unlink_quiet(cert_file)
+            let _ = k8s_tls_cache_unlink_quiet(key_file)
         }
+    } else {
+        let _ = k8s_tls_cache_unlink_quiet(cert_file)
+        let _ = k8s_tls_cache_unlink_quiet(key_file)
     }
 
     (ca_path, cert_path, key_path)
@@ -397,7 +402,9 @@ priv fn controller_build_conditions(
         _ => true,
     }
     let has_grace_exceeded = for i in 0u64..heal_outcomes.len() {
-        if heal_outcomes[i] is .GraceExceededWarning { .. } {
+        if heal_outcomes[i] is .GraceExceededWarning { .. }
+            || heal_outcomes[i] is .StuckPodRecreated { .. }
+        {
             break true
         }
     } else {
@@ -500,7 +507,9 @@ priv fn controller_compute_phase(
         return "Degraded"
     }
     let has_grace_exceeded = for i in 0u64..heal_outcomes.len() {
-        if heal_outcomes[i] is .GraceExceededWarning { .. } {
+        if heal_outcomes[i] is .GraceExceededWarning { .. }
+            || heal_outcomes[i] is .StuckPodRecreated { .. }
+        {
             break true
         }
     } else {
@@ -616,6 +625,14 @@ pub fn ControllerEngine.reconcile_cluster(
     )
     engine.healers.insert(key, move tracker)
 
+    // 3b. Online PVC auto-expansion based on pod /metrics (`solen_disk_free_bytes`, `solen_wal_io_failed`).
+    let storage_outcomes = reconcile_storage(cluster, pods.view_of())
+    for si in 0u64..storage_outcomes.len() {
+        if storage_outcomes[si] is .Expanded { .. } {
+            engine.metrics.pvc_expansions_total.inc()
+        }
+    }
+
     // 4. Strict safety precedence: NEVER run rolling upgrade and scale-down drain concurrently!
     let scale_down_requested = cluster.spec.replicas < sts.spec.replicas
     let upgrade_outcome: UpgradeOutcome = UpgradeOutcome.UpToDate
@@ -730,6 +747,7 @@ pub fn ControllerEngine.reconcile_cluster(
         upgrade_outcome,
         secret_sync,
         heal_outcomes,
+        storage_outcomes,
     })
 }
 
@@ -778,7 +796,7 @@ pub fn ControllerEngine.reconcile_all(
         }
     }
 
-    // Prune per-cluster healer state for clusters that no longer exist.
+    // Prune per-cluster healer state and stale `/tmp/solen-op-tls` PEM files for deleted/disabled clusters.
     let stale_healer_keys: Vec<str> = []
     let hkeys = engine.healers.keys_view()
     for i in 0u64..hkeys.len() {
@@ -788,6 +806,23 @@ pub fn ControllerEngine.reconcile_all(
     }
     for i in 0u64..stale_healer_keys.len() {
         let _ = engine.healers.remove(stale_healer_keys[i])
+    }
+    if !engine.config.tls_cache_dir.is_empty() {
+        let active_tls_files: Set<str> = Set.new<str>()
+        let live_clusters = clusters_by_key.values_view()
+        for ci in 0u64..live_clusters.len() {
+            let lc = live_clusters[ci]
+            if lc.spec.tls.enabled {
+                let lns = if lc.metadata.r#namespace.is_empty() { "default" } else { lc.metadata.r#namespace }
+                let pref = k8s_tls_cache_prefix(engine.config.tls_cache_dir, lns, lc.metadata.name)
+                let _ = active_tls_files.insert("${pref}_ca.crt")
+                if lc.spec.tls.requireClientCert {
+                    let _ = active_tls_files.insert("${pref}_tls.crt")
+                    let _ = active_tls_files.insert("${pref}_tls.key")
+                }
+            }
+        }
+        let _ = k8s_tls_cache_prune_stale(engine.config.tls_cache_dir, active_tls_files)
     }
 
     let backups_ok: u64 = 0u64

@@ -1,0 +1,528 @@
+namespace solen
+
+/// Redis/Valkey `notify-keyspace-events` flag bitmask constants.
+pub const KSE_KEYSPACE: u32 = 0x0001u32
+pub const KSE_KEYEVENT: u32 = 0x0002u32
+pub const KSE_GENERIC: u32 = 0x0004u32
+pub const KSE_STRING: u32 = 0x0008u32
+pub const KSE_LIST: u32 = 0x0010u32
+pub const KSE_SET: u32 = 0x0020u32
+pub const KSE_HASH: u32 = 0x0040u32
+pub const KSE_ZSET: u32 = 0x0080u32
+pub const KSE_EXPIRED: u32 = 0x0100u32
+pub const KSE_EVICTED: u32 = 0x0200u32
+pub const KSE_STREAM: u32 = 0x0400u32
+pub const KSE_NEW: u32 = 0x0800u32
+
+/// Alias `A` = `g$lshztxe` (all event classes except `K`, `E`, and `n`).
+pub const KSE_ALL: u32 = 0x07fcu32
+
+/// Hard cap on reactive `OBSERVE` entries held simultaneously by one connection (Never-OOM).
+pub const MAX_OBSERVERS_PER_CONN: u64 = 1024u64
+
+/// Hard cap on total reactive `OBSERVE` entries across all connections (Never-OOM).
+pub const MAX_TOTAL_OBSERVERS: u64 = 65_536u64
+
+/// Per-connection reactive `OBSERVE` index for fast `UNOBSERVE` and disconnect cleanup.
+priv struct KseConnState {
+    resp3: bool
+    exact_keys: Set<Vec<u8>>
+    prefixes: Set<Vec<u8>>
+}
+
+/// Bounded `notify-keyspace-events` emitter paired with a reactive `OBSERVE` watch table.
+///
+/// Hot-path guarantee: `n.is_active()` is a single branch (`flags != 0 || observer_count > 0`)
+/// so writes incur zero overhead when both keyspace notifications and `OBSERVE` are inactive.
+pub struct KeyspaceNotifier {
+    pub flags: u32
+    pub observer_count: u64
+    pub max_observers_per_conn: u64
+    pub max_total_observers: u64
+    priv exact_observers: Map<Vec<u8>, Vec<u64>>
+    priv prefix_observers: Map<Vec<u8>, Vec<u64>>
+    priv conns: Map<u64, KseConnState>
+}
+
+/// Strictly parses a Redis/Valkey `notify-keyspace-events` config string into its flag bitmask.
+/// Fails closed with an error if any unrecognized flag character is present.
+pub fn parse_keyspace_events_config_checked(s: str) -> Result<u32, str> {
+    let mask: u32 = 0u32
+    for i in 0u64..s.len() {
+        let c = s.byte(i)
+        if c == 'K' {
+            mask |= KSE_KEYSPACE
+        } else if c == 'E' {
+            mask |= KSE_KEYEVENT
+        } else if c == 'g' {
+            mask |= KSE_GENERIC
+        } else if c == '$' {
+            mask |= KSE_STRING
+        } else if c == 'l' {
+            mask |= KSE_LIST
+        } else if c == 's' {
+            mask |= KSE_SET
+        } else if c == 'h' {
+            mask |= KSE_HASH
+        } else if c == 'z' {
+            mask |= KSE_ZSET
+        } else if c == 'x' {
+            mask |= KSE_EXPIRED
+        } else if c == 'e' {
+            mask |= KSE_EVICTED
+        } else if c == 't' {
+            mask |= KSE_STREAM
+        } else if c == 'n' {
+            mask |= KSE_NEW
+        } else if c == 'A' {
+            mask |= KSE_ALL
+        } else {
+            return .Err("ERR Invalid notify-keyspace-events flag")
+        }
+    }
+    .Ok(mask)
+}
+
+/// Parses a Redis/Valkey `notify-keyspace-events` config string (e.g. `"KEA"`, `"Ex"`, `"Kg$"`)
+/// into its `u32` flag bitmask, failing closed to `0u32` on any unrecognized character.
+pub fn parse_keyspace_events_config(s: str) -> u32 {
+    match parse_keyspace_events_config_checked(s) {
+        .Ok(mask) => mask,
+        .Err(_) => 0u32,
+    }
+}
+
+/// Formats a `notify-keyspace-events` bitmask back into canonical Redis/Valkey string form
+/// (collapsing `KSE_ALL` bits into `'A'`).
+pub fn format_keyspace_events_config(mask: u32) -> str {
+    let b = std.bytes.Bytes.with_capacity(16u64)
+    if (mask & KSE_KEYSPACE) != 0u32 {
+        b.push_byte('K')
+    }
+    if (mask & KSE_KEYEVENT) != 0u32 {
+        b.push_byte('E')
+    }
+    if (mask & KSE_ALL) == KSE_ALL {
+        b.push_byte('A')
+    } else {
+        if (mask & KSE_GENERIC) != 0u32 {
+            b.push_byte('g')
+        }
+        if (mask & KSE_STRING) != 0u32 {
+            b.push_byte('$')
+        }
+        if (mask & KSE_LIST) != 0u32 {
+            b.push_byte('l')
+        }
+        if (mask & KSE_SET) != 0u32 {
+            b.push_byte('s')
+        }
+        if (mask & KSE_HASH) != 0u32 {
+            b.push_byte('h')
+        }
+        if (mask & KSE_ZSET) != 0u32 {
+            b.push_byte('z')
+        }
+        if (mask & KSE_STREAM) != 0u32 {
+            b.push_byte('t')
+        }
+        if (mask & KSE_EXPIRED) != 0u32 {
+            b.push_byte('x')
+        }
+        if (mask & KSE_EVICTED) != 0u32 {
+            b.push_byte('e')
+        }
+    }
+    if (mask & KSE_NEW) != 0u32 {
+        b.push_byte('n')
+    }
+    std.bytes.Bytes.into_str_lossy(move b)
+}
+
+/// Formats the classic `__keyspace@<db>__:<key>` Pub/Sub channel name.
+pub fn format_keyspace_channel(db: u64, key: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(16u64 + key.len())
+    b.push_str("__keyspace@")
+    b.push_u64(db)
+    b.push_str("__:")
+    b.push_bytes(key)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Formats the classic `__keyevent@<db>__:<event_name>` Pub/Sub channel name.
+pub fn format_keyevent_channel(db: u64, event_name: str) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(16u64 + event_name.len())
+    b.push_str("__keyevent@")
+    b.push_u64(db)
+    b.push_str("__:")
+    b.push_str(event_name)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Encodes a reactive `OBSERVE` push frame:
+/// `>4\r\n$7\r\nobserve\r\n$<ev>\r\n$<key>\r\n$<val or $-1>\r\n` (or `*4\r\n...` for RESP2).
+pub fn encode_observe_push(
+    event_name: str,
+    key: [u8],
+    new_val_opt: Option<[u8]>,
+    resp3: bool,
+) -> Vec<u8> {
+    let extra_val = if new_val_opt is .Some(v) { v.len() + 12u64 } else { 8u64 }
+    let b = std.bytes.Bytes.with_capacity(32u64 + event_name.len() + key.len() + extra_val)
+    pubsub_write_push_header(mut b, 4u64, resp3)
+    resp_write_bulk_str(mut b, "observe")
+    resp_write_bulk_str(mut b, event_name)
+    resp_write_bulk(mut b, key)
+    if new_val_opt is .Some(val) {
+        resp_write_bulk(mut b, val)
+    } else {
+        b.push_str("$-1\r\n")
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Creates a new inactive `KeyspaceNotifier` with default caps (`1024` per conn, `65_536` total).
+pub fn KeyspaceNotifier.new() -> KeyspaceNotifier {
+    KeyspaceNotifier.with_caps(MAX_OBSERVERS_PER_CONN, MAX_TOTAL_OBSERVERS)
+}
+
+/// Creates a new `KeyspaceNotifier` with explicit Never-OOM observer caps (clamped to global limits).
+pub fn KeyspaceNotifier.with_caps(max_per_conn: u64, max_total: u64) -> KeyspaceNotifier {
+    let clamped_conn = if max_per_conn > MAX_OBSERVERS_PER_CONN {
+        MAX_OBSERVERS_PER_CONN
+    } else {
+        max_per_conn
+    }
+    let clamped_total = if max_total > MAX_TOTAL_OBSERVERS {
+        MAX_TOTAL_OBSERVERS
+    } else {
+        max_total
+    }
+    KeyspaceNotifier {
+        flags: 0u32,
+        observer_count: 0u64,
+        max_observers_per_conn: clamped_conn,
+        max_total_observers: clamped_total,
+        exact_observers: Map.new<Vec<u8>, Vec<u64>>(),
+        prefix_observers: Map.new<Vec<u8>, Vec<u64>>(),
+        conns: Map.new<u64, KseConnState>(),
+    }
+}
+
+/// Fast-path gate: single branch on hot mutation path (`false` when both keyspace events and
+/// reactive `OBSERVE` subscriptions are inactive).
+pub fn KeyspaceNotifier.is_active(n: KeyspaceNotifier) -> bool {
+    n.flags != 0u32 || n.observer_count > 0u64
+}
+
+/// Validates and updates `notify-keyspace-events` flags from `cfg`.
+pub fn KeyspaceNotifier.set_config(mut n: KeyspaceNotifier, cfg: str) -> Result<u32, str> {
+    match parse_keyspace_events_config_checked(cfg) {
+        .Ok(mask) => {
+            n.flags = mask
+            .Ok(mask)
+        },
+        .Err(msg) => .Err(msg),
+    }
+}
+
+/// Returns the current `notify-keyspace-events` configuration string.
+pub fn KeyspaceNotifier.get_config(n: KeyspaceNotifier) -> str {
+    format_keyspace_events_config(n.flags)
+}
+
+/// Updates the stored RESP protocol flag (`true` = RESP3 `>4`, `false` = RESP2 `*4`) for `conn_id`.
+pub fn KeyspaceNotifier.set_conn_resp3(mut n: KeyspaceNotifier, conn_id: u64, resp3: bool) {
+    if n.conns.index_of_opt(conn_id) is .Some(idx) {
+        n.conns.with_value_mut(idx) { mut cs => cs.resp3 = resp3 }
+    }
+}
+
+/// Returns the total active `OBSERVE` entries (exact keys + prefixes) registered by `conn_id`.
+pub fn KeyspaceNotifier.conn_observer_count(n: KeyspaceNotifier, conn_id: u64) -> u64 {
+    if n.conns.index_of_opt(conn_id) is .Some(idx) {
+        let vals = n.conns.values_view()
+        vals[idx].exact_keys.len() + vals[idx].prefixes.len()
+    } else {
+        0u64
+    }
+}
+
+priv fn kse_table_add_conn(mut table: Map<Vec<u8>, Vec<u64>>, target: [u8], conn_id: u64) {
+    if table.index_of_slice_opt(target) is .Some(idx) {
+        table.with_value_mut(idx) { mut subs =>
+            if !subs.contains(conn_id) {
+                subs.push(conn_id)
+            }
+        }
+    } else {
+        let subs: Vec<u64> = Vec.with_capacity<u64>(4u64)
+        subs.push(conn_id)
+        table.insert(std.slice.to_vec(target), move subs)
+    }
+}
+
+priv fn kse_table_remove_conn(mut table: Map<Vec<u8>, Vec<u64>>, target: [u8], conn_id: u64) {
+    let .Some(idx) = table.index_of_slice_opt(target) else {
+        return
+    }
+    table.with_value_mut(idx) { mut subs =>
+        let i: u64 = 0u64
+        while i < subs.len() {
+            if subs[i] == conn_id {
+                let last = subs.len() - 1u64
+                if i != last {
+                    subs.swap(i, last)
+                }
+                let _ = subs.try_pop()
+                break
+            }
+            i += 1u64
+        }
+    }
+    if table.values_view()[idx].is_empty() {
+        let _ = table.remove(std.slice.to_vec(target))
+    }
+}
+
+priv fn kse_ensure_conn(mut n: KeyspaceNotifier, conn_id: u64, resp3: bool) -> u64 {
+    if n.conns.index_of_opt(conn_id) is .Some(idx) {
+        n.conns.with_value_mut(idx) { mut cs => cs.resp3 = resp3 }
+        return idx
+    }
+    n.conns.put(
+        conn_id,
+        KseConnState {
+            resp3,
+            exact_keys: Set.new<Vec<u8>>(),
+            prefixes: Set.new<Vec<u8>>(),
+        },
+    )
+}
+
+priv fn kse_gc_conn_if_empty(mut n: KeyspaceNotifier, conn_id: u64) {
+    if n.conns.index_of_opt(conn_id) is .Some(idx) {
+        let vals = n.conns.values_view()
+        if vals[idx].exact_keys.is_empty() && vals[idx].prefixes.is_empty() {
+            let _ = n.conns.remove(conn_id)
+        }
+    }
+}
+
+priv fn kse_conn_is_resp3(conns: Map<u64, KseConnState>, conn_id: u64) -> bool {
+    if conns.index_of_opt(conn_id) is .Some(idx) {
+        conns.values_view()[idx].resp3
+    } else {
+        true
+    }
+}
+
+/// Subscribes `conn_id` to reactive `OBSERVE` notifications for exact `key`.
+/// Idempotent if already observed; fails closed (returning `false`) when per-conn or global caps are reached.
+pub fn KeyspaceNotifier.observe_key(
+    mut n: KeyspaceNotifier,
+    conn_id: u64,
+    key: [u8],
+    resp3: bool,
+) -> bool {
+    if n.conns.index_of_opt(conn_id) is .Some(idx) {
+        if n.conns.values_view()[idx].exact_keys.contains(std.slice.to_vec(key)) {
+            n.conns.with_value_mut(idx) { mut cs => cs.resp3 = resp3 }
+            return true
+        }
+    }
+    if n.conn_observer_count(conn_id) >= n.max_observers_per_conn {
+        return false
+    }
+    if n.observer_count >= n.max_total_observers {
+        return false
+    }
+    let cidx = kse_ensure_conn(mut n, conn_id, resp3)
+    n.conns.with_value_mut(cidx) { mut cs =>
+        let _ = cs.exact_keys.insert(std.slice.to_vec(key))
+    }
+    kse_table_add_conn(mut n.exact_observers, key, conn_id)
+    n.observer_count += 1u64
+    true
+}
+
+/// Subscribes `conn_id` to reactive `OBSERVE` notifications for all keys matching `prefix`
+/// (empty `prefix` matches all keys). Fails closed when per-conn or global caps are reached.
+pub fn KeyspaceNotifier.observe_prefix(
+    mut n: KeyspaceNotifier,
+    conn_id: u64,
+    prefix: [u8],
+    resp3: bool,
+) -> bool {
+    if n.conns.index_of_opt(conn_id) is .Some(idx) {
+        if n.conns.values_view()[idx].prefixes.contains(std.slice.to_vec(prefix)) {
+            n.conns.with_value_mut(idx) { mut cs => cs.resp3 = resp3 }
+            return true
+        }
+    }
+    if n.conn_observer_count(conn_id) >= n.max_observers_per_conn {
+        return false
+    }
+    if n.observer_count >= n.max_total_observers {
+        return false
+    }
+    let cidx = kse_ensure_conn(mut n, conn_id, resp3)
+    n.conns.with_value_mut(cidx) { mut cs =>
+        let _ = cs.prefixes.insert(std.slice.to_vec(prefix))
+    }
+    kse_table_add_conn(mut n.prefix_observers, prefix, conn_id)
+    n.observer_count += 1u64
+    true
+}
+
+/// Unsubscribes `conn_id` from reactive `OBSERVE` notifications for exact `key`.
+/// Returns `true` if a watch was removed.
+pub fn KeyspaceNotifier.unobserve_key(mut n: KeyspaceNotifier, conn_id: u64, key: [u8]) -> bool {
+    let .Some(idx) = n.conns.index_of_opt(conn_id) else {
+        return false
+    }
+    let removed: bool = false
+    n.conns.with_value_mut(idx) { mut cs =>
+        removed = cs.exact_keys.remove(std.slice.to_vec(key))
+    }
+    if !removed {
+        return false
+    }
+    kse_table_remove_conn(mut n.exact_observers, key, conn_id)
+    if n.observer_count > 0u64 {
+        n.observer_count -= 1u64
+    }
+    kse_gc_conn_if_empty(mut n, conn_id)
+    true
+}
+
+/// Unsubscribes `conn_id` from reactive `OBSERVE` notifications for `prefix`.
+/// Returns `true` if a watch was removed.
+pub fn KeyspaceNotifier.unobserve_prefix(mut n: KeyspaceNotifier, conn_id: u64, prefix: [u8]) -> bool {
+    let .Some(idx) = n.conns.index_of_opt(conn_id) else {
+        return false
+    }
+    let removed: bool = false
+    n.conns.with_value_mut(idx) { mut cs =>
+        removed = cs.prefixes.remove(std.slice.to_vec(prefix))
+    }
+    if !removed {
+        return false
+    }
+    kse_table_remove_conn(mut n.prefix_observers, prefix, conn_id)
+    if n.observer_count > 0u64 {
+        n.observer_count -= 1u64
+    }
+    kse_gc_conn_if_empty(mut n, conn_id)
+    true
+}
+
+/// Removes every exact and prefix `OBSERVE` watch held by `conn_id`, returning the removed count.
+pub fn KeyspaceNotifier.unobserve_all(mut n: KeyspaceNotifier, conn_id: u64) -> u64 {
+    let .Some(cs) = n.conns.remove(conn_id) else {
+        return 0u64
+    }
+    let removed: u64 = 0u64
+    let eks = cs.exact_keys.items_view()
+    for i in 0u64..eks.len() {
+        kse_table_remove_conn(mut n.exact_observers, eks[i].view_of(), conn_id)
+        removed += 1u64
+    }
+    let prefs = cs.prefixes.items_view()
+    for i in 0u64..prefs.len() {
+        kse_table_remove_conn(mut n.prefix_observers, prefs[i].view_of(), conn_id)
+        removed += 1u64
+    }
+    if n.observer_count >= removed {
+        n.observer_count -= removed
+    } else {
+        n.observer_count = 0u64
+    }
+    removed
+}
+
+/// Disconnect cleanup: removes all reactive `OBSERVE` registrations held by `conn_id`.
+pub fn KeyspaceNotifier.on_disconnect(mut n: KeyspaceNotifier, conn_id: u64) {
+    let _ = n.unobserve_all(conn_id)
+}
+
+/// Emits Redis/Valkey keyspace (`__keyspace@0__:<key>`) and keyevent (`__keyevent@0__:<event>`)
+/// Pub/Sub messages into `pubsub_msgs`, plus reactive `OBSERVE` push frames into `observe_pushes`.
+pub fn KeyspaceNotifier.emit_event(
+    n: KeyspaceNotifier,
+    flag_bit: u32,
+    event_name: str,
+    key: [u8],
+    new_val_opt: Option<[u8]>,
+    mut pubsub_msgs: Vec<(Vec<u8>, Vec<u8>)>,
+    mut observe_pushes: Vec<(u64, Vec<u8>)>,
+) {
+    if !n.is_active() {
+        return
+    }
+
+    // 1. Standard Redis/Valkey Pub/Sub keyspace & keyevent channels.
+    if (n.flags & flag_bit) != 0u32 {
+        if (n.flags & KSE_KEYSPACE) != 0u32 {
+            pubsub_msgs.push((format_keyspace_channel(0u64, key), std.bytes.of_str(event_name)))
+        }
+        if (n.flags & KSE_KEYEVENT) != 0u32 {
+            pubsub_msgs.push((format_keyevent_channel(0u64, event_name), std.slice.to_vec(key)))
+        }
+    }
+
+    // 2. Reactive `OBSERVE` push frames (deduplicated per recipient across exact + prefix matches).
+    if n.observer_count == 0u64 {
+        return
+    }
+    let seen: Set<u64> = Set.new<u64>()
+    let matched: Vec<u64> = []
+
+    if n.exact_observers.index_of_slice_opt(key) is .Some(idx) {
+        let subs = n.exact_observers.values_view()[idx].view_of()
+        for i in 0u64..subs.len() {
+            let cid = subs[i]
+            if seen.insert(cid) {
+                matched.push(cid)
+            }
+        }
+    }
+
+    if !n.prefix_observers.is_empty() {
+        let pkeys = n.prefix_observers.keys_view()
+        let pvals = n.prefix_observers.values_view()
+        for pi in 0u64..pkeys.len() {
+            if !std.bytes.starts_with(key, pkeys[pi].view_of()) {
+                continue
+            }
+            let subs = pvals[pi].view_of()
+            for si in 0u64..subs.len() {
+                let cid = subs[si]
+                if seen.insert(cid) {
+                    matched.push(cid)
+                }
+            }
+        }
+    }
+
+    if matched.is_empty() {
+        return
+    }
+
+    let r2_frame: Vec<u8> = []
+    let r3_frame: Vec<u8> = []
+    for i in 0u64..matched.len() {
+        let cid = matched[i]
+        if kse_conn_is_resp3(n.conns, cid) {
+            if r3_frame.is_empty() {
+                r3_frame = encode_observe_push(event_name, key, new_val_opt, true)
+            }
+            observe_pushes.push((cid, std.slice.to_vec(r3_frame.view_of())))
+        } else {
+            if r2_frame.is_empty() {
+                r2_frame = encode_observe_push(event_name, key, new_val_opt, false)
+            }
+            observe_pushes.push((cid, std.slice.to_vec(r2_frame.view_of())))
+        }
+    }
+}

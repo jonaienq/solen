@@ -50,7 +50,7 @@ pub struct DashSegment<V> {
     pub buckets: Vec<DashBucket<V>>
 }
 
-/// Generic SIMD extendible hash table (VLDB '20 Dash + NSDI '24 SIEVE + forkless MVCC snapshots).
+/// Generic SIMD extendible hash table (VLDB '20 Dash + NSDI '24 SIEVE + forkless MVCC/COW snapshots).
 pub struct DashTable<V> {
     priv dir: Vec<u64>
     pub segments: Vec<DashSegment<V>>
@@ -61,6 +61,9 @@ pub struct DashTable<V> {
     pub len: u64
     pub approx_bytes: u64
     pub snapshot_version: u64
+    pub snapshot_active: bool
+    pub cow_shadow: Vec<(Vec<u8>, Option<(EntryMeta, V)>)>
+    priv cow_seen: Map<Vec<u8>, u64>
     priv max_bucket_version: u64
     priv hand_seg: u64
     priv hand_bucket: u64
@@ -256,7 +259,7 @@ priv fn dash_bump_bucket_version<V>(mut t: DashTable<V>, seg_idx: u64, bucket_id
             return
         }
         let ver = t.overflow_buckets[bucket_idx].version
-        if t.snapshot_version == 0u64 || ver >= t.snapshot_version {
+        if t.snapshot_version == 0u64 || !t.snapshot_active || ver >= t.snapshot_version {
             let next_ver = ver + 1u64
             t.overflow_buckets[bucket_idx].version = next_ver
             if next_ver > t.max_bucket_version {
@@ -266,13 +269,91 @@ priv fn dash_bump_bucket_version<V>(mut t: DashTable<V>, seg_idx: u64, bucket_id
         return
     }
     let ver = t.segments[seg_idx].buckets[bucket_idx].version
-    if t.snapshot_version == 0u64 || ver >= t.snapshot_version {
+    if t.snapshot_version == 0u64 || !t.snapshot_active || ver >= t.snapshot_version {
         let next_ver = ver + 1u64
         t.segments[seg_idx].buckets[bucket_idx].version = next_ver
         if next_ver > t.max_bucket_version {
             t.max_bucket_version = next_ver
         }
     }
+}
+
+/// Captures the pre-mutation `(key, Some((meta, val)))` of `(seg_idx, bucket_idx, slot_idx)` into
+/// `t.cow_shadow` if an active snapshot has not yet swept that bucket and has not already captured
+/// `key`. Callers guard with `if t.snapshot_active` so steady-state writes pay a single predicted-not-taken
+/// branch and zero function calls or allocations.
+@overflow(wrap)
+priv fn dash_cow_capture_slot<V: std.Clone>(
+    mut t: DashTable<V>,
+    seg_idx: u64,
+    bucket_idx: u64,
+    slot_idx: u64,
+) {
+    if slot_idx >= DASH_SLOTS || !t.bucket_needs_snapshot(seg_idx, bucket_idx, t.snapshot_version) {
+        return
+    }
+    let bit: u16 = 1u16 << slot_idx.to_u16()
+    if seg_idx == DASH_OVERFLOW_SEG {
+        if bucket_idx >= t.overflow_buckets.len() {
+            return
+        }
+        if (t.overflow_buckets[bucket_idx].occupied & bit) == 0u16 {
+            return
+        }
+        if t.cow_seen.index_of_slice_opt(t.overflow_buckets[bucket_idx].keys[slot_idx].view_of()).is_some() {
+            return
+        }
+        let prev_opt: Option<(EntryMeta, V)> = match t.overflow_buckets[bucket_idx].vals[slot_idx] {
+            .Some(v) => .Some((t.overflow_buckets[bucket_idx].metas[slot_idx], v.clone())),
+            .None => return,
+        }
+        let k_shadow = t.overflow_buckets[bucket_idx].keys[slot_idx].clone()
+        let k_seen = k_shadow.clone()
+        let idx = t.cow_shadow.len()
+        t.cow_shadow.push((move k_shadow, move prev_opt))
+        t.cow_seen.insert(move k_seen, idx)
+        return
+    }
+    if seg_idx >= t.segments.len() || bucket_idx >= DASH_TOTAL_BUCKETS {
+        return
+    }
+    if (t.segments[seg_idx].buckets[bucket_idx].occupied & bit) == 0u16 {
+        return
+    }
+    if t.cow_seen.index_of_slice_opt(t.segments[seg_idx].buckets[bucket_idx].keys[slot_idx].view_of()).is_some() {
+        return
+    }
+    let prev_opt: Option<(EntryMeta, V)> = match t.segments[seg_idx].buckets[bucket_idx].vals[slot_idx] {
+        .Some(v) => .Some((t.segments[seg_idx].buckets[bucket_idx].metas[slot_idx], v.clone())),
+        .None => return,
+    }
+    let k_shadow = t.segments[seg_idx].buckets[bucket_idx].keys[slot_idx].clone()
+    let k_seen = k_shadow.clone()
+    let idx = t.cow_shadow.len()
+    t.cow_shadow.push((move k_shadow, move prev_opt))
+    t.cow_seen.insert(move k_seen, idx)
+}
+
+/// Records `(key, None)` in `t.cow_shadow` before inserting a brand-new key into an unswept bucket
+/// during an active snapshot so streaming snapshots omit post-snapshot inserts.
+priv fn dash_cow_capture_absent<V>(
+    mut t: DashTable<V>,
+    key: [u8],
+    seg_idx: u64,
+    bucket_idx: u64,
+) {
+    if !t.bucket_needs_snapshot(seg_idx, bucket_idx, t.snapshot_version) {
+        return
+    }
+    if t.cow_seen.index_of_slice_opt(key).is_some() {
+        return
+    }
+    let k_shadow = std.slice.to_vec(key)
+    let k_seen = std.slice.to_vec(key)
+    let idx = t.cow_shadow.len()
+    let none_val: Option<(EntryMeta, V)> = .None
+    t.cow_shadow.push((move k_shadow, move none_val))
+    t.cow_seen.insert(move k_seen, idx)
 }
 
 /// Returns `true` if splitting `seg` (within `DASH_MAX_GLOBAL_DEPTH`) can separate at least one
@@ -319,6 +400,9 @@ priv fn dash_put_overflow<V>(
     let key_len = key.len()
     for bi in 0u64..t.overflow_buckets.len() {
         if dash_first_free_slot(t.overflow_buckets[bi].occupied) is .Some(slot) {
+            if t.snapshot_active {
+                dash_cow_capture_absent<V>(mut t, key.view_of(), DASH_OVERFLOW_SEG, bi)
+            }
             dash_insert_into_bucket_raw<V>(
                 mut t.overflow_buckets[bi],
                 slot,
@@ -339,11 +423,14 @@ priv fn dash_put_overflow<V>(
         return .Err(DashError.OverflowFull)
     }
     let nb = dash_new_bucket<V>()
-    if t.snapshot_version == 0u64 {
+    if !t.snapshot_active {
         nb.version = t.max_bucket_version
     }
     let bi = t.overflow_buckets.len()
     t.overflow_buckets.push(move nb)
+    if t.snapshot_active {
+        dash_cow_capture_absent<V>(mut t, key.view_of(), DASH_OVERFLOW_SEG, bi)
+    }
     dash_insert_into_bucket_raw<V>(
         mut t.overflow_buckets[bi],
         0u64,
@@ -631,6 +718,9 @@ pub fn DashTable.new_seeded<V>(seed: u64) -> DashTable<V> {
         len: 0u64,
         approx_bytes: 0u64,
         snapshot_version: 0u64,
+        snapshot_active: false,
+        cow_shadow: [],
+        cow_seen: Map.new<Vec<u8>, u64>(),
         max_bucket_version: 0u64,
         hand_seg: 0u64,
         hand_bucket: 0u64,
@@ -662,7 +752,7 @@ priv fn dash_table_hash_seed<V>(t: DashTable<V>) -> u64 {
 /// Installs a new per-table HashDoS `seed`. O(1) when the table is empty; if entries are already
 /// present, safely re-indexes every live entry (including overflow buckets) under `seed`.
 @overflow(wrap)
-pub fn DashTable.reseed<V>(mut t: DashTable<V>, seed: u64) {
+pub fn DashTable.reseed<V: std.Clone>(mut t: DashTable<V>, seed: u64) {
     if t.hash_seed == seed {
         return
     }
@@ -866,7 +956,7 @@ pub fn DashTable.get_at_meta<V>(
 }
 
 /// Updates the `EntryMeta` stored at `(seg_idx, bucket_idx, slot_idx)` and advances bucket MVCC version.
-pub fn DashTable.set_at_meta<V>(
+pub fn DashTable.set_at_meta<V: std.Clone>(
     mut t: DashTable<V>,
     seg_idx: u64,
     bucket_idx: u64,
@@ -875,6 +965,9 @@ pub fn DashTable.set_at_meta<V>(
 ) {
     if slot_idx >= DASH_SLOTS {
         return
+    }
+    if t.snapshot_active {
+        dash_cow_capture_slot<V>(mut t, seg_idx, bucket_idx, slot_idx)
     }
     if seg_idx == DASH_OVERFLOW_SEG {
         if bucket_idx >= t.overflow_buckets.len() {
@@ -921,7 +1014,7 @@ pub fn DashTable.get_at_val<V>(
 
 /// Moves the value out of `(seg_idx, bucket_idx, slot_idx)` for in-place mutation without unlinking the key.
 /// Callers must reinstall the mutated value via `put_at_val` or remove the slot via `remove_at`.
-pub fn DashTable.take_at_val<V: std.Storable>(
+pub fn DashTable.take_at_val<V: std.Storable + std.Clone>(
     mut t: DashTable<V>,
     seg_idx: u64,
     bucket_idx: u64,
@@ -929,6 +1022,9 @@ pub fn DashTable.take_at_val<V: std.Storable>(
 ) -> Option<V> {
     if slot_idx >= DASH_SLOTS {
         return .None
+    }
+    if t.snapshot_active {
+        dash_cow_capture_slot<V>(mut t, seg_idx, bucket_idx, slot_idx)
     }
     if seg_idx == DASH_OVERFLOW_SEG {
         if bucket_idx >= t.overflow_buckets.len() {
@@ -975,7 +1071,7 @@ pub fn DashTable.put_at_val<V: std.Storable>(
 /// Inserts a new `(key, meta, val)` entry or overwrites an existing key in place, returning a
 /// fail-closed `Result<Option<V>, DashError>` so extreme collision chains never drop keys silently.
 @overflow(wrap)
-pub fn DashTable.put_checked<V>(
+pub fn DashTable.put_checked<V: std.Clone>(
     mut t: DashTable<V>,
     move key: Vec<u8>,
     hash: u64,
@@ -989,6 +1085,9 @@ pub fn DashTable.put_checked<V>(
         let seg_idx = loc.0
         let bucket_idx = loc.1
         let slot_idx = loc.2
+        if t.snapshot_active {
+            dash_cow_capture_slot<V>(mut t, seg_idx, bucket_idx, slot_idx)
+        }
         if seg_idx == DASH_OVERFLOW_SEG {
             t.overflow_buckets[bucket_idx].metas[slot_idx] = meta
             let prev = dash_swap_opt_slot<V>(
@@ -1019,6 +1118,9 @@ pub fn DashTable.put_checked<V>(
             let bucket_idx = dst.0
             let slot_idx = dst.1
             let key_len = key.len()
+            if t.snapshot_active {
+                dash_cow_capture_absent<V>(mut t, key.view_of(), seg_idx, bucket_idx)
+            }
             dash_insert_into_bucket_raw<V>(
                 mut t.segments[seg_idx].buckets[bucket_idx],
                 slot_idx,
@@ -1056,7 +1158,7 @@ pub fn DashTable.put_checked<V>(
 /// and spills losslessly into `overflow_buckets` on adversarial/max-depth collisions.
 /// On overwrite, returns `.Some(old_val)` and adds `val_bytes` (caller subtracts old value bytes via `sub_bytes`).
 @overflow(wrap)
-pub fn DashTable.put<V>(
+pub fn DashTable.put<V: std.Clone>(
     mut t: DashTable<V>,
     move key: Vec<u8>,
     hash: u64,
@@ -1072,7 +1174,7 @@ pub fn DashTable.put<V>(
 
 /// Removes the entry at `(seg_idx, bucket_idx, slot_idx)` and returns `(key, meta, val)`.
 @overflow(wrap)
-pub fn DashTable.remove_at<V>(
+pub fn DashTable.remove_at<V: std.Clone>(
     mut t: DashTable<V>,
     seg_idx: u64,
     bucket_idx: u64,
@@ -1081,6 +1183,9 @@ pub fn DashTable.remove_at<V>(
 ) -> Option<(Vec<u8>, EntryMeta, V)> {
     if slot_idx >= DASH_SLOTS {
         return .None
+    }
+    if t.snapshot_active {
+        dash_cow_capture_slot<V>(mut t, seg_idx, bucket_idx, slot_idx)
     }
     let bit: u16 = 1u16 << slot_idx.to_u16()
     if seg_idx == DASH_OVERFLOW_SEG {
@@ -1148,7 +1253,7 @@ pub fn DashTable.remove_at<V>(
 }
 
 /// Looks up and removes `key` (precomputed `hash`), returning `(meta, val)` if present.
-priv fn dash_table_remove<V>(
+priv fn dash_table_remove<V: std.Clone>(
     mut t: DashTable<V>,
     key: [u8],
     hash: u64,
@@ -1174,7 +1279,7 @@ pub fn DashTable.sub_bytes<V>(mut t: DashTable<V>, bytes: u64) {
 /// Hot keys (`visited == 1`) have their bit cleared and survive; cold keys (`visited == 0`) are evicted.
 /// Subtracts key + entry overhead from `approx_bytes`; caller subtracts value bytes via `sub_bytes`.
 @overflow(wrap)
-pub fn DashTable.evict_one_sieve<V>(mut t: DashTable<V>) -> Option<(Vec<u8>, EntryMeta, V)> {
+pub fn DashTable.evict_one_sieve<V: std.Clone>(mut t: DashTable<V>) -> Option<(Vec<u8>, EntryMeta, V)> {
     if t.len == 0u64 || t.segments.len() == 0u64 {
         return .None
     }
@@ -1250,7 +1355,7 @@ pub fn DashTable.evict_one_sieve<V>(mut t: DashTable<V>) -> Option<(Vec<u8>, Ent
 /// occupied inspections while searching for the first volatile key), evicting the earliest `expire_at_ms`.
 /// Subtracts key + entry overhead from `approx_bytes`; caller subtracts value bytes via `sub_bytes`.
 @overflow(wrap)
-pub fn DashTable.evict_one_volatile_ttl<V>(mut t: DashTable<V>) -> Option<(Vec<u8>, EntryMeta, V)> {
+pub fn DashTable.evict_one_volatile_ttl<V: std.Clone>(mut t: DashTable<V>) -> Option<(Vec<u8>, EntryMeta, V)> {
     if t.len == 0u64 || t.segments.len() == 0u64 {
         return .None
     }
@@ -1338,7 +1443,7 @@ pub fn DashTable.evict_one_volatile_ttl<V>(mut t: DashTable<V>) -> Option<(Vec<u
     }
 }
 
-/// Begins a new forkless MVCC snapshot epoch and returns its monotonic `snap_ver`.
+/// Begins a new forkless MVCC/COW snapshot epoch, enables the write COW barrier, and returns its monotonic `snap_ver`.
 pub fn DashTable.begin_snapshot<V>(mut t: DashTable<V>) -> u64 {
     let base = if t.max_bucket_version > t.snapshot_version {
         t.max_bucket_version
@@ -1347,7 +1452,57 @@ pub fn DashTable.begin_snapshot<V>(mut t: DashTable<V>) -> u64 {
     }
     let next = base + 1u64
     t.snapshot_version = next
+    t.cow_shadow.clear()
+    t.cow_seen.clear()
+    t.snapshot_active = true
     next
+}
+
+/// Ends the active forkless MVCC/COW snapshot epoch and releases all COW shadow copies.
+pub fn DashTable.end_snapshot<V>(mut t: DashTable<V>) {
+    t.snapshot_active = false
+    t.cow_shadow.clear()
+    t.cow_seen.clear()
+}
+
+/// Explicit snapshot COW barrier for callers mutating `key` outside standard `DashTable` helpers.
+/// Zero cost (single predicted-not-taken branch) when `t.snapshot_active == false`.
+@overflow(wrap)
+priv fn dash_cow_record_before_mutate<V: std.Clone>(
+    mut t: DashTable<V>,
+    key: [u8],
+    hash: u64,
+) {
+    if !t.snapshot_active {
+        return
+    }
+    if t.cow_seen.index_of_slice_opt(key).is_some() {
+        return
+    }
+    let eff_hash = dash_effective_hash(key, hash, t.hash_seed)
+    if dash_locate_eff<V>(t, key, eff_hash) is .Some(loc) {
+        dash_cow_capture_slot<V>(mut t, loc.0, loc.1, loc.2)
+        return
+    }
+    let k_shadow = std.slice.to_vec(key)
+    let k_seen = std.slice.to_vec(key)
+    let idx = t.cow_shadow.len()
+    let none_val: Option<(EntryMeta, V)> = .None
+    t.cow_shadow.push((move k_shadow, move none_val))
+    t.cow_seen.insert(move k_seen, idx)
+}
+
+/// Returns `true` if `key` has already been captured in `t.cow_shadow` for the active snapshot.
+pub fn DashTable.cow_has_key<V>(t: DashTable<V>, key: [u8]) -> bool {
+    if !t.snapshot_active && t.cow_seen.is_empty() {
+        return false
+    }
+    t.cow_seen.index_of_slice_opt(key).is_some()
+}
+
+/// Returns the number of pre-mutation shadow entries currently held for the active snapshot.
+priv fn dash_cow_shadow_len<V>(t: DashTable<V>) -> u64 {
+    t.cow_shadow.len()
 }
 
 /// Returns `true` if bucket `(seg_idx, bucket_idx)` has not yet been serialized for `snap_ver`.
@@ -1490,6 +1645,9 @@ pub fn DashTable.clear<V>(mut t: DashTable<V>) {
     t.global_depth = 0u8
     t.len = 0u64
     t.approx_bytes = 0u64
+    t.snapshot_active = false
+    t.cow_shadow.clear()
+    t.cow_seen.clear()
     t.max_bucket_version = t.snapshot_version
     t.hand_seg = 0u64
     t.hand_bucket = 0u64

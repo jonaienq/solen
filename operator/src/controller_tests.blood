@@ -10,6 +10,8 @@ priv struct CtrlMockSolenState {
     drain_calls: Vec<str>
     acl_load_calls: Vec<str>
     bgsave_calls: Vec<str>
+    bgsave_s3_calls: Vec<(str, str)>
+    pod_metrics: Map<str, str>
     last_passwords: Vec<str>
     seen_tls_ca: Vec<Option<str>>
 }
@@ -25,6 +27,8 @@ priv fn ctrl_mock_solen_new() -> CtrlMockSolenState {
         drain_calls: [],
         acl_load_calls: [],
         bgsave_calls: [],
+        bgsave_s3_calls: [],
+        pod_metrics: Map.new<str, str>(),
         last_passwords: [],
         seen_tls_ca: [],
     }
@@ -103,6 +107,22 @@ priv layer CtrlMockAdmin(move st: Shared<Mutex<CtrlMockSolenState>>): SolenAdmin
     fn bgsave(ep: SolenEndpoint) -> str fails { AdminError } {
         Shared.with_mutex<CtrlMockSolenState, ()>(st, { mut s => s.bgsave_calls.push(ep.host.clone()) })
         "Background saving started"
+    }
+    fn bgsave_s3(ep: SolenEndpoint, target_uri: str) -> str fails { AdminError } {
+        Shared.with_mutex<CtrlMockSolenState, ()>(st, { mut s => s.bgsave_s3_calls.push((ep.host.clone(), target_uri.clone())) })
+        "S3 uploaded $target_uri"
+    }
+    fn fetch_pod_metrics(host: str, _port: u16) -> str fails { AdminError } {
+        let res: Result<str, AdminError> = Shared.with_mutex<CtrlMockSolenState, Result<str, AdminError>>(st, { s =>
+            match s.pod_metrics.lookup(host) {
+                .Some(body) => .Ok(body),
+                .None => .Err(AdminError { message: "metrics not mocked for $host" }),
+            }
+        })
+        match res {
+            .Ok(body) => body,
+            .Err(err) => fail err,
+        }
     }
 }
 
@@ -670,4 +690,134 @@ test "controller_materializes_per_cluster_tls_secret_for_admin_connections" {
     engine.metrics.close()
     Shared.release_mutex(move k8s_shared)
     Shared.release_mutex(move solen_shared)
+}
+
+test "controller_prunes_stale_tls_cache_files_and_drives_online_pvc_auto_expansion" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("solen-op-ctrl-tls-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let cache_dir = dir.path().clone()
+
+        // Pre-seed a stale orphan PEM file from a prior crash/deleted cluster!
+        let orphan_path = "$cache_dir/old-ns_deleted_ca.crt"
+        std.sys.Fs.write(orphan_path, std.bytes.of_str("ORPHAN\n"))?
+
+        let k8s_state = in_memory_k8s_state_new()
+        let cluster = SolenCluster {
+            metadata: ObjectMeta { name: "secure", r#namespace: "tls-ns", uid: "uid-tls-2", generation: 1u64 },
+            spec: SolenClusterSpec {
+                replicas: 3u32,
+                replicationFactor: 3u32,
+                durability: "quorum-ram-wal",
+                storage: SolenStorageSpec {
+                    enabled: true,
+                    size: "20Gi",
+                    autoExpand: SolenStorageAutoExpandSpec {
+                        enabled: true,
+                        thresholdPercent: 80u32,
+                        incrementPercent: 50u32,
+                        maxSize: "100Gi",
+                    },
+                },
+                tls: SolenTlsSpec {
+                    enabled: true,
+                    secretName: "secure-tls",
+                    caSecretName: "secure-ca",
+                    requireClientCert: true,
+                },
+            },
+        }
+        k8s_state.clusters.insert("tls-ns/secure", cluster.clone())
+        let ca_data: Map<str, str> = Map.new<str, str>()
+        ca_data.insert("ca.crt", "Q0EtUEVN")
+        k8s_state.secrets.insert("tls-ns/secure-ca", Secret {
+            metadata: ObjectMeta { name: "secure-ca", r#namespace: "tls-ns", resourceVersion: "1" },
+            data: move ca_data,
+        })
+        let tls_data: Map<str, str> = Map.new<str, str>()
+        tls_data.insert("tls.crt", "Q0VSVC1QRU0=")
+        tls_data.insert("tls.key", "S0VZLUVN")
+        k8s_state.secrets.insert("tls-ns/secure-tls", Secret {
+            metadata: ObjectMeta { name: "secure-tls", r#namespace: "tls-ns", resourceVersion: "2" },
+            data: move tls_data,
+        })
+        k8s_state.statefulsets.insert("tls-ns/secure", StatefulSet {
+            metadata: ObjectMeta { name: "secure", r#namespace: "tls-ns" },
+            spec: StatefulSetSpecView { replicas: 3u32, serviceName: "secure-headless" },
+            status: StatefulSetStatusView { replicas: 3u32, readyReplicas: 3u32, currentRevision: "r1", updateRevision: "r1" },
+        })
+        for ord in 0u32..3u32 {
+            k8s_state.pods.insert("tls-ns/secure-$ord", ctrl_make_ready_pod("tls-ns", "secure", ord, "r1"))
+            let pvc_name = "data-secure-$ord"
+            k8s_state.pvcs.insert("tls-ns/$pvc_name", PersistentVolumeClaim {
+                metadata: ObjectMeta { name: pvc_name, r#namespace: "tls-ns" },
+                spec: PvcSpecView { resources: PvcResourcesView { requests: PvcStorageMap { storage: "20Gi" } } },
+                status: PvcStatusView { phase: "Bound", capacity: PvcStorageMap { storage: "20Gi" } },
+            })
+        }
+
+        let k8s_shared = Shared.new_mutex(move k8s_state)
+        defer Shared.release_mutex(move k8s_shared)
+        let solen_st = ctrl_mock_solen_new()
+        for ord in 0u32..3u32 {
+            solen_st.nodes.push(ctrl_make_node(ord, false))
+        }
+        // Trigger online PVC expansion on pod 0 via 90% disk usage (2Gi free of 20Gi).
+        solen_st.pod_metrics.insert(
+            cluster_pod_fqdn(cluster, 0u32),
+            "solen_disk_free_bytes 2147483648\nsolen_wal_io_failed 0\n",
+        )
+        let solen_shared = Shared.new_mutex(move solen_st)
+        defer Shared.release_mutex(move solen_shared)
+
+        let op_metrics = OperatorMetrics.new()
+        let engine = ControllerEngine.new(
+            ControllerConfig {
+                watch_namespace: "tls-ns",
+                tls_cache_dir: cache_dir.clone(),
+            },
+            move op_metrics,
+        )
+        defer engine.metrics.close()
+
+        provide {
+            K8sApi.InMemory(k8s_shared.share()),
+            CtrlMockAdmin(solen_shared.share()),
+        } {
+            // Sweep 1: materializes live PEMs, prunes orphan file, and expands data-secure-0 (20Gi -> 30Gi)!
+            let s1 = engine.reconcile_all(1_000u64, 1_700_000_000u64, "2026-12-28T18:00:00Z")
+            assert s1.is_ok()
+            assert !std.sys.Fs.exists(orphan_path)?
+            assert std.sys.Fs.exists("$cache_dir/tls-ns_secure_ca.crt")?
+            assert std.sys.Fs.exists("$cache_dir/tls-ns_secure_tls.crt")?
+            assert std.sys.Fs.exists("$cache_dir/tls-ns_secure_tls.key")?
+            assert engine.metrics.pvc_expansions_total.get() == 1u64
+            Shared.with_mutex<InMemoryK8sState, ()>(k8s_shared, { st =>
+                assert st.pvc_patch_history == [("tls-ns/data-secure-0", "30Gi")]
+            })
+
+            // Sweep 2: disable requireClientCert -> unlinks _tls.crt & _tls.key while preserving _ca.crt!
+            Shared.with_mutex<InMemoryK8sState, ()>(k8s_shared, { mut st =>
+                if st.clusters.lookup("tls-ns/secure") is .Some(c) {
+                    c.spec.tls.requireClientCert = false
+                    st.clusters.insert("tls-ns/secure", c)
+                }
+            })
+            let s2 = engine.reconcile_all(2_000u64, 1_700_000_010u64, "2026-12-28T18:00:10Z")
+            assert s2.is_ok()
+            assert std.sys.Fs.exists("$cache_dir/tls-ns_secure_ca.crt")?
+            assert !std.sys.Fs.exists("$cache_dir/tls-ns_secure_tls.crt")?
+            assert !std.sys.Fs.exists("$cache_dir/tls-ns_secure_tls.key")?
+
+            // Sweep 3: delete cluster -> prunes ALL remaining PEM files (0 leaked temp files)!
+            Shared.with_mutex<InMemoryK8sState, ()>(k8s_shared, { mut st =>
+                let _ = st.clusters.remove("tls-ns/secure")
+            })
+            let s3 = engine.reconcile_all(3_000u64, 1_700_000_020u64, "2026-12-28T18:00:20Z")
+            assert s3.is_ok()
+            assert !std.sys.Fs.exists("$cache_dir/tls-ns_secure_ca.crt")?
+            let remaining = std.sys.Fs.list(cache_dir)?
+            assert remaining.is_empty()
+        }
+    }
 }

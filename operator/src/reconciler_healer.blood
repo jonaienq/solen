@@ -13,6 +13,67 @@ pub enum HealOutcome {
     GracePeriodActive { pod_name: str, elapsed_sec: u64, grace_sec: u64 },
     VoluntaryDrainIssued { pod_name: str },
     GraceExceededWarning { pod_name: str, elapsed_sec: u64 },
+    StuckPodRecreated { pod_name: str, reason: str, elapsed_sec: u64 },
+}
+
+/// Computes the minimum number of Ready replicas required to guarantee quorum across every
+/// Multi-VSR+ group before the healer or storage reconciler may disrupt a pod.
+pub fn healer_quorum_floor(cluster: SolenCluster) -> u32 {
+    let rf = if cluster.spec.replicationFactor == 0u32 { 1u32 } else { cluster.spec.replicationFactor }
+    let replicas = if cluster.spec.replicas < rf { rf } else { cluster.spec.replicas }
+    let rf_quorum = rf / 2u32 + 1u32
+    let max_faults = (rf - 1u32) / 2u32
+    let cluster_floor = if replicas > max_faults { replicas - max_faults } else { rf_quorum }
+    if cluster_floor > rf_quorum { cluster_floor } else { rf_quorum }
+}
+
+priv fn pod_in_initial_startup(pod: Pod) -> bool {
+    if pod.status.phase != "Running" || pod.status.containerStatuses.is_empty() {
+        return false
+    }
+    let has_starting = false
+    for i in 0u64..pod.status.containerStatuses.len() {
+        let cs = pod.status.containerStatuses[i]
+        if cs.restartCount > 0u32 || cs.state.waiting.is_some() {
+            return false
+        }
+        if cs.started == .Some(false) {
+            has_starting = true
+        }
+    }
+    has_starting
+}
+
+/// Returns the stuck-pod failure reason (`Evicted`, `Failed`, `CrashLoopBackOff`, `NotReady`)
+/// or `.None` when the pod is healthy (or still within its initial `startupProbe` boot window).
+pub fn pod_stuck_reason(pod: Pod) -> Option<str> {
+    if pod.status.reason == "Evicted" {
+        return .Some("Evicted")
+    }
+    if pod.status.phase == "Failed" {
+        return .Some("Failed")
+    }
+    for i in 0u64..pod.status.containerStatuses.len() {
+        let cs = pod.status.containerStatuses[i]
+        if cs.state.waiting is .Some(w) {
+            if w.reason == "CrashLoopBackOff" {
+                return .Some("CrashLoopBackOff")
+            }
+        }
+    }
+    for i in 0u64..pod.status.conditions.len() {
+        let c = pod.status.conditions[i]
+        if c.reason == "Evicted" || c.reason == "CrashLoopBackOff" {
+            return .Some(c.reason.clone())
+        }
+    }
+    if !pod_is_ready(pod) {
+        if pod_in_initial_startup(pod) {
+            return .None
+        }
+        return .Some("NotReady")
+    }
+    .None
 }
 
 /// Creates an empty `HealerTracker`.
@@ -85,6 +146,21 @@ pub fn HealerTracker.reconcile_health(
         let _ = tracker.drained_pods.remove(stale_dr[i])
     }
 
+    let rf = if cluster.spec.replicationFactor == 0u32 { 1u32 } else { cluster.spec.replicationFactor }
+    let quorum_floor = healer_quorum_floor(cluster)
+    let total_ready: u32 = 0u32
+    for i in 0u64..pods.len() {
+        let p = pods[i]
+        if p.metadata.deletionTimestamp.is_none()
+            && pod_is_ready(p)
+            && p.status.phase != "Failed"
+            && p.status.reason != "Evicted"
+        {
+            total_ready += 1u32
+        }
+    }
+
+    let deleted_this_tick = false
     let outcomes: Vec<HealOutcome> = []
     for i in 0u64..pods.len() {
         let pod = pods[i]
@@ -115,14 +191,14 @@ pub fn HealerTracker.reconcile_health(
             continue
         }
 
-        // Case 2: Healthy pod -> clear any prior NotReady or drained markers.
-        if pod_is_ready(pod) {
+        // Case 2: Healthy pod (or active first-boot startupProbe) -> clear prior NotReady / drained markers.
+        let .Some(stuck_reason) = pod_stuck_reason(pod) else {
             let _ = tracker.first_not_ready_ms.remove(pname)
             let _ = tracker.drained_pods.remove(pname)
             continue
         }
 
-        // Case 3: NotReady pod -> track grace window before escalating.
+        // Case 3: Stuck pod (`NotReady`, `CrashLoopBackOff`, `Evicted`, `Failed`) -> track grace window.
         let first_ms: u64 = match tracker.first_not_ready_ms.lookup(pname) {
             .Some(ts) => ts,
             .None => {
@@ -139,6 +215,43 @@ pub fn HealerTracker.reconcile_health(
                 grace_sec,
             })
         } else {
+            // Quorum-safe stuck-pod remediation: delete at most 1 stuck pod per tick ONLY if
+            // remaining Ready replicas satisfy the Multi-VSR+ quorum floor (PVC is NEVER deleted).
+            let counted_ready = pod_is_ready(pod)
+                && pod.status.phase != "Failed"
+                && pod.status.reason != "Evicted"
+            let ready_after = if counted_ready && total_ready > 0u32 {
+                total_ready - 1u32
+            } else {
+                total_ready
+            }
+            let safe_to_delete = !deleted_this_tick
+                && cluster.spec.replicas >= rf
+                && ready_after >= quorum_floor
+            if safe_to_delete {
+                match try K8sApi.delete_pod(ns, pname) {
+                    .Ok(_) => {
+                        deleted_this_tick = true
+                        let _ = tracker.first_not_ready_ms.remove(pname)
+                        resp_emit_k8s_event(K8sEvent {
+                            r#namespace: ns.clone(),
+                            involvedKind: "SolenCluster",
+                            involvedName: cname.clone(),
+                            involvedUid: uid.clone(),
+                            r#type: "Warning",
+                            reason: "HealerRecreatedStuckPod",
+                            message: "Deleted stuck pod $pname ($stuck_reason for ${elapsed_sec}s > ${grace_sec}s grace; ready=$ready_after >= quorum=$quorum_floor); PVC preserved",
+                        })
+                        outcomes.push(HealOutcome.StuckPodRecreated {
+                            pod_name: pname.clone(),
+                            reason: stuck_reason,
+                            elapsed_sec,
+                        })
+                        continue
+                    },
+                    .Err(_) => {},
+                }
+            }
             resp_emit_k8s_event(K8sEvent {
                 r#namespace: ns.clone(),
                 involvedKind: "SolenCluster",
@@ -146,7 +259,7 @@ pub fn HealerTracker.reconcile_health(
                 involvedUid: uid.clone(),
                 r#type: "Warning",
                 reason: "PodNotReadyGraceExceeded",
-                message: "Pod $pname has been NotReady for ${elapsed_sec}s (exceeds ${grace_sec}s grace period)",
+                message: "Pod $pname ($stuck_reason) has been unhealthy for ${elapsed_sec}s (exceeds ${grace_sec}s grace; deletion skipped to preserve quorum: ready=$ready_after, quorum=$quorum_floor)",
             })
             outcomes.push(HealOutcome.GraceExceededWarning {
                 pod_name: pname.clone(),

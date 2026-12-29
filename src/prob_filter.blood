@@ -1,0 +1,1447 @@
+namespace solen
+
+/// Hard Never-OOM total byte ceiling for a single Scalable Bloom Filter (64 MiB).
+pub const MAX_BLOOM_BYTES: u64 = 64u64 * 1024u64 * 1024u64
+
+/// Maximum number of stacked sub-filter layers in a Scalable Bloom Filter.
+pub const MAX_BLOOM_LAYERS: u64 = 64u64
+
+/// Default RedisBloom initial false-positive probability (`1%`).
+pub const BF_DEFAULT_ERROR_RATE: f64 = 0.01f64
+
+/// Default RedisBloom initial capacity when auto-created by `BF.ADD`/`BF.MADD`/`BF.INSERT`.
+pub const BF_DEFAULT_CAPACITY: u64 = 100u64
+
+/// Default RedisBloom scaling expansion factor (`2x` per new sub-filter).
+pub const BF_DEFAULT_EXPANSION: u32 = 2u32
+
+/// Hard Never-OOM byte ceiling for a single Cuckoo Filter bucket table (64 MiB).
+pub const MAX_CUCKOO_BYTES: u64 = 64u64 * 1024u64 * 1024u64
+
+/// Maximum slots per Cuckoo Filter bucket.
+pub const MAX_CUCKOO_BUCKET_SIZE: u16 = 256u16
+
+/// Maximum cuckoo kick iterations allowed on insert.
+pub const MAX_CUCKOO_ITERATIONS: u32 = 65_535u32
+
+/// Default Cuckoo Filter capacity when auto-created by `CF.ADD`/`CF.ADDNX`/`CF.INSERT`.
+pub const CF_DEFAULT_CAPACITY: u64 = 1024u64
+
+/// Default Cuckoo Filter bucket width (4 slots of 16-bit non-zero fingerprints).
+pub const CF_DEFAULT_BUCKET_SIZE: u16 = 4u16
+
+/// Default Cuckoo Filter max eviction kicks before declaring the filter full.
+pub const CF_DEFAULT_MAX_ITERATIONS: u32 = 500u32
+
+/// Base struct memory accounting overhead for Bloom and Cuckoo filters.
+priv const PF_BASE_MEM_BYTES: u64 = 64u64
+
+/// Per-layer struct memory accounting overhead for Scalable Bloom sub-filters.
+priv const BF_LAYER_OVERHEAD_BYTES: u64 = 48u64
+
+/// Deterministic non-zero initial xorshift64 seed for Cuckoo Filter eviction walks.
+priv const CF_DEFAULT_RNG_SEED: u64 = 0x517c_c1b7_2722_0a95u64
+
+/// Typed error returned by Scalable Bloom Filter and Cuckoo Filter operations.
+@derive(Copy, Eq, Show)
+pub enum FilterError {
+    FilterFull,
+    InvalidErrorRate,
+    InvalidCapacity,
+    InvalidExpansion,
+    InvalidBucketSize,
+    InvalidMaxIterations,
+    CorruptData,
+}
+
+/// Formats `err` into a RedisBloom-compatible RESP error message (without leading `-` / `\r\n`).
+pub fn filter_error_message(err: FilterError) -> str {
+    match err {
+        .FilterFull => "ERR non scaling filter is full",
+        .InvalidErrorRate => "ERR (0 < error rate range < 1)",
+        .InvalidCapacity => "ERR capacity should be larger than 0",
+        .InvalidExpansion => "ERR expansion should be greater or equal to 1",
+        .InvalidBucketSize => "ERR bucket size must be between 1 and 256",
+        .InvalidMaxIterations => "ERR max iterations must be between 1 and 65535",
+        .CorruptData => "ERR corrupt filter data",
+    }
+}
+
+/// Fast pure-Blood 128-bit hash `(h1, h2)` with `h2` forced odd so Kirsch-Mitzenmacher probes
+/// `h(i) = (h1 + i * h2) % m` never collapse to a single bit.
+@overflow(wrap)
+priv fn pf_hash128(item: [u8]) -> (u64, u64) {
+    let h1 = std.hash.wyhash(item, 0x9e37_79b9_7f4a_7c15u64)
+    let h2 = std.hash.wyhash(item, 0xbf58_476d_1ce4_e5b9u64) ^ std.hash.mix64(h1)
+    (h1, h2 | 1u64)
+}
+
+/// Deterministic xorshift64 PRNG step for reproducible VSR-replicated Cuckoo eviction kicks.
+@overflow(wrap)
+priv fn pf_xorshift64(mut state: u64) -> u64 {
+    let x = if state == 0u64 { CF_DEFAULT_RNG_SEED } else { state }
+    x = x ^ (x << 13u64)
+    x = x ^ (x >> 7u64)
+    x = x ^ (x << 17u64)
+    state = x
+    x
+}
+
+// ---------------------------------------------------------------------------
+// Scalable Bloom Filter (BF.*)
+// ---------------------------------------------------------------------------
+
+/// One bit-array sub-filter inside a Scalable Bloom Filter.
+@derive(Eq, Show)
+pub struct BloomLayer {
+    pub bits: Vec<u8>
+    pub num_bits: u64
+    pub num_hashes: u32
+    pub capacity: u64
+    pub inserted: u64
+}
+
+/// Scalable Bloom Filter (Almeida et al., 2007) with Kirsch-Mitzenmacher double hashing,
+/// geometric error-rate tightening (`r = 0.5`), optional non-scaling mode, and Never-OOM caps.
+@derive(Eq, Show)
+pub struct BloomFilter {
+    pub layers: Vec<BloomLayer>
+    pub error_rate: f64
+    pub expansion: u32
+    pub non_scaling: bool
+}
+
+/// Computes probe bit position `(h1 + i * h2) % num_bits` using wrapping 64-bit arithmetic.
+@overflow(wrap)
+priv fn bf_probe_bit(h1: u64, h2: u64, i: u32, num_bits: u64) -> u64 {
+    let combined = h1 + i.to_u64() * h2
+    combined % num_bits
+}
+
+/// Computes target false-positive probability for sub-filter `layer_idx`.
+/// Scalable filters tighten each layer geometrically (`p_i = error_rate * 0.5^(i + 1)`) so the
+/// infinite sum of per-layer false-positive rates stays bounded by `error_rate`.
+priv fn bf_layer_error_rate(base_error: f64, layer_idx: u64, non_scaling: bool) -> f64 {
+    if non_scaling {
+        return base_error
+    }
+    let p = base_error * 0.5f64
+    for _ in 0u64..layer_idx {
+        p = p * 0.5f64
+        if p <= 1e-15f64 {
+            return 1e-15f64
+        }
+    }
+    if p < 1e-15f64 { 1e-15f64 } else { p }
+}
+
+/// Allocates one `BloomLayer` sized for `capacity` and target `layer_error`, enforcing `max_bytes`.
+priv fn bf_layer_new(capacity: u64, layer_error: f64, max_bytes: u64) -> BloomLayer fails { FilterError } {
+    if capacity == 0u64 {
+        fail FilterError.InvalidCapacity
+    }
+    if !std.f64.is_finite(layer_error) || layer_error <= 0.0f64 || layer_error >= 1.0f64 {
+        fail FilterError.InvalidErrorRate
+    }
+    let ln2 = 0.6931471805599453f64
+    let ln2_sq = 0.4804530139182014f64
+    let raw_bits_f = std.f64.ceil((0.0f64 - (capacity.to_f64() * std.f64.ln(layer_error))) / ln2_sq)
+    let max_bits_f = (max_bytes * 8u64).to_f64()
+    if !std.f64.is_finite(raw_bits_f) || raw_bits_f > max_bits_f {
+        fail FilterError.FilterFull
+    }
+    let min_bits: u64 = if raw_bits_f < 64.0f64 { 64u64 } else { raw_bits_f.to_u64() }
+    let num_bytes = (min_bits + 7u64) / 8u64
+    if num_bytes > max_bytes {
+        fail FilterError.FilterFull
+    }
+    let num_bits = num_bytes * 8u64
+    let raw_k_f = std.f64.round((num_bits.to_f64() / capacity.to_f64()) * ln2)
+    let num_hashes: u32 = if raw_k_f < 1.0f64 {
+        1u32
+    } else if raw_k_f > 64.0f64 {
+        64u32
+    } else {
+        raw_k_f.to_u32()
+    }
+    BloomLayer {
+        bits: Vec.zeroed_u8(num_bytes),
+        num_bits,
+        num_hashes,
+        capacity,
+        inserted: 0u64,
+    }
+}
+
+priv fn bf_layer_exists(layer: BloomLayer, h1: u64, h2: u64) -> bool {
+    let m = layer.num_bits
+    let bits = layer.bits.view_of()
+    for i in 0u32..layer.num_hashes {
+        let bit_pos = bf_probe_bit(h1, h2, i, m)
+        let byte_idx = bit_pos >> 3u64
+        let mask: u8 = 1u8 << (bit_pos & 7u64).to_u8()
+        if (bits[byte_idx] & mask) == 0u8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn bf_layer_set(mut layer: BloomLayer, h1: u64, h2: u64) {
+    let m = layer.num_bits
+    for i in 0u32..layer.num_hashes {
+        let bit_pos = bf_probe_bit(h1, h2, i, m)
+        let byte_idx = bit_pos >> 3u64
+        let mask: u8 = 1u8 << (bit_pos & 7u64).to_u8()
+        let next = layer.bits[byte_idx] | mask
+        std.bytes.set_byte(mut layer.bits, byte_idx, next)
+    }
+    layer.inserted += 1u64
+}
+
+priv fn bf_total_bit_bytes(bf: BloomFilter) -> u64 {
+    let total: u64 = 0u64
+    for i in 0u64..bf.layers.len() {
+        total += bf.layers[i].bits.len()
+    }
+    total
+}
+
+/// Creates a new Scalable Bloom Filter with explicit `error_rate`, `capacity`, `expansion`, and `non_scaling`.
+/// Fails closed with `FilterError` on invalid parameters or Never-OOM budget overflow.
+pub fn BloomFilter.new(
+    error_rate: f64,
+    capacity: u64,
+    expansion: u32,
+    non_scaling: bool,
+) -> BloomFilter fails { FilterError } {
+    if !std.f64.is_finite(error_rate) || error_rate <= 0.0f64 || error_rate >= 1.0f64 {
+        fail FilterError.InvalidErrorRate
+    }
+    if capacity == 0u64 {
+        fail FilterError.InvalidCapacity
+    }
+    if !non_scaling && expansion == 0u32 {
+        fail FilterError.InvalidExpansion
+    }
+    let layer0_err = bf_layer_error_rate(error_rate, 0u64, non_scaling)
+    let layer0 = bf_layer_new(capacity, layer0_err, MAX_BLOOM_BYTES)?
+    let layers: Vec<BloomLayer> = Vec.with_capacity<BloomLayer>(1u64)
+    layers.push(move layer0)
+    BloomFilter {
+        layers: move layers,
+        error_rate,
+        expansion: if non_scaling { 0u32 } else { expansion },
+        non_scaling,
+    }
+}
+
+/// Creates a Scalable Bloom Filter with RedisBloom defaults (`error_rate = 0.01`, `capacity = 100`, `expansion = 2`).
+pub fn BloomFilter.default_new() -> BloomFilter {
+    try {
+        BloomFilter.new(BF_DEFAULT_ERROR_RATE, BF_DEFAULT_CAPACITY, BF_DEFAULT_EXPANSION, false)?
+    } catch {
+        FilterError.FilterFull
+        | FilterError.InvalidErrorRate
+        | FilterError.InvalidCapacity
+        | FilterError.InvalidExpansion
+        | FilterError.InvalidBucketSize
+        | FilterError.InvalidMaxIterations
+        | FilterError.CorruptData => {
+            let layers: Vec<BloomLayer> = []
+            layers.push(BloomLayer {
+                bits: Vec.zeroed_u8(128u64),
+                num_bits: 1024u64,
+                num_hashes: 7u32,
+                capacity: BF_DEFAULT_CAPACITY,
+                inserted: 0u64,
+            })
+            BloomFilter {
+                layers: move layers,
+                error_rate: BF_DEFAULT_ERROR_RATE,
+                expansion: BF_DEFAULT_EXPANSION,
+                non_scaling: false,
+            }
+        },
+    }
+}
+
+/// Tests whether `item` may exist in any sub-filter layer (`false` guarantees non-membership).
+pub fn BloomFilter.exists(bf: BloomFilter, item: [u8]) -> bool {
+    let hashes = pf_hash128(item)
+    let h1 = hashes.0
+    let h2 = hashes.1
+    for i in 0u64..bf.layers.len() {
+        if bf_layer_exists(bf.layers[i], h1, h2) {
+            return true
+        }
+    }
+    false
+}
+
+/// Adds `item` to `bf`, auto-scaling with a tighter sub-filter layer when capacity is reached.
+/// Returns `true` if `item` was newly inserted, `false` if it already existed in some layer,
+/// or fails `FilterError.FilterFull` if `non_scaling` or Never-OOM limits prevent growth.
+pub fn BloomFilter.add(mut bf: BloomFilter, item: [u8]) -> bool fails { FilterError } {
+    let hashes = pf_hash128(item)
+    let h1 = hashes.0
+    let h2 = hashes.1
+    let n_layers = bf.layers.len()
+    for i in 0u64..n_layers {
+        if bf_layer_exists(bf.layers[i], h1, h2) {
+            return false
+        }
+    }
+
+    let active_idx = n_layers - 1u64
+    if bf.layers[active_idx].inserted >= bf.layers[active_idx].capacity {
+        if bf.non_scaling || n_layers >= MAX_BLOOM_LAYERS {
+            fail FilterError.FilterFull
+        }
+        let prev_cap = bf.layers[active_idx].capacity
+        let exp = bf.expansion.to_u64()
+        if exp == 0u64 || prev_cap > std.u64.MAX / exp {
+            fail FilterError.FilterFull
+        }
+        let next_cap = prev_cap * exp
+        let used_bytes = bf_total_bit_bytes(bf)
+        if used_bytes >= MAX_BLOOM_BYTES {
+            fail FilterError.FilterFull
+        }
+        let avail_bytes = MAX_BLOOM_BYTES - used_bytes
+        let next_err = bf_layer_error_rate(bf.error_rate, n_layers, false)
+        let next_layer = bf_layer_new(next_cap, next_err, avail_bytes)?
+        bf.layers.push(move next_layer)
+        active_idx = n_layers
+    }
+
+    bf_layer_set(mut bf.layers[active_idx], h1, h2)
+    true
+}
+
+/// Returns total tracked unique insertions across all sub-filter layers (`BF.CARD`).
+pub fn BloomFilter.card(bf: BloomFilter) -> u64 {
+    let total: u64 = 0u64
+    for i in 0u64..bf.layers.len() {
+        total += bf.layers[i].inserted
+    }
+    total
+}
+
+/// Returns total logical capacity summed across all sub-filter layers.
+pub fn BloomFilter.total_capacity(bf: BloomFilter) -> u64 {
+    let total: u64 = 0u64
+    for i in 0u64..bf.layers.len() {
+        total += bf.layers[i].capacity
+    }
+    total
+}
+
+/// Returns approximate memory footprint of `bf` in bytes.
+pub fn BloomFilter.mem_bytes(bf: BloomFilter) -> u64 {
+    let total: u64 = PF_BASE_MEM_BYTES
+    for i in 0u64..bf.layers.len() {
+        total += BF_LAYER_OVERHEAD_BYTES + bf.layers[i].bits.len()
+    }
+    total
+}
+
+/// Serializes `bf` into compact versioned binary format (`"SLBF"` + version 1) into `out`.
+pub fn BloomFilter.encode_bin(bf: BloomFilter, mut out: std.bytes.Bytes) {
+    out.push_bytes(b"SLBF")
+    out.push_byte(1u8)
+    out.push_u64_le(std.f64.to_bits(bf.error_rate))
+    out.push_u32_le(bf.expansion)
+    out.push_byte(if bf.non_scaling { 1u8 } else { 0u8 })
+    out.push_u32_le(bf.layers.len().to_u32())
+    for i in 0u64..bf.layers.len() {
+        out.push_u64_le(bf.layers[i].num_bits)
+        out.push_u32_le(bf.layers[i].num_hashes)
+        out.push_u64_le(bf.layers[i].capacity)
+        out.push_u64_le(bf.layers[i].inserted)
+        let bits = bf.layers[i].bits.view_of()
+        out.push_u64_le(bits.len())
+        out.push_bytes(bits)
+    }
+}
+
+/// Decodes one `BloomFilter` starting at `buf[off..]`, advancing `off` only on success.
+/// Fails closed (returns `.None`) on invalid magic/version, truncation, or Never-OOM bound violation.
+pub fn BloomFilter.decode_bin(buf: [u8], mut off: u64) -> Option<BloomFilter> {
+    if off > buf.len() {
+        return .None
+    }
+    let r = std.bytes.Reader.new(buf[off..buf.len()])
+    let .Some(magic) = r.take(4u64) else { return .None }
+    if !std.bytes.eq(magic, b"SLBF") {
+        return .None
+    }
+    let .Some(ver) = r.u8() else { return .None }
+    if ver != 1u8 {
+        return .None
+    }
+    let .Some(err_bits) = r.u64_le() else { return .None }
+    let error_rate = std.f64.from_bits(err_bits)
+    if !std.f64.is_finite(error_rate) || error_rate <= 0.0f64 || error_rate >= 1.0f64 {
+        return .None
+    }
+    let .Some(expansion) = r.u32_le() else { return .None }
+    let .Some(ns_byte) = r.u8() else { return .None }
+    if ns_byte > 1u8 {
+        return .None
+    }
+    let non_scaling = ns_byte == 1u8
+    if !non_scaling && expansion == 0u32 {
+        return .None
+    }
+    let .Some(num_layers_u32) = r.u32_le() else { return .None }
+    let num_layers = num_layers_u32.to_u64()
+    if num_layers == 0u64 || num_layers > MAX_BLOOM_LAYERS {
+        return .None
+    }
+
+    let layers: Vec<BloomLayer> = Vec.with_capacity<BloomLayer>(num_layers)
+    let total_bytes: u64 = 0u64
+    for _ in 0u64..num_layers {
+        let .Some(num_bits) = r.u64_le() else { return .None }
+        let .Some(num_hashes) = r.u32_le() else { return .None }
+        let .Some(capacity) = r.u64_le() else { return .None }
+        let .Some(inserted) = r.u64_le() else { return .None }
+        let .Some(bits_len) = r.u64_le() else { return .None }
+        if bits_len == 0u64 || bits_len > MAX_BLOOM_BYTES || total_bytes > MAX_BLOOM_BYTES - bits_len {
+            return .None
+        }
+        if num_bits == 0u64 || num_bits > bits_len * 8u64 {
+            return .None
+        }
+        if num_hashes == 0u32 || num_hashes > 64u32 || capacity == 0u64 {
+            return .None
+        }
+        if r.remaining() < bits_len {
+            return .None
+        }
+        let .Some(raw_bits) = r.take(bits_len) else { return .None }
+        total_bytes += bits_len
+        layers.push(BloomLayer {
+            bits: std.slice.to_vec(raw_bits),
+            num_bits,
+            num_hashes,
+            capacity,
+            inserted,
+        })
+    }
+
+    off += r.pos()
+    .Some(BloomFilter {
+        layers: move layers,
+        error_rate,
+        expansion,
+        non_scaling,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Bloom Filter RESP Command Helpers (`BF.*`)
+// ---------------------------------------------------------------------------
+
+/// `BF.RESERVE key error_rate capacity [EXPANSION expansion] [NONSCALING]`
+pub fn bf_cmd_reserve(mut bf_opt: Option<BloomFilter>, args: [Vec<u8>], mut out: std.bytes.Bytes) -> bool {
+    if args.len() < 4u64 {
+        resp_write_error(mut out, "ERR wrong number of arguments for 'BF.RESERVE' command")
+        return false
+    }
+    if bf_opt.is_some() {
+        resp_write_error(mut out, "ERR item exists")
+        return false
+    }
+    let .Ok(error_rate) = (try parse_f64_bytes(args[2u64].view_of())) else {
+        resp_write_error(mut out, "ERR bad error rate")
+        return false
+    }
+    let .Ok(capacity) = (try parse_u64_bytes(args[3u64].view_of())) else {
+        resp_write_error(mut out, "ERR bad capacity")
+        return false
+    }
+
+    let expansion: u32 = BF_DEFAULT_EXPANSION
+    let non_scaling: bool = false
+    let idx: u64 = 4u64
+    while idx < args.len() {
+        if cmd_eq_ascii(args[idx].view_of(), "EXPANSION") {
+            if idx + 1u64 >= args.len() {
+                resp_write_error(mut out, "ERR syntax error")
+                return false
+            }
+            let .Ok(exp_u64) = (try parse_u64_bytes(args[idx + 1u64].view_of())) else {
+                resp_write_error(mut out, "ERR bad expansion")
+                return false
+            }
+            if exp_u64 == 0u64 || exp_u64 > std.u32.MAX_U64 {
+                resp_write_error(mut out, filter_error_message(FilterError.InvalidExpansion))
+                return false
+            }
+            expansion = exp_u64.to_u32()
+            idx += 2u64
+        } else if cmd_eq_ascii(args[idx].view_of(), "NONSCALING") {
+            non_scaling = true
+            idx += 1u64
+        } else {
+            resp_write_error(mut out, "ERR syntax error")
+            return false
+        }
+    }
+
+    let bf = try {
+        BloomFilter.new(error_rate, capacity, expansion, non_scaling)?
+    } catch {
+        err => {
+            resp_write_error(mut out, filter_error_message(err))
+            return false
+        },
+    }
+    bf_opt = .Some(move bf)
+    resp_write_ok(mut out)
+    true
+}
+
+/// `BF.ADD key item`
+pub fn bf_cmd_add(mut bf_opt: Option<BloomFilter>, args: [Vec<u8>], mut out: std.bytes.Bytes) -> bool {
+    if args.len() != 3u64 {
+        resp_write_error(mut out, "ERR wrong number of arguments for 'BF.ADD' command")
+        return false
+    }
+    let created = bf_opt.is_none()
+    let cur = std.mem.replace(mut bf_opt, Option<BloomFilter>.None)
+    let bf = match move cur {
+        .Some(existing) => move existing,
+        .None => BloomFilter.default_new(),
+    }
+    let res = try bf.add(args[2u64].view_of())
+    bf_opt = .Some(move bf)
+    match res {
+        .Ok(added) => {
+            resp_write_int(mut out, if added { 1i64 } else { 0i64 })
+            created || added
+        },
+        .Err(err) => {
+            resp_write_error(mut out, filter_error_message(err))
+            created
+        },
+    }
+}
+
+/// `BF.MADD key item [item ...]`
+pub fn bf_cmd_madd(mut bf_opt: Option<BloomFilter>, args: [Vec<u8>], mut out: std.bytes.Bytes) -> bool {
+    if args.len() < 3u64 {
+        resp_write_error(mut out, "ERR wrong number of arguments for 'BF.MADD' command")
+        return false
+    }
+    let created = bf_opt.is_none()
+    let cur = std.mem.replace(mut bf_opt, Option<BloomFilter>.None)
+    let bf = match move cur {
+        .Some(existing) => move existing,
+        .None => BloomFilter.default_new(),
+    }
+    let count = args.len() - 2u64
+    resp_write_array_header(mut out, count)
+    let any_added: bool = false
+    for i in 2u64..args.len() {
+        match (try bf.add(args[i].view_of())) {
+            .Ok(added) => {
+                if added {
+                    any_added = true
+                }
+                resp_write_int(mut out, if added { 1i64 } else { 0i64 })
+            },
+            .Err(err) => resp_write_error(mut out, filter_error_message(err)),
+        }
+    }
+    bf_opt = .Some(move bf)
+    created || any_added
+}
+
+/// `BF.EXISTS key item`
+pub fn bf_cmd_exists(bf_opt: Option<BloomFilter>, args: [Vec<u8>], mut out: std.bytes.Bytes) {
+    if args.len() != 3u64 {
+        resp_write_error(mut out, "ERR wrong number of arguments for 'BF.EXISTS' command")
+        return
+    }
+    match bf_opt {
+        .None => resp_write_int(mut out, 0i64),
+        .Some(bf) => {
+            let found = bf.exists(args[2u64].view_of())
+            resp_write_int(mut out, if found { 1i64 } else { 0i64 })
+        },
+    }
+}
+
+/// `BF.MEXISTS key item [item ...]`
+pub fn bf_cmd_mexists(bf_opt: Option<BloomFilter>, args: [Vec<u8>], mut out: std.bytes.Bytes) {
+    if args.len() < 3u64 {
+        resp_write_error(mut out, "ERR wrong number of arguments for 'BF.MEXISTS' command")
+        return
+    }
+    let count = args.len() - 2u64
+    resp_write_array_header(mut out, count)
+    match bf_opt {
+        .None => {
+            for _ in 0u64..count {
+                resp_write_int(mut out, 0i64)
+            }
+        },
+        .Some(bf) => {
+            for i in 2u64..args.len() {
+                let found = bf.exists(args[i].view_of())
+                resp_write_int(mut out, if found { 1i64 } else { 0i64 })
+            }
+        },
+    }
+}
+
+/// `BF.INSERT key [CAPACITY cap] [ERROR err] [EXPANSION exp] [NOCREATE] [NONSCALING] ITEMS item [item ...]`
+pub fn bf_cmd_insert(mut bf_opt: Option<BloomFilter>, args: [Vec<u8>], mut out: std.bytes.Bytes) -> bool {
+    if args.len() < 4u64 {
+        resp_write_error(mut out, "ERR wrong number of arguments for 'BF.INSERT' command")
+        return false
+    }
+    let capacity: u64 = BF_DEFAULT_CAPACITY
+    let error_rate: f64 = BF_DEFAULT_ERROR_RATE
+    let expansion: u32 = BF_DEFAULT_EXPANSION
+    let nocreate: bool = false
+    let non_scaling: bool = false
+    let items_start: Option<u64> = .None
+
+    let idx: u64 = 2u64
+    while idx < args.len() {
+        let tok = args[idx].view_of()
+        if cmd_eq_ascii(tok, "ITEMS") {
+            items_start = .Some(idx + 1u64)
+            break
+        } else if cmd_eq_ascii(tok, "CAPACITY") {
+            if idx + 1u64 >= args.len() {
+                resp_write_error(mut out, "ERR syntax error")
+                return false
+            }
+            let .Ok(v) = (try parse_u64_bytes(args[idx + 1u64].view_of())) else {
+                resp_write_error(mut out, "ERR bad capacity")
+                return false
+            }
+            capacity = v
+            idx += 2u64
+        } else if cmd_eq_ascii(tok, "ERROR") {
+            if idx + 1u64 >= args.len() {
+                resp_write_error(mut out, "ERR syntax error")
+                return false
+            }
+            let .Ok(v) = (try parse_f64_bytes(args[idx + 1u64].view_of())) else {
+                resp_write_error(mut out, "ERR bad error rate")
+                return false
+            }
+            error_rate = v
+            idx += 2u64
+        } else if cmd_eq_ascii(tok, "EXPANSION") {
+            if idx + 1u64 >= args.len() {
+                resp_write_error(mut out, "ERR syntax error")
+                return false
+            }
+            let .Ok(v) = (try parse_u64_bytes(args[idx + 1u64].view_of())) else {
+                resp_write_error(mut out, "ERR bad expansion")
+                return false
+            }
+            if v == 0u64 || v > std.u32.MAX_U64 {
+                resp_write_error(mut out, filter_error_message(FilterError.InvalidExpansion))
+                return false
+            }
+            expansion = v.to_u32()
+            idx += 2u64
+        } else if cmd_eq_ascii(tok, "NOCREATE") {
+            nocreate = true
+            idx += 1u64
+        } else if cmd_eq_ascii(tok, "NONSCALING") {
+            non_scaling = true
+            idx += 1u64
+        } else {
+            resp_write_error(mut out, "ERR syntax error")
+            return false
+        }
+    }
+
+    let .Some(start) = items_start else {
+        resp_write_error(mut out, "ERR syntax error")
+        return false
+    }
+    if start >= args.len() {
+        resp_write_error(mut out, "ERR wrong number of arguments for 'BF.INSERT' command")
+        return false
+    }
+
+    let created = bf_opt.is_none()
+    if created && nocreate {
+        resp_write_error(mut out, "ERR not found")
+        return false
+    }
+
+    let cur = std.mem.replace(mut bf_opt, Option<BloomFilter>.None)
+    let bf = match move cur {
+        .Some(existing) => move existing,
+        .None => try {
+            BloomFilter.new(error_rate, capacity, expansion, non_scaling)?
+        } catch {
+            err => {
+                resp_write_error(mut out, filter_error_message(err))
+                return false
+            },
+        },
+    }
+
+    let count = args.len() - start
+    resp_write_array_header(mut out, count)
+    let any_added: bool = false
+    for i in start..args.len() {
+        match (try bf.add(args[i].view_of())) {
+            .Ok(added) => {
+                if added {
+                    any_added = true
+                }
+                resp_write_int(mut out, if added { 1i64 } else { 0i64 })
+            },
+            .Err(err) => resp_write_error(mut out, filter_error_message(err)),
+        }
+    }
+    bf_opt = .Some(move bf)
+    created || any_added
+}
+
+/// `BF.INFO key [CAPACITY | SIZE | FILTERS | ITEMS | EXPANSION]`
+pub fn bf_cmd_info(bf_opt: Option<BloomFilter>, args: [Vec<u8>], mut out: std.bytes.Bytes) {
+    if args.len() != 2u64 && args.len() != 3u64 {
+        resp_write_error(mut out, "ERR wrong number of arguments for 'BF.INFO' command")
+        return
+    }
+    let .Some(bf) = bf_opt else {
+        resp_write_error(mut out, "ERR not found")
+        return
+    }
+    if args.len() == 3u64 {
+        let field = args[2u64].view_of()
+        if cmd_eq_ascii(field, "CAPACITY") {
+            resp_write_int(mut out, bf.total_capacity().to_i64())
+        } else if cmd_eq_ascii(field, "SIZE") {
+            resp_write_int(mut out, bf.mem_bytes().to_i64())
+        } else if cmd_eq_ascii(field, "FILTERS") {
+            resp_write_int(mut out, bf.layers.len().to_i64())
+        } else if cmd_eq_ascii(field, "ITEMS") {
+            resp_write_int(mut out, bf.card().to_i64())
+        } else if cmd_eq_ascii(field, "EXPANSION") {
+            if bf.non_scaling {
+                resp_write_null(mut out, false)
+            } else {
+                resp_write_int(mut out, bf.expansion.to_i64())
+            }
+        } else {
+            resp_write_error(mut out, "ERR invalid information value")
+        }
+        return
+    }
+    resp_write_array_header(mut out, 10u64)
+    resp_write_bulk_str(mut out, "Capacity")
+    resp_write_int(mut out, bf.total_capacity().to_i64())
+    resp_write_bulk_str(mut out, "Size")
+    resp_write_int(mut out, bf.mem_bytes().to_i64())
+    resp_write_bulk_str(mut out, "Number of filters")
+    resp_write_int(mut out, bf.layers.len().to_i64())
+    resp_write_bulk_str(mut out, "Number of items inserted")
+    resp_write_int(mut out, bf.card().to_i64())
+    resp_write_bulk_str(mut out, "Expansion rate")
+    if bf.non_scaling {
+        resp_write_null(mut out, false)
+    } else {
+        resp_write_int(mut out, bf.expansion.to_i64())
+    }
+}
+
+/// `BF.CARD key`
+pub fn bf_cmd_card(bf_opt: Option<BloomFilter>, args: [Vec<u8>], mut out: std.bytes.Bytes) {
+    if args.len() != 2u64 {
+        resp_write_error(mut out, "ERR wrong number of arguments for 'BF.CARD' command")
+        return
+    }
+    match bf_opt {
+        .None => resp_write_int(mut out, 0i64),
+        .Some(bf) => resp_write_int(mut out, bf.card().to_i64()),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Cuckoo Filter (CF.*)
+// ---------------------------------------------------------------------------
+
+/// Native Cuckoo Filter (Fan et al., CoNEXT 2014) storing 16-bit non-zero fingerprints (`0` = empty)
+/// in power-of-two buckets with self-inverting alternate index `i2 = (i1 ^ hash(fp)) & (num_buckets - 1)`
+/// and atomic kick rollback on capacity exhaustion so zero existing items are ever dropped.
+@derive(Eq, Show)
+pub struct CuckooFilter {
+    pub buckets: Vec<u16>
+    pub bucket_size: u16
+    pub max_iterations: u32
+    pub num_buckets: u64
+    pub count: u64
+    pub num_deletes: u64
+    pub rng_state: u64
+}
+
+/// Extracts a 16-bit non-zero fingerprint (`1..=65535`; `0` is reserved for empty slots).
+priv fn cf_fingerprint(h2: u64) -> u16 {
+    let fp = (h2 & 0xffffu64).to_u16()
+    if fp == 0u16 { 1u16 } else { fp }
+}
+
+/// Avalanche hash of a 16-bit fingerprint with bit 0 set so `i2 != i1` whenever `num_buckets >= 2`.
+@overflow(wrap)
+priv fn cf_fp_hash(fp: u16) -> u64 {
+    let h = std.hash.mix64(fp.to_u64() * 0x5bd1_e995_5bd1_e995u64)
+    h | 1u64
+}
+
+/// Self-inverting alternate bucket index `i2 = (i1 ^ hash(fp)) & (num_buckets - 1)`.
+priv fn cf_alt_index(idx: u64, fp: u16, num_buckets: u64) -> u64 {
+    (idx ^ cf_fp_hash(fp)) & (num_buckets - 1u64)
+}
+
+/// Computes `(i1, i2, fp)` for `item` against a power-of-two `num_buckets`.
+priv fn cf_locate(item: [u8], num_buckets: u64) -> (u64, u64, u16) {
+    let hashes = pf_hash128(item)
+    let fp = cf_fingerprint(hashes.1)
+    let i1 = hashes.0 & (num_buckets - 1u64)
+    let i2 = cf_alt_index(i1, fp, num_buckets)
+    (i1, i2, fp)
+}
+
+priv fn cf_bucket_has(cf: CuckooFilter, bucket_idx: u64, fp: u16) -> bool {
+    let bs = cf.bucket_size.to_u64()
+    let base = bucket_idx * bs
+    for s in 0u64..bs {
+        if cf.buckets[base + s] == fp {
+            return true
+        }
+    }
+    false
+}
+
+priv fn cf_bucket_count(cf: CuckooFilter, bucket_idx: u64, fp: u16) -> u64 {
+    let bs = cf.bucket_size.to_u64()
+    let base = bucket_idx * bs
+    let hits: u64 = 0u64
+    for s in 0u64..bs {
+        if cf.buckets[base + s] == fp {
+            hits += 1u64
+        }
+    }
+    hits
+}
+
+priv fn cf_bucket_insert(mut cf: CuckooFilter, bucket_idx: u64, fp: u16) -> bool {
+    let bs = cf.bucket_size.to_u64()
+    let base = bucket_idx * bs
+    for s in 0u64..bs {
+        if cf.buckets[base + s] == 0u16 {
+            cf.buckets[base + s] = fp
+            return true
+        }
+    }
+    false
+}
+
+priv fn cf_bucket_delete(mut cf: CuckooFilter, bucket_idx: u64, fp: u16) -> bool {
+    let bs = cf.bucket_size.to_u64()
+    let base = bucket_idx * bs
+    for s in 0u64..bs {
+        if cf.buckets[base + s] == fp {
+            cf.buckets[base + s] = 0u16
+            return true
+        }
+    }
+    false
+}
+
+/// Allocates a new Cuckoo Filter sized for `capacity`, `bucket_size`, and `max_iterations`.
+/// Rounds `num_buckets` to a power of two (`>= 2`) with ~10% load headroom and Never-OOM bounds.
+pub fn CuckooFilter.new(
+    capacity: u64,
+    bucket_size: u16,
+    max_iterations: u32,
+) -> CuckooFilter fails { FilterError } {
+    if capacity == 0u64 {
+        fail FilterError.InvalidCapacity
+    }
+    if bucket_size == 0u16 || bucket_size > MAX_CUCKOO_BUCKET_SIZE {
+        fail FilterError.InvalidBucketSize
+    }
+    if max_iterations == 0u32 || max_iterations > MAX_CUCKOO_ITERATIONS {
+        fail FilterError.InvalidMaxIterations
+    }
+    let bs = bucket_size.to_u64()
+    let max_buckets = MAX_CUCKOO_BYTES / (bs * 2u64)
+    let denom = bs * 9u64
+    if capacity > (std.u64.MAX - denom) / 10u64 {
+        fail FilterError.InvalidCapacity
+    }
+    let min_buckets = (capacity * 10u64 + denom - 1u64) / denom
+    let nb: u64 = 2u64
+    while nb < min_buckets {
+        if nb > max_buckets / 2u64 {
+            fail FilterError.InvalidCapacity
+        }
+        nb = nb << 1u64
+    }
+    if nb > max_buckets {
+        fail FilterError.InvalidCapacity
+    }
+    let total_slots = nb * bs
+    let buckets: Vec<u16> = Vec.with_capacity<u16>(total_slots)
+    for _ in 0u64..total_slots {
+        buckets.push(0u16)
+    }
+    CuckooFilter {
+        buckets: move buckets,
+        bucket_size,
+        max_iterations,
+        num_buckets: nb,
+        count: 0u64,
+        num_deletes: 0u64,
+        rng_state: CF_DEFAULT_RNG_SEED,
+    }
+}
+
+/// Creates a Cuckoo Filter with RedisBloom defaults (`capacity = 1024`, `bucket_size = 4`, `max_iterations = 500`).
+pub fn CuckooFilter.default_new() -> CuckooFilter {
+    try {
+        CuckooFilter.new(CF_DEFAULT_CAPACITY, CF_DEFAULT_BUCKET_SIZE, CF_DEFAULT_MAX_ITERATIONS)?
+    } catch {
+        FilterError.FilterFull
+        | FilterError.InvalidErrorRate
+        | FilterError.InvalidCapacity
+        | FilterError.InvalidExpansion
+        | FilterError.InvalidBucketSize
+        | FilterError.InvalidMaxIterations
+        | FilterError.CorruptData => {
+            let buckets: Vec<u16> = Vec.with_capacity<u16>(1024u64)
+            for _ in 0u64..1024u64 {
+                buckets.push(0u16)
+            }
+            CuckooFilter {
+                buckets: move buckets,
+                bucket_size: CF_DEFAULT_BUCKET_SIZE,
+                max_iterations: CF_DEFAULT_MAX_ITERATIONS,
+                num_buckets: 256u64,
+                count: 0u64,
+                num_deletes: 0u64,
+                rng_state: CF_DEFAULT_RNG_SEED,
+            }
+        },
+    }
+}
+
+/// Inserts `item` into `cf` (allowing duplicates, matching RedisBloom `CF.ADD`).
+/// Returns `true` on success or `false` if full (with atomic kick rollback preserving all prior items).
+pub fn CuckooFilter.add(mut cf: CuckooFilter, item: [u8]) -> bool {
+    let loc = cf_locate(item, cf.num_buckets)
+    let i1 = loc.0
+    let i2 = loc.1
+    let fp = loc.2
+    if cf_bucket_insert(mut cf, i1, fp) {
+        cf.count += 1u64
+        return true
+    }
+    if cf_bucket_insert(mut cf, i2, fp) {
+        cf.count += 1u64
+        return true
+    }
+
+    let bs = cf.bucket_size.to_u64()
+    let kicks: Vec<(u64, u16)> = Vec.with_capacity<(u64, u16)>(cf.max_iterations.to_u64())
+    let cur_idx = if (pf_xorshift64(mut cf.rng_state) & 1u64) == 0u64 { i1 } else { i2 }
+    let cur_fp = fp
+    let inserted: bool = for _ in 0u32..cf.max_iterations {
+        let slot_off = pf_xorshift64(mut cf.rng_state) % bs
+        let pos = cur_idx * bs + slot_off
+        let evicted = cf.buckets[pos]
+        kicks.push((pos, evicted))
+        cf.buckets[pos] = cur_fp
+        cur_fp = evicted
+        cur_idx = cf_alt_index(cur_idx, cur_fp, cf.num_buckets)
+        if cf_bucket_insert(mut cf, cur_idx, cur_fp) {
+            break true
+        }
+    } else {
+        false
+    }
+    if inserted {
+        cf.count += 1u64
+        return true
+    }
+    // Atomic rollback: restore every modified slot in reverse order so zero items are lost.
+    let k = kicks.len()
+    while k > 0u64 {
+        k -= 1u64
+        let rec = kicks[k]
+        cf.buckets[rec.0] = rec.1
+    }
+    false
+}
+
+/// Inserts `item` only if it does not already exist in `cf` (`CF.ADDNX`).
+pub fn CuckooFilter.add_nx(mut cf: CuckooFilter, item: [u8]) -> bool {
+    if cf.exists(item) {
+        return false
+    }
+    cf.add(item)
+}
+
+/// Returns `true` if `item`'s fingerprint is present in either candidate bucket.
+pub fn CuckooFilter.exists(cf: CuckooFilter, item: [u8]) -> bool {
+    let loc = cf_locate(item, cf.num_buckets)
+    cf_bucket_has(cf, loc.0, loc.2) || cf_bucket_has(cf, loc.1, loc.2)
+}
+
+/// Returns estimated occurrence count of `item` across its two candidate buckets (`CF.COUNT`).
+pub fn CuckooFilter.count_item(cf: CuckooFilter, item: [u8]) -> u64 {
+    let loc = cf_locate(item, cf.num_buckets)
+    let c = cf_bucket_count(cf, loc.0, loc.2)
+    if loc.1 != loc.0 {
+        c + cf_bucket_count(cf, loc.1, loc.2)
+    } else {
+        c
+    }
+}
+
+/// Deletes one occurrence of `item`'s fingerprint from `cf` (`CF.DEL`).
+pub fn CuckooFilter.del(mut cf: CuckooFilter, item: [u8]) -> bool {
+    let loc = cf_locate(item, cf.num_buckets)
+    if cf_bucket_delete(mut cf, loc.0, loc.2) || cf_bucket_delete(mut cf, loc.1, loc.2) {
+        if cf.count > 0u64 {
+            cf.count -= 1u64
+        }
+        cf.num_deletes += 1u64
+        return true
+    }
+    false
+}
+
+/// Returns approximate memory usage of `cf` in bytes.
+pub fn CuckooFilter.mem_bytes(cf: CuckooFilter) -> u64 {
+    PF_BASE_MEM_BYTES + cf.buckets.len() * 2u64
+}
+
+/// Serializes `cf` into compact versioned binary format (`"SLCF"` + version 1) into `out`.
+pub fn CuckooFilter.encode_bin(cf: CuckooFilter, mut out: std.bytes.Bytes) {
+    out.push_bytes(b"SLCF")
+    out.push_byte(1u8)
+    out.push_u16_le(cf.bucket_size)
+    out.push_u32_le(cf.max_iterations)
+    out.push_u64_le(cf.num_buckets)
+    out.push_u64_le(cf.count)
+    out.push_u64_le(cf.num_deletes)
+    out.push_u64_le(cf.rng_state)
+    for i in 0u64..cf.buckets.len() {
+        out.push_u16_le(cf.buckets[i])
+    }
+}
+
+/// Decodes one `CuckooFilter` starting at `buf[off..]`, advancing `off` only on success.
+/// Fails closed (returns `.None`) on invalid magic/version, non-power-of-two buckets, truncation,
+/// or Never-OOM bound violation.
+pub fn CuckooFilter.decode_bin(buf: [u8], mut off: u64) -> Option<CuckooFilter> {
+    if off > buf.len() {
+        return .None
+    }
+    let r = std.bytes.Reader.new(buf[off..buf.len()])
+    let .Some(magic) = r.take(4u64) else { return .None }
+    if !std.bytes.eq(magic, b"SLCF") {
+        return .None
+    }
+    let .Some(ver) = r.u8() else { return .None }
+    if ver != 1u8 {
+        return .None
+    }
+    let .Some(bucket_size) = r.u16_le() else { return .None }
+    let .Some(max_iterations) = r.u32_le() else { return .None }
+    let .Some(num_buckets) = r.u64_le() else { return .None }
+    let .Some(count) = r.u64_le() else { return .None }
+    let .Some(num_deletes) = r.u64_le() else { return .None }
+    let .Some(rng_state) = r.u64_le() else { return .None }
+
+    if bucket_size == 0u16 || bucket_size > MAX_CUCKOO_BUCKET_SIZE {
+        return .None
+    }
+    if max_iterations == 0u32 || max_iterations > MAX_CUCKOO_ITERATIONS {
+        return .None
+    }
+    if num_buckets < 2u64 || (num_buckets & (num_buckets - 1u64)) != 0u64 {
+        return .None
+    }
+    let bs = bucket_size.to_u64()
+    if num_buckets > (MAX_CUCKOO_BYTES / 2u64) / bs {
+        return .None
+    }
+    let total_slots = num_buckets * bs
+    if count > total_slots {
+        return .None
+    }
+    if r.remaining() < total_slots * 2u64 {
+        return .None
+    }
+    let buckets: Vec<u16> = Vec.with_capacity<u16>(total_slots)
+    for _ in 0u64..total_slots {
+        let .Some(fp) = r.u16_le() else { return .None }
+        buckets.push(fp)
+    }
+    off += r.pos()
+    .Some(CuckooFilter {
+        buckets: move buckets,
+        bucket_size,
+        max_iterations,
+        num_buckets,
+        count,
+        num_deletes,
+        rng_state,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Cuckoo Filter RESP Command Helpers (`CF.*`)
+// ---------------------------------------------------------------------------
+
+/// `CF.RESERVE key capacity [BUCKETSIZE bucketsize] [MAXITERATIONS maxiterations] [EXPANSION expansion]`
+pub fn cf_cmd_reserve(mut cf_opt: Option<CuckooFilter>, args: [Vec<u8>], mut out: std.bytes.Bytes) -> bool {
+    if args.len() < 3u64 {
+        resp_write_error(mut out, "ERR wrong number of arguments for 'CF.RESERVE' command")
+        return false
+    }
+    if cf_opt.is_some() {
+        resp_write_error(mut out, "ERR item exists")
+        return false
+    }
+    let .Ok(capacity) = (try parse_u64_bytes(args[2u64].view_of())) else {
+        resp_write_error(mut out, "ERR bad capacity")
+        return false
+    }
+    let bucket_size: u16 = CF_DEFAULT_BUCKET_SIZE
+    let max_iterations: u32 = CF_DEFAULT_MAX_ITERATIONS
+    let idx: u64 = 3u64
+    while idx < args.len() {
+        let tok = args[idx].view_of()
+        if cmd_eq_ascii(tok, "BUCKETSIZE") {
+            if idx + 1u64 >= args.len() {
+                resp_write_error(mut out, "ERR syntax error")
+                return false
+            }
+            let .Ok(v) = (try parse_u64_bytes(args[idx + 1u64].view_of())) else {
+                resp_write_error(mut out, "ERR bad bucketsize")
+                return false
+            }
+            if v == 0u64 || v > MAX_CUCKOO_BUCKET_SIZE.to_u64() {
+                resp_write_error(mut out, filter_error_message(FilterError.InvalidBucketSize))
+                return false
+            }
+            bucket_size = v.to_u16()
+            idx += 2u64
+        } else if cmd_eq_ascii(tok, "MAXITERATIONS") {
+            if idx + 1u64 >= args.len() {
+                resp_write_error(mut out, "ERR syntax error")
+                return false
+            }
+            let .Ok(v) = (try parse_u64_bytes(args[idx + 1u64].view_of())) else {
+                resp_write_error(mut out, "ERR bad maxiterations")
+                return false
+            }
+            if v == 0u64 || v > MAX_CUCKOO_ITERATIONS.to_u64() {
+                resp_write_error(mut out, filter_error_message(FilterError.InvalidMaxIterations))
+                return false
+            }
+            max_iterations = v.to_u32()
+            idx += 2u64
+        } else if cmd_eq_ascii(tok, "EXPANSION") {
+            if idx + 1u64 >= args.len() {
+                resp_write_error(mut out, "ERR syntax error")
+                return false
+            }
+            let .Ok(v) = (try parse_u64_bytes(args[idx + 1u64].view_of())) else {
+                resp_write_error(mut out, "ERR bad expansion")
+                return false
+            }
+            if v > 32_768u64 {
+                resp_write_error(mut out, filter_error_message(FilterError.InvalidExpansion))
+                return false
+            }
+            idx += 2u64
+        } else {
+            resp_write_error(mut out, "ERR syntax error")
+            return false
+        }
+    }
+
+    let cf = try {
+        CuckooFilter.new(capacity, bucket_size, max_iterations)?
+    } catch {
+        err => {
+            resp_write_error(mut out, filter_error_message(err))
+            return false
+        },
+    }
+    cf_opt = .Some(move cf)
+    resp_write_ok(mut out)
+    true
+}
+
+/// `CF.ADD key item`
+pub fn cf_cmd_add(mut cf_opt: Option<CuckooFilter>, args: [Vec<u8>], mut out: std.bytes.Bytes) -> bool {
+    if args.len() != 3u64 {
+        resp_write_error(mut out, "ERR wrong number of arguments for 'CF.ADD' command")
+        return false
+    }
+    let created = cf_opt.is_none()
+    let cur = std.mem.replace(mut cf_opt, Option<CuckooFilter>.None)
+    let cf = match move cur {
+        .Some(existing) => move existing,
+        .None => CuckooFilter.default_new(),
+    }
+    let ok = cf.add(args[2u64].view_of())
+    cf_opt = .Some(move cf)
+    if ok {
+        resp_write_int(mut out, 1i64)
+        true
+    } else {
+        resp_write_error(mut out, "ERR Filter is full")
+        created
+    }
+}
+
+/// `CF.ADDNX key item`
+pub fn cf_cmd_addnx(mut cf_opt: Option<CuckooFilter>, args: [Vec<u8>], mut out: std.bytes.Bytes) -> bool {
+    if args.len() != 3u64 {
+        resp_write_error(mut out, "ERR wrong number of arguments for 'CF.ADDNX' command")
+        return false
+    }
+    let created = cf_opt.is_none()
+    let cur = std.mem.replace(mut cf_opt, Option<CuckooFilter>.None)
+    let cf = match move cur {
+        .Some(existing) => move existing,
+        .None => CuckooFilter.default_new(),
+    }
+    let item = args[2u64].view_of()
+    if cf.exists(item) {
+        cf_opt = .Some(move cf)
+        resp_write_int(mut out, 0i64)
+        return created
+    }
+    let ok = cf.add_nx(item)
+    cf_opt = .Some(move cf)
+    if ok {
+        resp_write_int(mut out, 1i64)
+        true
+    } else {
+        resp_write_error(mut out, "ERR Filter is full")
+        created
+    }
+}
+
+priv fn cf_cmd_insert_impl(
+    mut cf_opt: Option<CuckooFilter>,
+    args: [Vec<u8>],
+    nx_only: bool,
+    mut out: std.bytes.Bytes,
+) -> bool {
+    if args.len() < 4u64 {
+        resp_write_error(
+            mut out,
+            if nx_only {
+                "ERR wrong number of arguments for 'CF.INSERTNX' command"
+            } else {
+                "ERR wrong number of arguments for 'CF.INSERT' command"
+            },
+        )
+        return false
+    }
+    let capacity: u64 = CF_DEFAULT_CAPACITY
+    let nocreate: bool = false
+    let items_start: Option<u64> = .None
+    let idx: u64 = 2u64
+    while idx < args.len() {
+        let tok = args[idx].view_of()
+        if cmd_eq_ascii(tok, "ITEMS") {
+            items_start = .Some(idx + 1u64)
+            break
+        } else if cmd_eq_ascii(tok, "CAPACITY") {
+            if idx + 1u64 >= args.len() {
+                resp_write_error(mut out, "ERR syntax error")
+                return false
+            }
+            let .Ok(v) = (try parse_u64_bytes(args[idx + 1u64].view_of())) else {
+                resp_write_error(mut out, "ERR bad capacity")
+                return false
+            }
+            capacity = v
+            idx += 2u64
+        } else if cmd_eq_ascii(tok, "NOCREATE") {
+            nocreate = true
+            idx += 1u64
+        } else {
+            resp_write_error(mut out, "ERR syntax error")
+            return false
+        }
+    }
+
+    let .Some(start) = items_start else {
+        resp_write_error(mut out, "ERR syntax error")
+        return false
+    }
+    if start >= args.len() {
+        resp_write_error(mut out, "ERR wrong number of arguments")
+        return false
+    }
+    let created = cf_opt.is_none()
+    if created && nocreate {
+        resp_write_error(mut out, "ERR not found")
+        return false
+    }
+
+    let cur = std.mem.replace(mut cf_opt, Option<CuckooFilter>.None)
+    let cf = match move cur {
+        .Some(existing) => move existing,
+        .None => try {
+            CuckooFilter.new(capacity, CF_DEFAULT_BUCKET_SIZE, CF_DEFAULT_MAX_ITERATIONS)?
+        } catch {
+            err => {
+                resp_write_error(mut out, filter_error_message(err))
+                return false
+            },
+        },
+    }
+
+    let count = args.len() - start
+    resp_write_array_header(mut out, count)
+    let any_added: bool = false
+    for i in start..args.len() {
+        let item = args[i].view_of()
+        if nx_only && cf.exists(item) {
+            resp_write_int(mut out, 0i64)
+        } else if cf.add(item) {
+            any_added = true
+            resp_write_int(mut out, 1i64)
+        } else {
+            resp_write_error(mut out, "ERR Filter is full")
+        }
+    }
+    cf_opt = .Some(move cf)
+    created || any_added
+}
+
+/// `CF.INSERT key [CAPACITY cap] [NOCREATE] ITEMS item [item ...]`
+pub fn cf_cmd_insert(mut cf_opt: Option<CuckooFilter>, args: [Vec<u8>], mut out: std.bytes.Bytes) -> bool {
+    cf_cmd_insert_impl(mut cf_opt, args, false, mut out)
+}
+
+/// `CF.INSERTNX key [CAPACITY cap] [NOCREATE] ITEMS item [item ...]`
+pub fn cf_cmd_insertnx(mut cf_opt: Option<CuckooFilter>, args: [Vec<u8>], mut out: std.bytes.Bytes) -> bool {
+    cf_cmd_insert_impl(mut cf_opt, args, true, mut out)
+}
+
+/// `CF.EXISTS key item`
+pub fn cf_cmd_exists(cf_opt: Option<CuckooFilter>, args: [Vec<u8>], mut out: std.bytes.Bytes) {
+    if args.len() != 3u64 {
+        resp_write_error(mut out, "ERR wrong number of arguments for 'CF.EXISTS' command")
+        return
+    }
+    match cf_opt {
+        .None => resp_write_int(mut out, 0i64),
+        .Some(cf) => {
+            let found = cf.exists(args[2u64].view_of())
+            resp_write_int(mut out, if found { 1i64 } else { 0i64 })
+        },
+    }
+}
+
+/// `CF.MEXISTS key item [item ...]`
+pub fn cf_cmd_mexists(cf_opt: Option<CuckooFilter>, args: [Vec<u8>], mut out: std.bytes.Bytes) {
+    if args.len() < 3u64 {
+        resp_write_error(mut out, "ERR wrong number of arguments for 'CF.MEXISTS' command")
+        return
+    }
+    let count = args.len() - 2u64
+    resp_write_array_header(mut out, count)
+    match cf_opt {
+        .None => {
+            for _ in 0u64..count {
+                resp_write_int(mut out, 0i64)
+            }
+        },
+        .Some(cf) => {
+            for i in 2u64..args.len() {
+                let found = cf.exists(args[i].view_of())
+                resp_write_int(mut out, if found { 1i64 } else { 0i64 })
+            }
+        },
+    }
+}
+
+/// `CF.DEL key item`
+pub fn cf_cmd_del(mut cf_opt: Option<CuckooFilter>, args: [Vec<u8>], mut out: std.bytes.Bytes) -> bool {
+    if args.len() != 3u64 {
+        resp_write_error(mut out, "ERR wrong number of arguments for 'CF.DEL' command")
+        return false
+    }
+    if cf_opt.is_none() {
+        resp_write_error(mut out, "ERR not found")
+        return false
+    }
+    let .Some(cf) = std.mem.replace(mut cf_opt, Option<CuckooFilter>.None) else {
+        resp_write_error(mut out, "ERR not found")
+        return false
+    }
+    let removed = cf.del(args[2u64].view_of())
+    cf_opt = .Some(move cf)
+    resp_write_int(mut out, if removed { 1i64 } else { 0i64 })
+    removed
+}
+
+/// `CF.COUNT key item`
+pub fn cf_cmd_count(cf_opt: Option<CuckooFilter>, args: [Vec<u8>], mut out: std.bytes.Bytes) {
+    if args.len() != 3u64 {
+        resp_write_error(mut out, "ERR wrong number of arguments for 'CF.COUNT' command")
+        return
+    }
+    match cf_opt {
+        .None => resp_write_int(mut out, 0i64),
+        .Some(cf) => resp_write_int(mut out, cf.count_item(args[2u64].view_of()).to_i64()),
+    }
+}
+
+/// `CF.INFO key`
+pub fn cf_cmd_info(cf_opt: Option<CuckooFilter>, args: [Vec<u8>], mut out: std.bytes.Bytes) {
+    if args.len() != 2u64 {
+        resp_write_error(mut out, "ERR wrong number of arguments for 'CF.INFO' command")
+        return
+    }
+    let .Some(cf) = cf_opt else {
+        resp_write_error(mut out, "ERR not found")
+        return
+    }
+    resp_write_array_header(mut out, 16u64)
+    resp_write_bulk_str(mut out, "Size")
+    resp_write_int(mut out, cf.mem_bytes().to_i64())
+    resp_write_bulk_str(mut out, "Number of buckets")
+    resp_write_int(mut out, cf.num_buckets.to_i64())
+    resp_write_bulk_str(mut out, "Number of filters")
+    resp_write_int(mut out, 1i64)
+    resp_write_bulk_str(mut out, "Number of items inserted")
+    resp_write_int(mut out, cf.count.to_i64())
+    resp_write_bulk_str(mut out, "Number of items deleted")
+    resp_write_int(mut out, cf.num_deletes.to_i64())
+    resp_write_bulk_str(mut out, "Bucket size")
+    resp_write_int(mut out, cf.bucket_size.to_i64())
+    resp_write_bulk_str(mut out, "Expansion rate")
+    resp_write_int(mut out, 1i64)
+    resp_write_bulk_str(mut out, "Max iterations")
+    resp_write_int(mut out, cf.max_iterations.to_i64())
+}

@@ -224,6 +224,13 @@ pub struct SolenNode {
     pub metrics: MetricsRegistry
     pub pubsub: PubSubHub
     pub blocking: BlockQueue
+    pub tracking: TrackingTable
+    pub kse: KeyspaceNotifier
+    pub hotkey: HeavyKeeper
+    pub prefix_tracker: PrefixTracker
+    pub bigkey_tracker: BigKeyTracker
+    pub out_pushes: Vec<(u64, Vec<u8>)>
+    pub out_admin_ops: Vec<Vec<u8>>
     pub total_commands: u64
     pub total_evictions: u64
     pub total_expired: u64
@@ -241,8 +248,14 @@ pub struct SolenNode {
     priv last_proxied_tx: Vec<RespCommand>
     priv client_meta: Map<u64, EngClientMeta>
     priv tuning_config: Map<str, str>
+    priv functions: Map<str, Vec<u8>>
     priv xread_waiters: Vec<EngXReadWaiter>
     priv mpop_waiters: Vec<EngMpopWaiter>
+    priv field_ttl_keys: Vec<(u16, Vec<u8>)>
+    priv field_ttl_index: Map<Vec<u8>, u64>
+    priv field_ttl_cursor: u64
+    priv active_writer_conn: u64
+    priv skip_tracking_cmd_end: bool
     priv boot_ms: u64
     priv next_req_id: u64
     priv ttl_sweep_group: u64
@@ -634,6 +647,385 @@ priv fn eng_maybe_touch(mut node: SolenNode, gidx: u64, loc: (u64, u64, u64)) {
     }
 }
 
+/// Maximum number of per-field-TTL keys tracked for periodic background sweeps (Never-OOM).
+priv const ENG_MAX_FIELD_TTL_KEYS: u64 = 65_536u64
+
+/// Maximum number of per-field-TTL keys inspected per 100ms `on_tick` sweep.
+priv const ENG_TICK_FIELD_TTL_BUDGET: u64 = 4u64
+
+/// Packs a 5-byte ASCII command name into a lowercase little-endian `u64` tag.
+@inline
+priv fn eng_swar_lower_5(op: [u8]) -> u64 {
+    (std.bytes.load_u32_le(op, 0u64) | 0x2020_2020u32).to_u64()
+        | ((op[4u64] | 32u8).to_u64() << 32u64)
+}
+
+/// Packs a 6-byte ASCII command name into a lowercase little-endian `u64` tag.
+@inline
+priv fn eng_swar_lower_6(op: [u8]) -> u64 {
+    (std.bytes.load_u32_le(op, 0u64) | 0x2020_2020u32).to_u64()
+        | ((std.bytes.load_u16_le(op, 4u64) | 0x2020u16).to_u64() << 32u64)
+}
+
+/// Packs a 7-byte ASCII command name into a lowercase little-endian `u64` tag.
+@inline
+priv fn eng_swar_lower_7(op: [u8]) -> u64 {
+    (std.bytes.load_u32_le(op, 0u64) | 0x2020_2020u32).to_u64()
+        | ((std.bytes.load_u16_le(op, 4u64) | 0x2020u16).to_u64() << 32u64)
+        | ((op[6u64] | 32u8).to_u64() << 48u64)
+}
+
+/// Packs an 8-byte ASCII command name into a lowercase little-endian `u64` tag.
+@inline
+priv fn eng_swar_lower_8(op: [u8]) -> u64 {
+    std.bytes.load_u64_le(op, 0u64) | 0x2020_2020_2020_2020u64
+}
+
+/// Cold HeavyKeeper sample update invoked at most 1-in-16 ops (or every op if `sample_mask == 0`).
+@inline(never)
+priv fn eng_observe_hotkey_cold(mut node: SolenNode, key: [u8], key_hash: u64) {
+    let h = if key_hash != 0u64 { key_hash } else { hash_key(key) }
+    node.hotkey.observe(key, h)
+}
+
+/// Inline 1-in-16 sampling gate for HeavyKeeper hot-key telemetry (<0.2% hot-path cost).
+@inline
+priv fn eng_maybe_observe_hotkey(mut node: SolenNode, key: [u8], key_hash: u64) {
+    let mask = node.hotkey.sample_mask
+    if mask != 0u64 {
+        let next = if node.hotkey.total_ops < std.u64.MAX {
+            node.hotkey.total_ops + 1u64
+        } else {
+            std.u64.MAX
+        }
+        if (next & mask) != 0u64 {
+            node.hotkey.total_ops = next
+            return
+        }
+    }
+    eng_observe_hotkey_cold(mut node, key, key_hash)
+}
+
+/// Cold client-side tracking read hook invoked only when `node.tracking.enabled == true`.
+@inline(never)
+priv fn eng_on_key_read_cold(mut node: SolenNode, key: [u8], conn_id: u64) {
+    if conn_id == 0u64 {
+        return
+    }
+    node.tracking.on_key_read(key, conn_id, mut node.out_pushes)
+}
+
+/// Zero-overhead read tracking hook (single predicted-not-taken branch when tracking is idle).
+@inline
+priv fn eng_maybe_on_key_read(mut node: SolenNode, key: [u8], conn_id: u64) {
+    if node.tracking.enabled {
+        eng_on_key_read_cold(mut node, key, conn_id)
+    }
+}
+
+/// Cold tracking invalidation + keyspace/keyevent Pub/Sub + reactive `OBSERVE` push emitter.
+@inline(never)
+priv fn eng_emit_key_event_cold(
+    mut node: SolenNode,
+    flag_bit: u32,
+    event_name: str,
+    key: [u8],
+    new_val_opt: Option<[u8]>,
+) {
+    if node.tracking.enabled {
+        node.tracking.on_key_mutated(key, node.active_writer_conn, mut node.out_pushes)
+    }
+    if node.kse.is_active() {
+        let pubsub_msgs: Vec<(Vec<u8>, Vec<u8>)> = []
+        node.kse.emit_event(
+            flag_bit,
+            event_name,
+            key,
+            new_val_opt,
+            mut pubsub_msgs,
+            mut node.out_pushes,
+        )
+        for i in 0u64..pubsub_msgs.len() {
+            let _ = node.pubsub.publish_fanout(
+                pubsub_msgs[i].0.view_of(),
+                pubsub_msgs[i].1.view_of(),
+                mut node.pending_pubsub,
+            )
+        }
+    }
+}
+
+/// Zero-overhead mutation hook (skipped completely when both tracking and keyspace events are idle).
+@inline
+priv fn eng_maybe_notify_mutated(
+    mut node: SolenNode,
+    flag_bit: u32,
+    event_name: str,
+    key: [u8],
+    new_val_opt: Option<[u8]>,
+) {
+    if node.tracking.enabled || node.kse.is_active() {
+        eng_emit_key_event_cold(mut node, flag_bit, event_name, key, new_val_opt)
+    }
+}
+
+/// Cold flush notification & telemetry reset on `FLUSHDB`/`FLUSHALL`.
+@inline(never)
+priv fn eng_notify_flushdb_cold(mut node: SolenNode) {
+    if node.tracking.enabled {
+        node.tracking.on_flushdb(mut node.out_pushes)
+    }
+    node.prefix_tracker.reset()
+    node.bigkey_tracker.reset()
+    node.field_ttl_keys.clear()
+    node.field_ttl_index.clear()
+    node.field_ttl_cursor = 0u64
+}
+
+/// Cold prefix & big-key tracker update on key creation or size change (plus `KSE_NEW` notification).
+@inline(never)
+priv fn eng_track_key_put_cold(
+    mut node: SolenNode,
+    key: [u8],
+    is_new: bool,
+    old_bytes: u64,
+    new_bytes: u64,
+    val_type: ValueType,
+) {
+    let total_new = 48u64 + key.len() + new_bytes
+    if is_new {
+        node.prefix_tracker.on_key_add(key, total_new)
+        if (node.kse.flags & KSE_NEW) != 0u32 {
+            let pubsub_msgs: Vec<(Vec<u8>, Vec<u8>)> = []
+            let dummy_pushes: Vec<(u64, Vec<u8>)> = []
+            node.kse.emit_event(KSE_NEW, "new", key, .None, mut pubsub_msgs, mut dummy_pushes)
+            for i in 0u64..pubsub_msgs.len() {
+                let _ = node.pubsub.publish_fanout(
+                    pubsub_msgs[i].0.view_of(),
+                    pubsub_msgs[i].1.view_of(),
+                    mut node.pending_pubsub,
+                )
+            }
+        }
+    } else if old_bytes != new_bytes {
+        let total_old = 48u64 + key.len() + old_bytes
+        node.prefix_tracker.on_key_update(key, total_old, total_new)
+    }
+    if val_type == ValueType.String {
+        node.bigkey_tracker.observe(key, total_new)
+    } else {
+        node.bigkey_tracker.observe_typed(key, total_new, val_type)
+    }
+}
+
+/// Cold prefix & big-key tracker cleanup on key deletion, expiration, or eviction.
+@inline(never)
+priv fn eng_track_key_del_cold(mut node: SolenNode, key: [u8], old_bytes: u64) {
+    let total_old = 48u64 + key.len() + old_bytes
+    node.prefix_tracker.on_key_delete(key, total_old)
+    node.bigkey_tracker.remove(key)
+}
+
+/// Registers `(gid, key)` in the bounded periodic field-TTL sweep list (only called when
+/// `HEXPIRE*`/`HSETEX`/`HGETEX`/`SEXPIRE*`/`ZEXPIRE*` sets a finite field/member TTL).
+@inline(never)
+priv fn eng_register_field_ttl_key(mut node: SolenNode, gid: u16, key: [u8]) {
+    if node.field_ttl_index.index_of_slice_opt(key).is_some() {
+        return
+    }
+    if node.field_ttl_keys.len() >= ENG_MAX_FIELD_TTL_KEYS {
+        return
+    }
+    let idx = node.field_ttl_keys.len()
+    node.field_ttl_keys.push((gid, std.slice.to_vec(key)))
+    node.field_ttl_index.insert(std.slice.to_vec(key), idx)
+}
+
+/// Removes entry `idx` from `node.field_ttl_keys` in O(1) via swap-remove.
+priv fn eng_unregister_field_ttl_idx(mut node: SolenNode, idx: u64) {
+    let n = node.field_ttl_keys.len()
+    if idx >= n {
+        return
+    }
+    let last = n - 1u64
+    let rem_key = node.field_ttl_keys[idx].1.clone()
+    let _ = node.field_ttl_index.remove(rem_key)
+    if idx != last {
+        let moved_key = node.field_ttl_keys[last].1.clone()
+        node.field_ttl_keys.swap(idx, last)
+        node.field_ttl_index.insert(move moved_key, idx)
+    }
+    let _ = node.field_ttl_keys.try_pop()
+}
+
+/// Low-cost periodic sweep for per-field/per-member TTLs (`HEXPIRE`/`SEXPIRE`/`ZEXPIRE`).
+/// Zero overhead when `field_ttl_keys` is empty; inspects at most 4 keys per 100ms tick.
+@inline(never)
+priv fn eng_sweep_field_ttl_tick(mut node: SolenNode, now_ms: u64) {
+    if node.field_ttl_keys.is_empty() {
+        return
+    }
+    let steps: u64 = 0u64
+    while steps < ENG_TICK_FIELD_TTL_BUDGET && !node.field_ttl_keys.is_empty() {
+        steps += 1u64
+        let n = node.field_ttl_keys.len()
+        if node.field_ttl_cursor >= n {
+            node.field_ttl_cursor = 0u64
+        }
+        let idx = node.field_ttl_cursor
+        let gid = node.field_ttl_keys[idx].0
+        let key = node.field_ttl_keys[idx].1.clone()
+        let gidx = gid.to_u64()
+        if gidx >= node.stores.len() {
+            eng_unregister_field_ttl_idx(mut node, idx)
+            continue
+        }
+        let kh = eng_table_hash(node.stores[gidx], key.view_of())
+        let .Some(loc) = node.stores[gidx].table.locate(key.view_of(), kh) else {
+            eng_unregister_field_ttl_idx(mut node, idx)
+            continue
+        }
+        let meta = node.stores[gidx].table.get_at_meta(loc.0, loc.1, loc.2)
+        if eng_is_expired(meta, now_ms) {
+            if node.stores[gidx].ttl.tracked > 0u64 {
+                let _ = node.stores[gidx].ttl.cancel(key.view_of())
+            }
+            if node.stores[gidx].table.remove_at(loc.0, loc.1, loc.2, 0u64) is .Some(rm) {
+                let old_b = rm.2.approx_bytes()
+                node.stores[gidx].table.sub_bytes(old_b)
+                node.total_expired += 1u64
+                if !node.watched_keys.is_empty() {
+                    eng_touch_key_version(mut node, key.view_of())
+                }
+                eng_track_key_del_cold(mut node, key.view_of(), old_b)
+                eng_maybe_notify_mutated(mut node, KSE_EXPIRED, "expired", key.view_of(), .None)
+            }
+            eng_unregister_field_ttl_idx(mut node, idx)
+            continue
+        }
+        let has_field_ttl: bool = match node.stores[gidx].table.get_at_val(loc.0, loc.1, loc.2) {
+            .Some(v) => match v {
+                .Hash { val } => hash_val_has_ttl(val),
+                .Set { val } => set_val_has_ttl(val),
+                .ZSet { val } => zset_val_has_ttl(val),
+                _ => false,
+            },
+            .None => false,
+        }
+        if !has_field_ttl {
+            eng_unregister_field_ttl_idx(mut node, idx)
+            continue
+        }
+        let .Some(val) = node.stores[gidx].table.take_at_val(loc.0, loc.1, loc.2) else {
+            eng_unregister_field_ttl_idx(mut node, idx)
+            continue
+        }
+        let old_bytes = val.approx_bytes()
+        let pruned: u64 = 0u64
+        let now_empty: bool = false
+        let still_has_ttl: bool = false
+        let new_bytes: u64 = old_bytes
+        match move val {
+            .Hash { val: hv } => {
+                let mhv = move hv
+                pruned = mhv.prune_expired(now_ms)
+                now_empty = mhv.is_effectively_empty(now_ms)
+                still_has_ttl = hash_val_has_ttl(mhv)
+                if !now_empty {
+                    let updated = CompactVal.Hash { val: move mhv }
+                    new_bytes = updated.approx_bytes()
+                    node.stores[gidx].table.put_at_val(loc.0, loc.1, loc.2, move updated, old_bytes, new_bytes)
+                }
+            },
+            .Set { val: sv } => {
+                let msv = move sv
+                pruned = set_val_prune_expired(mut msv, now_ms)
+                now_empty = set_val_is_effectively_empty(msv, now_ms)
+                still_has_ttl = set_val_has_ttl(msv)
+                if !now_empty {
+                    let updated = CompactVal.Set { val: move msv }
+                    new_bytes = updated.approx_bytes()
+                    node.stores[gidx].table.put_at_val(loc.0, loc.1, loc.2, move updated, old_bytes, new_bytes)
+                }
+            },
+            .ZSet { val: zv } => {
+                let mzv = move zv
+                pruned = zset_val_prune_expired(mut mzv, now_ms)
+                now_empty = zset_val_is_effectively_empty(mzv, now_ms)
+                still_has_ttl = zset_val_has_ttl(mzv)
+                if !now_empty {
+                    let updated = CompactVal.ZSet { val: move mzv }
+                    new_bytes = updated.approx_bytes()
+                    node.stores[gidx].table.put_at_val(loc.0, loc.1, loc.2, move updated, old_bytes, new_bytes)
+                }
+            },
+            other => {
+                node.stores[gidx].table.put_at_val(loc.0, loc.1, loc.2, move other, old_bytes, old_bytes)
+            },
+        }
+        if now_empty {
+            if node.stores[gidx].ttl.tracked > 0u64 {
+                let _ = node.stores[gidx].ttl.cancel(key.view_of())
+            }
+            let _ = node.stores[gidx].table.remove_at(loc.0, loc.1, loc.2, 0u64)
+            node.stores[gidx].table.sub_bytes(old_bytes)
+            node.total_expired += 1u64
+            if !node.watched_keys.is_empty() {
+                eng_touch_key_version(mut node, key.view_of())
+            }
+            eng_track_key_del_cold(mut node, key.view_of(), old_bytes)
+            eng_maybe_notify_mutated(mut node, KSE_EXPIRED, "expired", key.view_of(), .None)
+            eng_unregister_field_ttl_idx(mut node, idx)
+        } else {
+            if pruned > 0u64 {
+                if !node.watched_keys.is_empty() {
+                    eng_touch_key_version(mut node, key.view_of())
+                }
+                if old_bytes != new_bytes {
+                    eng_track_key_put_cold(mut node, key.view_of(), false, old_bytes, new_bytes, meta.val_type)
+                }
+                eng_maybe_notify_mutated(mut node, KSE_EXPIRED, "expired", key.view_of(), .None)
+            }
+            if !still_has_ttl {
+                eng_unregister_field_ttl_idx(mut node, idx)
+            } else {
+                node.field_ttl_cursor += 1u64
+            }
+        }
+    }
+}
+
+/// Enforces linearizable primary lease validity before cluster-mode `SCAN`/`KEYS`/`RANDOMKEY`/`DBSIZE`.
+priv fn eng_check_cluster_scan_lease(
+    node: SolenNode,
+    now_ms: u64,
+    mut reply_buf: std.bytes.Bytes,
+) -> bool {
+    if node.vsr_node.router.num_nodes <= 1u8 {
+        return true
+    }
+    let n_groups = node.vsr_node.groups.len()
+    for g in 0u64..n_groups {
+        if !node.owns_group(g) {
+            continue
+        }
+        let grp = node.vsr_node.groups[g]
+        if grp.retired || !grp.is_primary() {
+            continue
+        }
+        if grp.config.cluster_size > 1u8 {
+            match grp.check_read(0u64, now_ms) {
+                .Allowed | .FenceOnOp { .. } => {},
+                .LeaseExpired | .NotPrimary { .. } => {
+                    resp_write_error(mut reply_buf, "TRYAGAIN Leader lease expired or group catching up")
+                    return false
+                },
+            }
+        }
+    }
+    true
+}
+
 /// Checks Multi-VSR+ linearizable 0-RTT read gate for `key`.
 priv fn eng_check_read_gate(
     node: SolenNode,
@@ -725,11 +1117,17 @@ priv fn eng_ensure_memory(mut node: SolenNode, target_gid: u16, incoming_bytes: 
                     continue
                 }
                 if node.stores[sidx].table.evict_one_volatile_ttl() is .Some(ev) {
+                    let ev_bytes = ev.2.approx_bytes()
                     if node.stores[sidx].ttl.tracked > 0u64 {
                         let _ = node.stores[sidx].ttl.cancel(ev.0.view_of())
                     }
-                    node.stores[sidx].table.sub_bytes(ev.2.approx_bytes())
+                    node.stores[sidx].table.sub_bytes(ev_bytes)
                     node.total_evictions += 1u64
+                    if !node.watched_keys.is_empty() {
+                        eng_touch_key_version(mut node, ev.0.view_of())
+                    }
+                    eng_track_key_del_cold(mut node, ev.0.view_of(), ev_bytes)
+                    eng_maybe_notify_mutated(mut node, KSE_EVICTED, "evicted", ev.0.view_of(), .None)
                     evicted_any = true
                     evicts += 1u64
                     break
@@ -756,11 +1154,17 @@ priv fn eng_ensure_memory(mut node: SolenNode, target_gid: u16, incoming_bytes: 
                 break
             }
             if node.stores[best_idx].table.evict_one_sieve() is .Some(ev) {
+                let ev_bytes = ev.2.approx_bytes()
                 if node.stores[best_idx].ttl.tracked > 0u64 {
                     let _ = node.stores[best_idx].ttl.cancel(ev.0.view_of())
                 }
-                node.stores[best_idx].table.sub_bytes(ev.2.approx_bytes())
+                node.stores[best_idx].table.sub_bytes(ev_bytes)
                 node.total_evictions += 1u64
+                if !node.watched_keys.is_empty() {
+                    eng_touch_key_version(mut node, ev.0.view_of())
+                }
+                eng_track_key_del_cold(mut node, ev.0.view_of(), ev_bytes)
+                eng_maybe_notify_mutated(mut node, KSE_EVICTED, "evicted", ev.0.view_of(), .None)
                 evicted_any = true
                 evicts += 1u64
             }
@@ -875,7 +1279,29 @@ priv fn eng_is_hash_effectively_empty(store: GroupStore, loc: (u64, u64, u64), n
     }
 }
 
-/// Returns `true` when `loc` is expired at `now_ms` OR is a hash with zero live fields.
+/// Returns `true` when the entry at `loc` is a `SetVal` whose members are all expired at `now_ms`.
+priv fn eng_is_set_effectively_empty(store: GroupStore, loc: (u64, u64, u64), now_ms: u64) -> bool {
+    match store.table.get_at_val(loc.0, loc.1, loc.2) {
+        .Some(v) => match v {
+            .Set { val } => set_val_is_effectively_empty(val, now_ms),
+            _ => false,
+        },
+        .None => true,
+    }
+}
+
+/// Returns `true` when the entry at `loc` is a `ZSetVal` whose members are all expired at `now_ms`.
+priv fn eng_is_zset_effectively_empty(store: GroupStore, loc: (u64, u64, u64), now_ms: u64) -> bool {
+    match store.table.get_at_val(loc.0, loc.1, loc.2) {
+        .Some(v) => match v {
+            .ZSet { val } => zset_val_is_effectively_empty(val, now_ms),
+            _ => false,
+        },
+        .None => true,
+    }
+}
+
+/// Returns `true` when `loc` is expired at `now_ms` OR is a hash/set/zset with zero live fields.
 priv fn eng_is_entry_dead(store: GroupStore, loc: (u64, u64, u64), now_ms: u64) -> bool {
     let meta = store.table.get_at_meta(loc.0, loc.1, loc.2)
     if eng_is_expired(meta, now_ms) {
@@ -883,6 +1309,12 @@ priv fn eng_is_entry_dead(store: GroupStore, loc: (u64, u64, u64), now_ms: u64) 
     }
     if meta.val_type == ValueType.Hash {
         return eng_is_hash_effectively_empty(store, loc, now_ms)
+    }
+    if meta.val_type == ValueType.Set {
+        return eng_is_set_effectively_empty(store, loc, now_ms)
+    }
+    if meta.val_type == ValueType.ZSet {
+        return eng_is_zset_effectively_empty(store, loc, now_ms)
     }
     false
 }
@@ -1789,6 +2221,49 @@ priv fn eng_apply_hdel(
         }
         return false
     }
+    if cnt == 1u64 {
+        let .Some(f0) = eng_read_len_vec(mut r) else { return false }
+        let present: bool = match store.table.get_at_val(loc.0, loc.1, loc.2) {
+            .Some(v) => match v {
+                .Hash { val } => hash_val_contains_raw(val, f0.view_of()),
+                _ => false,
+            },
+            .None => false,
+        }
+        if !present {
+            if want_reply {
+                resp_write_int(mut out, 0i64)
+            }
+            return false
+        }
+        let .Some(val) = store.table.take_at_val(loc.0, loc.1, loc.2) else { return false }
+        let old_bytes = val.approx_bytes()
+        return match move val {
+            .Hash { val: h } => {
+                let mh = move h
+                let removed: i64 = if mh.del(f0.view_of(), ts_ms) { 1i64 } else { 0i64 }
+                if mh.is_effectively_empty(ts_ms) {
+                    let _ = store.table.remove_at(loc.0, loc.1, loc.2, 0u64)
+                    store.table.sub_bytes(old_bytes)
+                } else {
+                    let updated = CompactVal.Hash { val: move mh }
+                    let new_bytes = updated.approx_bytes()
+                    store.table.put_at_val(loc.0, loc.1, loc.2, move updated, old_bytes, new_bytes)
+                }
+                if want_reply {
+                    resp_write_int(mut out, removed)
+                }
+                removed > 0i64
+            },
+            other => {
+                store.table.put_at_val(loc.0, loc.1, loc.2, move other, old_bytes, old_bytes)
+                if want_reply {
+                    eng_write_kv_err(mut out, KvError.WrongType)
+                }
+                false
+            },
+        }
+    }
     let .Some(val) = store.table.take_at_val(loc.0, loc.1, loc.2) else { return false }
     let old_bytes = val.approx_bytes()
     match move val {
@@ -1858,6 +2333,49 @@ priv fn eng_apply_hexpire(
             eng_write_kv_err(mut out, KvError.WrongType)
         }
         return false
+    }
+    if cnt == 1u64 {
+        let .Some(f0) = eng_read_len_vec(mut r) else { return false }
+        let present: bool = match store.table.get_at_val(loc.0, loc.1, loc.2) {
+            .Some(v) => match v {
+                .Hash { val } => hash_val_contains_raw(val, f0.view_of()),
+                _ => false,
+            },
+            .None => false,
+        }
+        if !present {
+            if want_reply {
+                resp_write_int(mut out, 0i64)
+            }
+            return false
+        }
+        let .Some(val) = store.table.take_at_val(loc.0, loc.1, loc.2) else { return false }
+        let old_bytes = val.approx_bytes()
+        return match move val {
+            .Hash { val: h } => {
+                let mh = move h
+                let removed: i64 = if mh.del(f0.view_of(), ts_ms) { 1i64 } else { 0i64 }
+                if mh.is_effectively_empty(ts_ms) {
+                    let _ = store.table.remove_at(loc.0, loc.1, loc.2, 0u64)
+                    store.table.sub_bytes(old_bytes)
+                } else {
+                    let updated = CompactVal.Hash { val: move mh }
+                    let new_bytes = updated.approx_bytes()
+                    store.table.put_at_val(loc.0, loc.1, loc.2, move updated, old_bytes, new_bytes)
+                }
+                if want_reply {
+                    resp_write_int(mut out, removed)
+                }
+                removed > 0i64
+            },
+            other => {
+                store.table.put_at_val(loc.0, loc.1, loc.2, move other, old_bytes, old_bytes)
+                if want_reply {
+                    eng_write_kv_err(mut out, KvError.WrongType)
+                }
+                false
+            },
+        }
     }
     let .Some(val) = store.table.take_at_val(loc.0, loc.1, loc.2) else { return false }
     let old_bytes = val.approx_bytes()
@@ -1940,7 +2458,7 @@ priv fn eng_apply_sadd(
                 let added: i64 = 0i64
                 for _ in 0u64..cnt {
                     let .Some(m) = eng_read_len_vec(mut r) else { break }
-                    if ms.add(move m) {
+                    if set_val_add_at(mut ms, move m, ts_ms) {
                         added += 1i64
                     }
                 }
@@ -2020,11 +2538,11 @@ priv fn eng_apply_srem(
             let removed: i64 = 0i64
             for _ in 0u64..cnt {
                 let .Some(m) = eng_read_len_vec(mut r) else { break }
-                if ms.remove(m.view_of()) {
+                if set_val_remove_at(mut ms, m.view_of(), ts_ms) {
                     removed += 1i64
                 }
             }
-            if ms.len() == 0u64 {
+            if set_val_is_effectively_empty(ms, ts_ms) {
                 let _ = store.table.remove_at(loc.0, loc.1, loc.2, 0u64)
                 store.table.sub_bytes(old_bytes)
             } else {
@@ -2219,14 +2737,14 @@ priv fn eng_apply_lpop_rpop(
     }
 }
 
-priv fn eng_zadd_apply_one(mut z: ZSetVal, flags: u8, score: f64, move member: Vec<u8>) -> i64 {
+priv fn eng_zadd_apply_one(mut z: ZSetVal, flags: u8, score: f64, move member: Vec<u8>, now_ms: u64) -> i64 {
     let nx = (flags & ENG_ZADD_NX) != 0u8
     let xx = (flags & ENG_ZADD_XX) != 0u8
     let gt = (flags & ENG_ZADD_GT) != 0u8
     let lt = (flags & ENG_ZADD_LT) != 0u8
     let ch = (flags & ENG_ZADD_CH) != 0u8
 
-    match z.score(member.view_of()) {
+    match zset_val_score_at(z, member.view_of(), now_ms) {
         .Some(old_s) => {
             if nx {
                 return 0i64
@@ -2237,14 +2755,14 @@ priv fn eng_zadd_apply_one(mut z: ZSetVal, flags: u8, score: f64, move member: V
             if lt && !(score < old_s) {
                 return 0i64
             }
-            let _ = z.add(score, move member)
+            let _ = zset_val_add_at(mut z, score, move member, now_ms)
             if ch && old_s != score { 1i64 } else { 0i64 }
         },
         .None => {
             if xx {
                 return 0i64
             }
-            let added = z.add(score, move member)
+            let added = zset_val_add_at(mut z, score, move member, now_ms)
             if added { 1i64 } else { 0i64 }
         },
     }
@@ -2282,7 +2800,7 @@ priv fn eng_apply_zadd(
                 for _ in 0u64..pair_cnt {
                     let .Some(sc_bits) = r.u64_le() else { break }
                     let .Some(mem) = eng_read_len_vec(mut r) else { break }
-                    changed += eng_zadd_apply_one(mut mz, flags, std.f64.from_bits(sc_bits), move mem)
+                    changed += eng_zadd_apply_one(mut mz, flags, std.f64.from_bits(sc_bits), move mem, ts_ms)
                 }
                 let updated = CompactVal.ZSet { val: move mz }
                 let new_bytes = updated.approx_bytes()
@@ -2307,7 +2825,7 @@ priv fn eng_apply_zadd(
     for _ in 0u64..pair_cnt {
         let .Some(sc_bits) = r.u64_le() else { break }
         let .Some(mem) = eng_read_len_vec(mut r) else { break }
-        changed += eng_zadd_apply_one(mut z, flags, std.f64.from_bits(sc_bits), move mem)
+        changed += eng_zadd_apply_one(mut z, flags, std.f64.from_bits(sc_bits), move mem, ts_ms)
     }
     let mutated = z.len() > 0u64
     if mutated {
@@ -2362,11 +2880,11 @@ priv fn eng_apply_zrem(
             let removed: i64 = 0i64
             for _ in 0u64..cnt {
                 let .Some(mem) = eng_read_len_vec(mut r) else { break }
-                if mz.remove(mem.view_of()) {
+                if zset_val_remove_at(mut mz, mem.view_of(), ts_ms) {
                     removed += 1i64
                 }
             }
-            if mz.len() == 0u64 {
+            if zset_val_is_effectively_empty(mz, ts_ms) {
                 let _ = store.table.remove_at(loc.0, loc.1, loc.2, 0u64)
                 store.table.sub_bytes(old_bytes)
             } else {
@@ -2418,7 +2936,7 @@ priv fn eng_apply_zincrby(
         match move val {
             .ZSet { val: z } => {
                 let mz = move z
-                let old_s = mz.score(member.view_of()) ?? 0.0f64
+                let old_s = zset_val_score_at(mz, member.view_of(), ts_ms) ?? 0.0f64
                 if std.f64.is_nan(old_s + delta) {
                     let restored = CompactVal.ZSet { val: move mz }
                     store.table.put_at_val(loc.0, loc.1, loc.2, move restored, old_bytes, old_bytes)
@@ -2427,7 +2945,8 @@ priv fn eng_apply_zincrby(
                     }
                     return false
                 }
-                let next_s = mz.incr_by(delta, move member)
+                let next_s = old_s + delta
+                let _ = zset_val_add_at(mut mz, next_s, move member, ts_ms)
                 let updated = CompactVal.ZSet { val: move mz }
                 let new_bytes = updated.approx_bytes()
                 store.table.put_at_val(loc.0, loc.1, loc.2, move updated, old_bytes, new_bytes)
@@ -3015,7 +3534,7 @@ priv fn eng_exec_read_on_store(
         let has: bool = match store.table.get_at_val(loc.0, loc.1, loc.2) {
             .Some(v) => {
                 match v {
-                    .Set { val } => val.contains(member),
+                    .Set { val } => set_val_contains_at(val, member, now_ms),
                     _ => false,
                 }
             },
@@ -3049,7 +3568,7 @@ priv fn eng_exec_read_on_store(
         let cnt: u64 = match store.table.get_at_val(loc.0, loc.1, loc.2) {
             .Some(v) => {
                 match v {
-                    .Set { val } => val.len(),
+                    .Set { val } => set_val_len_at(val, now_ms),
                     _ => 0u64,
                 }
             },
@@ -3082,7 +3601,7 @@ priv fn eng_exec_read_on_store(
         }
         match store.table.get_at_val(loc.0, loc.1, loc.2) {
             .Some(v) => match v {
-                .Set { val } => val.write_members_resp(mut out),
+                .Set { val } => set_val_write_members_resp_at(val, now_ms, mut out),
                 _ => resp_write_array_header(mut out, 0u64),
             },
             .None => resp_write_array_header(mut out, 0u64),
@@ -3232,7 +3751,7 @@ priv fn eng_exec_read_on_store(
         let sc: Option<f64> = match store.table.get_at_val(loc.0, loc.1, loc.2) {
             .Some(v) => {
                 match v {
-                    .ZSet { val } => val.score(member),
+                    .ZSet { val } => zset_val_score_at(val, member, now_ms),
                     _ => .None,
                 }
             },
@@ -3277,7 +3796,7 @@ priv fn eng_exec_read_on_store(
             .Some(v) => match v {
                 .ZSet { val } => {
                     for i in 2u64..cmd.args.len() {
-                        match val.score(cmd.args[i].view_of()) {
+                        match zset_val_score_at(val, cmd.args[i].view_of(), now_ms) {
                             .Some(s) => resp_write_double(mut out, s, resp3),
                             .None => resp_write_null(mut out, resp3),
                         }
@@ -3342,9 +3861,13 @@ priv fn eng_exec_read_on_store(
         match store.table.get_at_val(loc.0, loc.1, loc.2) {
             .Some(v) => match v {
                 .ZSet { val } => {
-                    rk = if is_rev { val.rev_rank(member) } else { val.rank(member) }
+                    rk = if is_rev {
+                        zset_val_rev_rank_at(val, member, now_ms)
+                    } else {
+                        zset_val_rank_at(val, member, now_ms)
+                    }
                     if with_score && rk.is_some() {
-                        sc = val.score(member)
+                        sc = zset_val_score_at(val, member, now_ms)
                     }
                 },
                 _ => {},
@@ -3395,7 +3918,7 @@ priv fn eng_exec_read_on_store(
         let cnt: u64 = match store.table.get_at_val(loc.0, loc.1, loc.2) {
             .Some(v) => {
                 match v {
-                    .ZSet { val } => val.len(),
+                    .ZSet { val } => zset_val_len_at(val, now_ms),
                     _ => 0u64,
                 }
             },
@@ -3508,7 +4031,7 @@ priv fn eng_exec_read_on_store(
             let dir = if rev { ZRangeDir.Desc } else { ZRangeDir.Asc }
             let pairs: Vec<(Vec<u8>, f64)> = match store.table.get_at_val(loc.0, loc.1, loc.2) {
                 .Some(v) => match v {
-                    .ZSet { val } => val.range_by_score_ext(min_b, max_b, dir, off_u, cnt_opt),
+                    .ZSet { val } => zset_val_range_by_score_ext_at(val, min_b, max_b, dir, off_u, cnt_opt, now_ms),
                     _ => [],
                 },
                 .None => [],
@@ -3555,7 +4078,7 @@ priv fn eng_exec_read_on_store(
             let dir = if rev { ZRangeDir.Desc } else { ZRangeDir.Asc }
             let items: Vec<Vec<u8>> = match store.table.get_at_val(loc.0, loc.1, loc.2) {
                 .Some(v) => match v {
-                    .ZSet { val } => val.range_by_lex(min_b, max_b, dir, off_u, cnt_opt),
+                    .ZSet { val } => zset_val_range_by_lex_at(val, min_b, max_b, dir, off_u, cnt_opt, now_ms),
                     _ => [],
                 },
                 .None => [],
@@ -3592,7 +4115,7 @@ priv fn eng_exec_read_on_store(
         }
         match store.table.get_at_val(loc.0, loc.1, loc.2) {
             .Some(v) => match v {
-                .ZSet { val } => zset_write_range_resp(val, start_i, stop_i, rev, with_scores, resp3, mut out),
+                .ZSet { val } => zset_write_range_resp_at(val, start_i, stop_i, rev, with_scores, resp3, now_ms, mut out),
                 _ => resp_write_array_header(mut out, 0u64),
             },
             .None => resp_write_array_header(mut out, 0u64),
@@ -3672,7 +4195,7 @@ priv fn eng_exec_read_on_store(
         let dir = if is_rev { ZRangeDir.Desc } else { ZRangeDir.Asc }
         let pairs: Vec<(Vec<u8>, f64)> = match store.table.get_at_val(loc.0, loc.1, loc.2) {
             .Some(v) => match v {
-                .ZSet { val } => val.range_by_score_ext(min_b, max_b, dir, off_u, cnt_opt),
+                .ZSet { val } => zset_val_range_by_score_ext_at(val, min_b, max_b, dir, off_u, cnt_opt, now_ms),
                 _ => [],
             },
             .None => [],
@@ -3746,7 +4269,7 @@ priv fn eng_exec_read_on_store(
         let dir = if is_rev { ZRangeDir.Desc } else { ZRangeDir.Asc }
         let items: Vec<Vec<u8>> = match store.table.get_at_val(loc.0, loc.1, loc.2) {
             .Some(v) => match v {
-                .ZSet { val } => val.range_by_lex(min_b, max_b, dir, off_u, cnt_opt),
+                .ZSet { val } => zset_val_range_by_lex_at(val, min_b, max_b, dir, off_u, cnt_opt, now_ms),
                 _ => [],
             },
             .None => [],
@@ -3794,7 +4317,7 @@ priv fn eng_exec_read_on_store(
         }
         let cnt: u64 = match store.table.get_at_val(loc.0, loc.1, loc.2) {
             .Some(v) => match v {
-                .ZSet { val } => val.lex_count(min_b, max_b),
+                .ZSet { val } => zset_val_lex_count_at(val, min_b, max_b, now_ms),
                 _ => 0u64,
             },
             .None => 0u64,
@@ -3930,13 +4453,18 @@ priv fn eng_apply_replicated_op(
         }
         return
     }
+    if opcode == ENG_OP_ADMIN_CMD {
+        eng_ext_apply_admin_op(mut node, payload, want_reply, mut out)
+        if node.shard_cores > 1u64 {
+            node.out_admin_ops.push(std.slice.to_vec(payload))
+        }
+        return
+    }
     if opcode == ENG_OP_TX_BATCH {
         let mutated_subs: Vec<Vec<u8>> = []
         eng_apply_tx_batch(mut node.stores[gidx], payload, ts_ms, resp3, want_reply, mut out, mut mutated_subs)
-        if !node.watched_keys.is_empty() {
-            for si in 0u64..mutated_subs.len() {
-                eng_ext_touch_op_keys(mut node, mutated_subs[si].view_of())
-            }
+        for si in 0u64..mutated_subs.len() {
+            eng_ext_post_apply_hooks(mut node, group_id, mutated_subs[si].view_of(), ts_ms, 0u64, 0u64, false)
         }
         if node.vsr_node.router.num_nodes <= 1u8
             && (!node.blocking.is_empty() || !node.xread_waiters.is_empty() || !node.mpop_waiters.is_empty())
@@ -3947,9 +4475,18 @@ priv fn eng_apply_replicated_op(
         }
         return
     }
+    let prev_len = node.stores[gidx].table.len()
+    let prev_mem = node.stores[gidx].table.memory_bytes()
     let mutated = eng_apply_non_tx_op(mut node.stores[gidx], payload, ts_ms, resp3, want_reply, mut out)
-    if mutated && !node.watched_keys.is_empty() {
-        eng_ext_touch_op_keys(mut node, payload)
+    if opcode == ENG_OP_FLUSHDB {
+        eng_notify_flushdb_cold(mut node)
+        if !node.watched_keys.is_empty() {
+            eng_touch_all_watched_keys(mut node)
+        }
+        return
+    }
+    if mutated {
+        eng_ext_post_apply_hooks(mut node, group_id, payload, ts_ms, prev_len, prev_mem, true)
     }
     if mutated
         && node.vsr_node.router.num_nodes <= 1u8
@@ -3994,29 +4531,41 @@ priv fn eng_encode_single_key_write(
         let ttl_mode: u8 = ENG_TTL_CLEAR
         let has_ttl_opt = false
         let abs_exp: u64 = NO_EXPIRE
-        let has_ifeq = false
-        let ifeq_idx: u64 = 0u64
+        let cond_kind: u8 = 0u8
+        let cond_idx: u64 = 0u64
         let i: u64 = 3u64
         while i < cmd.args.len() {
             let opt = cmd.args[i].view_of()
             if cmd_eq_ascii(opt, "NX") {
-                if (flags & ENG_SET_XX) != 0u8 || has_ifeq {
+                if (flags & ENG_SET_XX) != 0u8 || cond_kind != 0u8 {
                     fail EngEncodeErr.Msg { text: kv_error_message(KvError.SyntaxError) }
                 }
                 flags = flags | ENG_SET_NX
                 i += 1u64
             } else if cmd_eq_ascii(opt, "XX") {
-                if (flags & ENG_SET_NX) != 0u8 || has_ifeq {
+                if (flags & ENG_SET_NX) != 0u8 || cond_kind != 0u8 {
                     fail EngEncodeErr.Msg { text: kv_error_message(KvError.SyntaxError) }
                 }
                 flags = flags | ENG_SET_XX
                 i += 1u64
-            } else if cmd_eq_ascii(opt, "IFEQ") {
-                if has_ifeq || (flags & (ENG_SET_NX | ENG_SET_XX)) != 0u8 || i + 1u64 >= cmd.args.len() {
+            } else if cmd_eq_ascii(opt, "IFEQ")
+                || cmd_eq_ascii(opt, "IFNE")
+                || cmd_eq_ascii(opt, "IFDEQ")
+                || cmd_eq_ascii(opt, "IFDNE")
+            {
+                if cond_kind != 0u8 || (flags & (ENG_SET_NX | ENG_SET_XX)) != 0u8 || i + 1u64 >= cmd.args.len() {
                     fail EngEncodeErr.Msg { text: kv_error_message(KvError.SyntaxError) }
                 }
-                has_ifeq = true
-                ifeq_idx = i + 1u64
+                cond_kind = if cmd_eq_ascii(opt, "IFEQ") {
+                    1u8
+                } else if cmd_eq_ascii(opt, "IFNE") {
+                    2u8
+                } else if cmd_eq_ascii(opt, "IFDEQ") {
+                    3u8
+                } else {
+                    4u8
+                }
+                cond_idx = i + 1u64
                 i += 2u64
             } else if cmd_eq_ascii(opt, "GET") {
                 flags = flags | ENG_SET_GET
@@ -4060,13 +4609,14 @@ priv fn eng_encode_single_key_write(
             }
         }
         let est = 80u64 + cmd.args[1u64].len() + cmd.args[2u64].len()
-        if has_ifeq {
-            let b = std.bytes.Bytes.with_capacity(40u64 + cmd.args[1u64].len() + cmd.args[2u64].len() + cmd.args[ifeq_idx].len())
+        if cond_kind != 0u8 {
+            let b = std.bytes.Bytes.with_capacity(42u64 + cmd.args[1u64].len() + cmd.args[2u64].len() + cmd.args[cond_idx].len())
             eng_push_op_header(mut b, gid, ENG_OP_SET_COND)
             b.push_byte(flags)
             b.push_byte(ttl_mode)
             b.push_u64_le(abs_exp)
-            eng_push_len_bytes(mut b, cmd.args[ifeq_idx].view_of())
+            b.push_byte(cond_kind)
+            eng_push_len_bytes(mut b, cmd.args[cond_idx].view_of())
             eng_push_len_bytes(mut b, cmd.args[1u64].view_of())
             eng_push_len_bytes(mut b, cmd.args[2u64].view_of())
             return (std.bytes.Bytes.into_vec(move b), est)
@@ -4169,21 +4719,68 @@ priv fn eng_encode_single_key_write(
 
     if cmd_eq_ascii(name, "INCR") || cmd_eq_ascii(name, "DECR") {
         let is_incr = cmd_eq_ascii(name, "INCR")
-        if cmd.args.len() != 2u64 {
-            fail EngEncodeErr.Msg { text: eng_arity_err_str(if is_incr { "incr" } else { "decr" }) }
+        let cmd_l = if is_incr { "incr" } else { "decr" }
+        if cmd.args.len() < 2u64 || (!is_incr && cmd.args.len() != 2u64) {
+            fail EngEncodeErr.Msg { text: eng_arity_err_str(cmd_l) }
         }
         let delta = if is_incr { 1i64 } else { -1i64 }
-        let b = std.bytes.Bytes.with_capacity(20u64 + cmd.args[1u64].len())
-        eng_push_op_header(mut b, gid, ENG_OP_INCRBY)
+        if cmd.args.len() == 2u64 {
+            let b = std.bytes.Bytes.with_capacity(20u64 + cmd.args[1u64].len())
+            eng_push_op_header(mut b, gid, ENG_OP_INCRBY)
+            b.push_u64_le(delta.to_u64())
+            eng_push_len_bytes(mut b, cmd.args[1u64].view_of())
+            return (std.bytes.Bytes.into_vec(move b), 72u64 + cmd.args[1u64].len())
+        }
+        let ttl_mode: u8 = ENG_TTL_KEEP
+        let abs_exp: u64 = NO_EXPIRE
+        let opt = cmd.args[2u64].view_of()
+        if cmd_eq_ascii(opt, "KEEPTTL") {
+            if cmd.args.len() != 3u64 {
+                fail EngEncodeErr.Msg { text: kv_error_message(KvError.SyntaxError) }
+            }
+            ttl_mode = ENG_TTL_KEEP
+        } else if cmd_eq_ascii(opt, "EX")
+            || cmd_eq_ascii(opt, "PX")
+            || cmd_eq_ascii(opt, "EXAT")
+            || cmd_eq_ascii(opt, "PXAT")
+        {
+            if cmd.args.len() != 4u64 {
+                fail EngEncodeErr.Msg { text: kv_error_message(KvError.SyntaxError) }
+            }
+            let val_res = try parse_i64_bytes(cmd.args[3u64].view_of())
+            let .Ok(raw_t) = val_res else {
+                fail EngEncodeErr.Msg { text: kv_error_message(KvError.NotInteger) }
+            }
+            let unit = if cmd_eq_ascii(opt, "EX") || cmd_eq_ascii(opt, "EXAT") { TtlUnit.Sec } else { TtlUnit.Ms }
+            let kind = if cmd_eq_ascii(opt, "EX") || cmd_eq_ascii(opt, "PX") { TtlKind.Rel } else { TtlKind.Abs }
+            match eng_validate_ttl(raw_t, unit, kind, now_ms, cmd_l, TtlNonPos.Reject) {
+                .Ok(.Some(exp)) => {
+                    ttl_mode = ENG_TTL_ABS
+                    abs_exp = exp
+                },
+                .Ok(.None) => {
+                    ttl_mode = ENG_TTL_IMMEDIATE
+                    abs_exp = 0u64
+                },
+                .Err(msg) => fail EngEncodeErr.Msg { text: msg.clone() },
+            }
+        } else {
+            fail EngEncodeErr.Msg { text: kv_error_message(KvError.SyntaxError) }
+        }
+        let b = std.bytes.Bytes.with_capacity(32u64 + cmd.args[1u64].len())
+        eng_push_op_header(mut b, gid, ENG_OP_INCRBY_EX)
         b.push_u64_le(delta.to_u64())
+        b.push_byte(ttl_mode)
+        b.push_u64_le(abs_exp)
         eng_push_len_bytes(mut b, cmd.args[1u64].view_of())
         return (std.bytes.Bytes.into_vec(move b), 72u64 + cmd.args[1u64].len())
     }
 
     if cmd_eq_ascii(name, "INCRBY") || cmd_eq_ascii(name, "DECRBY") {
         let is_decr = cmd_eq_ascii(name, "DECRBY")
-        if cmd.args.len() != 3u64 {
-            fail EngEncodeErr.Msg { text: eng_arity_err_str(if is_decr { "decrby" } else { "incrby" }) }
+        let cmd_l = if is_decr { "decrby" } else { "incrby" }
+        if cmd.args.len() < 3u64 || (is_decr && cmd.args.len() != 3u64) {
+            fail EngEncodeErr.Msg { text: eng_arity_err_str(cmd_l) }
         }
         let d_res = try parse_i64_bytes(cmd.args[2u64].view_of())
         let .Ok(raw_d) = d_res else {
@@ -4197,9 +4794,54 @@ priv fn eng_encode_single_key_write(
         } else {
             raw_d
         }
-        let b = std.bytes.Bytes.with_capacity(20u64 + cmd.args[1u64].len())
-        eng_push_op_header(mut b, gid, ENG_OP_INCRBY)
+        if cmd.args.len() == 3u64 {
+            let b = std.bytes.Bytes.with_capacity(20u64 + cmd.args[1u64].len())
+            eng_push_op_header(mut b, gid, ENG_OP_INCRBY)
+            b.push_u64_le(delta.to_u64())
+            eng_push_len_bytes(mut b, cmd.args[1u64].view_of())
+            return (std.bytes.Bytes.into_vec(move b), 72u64 + cmd.args[1u64].len())
+        }
+        let ttl_mode: u8 = ENG_TTL_KEEP
+        let abs_exp: u64 = NO_EXPIRE
+        let opt = cmd.args[3u64].view_of()
+        if cmd_eq_ascii(opt, "KEEPTTL") {
+            if cmd.args.len() != 4u64 {
+                fail EngEncodeErr.Msg { text: kv_error_message(KvError.SyntaxError) }
+            }
+            ttl_mode = ENG_TTL_KEEP
+        } else if cmd_eq_ascii(opt, "EX")
+            || cmd_eq_ascii(opt, "PX")
+            || cmd_eq_ascii(opt, "EXAT")
+            || cmd_eq_ascii(opt, "PXAT")
+        {
+            if cmd.args.len() != 5u64 {
+                fail EngEncodeErr.Msg { text: kv_error_message(KvError.SyntaxError) }
+            }
+            let val_res = try parse_i64_bytes(cmd.args[4u64].view_of())
+            let .Ok(raw_t) = val_res else {
+                fail EngEncodeErr.Msg { text: kv_error_message(KvError.NotInteger) }
+            }
+            let unit = if cmd_eq_ascii(opt, "EX") || cmd_eq_ascii(opt, "EXAT") { TtlUnit.Sec } else { TtlUnit.Ms }
+            let kind = if cmd_eq_ascii(opt, "EX") || cmd_eq_ascii(opt, "PX") { TtlKind.Rel } else { TtlKind.Abs }
+            match eng_validate_ttl(raw_t, unit, kind, now_ms, cmd_l, TtlNonPos.Reject) {
+                .Ok(.Some(exp)) => {
+                    ttl_mode = ENG_TTL_ABS
+                    abs_exp = exp
+                },
+                .Ok(.None) => {
+                    ttl_mode = ENG_TTL_IMMEDIATE
+                    abs_exp = 0u64
+                },
+                .Err(msg) => fail EngEncodeErr.Msg { text: msg.clone() },
+            }
+        } else {
+            fail EngEncodeErr.Msg { text: kv_error_message(KvError.SyntaxError) }
+        }
+        let b = std.bytes.Bytes.with_capacity(32u64 + cmd.args[1u64].len())
+        eng_push_op_header(mut b, gid, ENG_OP_INCRBY_EX)
         b.push_u64_le(delta.to_u64())
+        b.push_byte(ttl_mode)
+        b.push_u64_le(abs_exp)
         eng_push_len_bytes(mut b, cmd.args[1u64].view_of())
         return (std.bytes.Bytes.into_vec(move b), 72u64 + cmd.args[1u64].len())
     }
@@ -4859,6 +5501,8 @@ priv fn eng_process_effects(
                     match eng_take_waiter(mut node, gid, e_op) {
                         .Some(w) => {
                             if e_req == w.req_id {
+                                let prev_wc = node.active_writer_conn
+                                node.active_writer_conn = w.conn_id
                                 let rbuf = std.bytes.Bytes.new()
                                 eng_apply_replicated_op(
                                     mut node,
@@ -4869,6 +5513,7 @@ priv fn eng_process_effects(
                                     w.conn_id != 0u64,
                                     mut rbuf,
                                 )
+                                node.active_writer_conn = prev_wc
                                 if w.conn_id != 0u64 {
                                     completed.push(CompletedReply {
                                         conn_id: w.conn_id,
@@ -4876,6 +5521,8 @@ priv fn eng_process_effects(
                                     })
                                 }
                             } else {
+                                let prev_wc = node.active_writer_conn
+                                node.active_writer_conn = 0u64
                                 let dummy = std.bytes.Bytes.new()
                                 eng_apply_replicated_op(
                                     mut node,
@@ -4886,6 +5533,7 @@ priv fn eng_process_effects(
                                     false,
                                     mut dummy,
                                 )
+                                node.active_writer_conn = prev_wc
                                 let err_buf = std.bytes.Bytes.new()
                                 resp_write_error(mut err_buf, "TRYAGAIN Leadership changed before commit")
                                 completed.push(CompletedReply {
@@ -4895,6 +5543,8 @@ priv fn eng_process_effects(
                             }
                         },
                         .None => {
+                            let prev_wc = node.active_writer_conn
+                            node.active_writer_conn = 0u64
                             let dummy = std.bytes.Bytes.new()
                             eng_apply_replicated_op(
                                 mut node,
@@ -4905,6 +5555,7 @@ priv fn eng_process_effects(
                                 false,
                                 mut dummy,
                             )
+                            node.active_writer_conn = prev_wc
                         },
                     }
                     if node.vsr_node.router.num_nodes > 1u8
@@ -5034,6 +5685,8 @@ priv fn eng_finish_proposal(
                 let e_op = entry.op
                 let e_ts = entry.leader_ts_ms
                 if gid == proposed_gid && e_op == proposed_op {
+                    let prev_wc = node.active_writer_conn
+                    node.active_writer_conn = conn_id
                     eng_apply_replicated_op(
                         mut node,
                         gid,
@@ -5043,8 +5696,11 @@ priv fn eng_finish_proposal(
                         true,
                         mut reply_buf,
                     )
+                    node.active_writer_conn = prev_wc
                     committed_here = true
                 } else {
+                    let prev_wc = node.active_writer_conn
+                    node.active_writer_conn = 0u64
                     let dummy = std.bytes.Bytes.new()
                     eng_apply_replicated_op(
                         mut node,
@@ -5055,6 +5711,7 @@ priv fn eng_finish_proposal(
                         false,
                         mut dummy,
                     )
+                    node.active_writer_conn = prev_wc
                 }
                 eng_maybe_checkpoint_group(mut node, gid)
             },
@@ -5329,6 +5986,14 @@ priv fn eng_exec_scan(
                 want_type = ValueType.ZSet
             } else if cmd_eq_ascii(tn, "STREAM") {
                 want_type = ValueType.Stream
+            } else if cmd_eq_ascii(tn, "REJSON-RL") || cmd_eq_ascii(tn, "JSON") {
+                want_type = ValueType.Json
+            } else if cmd_eq_ascii(tn, "MBBLOOM--") || cmd_eq_ascii(tn, "BLOOM") {
+                want_type = ValueType.Bloom
+            } else if cmd_eq_ascii(tn, "MBBLOOMCF") || cmd_eq_ascii(tn, "CUCKOO") {
+                want_type = ValueType.Cuckoo
+            } else if cmd_eq_ascii(tn, "VECTORSET") || cmd_eq_ascii(tn, "VECTOR") {
+                want_type = ValueType.Vector
             } else {
                 eng_write_kv_err(mut reply_buf, KvError.SyntaxError)
                 return
@@ -5343,11 +6008,19 @@ priv fn eng_exec_scan(
     let gidx = cursor >> 48u64
     let local_cur = cursor & 0x0000_ffff_ffff_ffffu64
     let n_stores = node.stores.len()
+    let is_cluster = node.vsr_node.router.num_nodes > 1u8
     let keys_out: Vec<Vec<u8>> = []
     let steps: u64 = 0u64
 
     while gidx < n_stores && keys_out.len() < count && steps < n_stores + 4u64 {
         steps += 1u64
+        if !node.owns_group(gidx)
+            || (is_cluster && gidx < node.vsr_node.groups.len() && !node.vsr_node.groups[gidx].is_primary())
+        {
+            gidx += 1u64
+            local_cur = 0u64
+            continue
+        }
         let rem = count - keys_out.len()
         let (next_local, batch) = node.stores[gidx].table.scan_keys(local_cur, rem, now_ms)
         for k in move batch {
@@ -5400,6 +6073,51 @@ priv fn eng_exec_scan(
 // Direct RF=1 Ephemeral Fast Paths & Zero-Copy Hot-Path Helpers
 // ---------------------------------------------------------------------------
 
+@inline(never)
+priv fn eng_expire_at_loc_cold(
+    mut node: SolenNode,
+    gidx: u64,
+    key: [u8],
+    loc: (u64, u64, u64),
+    resp3: bool,
+    mut reply_buf: std.bytes.Bytes,
+) -> ExecOutcome {
+    if node.vsr_node.router.num_nodes <= 1u8 {
+        if node.stores[gidx].ttl.tracked > 0u64 {
+            let _ = node.stores[gidx].ttl.cancel(key)
+        }
+        if node.stores[gidx].table.remove_at(loc.0, loc.1, loc.2, 0u64) is .Some(rm) {
+            let old_b = rm.2.approx_bytes()
+            node.stores[gidx].table.sub_bytes(old_b)
+            node.total_expired += 1u64
+            eng_track_key_del_cold(mut node, key, old_b)
+            eng_maybe_notify_mutated(mut node, KSE_EXPIRED, "expired", key, .None)
+        }
+    }
+    if !node.watched_keys.is_empty() {
+        eng_touch_key_version(mut node, key)
+    }
+    resp_write_null(mut reply_buf, resp3)
+    ExecOutcome.Replied
+}
+
+@inline(never)
+priv fn eng_get_non_string_cold(
+    mut node: SolenNode,
+    gidx: u64,
+    key: [u8],
+    loc: (u64, u64, u64),
+    now_ms: u64,
+    resp3: bool,
+    mut reply_buf: std.bytes.Bytes,
+) -> ExecOutcome {
+    if eng_is_entry_dead(node.stores[gidx], loc, now_ms) {
+        return eng_expire_at_loc_cold(mut node, gidx, key, loc, resp3, mut reply_buf)
+    }
+    eng_write_kv_err(mut reply_buf, KvError.WrongType)
+    ExecOutcome.Replied
+}
+
 priv fn eng_exec_get_slice(
     mut node: SolenNode,
     conn_id: u64,
@@ -5418,27 +6136,30 @@ priv fn eng_exec_get_slice(
     }
     let gidx = gid.to_u64()
     let .Some(loc) = node.stores[gidx].table.locate(key, h) else {
+        eng_maybe_observe_hotkey(mut node, key, h)
+        eng_maybe_on_key_read(mut node, key, conn_id)
         resp_write_null(mut reply_buf, resp3)
         return ExecOutcome.Replied
     }
-    if eng_is_entry_dead(node.stores[gidx], loc, now_ms) {
-        if node.vsr_node.router.num_nodes <= 1u8 {
-            if node.stores[gidx].ttl.tracked > 0u64 {
-                let _ = node.stores[gidx].ttl.cancel(key)
-            }
-            if node.stores[gidx].table.remove_at(loc.0, loc.1, loc.2, 0u64) is .Some(rm) {
-                node.stores[gidx].table.sub_bytes(rm.2.approx_bytes())
-                node.total_expired += 1u64
-            }
-        }
-        if !node.watched_keys.is_empty() {
-            eng_touch_key_version(mut node, key)
-        }
-        resp_write_null(mut reply_buf, resp3)
-        return ExecOutcome.Replied
+    let meta = node.stores[gidx].table.get_at_meta(loc.0, loc.1, loc.2)
+    if meta.expire_at_ms > NO_EXPIRE && meta.expire_at_ms <= now_ms {
+        eng_maybe_on_key_read(mut node, key, conn_id)
+        return eng_expire_at_loc_cold(mut node, gidx, key, loc, resp3, mut reply_buf)
     }
-    eng_write_string_bulk_at(node.stores[gidx], loc, resp3, mut reply_buf)
+    if meta.val_type != ValueType.String {
+        return eng_get_non_string_cold(mut node, gidx, key, loc, now_ms, resp3, mut reply_buf)
+    }
+    match node.stores[gidx].table.get_at_val(loc.0, loc.1, loc.2) {
+        .Some(v) => match v {
+            .Str { bytes } => resp_write_bulk(mut reply_buf, bytes.view_of()),
+            .Int { value } => resp_write_bulk_i64(mut reply_buf, value),
+            _ => eng_write_kv_err(mut reply_buf, KvError.WrongType),
+        },
+        .None => resp_write_null(mut reply_buf, resp3),
+    }
     eng_maybe_touch(mut node, gidx, loc)
+    eng_maybe_observe_hotkey(mut node, key, h)
+    eng_maybe_on_key_read(mut node, key, conn_id)
     ExecOutcome.Replied
 }
 
@@ -5463,11 +6184,14 @@ priv fn eng_exec_hget_slice(
     }
     let gidx = gid.to_u64()
     let .Some(loc) = node.stores[gidx].table.locate(key, h) else {
+        eng_maybe_observe_hotkey(mut node, key, h)
+        eng_maybe_on_key_read(mut node, key, conn_id)
         resp_write_null(mut reply_buf, resp3)
         return ExecOutcome.Replied
     }
     let meta = node.stores[gidx].table.get_at_meta(loc.0, loc.1, loc.2)
     if eng_is_expired(meta, now_ms) {
+        eng_maybe_on_key_read(mut node, key, conn_id)
         resp_write_null(mut reply_buf, resp3)
         return ExecOutcome.Replied
     }
@@ -5483,6 +6207,8 @@ priv fn eng_exec_hget_slice(
         .None => resp_write_null(mut reply_buf, resp3),
     }
     eng_maybe_touch(mut node, gidx, loc)
+    eng_maybe_observe_hotkey(mut node, key, h)
+    eng_maybe_on_key_read(mut node, key, conn_id)
     ExecOutcome.Replied
 }
 
@@ -5548,6 +6274,11 @@ priv fn eng_rf1_set_plain(
             if !node.watched_keys.is_empty() {
                 eng_touch_key_version(mut node, key)
             }
+            eng_maybe_observe_hotkey(mut node, key, kh)
+            if old_bytes != new_bytes {
+                eng_track_key_put_cold(mut node, key, false, old_bytes, new_bytes, ValueType.String)
+            }
+            eng_maybe_notify_mutated(mut node, KSE_STRING, "set", key, .Some(val))
             resp_write_ok(mut reply_buf)
             return ExecOutcome.Replied
         }
@@ -5561,10 +6292,14 @@ priv fn eng_rf1_set_plain(
     } else {
         CompactVal.Str { bytes: std.slice.to_vec(val) }
     }
+    let new_bytes = cv.approx_bytes()
     eng_store_put_val(mut node.stores[gidx], std.slice.to_vec(key), kh, meta, move cv, now_ms)
     if !node.watched_keys.is_empty() {
         eng_touch_key_version(mut node, key)
     }
+    eng_maybe_observe_hotkey(mut node, key, kh)
+    eng_track_key_put_cold(mut node, key, true, 0u64, new_bytes, ValueType.String)
+    eng_maybe_notify_mutated(mut node, KSE_STRING, "set", key, .Some(val))
     resp_write_ok(mut reply_buf)
     ExecOutcome.Replied
 }
@@ -5602,6 +6337,11 @@ priv fn eng_rf1_incrby_slice(
                 if !node.watched_keys.is_empty() {
                     eng_touch_key_version(mut node, key)
                 }
+                eng_maybe_observe_hotkey(mut node, key, kh)
+                if old_bytes != new_bytes {
+                    eng_track_key_put_cold(mut node, key, false, old_bytes, new_bytes, ValueType.String)
+                }
+                eng_maybe_notify_mutated(mut node, KSE_STRING, "incrby", key, .None)
                 resp_write_int(mut reply_buf, next_val)
             },
             .Err(e) => eng_write_kv_err(mut reply_buf, e),
@@ -5615,11 +6355,15 @@ priv fn eng_rf1_incrby_slice(
         }
     }
     let cv = CompactVal.Int { value: delta }
+    let new_bytes = cv.approx_bytes()
     let meta = EntryMeta { expire_at_ms: NO_EXPIRE, slot, val_type: ValueType.String }
     eng_store_put_val(mut node.stores[gidx], std.slice.to_vec(key), kh, meta, move cv, now_ms)
     if !node.watched_keys.is_empty() {
         eng_touch_key_version(mut node, key)
     }
+    eng_maybe_observe_hotkey(mut node, key, kh)
+    eng_track_key_put_cold(mut node, key, true, 0u64, new_bytes, ValueType.String)
+    eng_maybe_notify_mutated(mut node, KSE_STRING, "incrby", key, .None)
     resp_write_int(mut reply_buf, delta)
     ExecOutcome.Replied
 }
@@ -5666,6 +6410,11 @@ priv fn eng_rf1_hset_pair_slice(
                 if !node.watched_keys.is_empty() {
                     eng_touch_key_version(mut node, key)
                 }
+                eng_maybe_observe_hotkey(mut node, key, kh)
+                if old_bytes != new_bytes {
+                    eng_track_key_put_cold(mut node, key, false, old_bytes, new_bytes, ValueType.Hash)
+                }
+                eng_maybe_notify_mutated(mut node, KSE_HASH, "hset", key, .None)
                 resp_write_int(mut reply_buf, added)
             },
             other => {
@@ -5678,11 +6427,15 @@ priv fn eng_rf1_hset_pair_slice(
     let h = HashVal.new()
     let added: i64 = if h.set_slice(field, val_b, now_ms) { 1i64 } else { 0i64 }
     let cv = CompactVal.Hash { val: move h }
+    let new_bytes = cv.approx_bytes()
     let meta = EntryMeta { expire_at_ms: NO_EXPIRE, slot, val_type: ValueType.Hash }
     eng_store_put_val(mut node.stores[gidx], std.slice.to_vec(key), kh, meta, move cv, now_ms)
     if !node.watched_keys.is_empty() {
         eng_touch_key_version(mut node, key)
     }
+    eng_maybe_observe_hotkey(mut node, key, kh)
+    eng_track_key_put_cold(mut node, key, true, 0u64, new_bytes, ValueType.Hash)
+    eng_maybe_notify_mutated(mut node, KSE_HASH, "hset", key, .None)
     resp_write_int(mut reply_buf, added)
     ExecOutcome.Replied
 }
@@ -5733,6 +6486,11 @@ priv fn eng_rf1_lpush_rpush_one_slice(
                 if !node.watched_keys.is_empty() {
                     eng_touch_key_version(mut node, key)
                 }
+                eng_maybe_observe_hotkey(mut node, key, kh)
+                if old_bytes != new_bytes {
+                    eng_track_key_put_cold(mut node, key, false, old_bytes, new_bytes, ValueType.List)
+                }
+                eng_maybe_notify_mutated(mut node, KSE_LIST, if is_left { "lpush" } else { "rpush" }, key, .None)
                 resp_write_int(mut reply_buf, final_len.to_i64())
                 if !node.blocking.is_empty() || !node.mpop_waiters.is_empty() {
                     eng_ext_wake_list_standalone(mut node, gid, key, 1u64, now_ms)
@@ -5752,11 +6510,15 @@ priv fn eng_rf1_lpush_rpush_one_slice(
         l.rpush(std.slice.to_vec(elem))
     }
     let cv = CompactVal.List { val: move l }
+    let new_bytes = cv.approx_bytes()
     let meta = EntryMeta { expire_at_ms: NO_EXPIRE, slot, val_type: ValueType.List }
     eng_store_put_val(mut node.stores[gidx], std.slice.to_vec(key), kh, meta, move cv, now_ms)
     if !node.watched_keys.is_empty() {
         eng_touch_key_version(mut node, key)
     }
+    eng_maybe_observe_hotkey(mut node, key, kh)
+    eng_track_key_put_cold(mut node, key, true, 0u64, new_bytes, ValueType.List)
+    eng_maybe_notify_mutated(mut node, KSE_LIST, if is_left { "lpush" } else { "rpush" }, key, .None)
     resp_write_int(mut reply_buf, final_len.to_i64())
     if !node.blocking.is_empty() || !node.mpop_waiters.is_empty() {
         eng_ext_wake_list_standalone(mut node, gid, key, 1u64, now_ms)
@@ -5798,12 +6560,19 @@ priv fn eng_rf1_sadd_one_slice(
         match move val {
             .Set { val: s } => {
                 let ms = move s
-                let added: i64 = if ms.add(std.slice.to_vec(member)) { 1i64 } else { 0i64 }
+                let added: i64 = if set_val_add_at(mut ms, std.slice.to_vec(member), now_ms) { 1i64 } else { 0i64 }
                 let updated = CompactVal.Set { val: move ms }
                 let new_bytes = updated.approx_bytes()
                 node.stores[gidx].table.put_at_val(loc.0, loc.1, loc.2, move updated, old_bytes, new_bytes)
-                if !node.watched_keys.is_empty() {
+                if added > 0i64 && !node.watched_keys.is_empty() {
                     eng_touch_key_version(mut node, key)
+                }
+                eng_maybe_observe_hotkey(mut node, key, kh)
+                if old_bytes != new_bytes {
+                    eng_track_key_put_cold(mut node, key, false, old_bytes, new_bytes, ValueType.Set)
+                }
+                if added > 0i64 {
+                    eng_maybe_notify_mutated(mut node, KSE_SET, "sadd", key, .None)
                 }
                 resp_write_int(mut reply_buf, added)
             },
@@ -5817,11 +6586,15 @@ priv fn eng_rf1_sadd_one_slice(
     let s = SetVal.new()
     let added: i64 = if s.add(std.slice.to_vec(member)) { 1i64 } else { 0i64 }
     let cv = CompactVal.Set { val: move s }
+    let new_bytes = cv.approx_bytes()
     let meta = EntryMeta { expire_at_ms: NO_EXPIRE, slot, val_type: ValueType.Set }
     eng_store_put_val(mut node.stores[gidx], std.slice.to_vec(key), kh, meta, move cv, now_ms)
     if !node.watched_keys.is_empty() {
         eng_touch_key_version(mut node, key)
     }
+    eng_maybe_observe_hotkey(mut node, key, kh)
+    eng_track_key_put_cold(mut node, key, true, 0u64, new_bytes, ValueType.Set)
+    eng_maybe_notify_mutated(mut node, KSE_SET, "sadd", key, .None)
     resp_write_int(mut reply_buf, added)
     ExecOutcome.Replied
 }
@@ -5866,13 +6639,18 @@ priv fn eng_rf1_zadd_one_slice(
         match move val {
             .ZSet { val: z } => {
                 let mz = move z
-                let added: i64 = if mz.add(score, std.slice.to_vec(member)) { 1i64 } else { 0i64 }
+                let added: i64 = if zset_val_add_at(mut mz, score, std.slice.to_vec(member), now_ms) { 1i64 } else { 0i64 }
                 let updated = CompactVal.ZSet { val: move mz }
                 let new_bytes = updated.approx_bytes()
                 node.stores[gidx].table.put_at_val(loc.0, loc.1, loc.2, move updated, old_bytes, new_bytes)
                 if !node.watched_keys.is_empty() {
                     eng_touch_key_version(mut node, key)
                 }
+                eng_maybe_observe_hotkey(mut node, key, kh)
+                if old_bytes != new_bytes {
+                    eng_track_key_put_cold(mut node, key, false, old_bytes, new_bytes, ValueType.ZSet)
+                }
+                eng_maybe_notify_mutated(mut node, KSE_ZSET, "zadd", key, .None)
                 resp_write_int(mut reply_buf, added)
                 if !node.blocking.is_empty() || !node.mpop_waiters.is_empty() {
                     eng_ext_wake_zset_standalone(mut node, gid, key, 1u64, now_ms)
@@ -5888,11 +6666,15 @@ priv fn eng_rf1_zadd_one_slice(
     let z = ZSetVal.new()
     let added: i64 = if z.add(score, std.slice.to_vec(member)) { 1i64 } else { 0i64 }
     let cv = CompactVal.ZSet { val: move z }
+    let new_bytes = cv.approx_bytes()
     let meta = EntryMeta { expire_at_ms: NO_EXPIRE, slot, val_type: ValueType.ZSet }
     eng_store_put_val(mut node.stores[gidx], std.slice.to_vec(key), kh, meta, move cv, now_ms)
     if !node.watched_keys.is_empty() {
         eng_touch_key_version(mut node, key)
     }
+    eng_maybe_observe_hotkey(mut node, key, kh)
+    eng_track_key_put_cold(mut node, key, true, 0u64, new_bytes, ValueType.ZSet)
+    eng_maybe_notify_mutated(mut node, KSE_ZSET, "zadd", key, .None)
     resp_write_int(mut reply_buf, added)
     if !node.blocking.is_empty() || !node.mpop_waiters.is_empty() {
         eng_ext_wake_zset_standalone(mut node, gid, key, 1u64, now_ms)
@@ -5931,6 +6713,7 @@ priv fn eng_exec_strlen_slice(
         .None => .Err(KvError.InternalError),
     }
     eng_maybe_touch(mut node, gidx, loc)
+    eng_maybe_on_key_read(mut node, key, conn_id)
     match res {
         .Ok(n) => resp_write_int(mut reply_buf, n.to_i64()),
         .Err(e) => eng_write_kv_err(mut reply_buf, e),
@@ -5978,6 +6761,7 @@ priv fn eng_exec_getrange_slice(
     }
     eng_write_getrange_at(node.stores[gidx], loc, start_i, end_i, mut reply_buf)
     eng_maybe_touch(mut node, gidx, loc)
+    eng_maybe_on_key_read(mut node, key, conn_id)
     ExecOutcome.Replied
 }
 
@@ -6000,6 +6784,7 @@ priv fn eng_exec_exists_one_slice(
     let gidx = gid.to_u64()
     if node.stores[gidx].table.locate(key, h) is .Some(loc) {
         if !eng_is_entry_dead(node.stores[gidx], loc, now_ms) {
+            eng_maybe_on_key_read(mut node, key, conn_id)
             resp_write_int(mut reply_buf, 1i64)
             return ExecOutcome.Replied
         }
@@ -6007,6 +6792,7 @@ priv fn eng_exec_exists_one_slice(
             eng_touch_key_version(mut node, key)
         }
     }
+    eng_maybe_on_key_read(mut node, key, conn_id)
     resp_write_int(mut reply_buf, 0i64)
     ExecOutcome.Replied
 }
@@ -6131,6 +6917,7 @@ priv fn eng_exec_hlen_slice(
         .None => 0u64,
     }
     eng_maybe_touch(mut node, gidx, loc)
+    eng_maybe_on_key_read(mut node, key, conn_id)
     resp_write_int(mut reply_buf, cnt.to_i64())
     ExecOutcome.Replied
 }
@@ -6153,11 +6940,14 @@ priv fn eng_exec_hgetall_slice(
     }
     let gidx = gid.to_u64()
     let .Some(loc) = node.stores[gidx].table.locate(key, h) else {
+        eng_maybe_observe_hotkey(mut node, key, h)
+        eng_maybe_on_key_read(mut node, key, conn_id)
         resp_write_map_header(mut reply_buf, 0u64, resp3)
         return ExecOutcome.Replied
     }
     let meta = node.stores[gidx].table.get_at_meta(loc.0, loc.1, loc.2)
     if eng_is_expired(meta, now_ms) {
+        eng_maybe_on_key_read(mut node, key, conn_id)
         resp_write_map_header(mut reply_buf, 0u64, resp3)
         return ExecOutcome.Replied
     }
@@ -6173,6 +6963,57 @@ priv fn eng_exec_hgetall_slice(
         .None => resp_write_map_header(mut reply_buf, 0u64, resp3),
     }
     eng_maybe_touch(mut node, gidx, loc)
+    eng_maybe_observe_hotkey(mut node, key, h)
+    eng_maybe_on_key_read(mut node, key, conn_id)
+    ExecOutcome.Replied
+}
+
+priv fn eng_exec_hkeys_or_hvals_slice(
+    mut node: SolenNode,
+    conn_id: u64,
+    key: [u8],
+    is_keys: bool,
+    now_ms: u64,
+    resp3: bool,
+    mut reply_buf: std.bytes.Bytes,
+) -> ExecOutcome {
+    let (gid, h) = match eng_check_read_gate(node, key, now_ms, mut reply_buf) {
+        .Ready { gid, hash } => (gid, hash),
+        .Fence { gid, op } => {
+            let cmd = RespCommand {
+                args: [std.bytes.of_str(if is_keys { "HKEYS" } else { "HVALS" }), std.slice.to_vec(key)],
+            }
+            return eng_park_fenced_read(mut node, gid, op, conn_id, resp3, move cmd, mut reply_buf)
+        },
+        .Done { outcome } => return outcome,
+    }
+    let gidx = gid.to_u64()
+    let .Some(loc) = node.stores[gidx].table.locate(key, h) else {
+        eng_maybe_observe_hotkey(mut node, key, h)
+        eng_maybe_on_key_read(mut node, key, conn_id)
+        resp_write_array_header(mut reply_buf, 0u64)
+        return ExecOutcome.Replied
+    }
+    let meta = node.stores[gidx].table.get_at_meta(loc.0, loc.1, loc.2)
+    if eng_is_expired(meta, now_ms) {
+        eng_maybe_on_key_read(mut node, key, conn_id)
+        resp_write_array_header(mut reply_buf, 0u64)
+        return ExecOutcome.Replied
+    }
+    if meta.val_type != ValueType.Hash {
+        eng_write_kv_err(mut reply_buf, KvError.WrongType)
+        return ExecOutcome.Replied
+    }
+    match node.stores[gidx].table.get_at_val(loc.0, loc.1, loc.2) {
+        .Some(v) => match v {
+            .Hash { val } => hash_write_all_resp(val, now_ms, resp3, false, is_keys, mut reply_buf),
+            _ => resp_write_array_header(mut reply_buf, 0u64),
+        },
+        .None => resp_write_array_header(mut reply_buf, 0u64),
+    }
+    eng_maybe_touch(mut node, gidx, loc)
+    eng_maybe_observe_hotkey(mut node, key, h)
+    eng_maybe_on_key_read(mut node, key, conn_id)
     ExecOutcome.Replied
 }
 
@@ -6240,6 +7081,7 @@ priv fn eng_exec_hmget_spans(
         },
     }
     eng_maybe_touch(mut node, gidx, loc)
+    eng_maybe_on_key_read(mut node, key, conn_id)
     ExecOutcome.Replied
 }
 
@@ -6281,6 +7123,7 @@ priv fn eng_exec_llen_slice(
         .None => 0u64,
     }
     eng_maybe_touch(mut node, gidx, loc)
+    eng_maybe_on_key_read(mut node, key, conn_id)
     resp_write_int(mut reply_buf, cnt.to_i64())
     ExecOutcome.Replied
 }
@@ -6335,6 +7178,7 @@ priv fn eng_exec_lrange_slice(
         .None => resp_write_array_header(mut reply_buf, 0u64),
     }
     eng_maybe_touch(mut node, gidx, loc)
+    eng_maybe_on_key_read(mut node, key, conn_id)
     ExecOutcome.Replied
 }
 
@@ -6371,12 +7215,14 @@ priv fn eng_exec_sismember_slice(
     }
     let has = match node.stores[gidx].table.get_at_val(loc.0, loc.1, loc.2) {
         .Some(v) => match v {
-            .Set { val } => val.contains(member),
+            .Set { val } => set_val_contains_at(val, member, now_ms),
             _ => false,
         },
         .None => false,
     }
     eng_maybe_touch(mut node, gidx, loc)
+    eng_maybe_observe_hotkey(mut node, key, h)
+    eng_maybe_on_key_read(mut node, key, conn_id)
     resp_write_int(mut reply_buf, if has { 1i64 } else { 0i64 })
     ExecOutcome.Replied
 }
@@ -6413,12 +7259,14 @@ priv fn eng_exec_scard_slice(
     }
     let cnt: u64 = match node.stores[gidx].table.get_at_val(loc.0, loc.1, loc.2) {
         .Some(v) => match v {
-            .Set { val } => val.len(),
+            .Set { val } => set_val_len_at(val, now_ms),
             _ => 0u64,
         },
         .None => 0u64,
     }
     eng_maybe_touch(mut node, gidx, loc)
+    eng_maybe_observe_hotkey(mut node, key, h)
+    eng_maybe_on_key_read(mut node, key, conn_id)
     resp_write_int(mut reply_buf, cnt.to_i64())
     ExecOutcome.Replied
 }
@@ -6455,12 +7303,14 @@ priv fn eng_exec_smembers_slice(
     }
     match node.stores[gidx].table.get_at_val(loc.0, loc.1, loc.2) {
         .Some(v) => match v {
-            .Set { val } => val.write_members_resp(mut reply_buf),
+            .Set { val } => set_val_write_members_resp_at(val, now_ms, mut reply_buf),
             _ => resp_write_array_header(mut reply_buf, 0u64),
         },
         .None => resp_write_array_header(mut reply_buf, 0u64),
     }
     eng_maybe_touch(mut node, gidx, loc)
+    eng_maybe_observe_hotkey(mut node, key, h)
+    eng_maybe_on_key_read(mut node, key, conn_id)
     ExecOutcome.Replied
 }
 
@@ -6588,12 +7438,14 @@ priv fn eng_exec_zscore_slice(
     }
     let sc: Option<f64> = match node.stores[gidx].table.get_at_val(loc.0, loc.1, loc.2) {
         .Some(v) => match v {
-            .ZSet { val } => val.score(member),
+            .ZSet { val } => zset_val_score_at(val, member, now_ms),
             _ => .None,
         },
         .None => .None,
     }
     eng_maybe_touch(mut node, gidx, loc)
+    eng_maybe_observe_hotkey(mut node, key, h)
+    eng_maybe_on_key_read(mut node, key, conn_id)
     match sc {
         .Some(s) => resp_write_double(mut reply_buf, s, resp3),
         .None => resp_write_null(mut reply_buf, resp3),
@@ -6633,12 +7485,14 @@ priv fn eng_exec_zcard_slice(
     }
     let cnt: u64 = match node.stores[gidx].table.get_at_val(loc.0, loc.1, loc.2) {
         .Some(v) => match v {
-            .ZSet { val } => val.len(),
+            .ZSet { val } => zset_val_len_at(val, now_ms),
             _ => 0u64,
         },
         .None => 0u64,
     }
     eng_maybe_touch(mut node, gidx, loc)
+    eng_maybe_observe_hotkey(mut node, key, h)
+    eng_maybe_on_key_read(mut node, key, conn_id)
     resp_write_int(mut reply_buf, cnt.to_i64())
     ExecOutcome.Replied
 }
@@ -6676,12 +7530,14 @@ priv fn eng_exec_zrank_slice(
     }
     let rk: Option<u64> = match node.stores[gidx].table.get_at_val(loc.0, loc.1, loc.2) {
         .Some(v) => match v {
-            .ZSet { val } => val.rank(member),
+            .ZSet { val } => zset_val_rank_at(val, member, now_ms),
             _ => .None,
         },
         .None => .None,
     }
     eng_maybe_touch(mut node, gidx, loc)
+    eng_maybe_observe_hotkey(mut node, key, h)
+    eng_maybe_on_key_read(mut node, key, conn_id)
     match rk {
         .Some(r) => resp_write_int(mut reply_buf, r.to_i64()),
         .None => resp_write_null(mut reply_buf, resp3),
@@ -6733,12 +7589,14 @@ priv fn eng_exec_zrange_plain_slice(
     }
     match node.stores[gidx].table.get_at_val(loc.0, loc.1, loc.2) {
         .Some(v) => match v {
-            .ZSet { val } => zset_write_range_resp(val, start_i, stop_i, false, false, resp3, mut reply_buf),
+            .ZSet { val } => zset_write_range_resp_at(val, start_i, stop_i, false, false, resp3, now_ms, mut reply_buf),
             _ => resp_write_array_header(mut reply_buf, 0u64),
         },
         .None => resp_write_array_header(mut reply_buf, 0u64),
     }
     eng_maybe_touch(mut node, gidx, loc)
+    eng_maybe_observe_hotkey(mut node, key, h)
+    eng_maybe_on_key_read(mut node, key, conn_id)
     ExecOutcome.Replied
 }
 
@@ -7088,6 +7946,11 @@ priv fn eng_rf1_append_slice(
                 if !node.watched_keys.is_empty() {
                     eng_touch_key_version(mut node, key)
                 }
+                eng_maybe_observe_hotkey(mut node, key, kh)
+                if old_bytes != new_bytes {
+                    eng_track_key_put_cold(mut node, key, false, old_bytes, new_bytes, ValueType.String)
+                }
+                eng_maybe_notify_mutated(mut node, KSE_STRING, "append", key, .None)
                 resp_write_int(mut reply_buf, nlen.to_i64())
             },
             .Err(e) => eng_write_kv_err(mut reply_buf, e),
@@ -7096,11 +7959,15 @@ priv fn eng_rf1_append_slice(
     }
     let elen = extra.len()
     let cv = CompactVal.from_string_bytes(std.slice.to_vec(extra))
+    let new_bytes = cv.approx_bytes()
     let meta = EntryMeta { expire_at_ms: NO_EXPIRE, slot, val_type: ValueType.String }
     eng_store_put_val(mut node.stores[gidx], std.slice.to_vec(key), kh, meta, move cv, now_ms)
     if !node.watched_keys.is_empty() {
         eng_touch_key_version(mut node, key)
     }
+    eng_maybe_observe_hotkey(mut node, key, kh)
+    eng_track_key_put_cold(mut node, key, true, 0u64, new_bytes, ValueType.String)
+    eng_maybe_notify_mutated(mut node, KSE_STRING, "append", key, .Some(extra))
     resp_write_int(mut reply_buf, elen.to_i64())
     ExecOutcome.Replied
 }
@@ -7139,8 +8006,12 @@ priv fn eng_rf1_setrange_slice(
         }
     }
     let mutated = eng_apply_setrange_direct(mut node.stores[gidx], key, off, val_b, now_ms, true, mut reply_buf)
-    if mutated && !node.watched_keys.is_empty() {
-        eng_touch_key_version(mut node, key)
+    if mutated {
+        if !node.watched_keys.is_empty() {
+            eng_touch_key_version(mut node, key)
+        }
+        eng_maybe_observe_hotkey(mut node, key, 0u64)
+        eng_maybe_notify_mutated(mut node, KSE_STRING, "setrange", key, .None)
     }
     ExecOutcome.Replied
 }
@@ -7157,9 +8028,22 @@ priv fn eng_rf1_del_one_slice(
         eng_write_kv_err(mut reply_buf, KvError.InternalError)
         return ExecOutcome.Replied
     }
-    let deleted: i64 = if eng_store_delete_live(mut node.stores[gidx], key, eng_table_hash(node.stores[gidx], key), now_ms) { 1i64 } else { 0i64 }
-    if deleted > 0i64 && !node.watched_keys.is_empty() {
-        eng_touch_key_version(mut node, key)
+    let kh = eng_table_hash(node.stores[gidx], key)
+    let old_b: u64 = if node.stores[gidx].table.locate(key, kh) is .Some(loc) {
+        match node.stores[gidx].table.get_at_val(loc.0, loc.1, loc.2) {
+            .Some(v) => v.approx_bytes(),
+            .None => 0u64,
+        }
+    } else {
+        0u64
+    }
+    let deleted: i64 = if eng_store_delete_live(mut node.stores[gidx], key, kh, now_ms) { 1i64 } else { 0i64 }
+    if deleted > 0i64 {
+        if !node.watched_keys.is_empty() {
+            eng_touch_key_version(mut node, key)
+        }
+        eng_track_key_del_cold(mut node, key, old_b)
+        eng_maybe_notify_mutated(mut node, KSE_GENERIC, "del", key, .None)
     }
     resp_write_int(mut reply_buf, deleted)
     ExecOutcome.Replied
@@ -7204,8 +8088,11 @@ priv fn eng_rf1_expire_simple_slice(
                 let _ = node.stores[gidx].ttl.cancel(key)
             }
             if node.stores[gidx].table.remove_at(loc.0, loc.1, loc.2, 0u64) is .Some(rm) {
-                node.stores[gidx].table.sub_bytes(rm.2.approx_bytes())
+                let old_b = rm.2.approx_bytes()
+                node.stores[gidx].table.sub_bytes(old_b)
+                eng_track_key_del_cold(mut node, key, old_b)
             }
+            eng_maybe_notify_mutated(mut node, KSE_GENERIC, "del", key, .None)
         },
         .Some(exp) => {
             node.stores[gidx].table.set_at_meta(
@@ -7215,6 +8102,7 @@ priv fn eng_rf1_expire_simple_slice(
                 EntryMeta { expire_at_ms: exp, slot: meta.slot, val_type: meta.val_type },
             )
             node.stores[gidx].ttl.schedule(std.slice.to_vec(key), kh, exp, now_ms)
+            eng_maybe_notify_mutated(mut node, KSE_GENERIC, if is_ms { "pexpire" } else { "expire" }, key, .None)
         },
     }
     if !node.watched_keys.is_empty() {
@@ -7271,6 +8159,11 @@ priv fn eng_rf1_hincrby_slice(
                         if !node.watched_keys.is_empty() {
                             eng_touch_key_version(mut node, key)
                         }
+                        eng_maybe_observe_hotkey(mut node, key, kh)
+                        if old_bytes != new_bytes {
+                            eng_track_key_put_cold(mut node, key, false, old_bytes, new_bytes, ValueType.Hash)
+                        }
+                        eng_maybe_notify_mutated(mut node, KSE_HASH, "hincrby", key, .None)
                         resp_write_int(mut reply_buf, v)
                     },
                     .Err(msg) => resp_write_error(mut reply_buf, msg),
@@ -7287,11 +8180,15 @@ priv fn eng_rf1_hincrby_slice(
     match hv.hincrby(field, delta, now_ms) {
         .Ok(v) => {
             let cv = CompactVal.Hash { val: move hv }
+            let new_bytes = cv.approx_bytes()
             let meta = EntryMeta { expire_at_ms: NO_EXPIRE, slot, val_type: ValueType.Hash }
             eng_store_put_val(mut node.stores[gidx], std.slice.to_vec(key), kh, meta, move cv, now_ms)
             if !node.watched_keys.is_empty() {
                 eng_touch_key_version(mut node, key)
             }
+            eng_maybe_observe_hotkey(mut node, key, kh)
+            eng_track_key_put_cold(mut node, key, true, 0u64, new_bytes, ValueType.Hash)
+            eng_maybe_notify_mutated(mut node, KSE_HASH, "hincrby", key, .None)
             resp_write_int(mut reply_buf, v)
         },
         .Err(msg) => resp_write_error(mut reply_buf, msg),
@@ -7321,6 +8218,18 @@ priv fn eng_rf1_hdel_one_slice(
         eng_write_kv_err(mut reply_buf, KvError.WrongType)
         return ExecOutcome.Replied
     }
+    // Miss-fast-path: probe without taking/replacing CompactVal (zero alloc on miss).
+    let present: bool = match node.stores[gidx].table.get_at_val(loc.0, loc.1, loc.2) {
+        .Some(v) => match v {
+            .Hash { val } => hash_val_contains_raw(val, field),
+            _ => false,
+        },
+        .None => false,
+    }
+    if !present {
+        resp_write_int(mut reply_buf, 0i64)
+        return ExecOutcome.Replied
+    }
     let .Some(val) = node.stores[gidx].table.take_at_val(loc.0, loc.1, loc.2) else {
         eng_write_kv_err(mut reply_buf, KvError.InternalError)
         return ExecOutcome.Replied
@@ -7330,16 +8239,23 @@ priv fn eng_rf1_hdel_one_slice(
         .Hash { val: h } => {
             let mh = move h
             let removed: i64 = if mh.del(field, now_ms) { 1i64 } else { 0i64 }
-            if mh.len(now_ms) == 0u64 {
+            if mh.is_effectively_empty(now_ms) {
                 let _ = node.stores[gidx].table.remove_at(loc.0, loc.1, loc.2, 0u64)
                 node.stores[gidx].table.sub_bytes(old_bytes)
+                eng_track_key_del_cold(mut node, key, old_bytes)
             } else {
                 let updated = CompactVal.Hash { val: move mh }
                 let new_bytes = updated.approx_bytes()
                 node.stores[gidx].table.put_at_val(loc.0, loc.1, loc.2, move updated, old_bytes, new_bytes)
+                if old_bytes != new_bytes {
+                    eng_track_key_put_cold(mut node, key, false, old_bytes, new_bytes, ValueType.Hash)
+                }
             }
-            if !node.watched_keys.is_empty() {
-                eng_touch_key_version(mut node, key)
+            if removed > 0i64 {
+                if !node.watched_keys.is_empty() {
+                    eng_touch_key_version(mut node, key)
+                }
+                eng_maybe_notify_mutated(mut node, KSE_HASH, "hdel", key, .None)
             }
             resp_write_int(mut reply_buf, removed)
         },
@@ -7399,13 +8315,20 @@ priv fn eng_rf1_hexpire_one_slice(
             if mh.is_effectively_empty(now_ms) {
                 let _ = node.stores[gidx].table.remove_at(loc.0, loc.1, loc.2, 0u64)
                 node.stores[gidx].table.sub_bytes(old_bytes)
+                eng_track_key_del_cold(mut node, key, old_bytes)
             } else {
                 let updated = CompactVal.Hash { val: move mh }
                 let new_bytes = updated.approx_bytes()
                 node.stores[gidx].table.put_at_val(loc.0, loc.1, loc.2, move updated, old_bytes, new_bytes)
+                if rc == 1i64 && eff_exp > NO_EXPIRE {
+                    eng_register_field_ttl_key(mut node, gid, key)
+                }
             }
-            if (rc == 1i64 || rc == 2i64) && !node.watched_keys.is_empty() {
-                eng_touch_key_version(mut node, key)
+            if rc == 1i64 || rc == 2i64 {
+                if !node.watched_keys.is_empty() {
+                    eng_touch_key_version(mut node, key)
+                }
+                eng_maybe_notify_mutated(mut node, KSE_HASH, "hexpire", key, .None)
             }
             resp_write_array_header(mut reply_buf, 1u64)
             resp_write_int(mut reply_buf, rc)
@@ -7453,13 +8376,20 @@ priv fn eng_rf1_lpop_rpop_one_slice(
             if ml.len() == 0u64 {
                 let _ = node.stores[gidx].table.remove_at(loc.0, loc.1, loc.2, 0u64)
                 node.stores[gidx].table.sub_bytes(old_bytes)
+                eng_track_key_del_cold(mut node, key, old_bytes)
             } else {
                 let updated = CompactVal.List { val: move ml }
                 let new_bytes = updated.approx_bytes()
                 node.stores[gidx].table.put_at_val(loc.0, loc.1, loc.2, move updated, old_bytes, new_bytes)
+                if old_bytes != new_bytes {
+                    eng_track_key_put_cold(mut node, key, false, old_bytes, new_bytes, ValueType.List)
+                }
             }
-            if !node.watched_keys.is_empty() {
-                eng_touch_key_version(mut node, key)
+            if popped.is_some() {
+                if !node.watched_keys.is_empty() {
+                    eng_touch_key_version(mut node, key)
+                }
+                eng_maybe_notify_mutated(mut node, KSE_LIST, if is_left { "lpop" } else { "rpop" }, key, .None)
             }
             match popped {
                 .Some(elem) => resp_write_bulk(mut reply_buf, elem.view_of()),
@@ -7504,17 +8434,24 @@ priv fn eng_rf1_srem_one_slice(
     match move val {
         .Set { val: s } => {
             let ms = move s
-            let removed: i64 = if ms.remove(member) { 1i64 } else { 0i64 }
-            if ms.len() == 0u64 {
+            let removed: i64 = if set_val_remove_at(mut ms, member, now_ms) { 1i64 } else { 0i64 }
+            if set_val_is_effectively_empty(ms, now_ms) {
                 let _ = node.stores[gidx].table.remove_at(loc.0, loc.1, loc.2, 0u64)
                 node.stores[gidx].table.sub_bytes(old_bytes)
+                eng_track_key_del_cold(mut node, key, old_bytes)
             } else {
                 let updated = CompactVal.Set { val: move ms }
                 let new_bytes = updated.approx_bytes()
                 node.stores[gidx].table.put_at_val(loc.0, loc.1, loc.2, move updated, old_bytes, new_bytes)
+                if old_bytes != new_bytes {
+                    eng_track_key_put_cold(mut node, key, false, old_bytes, new_bytes, ValueType.Set)
+                }
             }
-            if !node.watched_keys.is_empty() {
-                eng_touch_key_version(mut node, key)
+            if removed > 0i64 {
+                if !node.watched_keys.is_empty() {
+                    eng_touch_key_version(mut node, key)
+                }
+                eng_maybe_notify_mutated(mut node, KSE_SET, "srem", key, .None)
             }
             resp_write_int(mut reply_buf, removed)
         },
@@ -7571,17 +8508,24 @@ priv fn eng_rf1_spop_slice(
         .Set { val: s } => {
             let ms = move s
             let seed = now_ms ^ node.total_commands
-            let popped = ms.spop(if has_count { count } else { 1u64 }, seed)
-            if ms.len() == 0u64 {
+            let popped = set_val_spop_at(mut ms, if has_count { count } else { 1u64 }, seed, now_ms)
+            if set_val_is_effectively_empty(ms, now_ms) {
                 let _ = node.stores[gidx].table.remove_at(loc.0, loc.1, loc.2, 0u64)
                 node.stores[gidx].table.sub_bytes(old_bytes)
+                eng_track_key_del_cold(mut node, key, old_bytes)
             } else {
                 let updated = CompactVal.Set { val: move ms }
                 let new_bytes = updated.approx_bytes()
                 node.stores[gidx].table.put_at_val(loc.0, loc.1, loc.2, move updated, old_bytes, new_bytes)
+                if old_bytes != new_bytes {
+                    eng_track_key_put_cold(mut node, key, false, old_bytes, new_bytes, ValueType.Set)
+                }
             }
-            if !node.watched_keys.is_empty() {
-                eng_touch_key_version(mut node, key)
+            if !popped.is_empty() {
+                if !node.watched_keys.is_empty() {
+                    eng_touch_key_version(mut node, key)
+                }
+                eng_maybe_notify_mutated(mut node, KSE_SET, "spop", key, .None)
             }
             if !has_count {
                 if popped.is_empty() {
@@ -7643,20 +8587,26 @@ priv fn eng_rf1_zincrby_slice(
         match move val {
             .ZSet { val: z } => {
                 let mz = move z
-                let old_s = mz.score(member) ?? 0.0f64
+                let old_s = zset_val_score_at(mz, member, now_ms) ?? 0.0f64
                 if std.f64.is_nan(old_s + delta) {
                     let restored = CompactVal.ZSet { val: move mz }
                     node.stores[gidx].table.put_at_val(loc.0, loc.1, loc.2, move restored, old_bytes, old_bytes)
                     resp_write_error(mut reply_buf, "ERR resulting score is not a number (NaN)")
                     return ExecOutcome.Replied
                 }
-                let next_s = mz.incr_by(delta, std.slice.to_vec(member))
+                let next_s = old_s + delta
+                let _ = zset_val_add_at(mut mz, next_s, std.slice.to_vec(member), now_ms)
                 let updated = CompactVal.ZSet { val: move mz }
                 let new_bytes = updated.approx_bytes()
                 node.stores[gidx].table.put_at_val(loc.0, loc.1, loc.2, move updated, old_bytes, new_bytes)
                 if !node.watched_keys.is_empty() {
                     eng_touch_key_version(mut node, key)
                 }
+                eng_maybe_observe_hotkey(mut node, key, kh)
+                if old_bytes != new_bytes {
+                    eng_track_key_put_cold(mut node, key, false, old_bytes, new_bytes, ValueType.ZSet)
+                }
+                eng_maybe_notify_mutated(mut node, KSE_ZSET, "zincrby", key, .None)
                 resp_write_double(mut reply_buf, next_s, resp3)
             },
             other => {
@@ -7673,11 +8623,15 @@ priv fn eng_rf1_zincrby_slice(
     let z = ZSetVal.new()
     let next_s = z.incr_by(delta, std.slice.to_vec(member))
     let cv = CompactVal.ZSet { val: move z }
+    let new_bytes = cv.approx_bytes()
     let meta = EntryMeta { expire_at_ms: NO_EXPIRE, slot, val_type: ValueType.ZSet }
     eng_store_put_val(mut node.stores[gidx], std.slice.to_vec(key), kh, meta, move cv, now_ms)
     if !node.watched_keys.is_empty() {
         eng_touch_key_version(mut node, key)
     }
+    eng_maybe_observe_hotkey(mut node, key, kh)
+    eng_track_key_put_cold(mut node, key, true, 0u64, new_bytes, ValueType.ZSet)
+    eng_maybe_notify_mutated(mut node, KSE_ZSET, "zincrby", key, .None)
     resp_write_double(mut reply_buf, next_s, resp3)
     ExecOutcome.Replied
 }
@@ -7723,17 +8677,27 @@ priv fn eng_rf1_zpop_slice(
     match move val {
         .ZSet { val: z } => {
             let mz = move z
+            if zset_val_has_ttl(mz) {
+                let _ = zset_val_prune_expired(mut mz, now_ms)
+            }
             let popped = if is_max { mz.zpopmax(count) } else { mz.zpopmin(count) }
-            if mz.len() == 0u64 {
+            if zset_val_is_effectively_empty(mz, now_ms) {
                 let _ = node.stores[gidx].table.remove_at(loc.0, loc.1, loc.2, 0u64)
                 node.stores[gidx].table.sub_bytes(old_bytes)
+                eng_track_key_del_cold(mut node, key, old_bytes)
             } else {
                 let updated = CompactVal.ZSet { val: move mz }
                 let new_bytes = updated.approx_bytes()
                 node.stores[gidx].table.put_at_val(loc.0, loc.1, loc.2, move updated, old_bytes, new_bytes)
+                if old_bytes != new_bytes {
+                    eng_track_key_put_cold(mut node, key, false, old_bytes, new_bytes, ValueType.ZSet)
+                }
             }
-            if !node.watched_keys.is_empty() {
-                eng_touch_key_version(mut node, key)
+            if !popped.is_empty() {
+                if !node.watched_keys.is_empty() {
+                    eng_touch_key_version(mut node, key)
+                }
+                eng_maybe_notify_mutated(mut node, KSE_ZSET, if is_max { "zpopmax" } else { "zpopmin" }, key, .None)
             }
             eng_write_zrange_pairs(popped.view_of(), true, resp3, mut reply_buf)
         },
@@ -7887,6 +8851,11 @@ priv fn eng_rf1_setbit_slice(
                 if !node.watched_keys.is_empty() {
                     eng_touch_key_version(mut node, key)
                 }
+                eng_maybe_observe_hotkey(mut node, key, kh)
+                if old_bytes != new_bytes {
+                    eng_track_key_put_cold(mut node, key, false, old_bytes, new_bytes, ValueType.String)
+                }
+                eng_maybe_notify_mutated(mut node, KSE_STRING, "setbit", key, .None)
                 resp_write_int(mut reply_buf, old_bit.to_i64())
             },
             .Int { value } => {
@@ -7898,6 +8867,11 @@ priv fn eng_rf1_setbit_slice(
                 if !node.watched_keys.is_empty() {
                     eng_touch_key_version(mut node, key)
                 }
+                eng_maybe_observe_hotkey(mut node, key, kh)
+                if old_bytes != new_bytes {
+                    eng_track_key_put_cold(mut node, key, false, old_bytes, new_bytes, ValueType.String)
+                }
+                eng_maybe_notify_mutated(mut node, KSE_STRING, "setbit", key, .None)
                 resp_write_int(mut reply_buf, old_bit.to_i64())
             },
             other => {
@@ -7910,11 +8884,15 @@ priv fn eng_rf1_setbit_slice(
     let buf: Vec<u8> = []
     let old_bit = bitmap_setbit(mut buf, off, bit)
     let cv = CompactVal.Str { bytes: move buf }
+    let new_bytes = cv.approx_bytes()
     let meta = EntryMeta { expire_at_ms: NO_EXPIRE, slot, val_type: ValueType.String }
     eng_store_put_val(mut node.stores[gidx], std.slice.to_vec(key), kh, meta, move cv, now_ms)
     if !node.watched_keys.is_empty() {
         eng_touch_key_version(mut node, key)
     }
+    eng_maybe_observe_hotkey(mut node, key, kh)
+    eng_track_key_put_cold(mut node, key, true, 0u64, new_bytes, ValueType.String)
+    eng_maybe_notify_mutated(mut node, KSE_STRING, "setbit", key, .None)
     resp_write_int(mut reply_buf, old_bit.to_i64())
     ExecOutcome.Replied
 }
@@ -8255,7 +9233,11 @@ priv fn eng_write_config_get(node: SolenNode, pats: [Vec<u8>], resp3: bool, mut 
     let tuning = eng_tuning_defaults()
     for ti in 0u64..tuning.len() {
         let tk = tuning[ti].0.clone()
-        let tv = node.tuning_config.lookup(tk) ?? tuning[ti].1.clone()
+        let tv = if tk == "notify-keyspace-events" {
+            node.kse.get_config()
+        } else {
+            node.tuning_config.lookup(tk) ?? tuning[ti].1.clone()
+        }
         all_keys.push(move tk)
         all_vals.push(move tv)
     }
@@ -8900,37 +9882,41 @@ priv fn eng_exec_single(
             return eng_exec_ttl_slice(mut node, conn_id, cmd.args[1u64].view_of(), true, now_ms, resp3, mut reply_buf)
         }
     } else if nlen == 5u64 {
-        let c0 = name[0u64] | 32u8
-        if c0 == 'l' && argc == 3u64 && cmd_eq_ascii(name, "LPUSH") && is_rf1 {
+        let w5 = eng_swar_lower_5(name)
+        if w5 == 0x687375706cu64 && argc == 3u64 && is_rf1 {
             return eng_rf1_lpush_rpush_one_slice(mut node, cmd.args[1u64].view_of(), cmd.args[2u64].view_of(), true, now_ms, mut reply_buf)
         }
-        if c0 == 'r' && argc == 3u64 && cmd_eq_ascii(name, "RPUSH") && is_rf1 {
+        if w5 == 0x6873757072u64 && argc == 3u64 && is_rf1 {
             return eng_rf1_lpush_rpush_one_slice(mut node, cmd.args[1u64].view_of(), cmd.args[2u64].view_of(), false, now_ms, mut reply_buf)
         }
-        if c0 == 's' && argc == 2u64 && cmd_eq_ascii(name, "SCARD") {
+        if w5 == 0x6472616373u64 && argc == 2u64 {
             return eng_exec_scard_slice(mut node, conn_id, cmd.args[1u64].view_of(), now_ms, resp3, mut reply_buf)
         }
-        if c0 == 'z' {
-            if argc == 2u64 && cmd_eq_ascii(name, "ZCARD") {
-                return eng_exec_zcard_slice(mut node, conn_id, cmd.args[1u64].view_of(), now_ms, resp3, mut reply_buf)
-            }
-            if argc == 3u64 && cmd_eq_ascii(name, "ZRANK") {
-                return eng_exec_zrank_slice(mut node, conn_id, cmd.args[1u64].view_of(), cmd.args[2u64].view_of(), now_ms, resp3, mut reply_buf)
-            }
+        if w5 == 0x647261637au64 && argc == 2u64 {
+            return eng_exec_zcard_slice(mut node, conn_id, cmd.args[1u64].view_of(), now_ms, resp3, mut reply_buf)
         }
-        if c0 == 'p' && argc == 3u64 && cmd_eq_ascii(name, "PFADD") && is_rf1 {
+        if w5 == 0x6b6e61727au64 && argc == 3u64 {
+            return eng_exec_zrank_slice(mut node, conn_id, cmd.args[1u64].view_of(), cmd.args[2u64].view_of(), now_ms, resp3, mut reply_buf)
+        }
+        if w5 == 0x6464616670u64 && argc == 3u64 && is_rf1 {
             return eng_rf1_pfadd_one_slice(mut node, cmd.args[1u64].view_of(), cmd.args[2u64].view_of(), now_ms, mut reply_buf)
         }
+        if w5 == 0x7379656b68u64 && argc == 2u64 {
+            return eng_exec_hkeys_or_hvals_slice(mut node, conn_id, cmd.args[1u64].view_of(), true, now_ms, resp3, mut reply_buf)
+        }
+        if w5 == 0x736c617668u64 && argc == 2u64 {
+            return eng_exec_hkeys_or_hvals_slice(mut node, conn_id, cmd.args[1u64].view_of(), false, now_ms, resp3, mut reply_buf)
+        }
     } else if nlen == 6u64 {
-        let c0 = name[0u64] | 32u8
-        if c0 == 'i' && argc == 3u64 && cmd_eq_ascii(name, "INCRBY") && is_rf1 {
+        let w6 = eng_swar_lower_6(name)
+        if w6 == 0x796272636e69u64 && argc == 3u64 && is_rf1 {
             let .Ok(d) = try parse_i64_bytes(cmd.args[2u64].view_of()) else {
                 eng_write_kv_err(mut reply_buf, KvError.NotInteger)
                 return ExecOutcome.Replied
             }
             return eng_rf1_incrby_slice(mut node, cmd.args[1u64].view_of(), d, now_ms, mut reply_buf)
         }
-        if c0 == 'd' && argc == 3u64 && cmd_eq_ascii(name, "DECRBY") && is_rf1 {
+        if w6 == 0x796272636564u64 && argc == 3u64 && is_rf1 {
             let .Ok(raw_d) = try parse_i64_bytes(cmd.args[2u64].view_of()) else {
                 eng_write_kv_err(mut reply_buf, KvError.NotInteger)
                 return ExecOutcome.Replied
@@ -8941,40 +9927,34 @@ priv fn eng_exec_single(
             }
             return eng_rf1_incrby_slice(mut node, cmd.args[1u64].view_of(), d, now_ms, mut reply_buf)
         }
-        if c0 == 'a' && argc == 3u64 && cmd_eq_ascii(name, "APPEND") && is_rf1 {
+        if w6 == 0x646e65707061u64 && argc == 3u64 && is_rf1 {
             return eng_rf1_append_slice(mut node, cmd.args[1u64].view_of(), cmd.args[2u64].view_of(), now_ms, mut reply_buf)
         }
-        if c0 == 's' {
-            if argc == 2u64 && cmd_eq_ascii(name, "STRLEN") {
-                return eng_exec_strlen_slice(mut node, conn_id, cmd.args[1u64].view_of(), now_ms, resp3, mut reply_buf)
-            }
-            if argc == 4u64 && cmd_eq_ascii(name, "SETBIT") && is_rf1 {
-                return eng_rf1_setbit_slice(mut node, cmd.args[1u64].view_of(), cmd.args[2u64].view_of(), cmd.args[3u64].view_of(), now_ms, mut reply_buf)
-            }
+        if w6 == 0x6e656c727473u64 && argc == 2u64 {
+            return eng_exec_strlen_slice(mut node, conn_id, cmd.args[1u64].view_of(), now_ms, resp3, mut reply_buf)
         }
-        if c0 == 'e' {
-            if argc == 2u64 && cmd_eq_ascii(name, "EXISTS") {
-                return eng_exec_exists_one_slice(mut node, conn_id, cmd.args[1u64].view_of(), now_ms, resp3, mut reply_buf)
-            }
-            if argc == 3u64 && cmd_eq_ascii(name, "EXPIRE") && is_rf1 {
-                return eng_rf1_expire_simple_slice(mut node, cmd.args[1u64].view_of(), cmd.args[2u64].view_of(), false, now_ms, mut reply_buf)
-            }
+        if w6 == 0x746962746573u64 && argc == 4u64 && is_rf1 {
+            return eng_rf1_setbit_slice(mut node, cmd.args[1u64].view_of(), cmd.args[2u64].view_of(), cmd.args[3u64].view_of(), now_ms, mut reply_buf)
         }
-        if c0 == 'l' && argc == 4u64 && cmd_eq_ascii(name, "LRANGE") {
+        if w6 == 0x737473697865u64 && argc == 2u64 {
+            return eng_exec_exists_one_slice(mut node, conn_id, cmd.args[1u64].view_of(), now_ms, resp3, mut reply_buf)
+        }
+        if w6 == 0x657269707865u64 && argc == 3u64 && is_rf1 {
+            return eng_rf1_expire_simple_slice(mut node, cmd.args[1u64].view_of(), cmd.args[2u64].view_of(), false, now_ms, mut reply_buf)
+        }
+        if w6 == 0x65676e61726cu64 && argc == 4u64 {
             return eng_exec_lrange_slice(mut node, conn_id, cmd.args[1u64].view_of(), cmd.args[2u64].view_of(), cmd.args[3u64].view_of(), now_ms, resp3, mut reply_buf)
         }
-        if c0 == 'z' {
-            if argc == 3u64 && cmd_eq_ascii(name, "ZSCORE") {
-                return eng_exec_zscore_slice(mut node, conn_id, cmd.args[1u64].view_of(), cmd.args[2u64].view_of(), now_ms, resp3, mut reply_buf)
-            }
-            if argc == 4u64 && cmd_eq_ascii(name, "ZRANGE") {
-                return eng_exec_zrange_plain_slice(mut node, conn_id, cmd.args[1u64].view_of(), cmd.args[2u64].view_of(), cmd.args[3u64].view_of(), now_ms, resp3, mut reply_buf)
-            }
+        if w6 == 0x65726f63737au64 && argc == 3u64 {
+            return eng_exec_zscore_slice(mut node, conn_id, cmd.args[1u64].view_of(), cmd.args[2u64].view_of(), now_ms, resp3, mut reply_buf)
         }
-        if c0 == 'g' && argc == 3u64 && cmd_eq_ascii(name, "GETBIT") {
+        if w6 == 0x65676e61727au64 && argc == 4u64 {
+            return eng_exec_zrange_plain_slice(mut node, conn_id, cmd.args[1u64].view_of(), cmd.args[2u64].view_of(), cmd.args[3u64].view_of(), now_ms, resp3, mut reply_buf)
+        }
+        if w6 == 0x746962746567u64 && argc == 3u64 {
             return eng_exec_getbit_slice(mut node, conn_id, cmd.args[1u64].view_of(), cmd.args[2u64].view_of(), now_ms, resp3, mut reply_buf)
         }
-        if c0 == 'x' && (argc == 4u64 || argc == 6u64) && cmd_eq_ascii(name, "XRANGE") {
+        if w6 == 0x65676e617278u64 && (argc == 4u64 || argc == 6u64) {
             if argc == 4u64 {
                 return eng_exec_xrange_slice(mut node, conn_id, cmd.args[1u64].view_of(), cmd.args[2u64].view_of(), cmd.args[3u64].view_of(), .None, now_ms, resp3, mut reply_buf)
             }
@@ -8985,57 +9965,49 @@ priv fn eng_exec_single(
             }
         }
     } else if nlen == 7u64 {
-        let c0 = name[0u64] | 32u8
-        if c0 == 'h' {
-            if argc == 2u64 && cmd_eq_ascii(name, "HGETALL") {
-                return eng_exec_hgetall_slice(mut node, conn_id, cmd.args[1u64].view_of(), now_ms, resp3, mut reply_buf)
-            }
-            if argc == 4u64 && cmd_eq_ascii(name, "HINCRBY") && is_rf1 {
-                return eng_rf1_hincrby_slice(mut node, cmd.args[1u64].view_of(), cmd.args[2u64].view_of(), cmd.args[3u64].view_of(), now_ms, mut reply_buf)
-            }
-            if argc == 6u64 && cmd_eq_ascii(name, "HEXPIRE") && is_rf1
-                && cmd_eq_ascii(cmd.args[3u64].view_of(), "FIELDS")
-                && cmd.args[4u64].len() == 1u64
-                && cmd.args[4u64][0u64] == '1'
-            {
-                return eng_rf1_hexpire_one_slice(mut node, cmd.args[1u64].view_of(), cmd.args[2u64].view_of(), cmd.args[5u64].view_of(), now_ms, mut reply_buf)
-            }
+        let w7 = eng_swar_lower_7(name)
+        if w7 == 0x6c6c6174656768u64 && argc == 2u64 {
+            return eng_exec_hgetall_slice(mut node, conn_id, cmd.args[1u64].view_of(), now_ms, resp3, mut reply_buf)
         }
-        if c0 == 'z' {
-            if argc == 4u64 && cmd_eq_ascii(name, "ZINCRBY") && is_rf1 {
-                return eng_rf1_zincrby_slice(mut node, cmd.args[1u64].view_of(), cmd.args[2u64].view_of(), cmd.args[3u64].view_of(), now_ms, resp3, mut reply_buf)
-            }
-            if (argc == 2u64 || argc == 3u64) && cmd_eq_ascii(name, "ZPOPMIN") && is_rf1 {
-                let cnt_b = if argc == 3u64 { cmd.args[2u64].view_of() } else { b"" }
-                return eng_rf1_zpop_slice(mut node, cmd.args[1u64].view_of(), false, argc == 3u64, cnt_b, now_ms, resp3, mut reply_buf)
-            }
-            if (argc == 2u64 || argc == 3u64) && cmd_eq_ascii(name, "ZPOPMAX") && is_rf1 {
-                let cnt_b = if argc == 3u64 { cmd.args[2u64].view_of() } else { b"" }
-                return eng_rf1_zpop_slice(mut node, cmd.args[1u64].view_of(), true, argc == 3u64, cnt_b, now_ms, resp3, mut reply_buf)
-            }
+        if w7 == 0x796272636e6968u64 && argc == 4u64 && is_rf1 {
+            return eng_rf1_hincrby_slice(mut node, cmd.args[1u64].view_of(), cmd.args[2u64].view_of(), cmd.args[3u64].view_of(), now_ms, mut reply_buf)
         }
-        if c0 == 'p' {
-            if argc == 2u64 && cmd_eq_ascii(name, "PFCOUNT") {
-                return eng_exec_pfcount_one_slice(mut node, cmd.args[1u64].view_of(), now_ms, mut reply_buf)
-            }
-            if argc == 3u64 && cmd_eq_ascii(name, "PEXPIRE") && is_rf1 {
-                return eng_rf1_expire_simple_slice(mut node, cmd.args[1u64].view_of(), cmd.args[2u64].view_of(), true, now_ms, mut reply_buf)
-            }
+        if w7 == 0x65726970786568u64 && argc == 6u64 && is_rf1
+            && cmd_eq_ascii(cmd.args[3u64].view_of(), "FIELDS")
+            && cmd.args[4u64].len() == 1u64
+            && cmd.args[4u64][0u64] == '1'
+        {
+            return eng_rf1_hexpire_one_slice(mut node, cmd.args[1u64].view_of(), cmd.args[2u64].view_of(), cmd.args[5u64].view_of(), now_ms, mut reply_buf)
+        }
+        if w7 == 0x796272636e697au64 && argc == 4u64 && is_rf1 {
+            return eng_rf1_zincrby_slice(mut node, cmd.args[1u64].view_of(), cmd.args[2u64].view_of(), cmd.args[3u64].view_of(), now_ms, resp3, mut reply_buf)
+        }
+        if w7 == 0x6e696d706f707au64 && (argc == 2u64 || argc == 3u64) && is_rf1 {
+            let cnt_b = if argc == 3u64 { cmd.args[2u64].view_of() } else { b"" }
+            return eng_rf1_zpop_slice(mut node, cmd.args[1u64].view_of(), false, argc == 3u64, cnt_b, now_ms, resp3, mut reply_buf)
+        }
+        if w7 == 0x78616d706f707au64 && (argc == 2u64 || argc == 3u64) && is_rf1 {
+            let cnt_b = if argc == 3u64 { cmd.args[2u64].view_of() } else { b"" }
+            return eng_rf1_zpop_slice(mut node, cmd.args[1u64].view_of(), true, argc == 3u64, cnt_b, now_ms, resp3, mut reply_buf)
+        }
+        if w7 == 0x746e756f636670u64 && argc == 2u64 {
+            return eng_exec_pfcount_one_slice(mut node, cmd.args[1u64].view_of(), now_ms, mut reply_buf)
+        }
+        if w7 == 0x65726970786570u64 && argc == 3u64 && is_rf1 {
+            return eng_rf1_expire_simple_slice(mut node, cmd.args[1u64].view_of(), cmd.args[2u64].view_of(), true, now_ms, mut reply_buf)
         }
     } else if nlen == 8u64 {
-        let c0 = name[0u64] | 32u8
-        if c0 == 'g' && argc == 4u64 && cmd_eq_ascii(name, "GETRANGE") {
+        let w8 = eng_swar_lower_8(name)
+        if w8 == 0x65676e6172746567u64 && argc == 4u64 {
             return eng_exec_getrange_slice(mut node, conn_id, cmd.args[1u64].view_of(), cmd.args[2u64].view_of(), cmd.args[3u64].view_of(), now_ms, resp3, mut reply_buf)
         }
-        if c0 == 's' {
-            if argc == 4u64 && cmd_eq_ascii(name, "SETRANGE") && is_rf1 {
-                return eng_rf1_setrange_slice(mut node, cmd.args[1u64].view_of(), cmd.args[2u64].view_of(), cmd.args[3u64].view_of(), now_ms, mut reply_buf)
-            }
-            if argc == 2u64 && cmd_eq_ascii(name, "SMEMBERS") {
-                return eng_exec_smembers_slice(mut node, conn_id, cmd.args[1u64].view_of(), now_ms, resp3, mut reply_buf)
-            }
+        if w8 == 0x65676e6172746573u64 && argc == 4u64 && is_rf1 {
+            return eng_rf1_setrange_slice(mut node, cmd.args[1u64].view_of(), cmd.args[2u64].view_of(), cmd.args[3u64].view_of(), now_ms, mut reply_buf)
         }
-        if c0 == 'b' && argc == 2u64 && cmd_eq_ascii(name, "BITCOUNT") {
+        if w8 == 0x737265626d656d73u64 && argc == 2u64 {
+            return eng_exec_smembers_slice(mut node, conn_id, cmd.args[1u64].view_of(), now_ms, resp3, mut reply_buf)
+        }
+        if w8 == 0x746e756f63746962u64 && argc == 2u64 {
             return eng_exec_bitcount_plain_slice(mut node, conn_id, cmd.args[1u64].view_of(), now_ms, resp3, mut reply_buf)
         }
     } else if nlen == 9u64 && argc == 3u64 && (name[0u64] | 32u8) == 's' && cmd_eq_ascii(name, "SISMEMBER") {
@@ -9192,6 +10164,8 @@ priv fn eng_exec_single(
         }
         let target_r3 = ver == 3u64
         node.pubsub.set_conn_resp3(conn_id, target_r3)
+        node.tracking.set_conn_resp3(conn_id, target_r3)
+        node.kse.set_conn_resp3(conn_id, target_r3)
         eng_write_hello_map(node, conn_id, target_r3, mut reply_buf)
         return ExecOutcome.SwitchProtocol { resp3: target_r3 }
     }
@@ -9333,17 +10307,45 @@ priv fn eng_exec_single(
             }
             resp_write_bulk(mut reply_buf, list_buf.view_of())
         } else if cmd_eq_ascii(sub, "TRACKING") {
-            resp_write_error(mut reply_buf, "ERR CLIENT TRACKING not yet supported")
-        } else if cmd_eq_ascii(sub, "NO-EVICT") || cmd_eq_ascii(sub, "NO-TOUCH") || cmd_eq_ascii(sub, "CACHING") {
+            node.tracking.exec_client_tracking(
+                conn_id,
+                resp3,
+                cmd.args.view_of()[2u64..cmd.args.len()],
+                mut reply_buf,
+            )
+        } else if cmd_eq_ascii(sub, "CACHING") {
+            node.tracking.exec_client_caching(
+                conn_id,
+                cmd.args.view_of()[2u64..cmd.args.len()],
+                mut reply_buf,
+            )
+            node.skip_tracking_cmd_end = true
+        } else if cmd_eq_ascii(sub, "GETREDIR") {
+            if cmd.args.len() != 2u64 {
+                eng_write_arity_err(mut reply_buf, "client|getredir")
+            } else {
+                node.tracking.write_getredir(conn_id, mut reply_buf)
+            }
+        } else if cmd_eq_ascii(sub, "TRACKINGINFO") {
+            if cmd.args.len() != 2u64 {
+                eng_write_arity_err(mut reply_buf, "client|trackinginfo")
+            } else {
+                node.tracking.write_trackinginfo(conn_id, resp3, mut reply_buf)
+            }
+        } else if cmd_eq_ascii(sub, "NO-EVICT") || cmd_eq_ascii(sub, "NO-TOUCH") {
             resp_write_ok(mut reply_buf)
         } else if cmd_eq_ascii(sub, "HELP") {
-            resp_write_array_header(mut reply_buf, 6u64)
+            resp_write_array_header(mut reply_buf, 10u64)
             resp_write_bulk_str(mut reply_buf, "CLIENT ID")
             resp_write_bulk_str(mut reply_buf, "CLIENT SETNAME <name>")
             resp_write_bulk_str(mut reply_buf, "CLIENT GETNAME")
             resp_write_bulk_str(mut reply_buf, "CLIENT SETINFO <LIB-NAME|LIB-VER> <value>")
             resp_write_bulk_str(mut reply_buf, "CLIENT INFO")
             resp_write_bulk_str(mut reply_buf, "CLIENT LIST")
+            resp_write_bulk_str(mut reply_buf, "CLIENT TRACKING ON|OFF [REDIRECT id] [PREFIX p] [BCAST] [OPTIN] [OPTOUT] [NOLOOP]")
+            resp_write_bulk_str(mut reply_buf, "CLIENT CACHING YES|NO")
+            resp_write_bulk_str(mut reply_buf, "CLIENT GETREDIR")
+            resp_write_bulk_str(mut reply_buf, "CLIENT TRACKINGINFO")
         } else {
             let clean_sub = eng_sanitize_resp_line(ext_bytes_to_str_lossy(sub))
             resp_write_error(mut reply_buf, "ERR unknown subcommand '$clean_sub'. Try CLIENT HELP.")
@@ -9368,84 +10370,32 @@ priv fn eng_exec_single(
                 eng_write_arity_err(mut reply_buf, "config|set")
                 return ExecOutcome.Replied
             }
-            let pi: u64 = 2u64
-            while pi + 1u64 < cmd.args.len() {
-                let param = cmd.args[pi].view_of()
-                let val_b = cmd.args[pi + 1u64].view_of()
-                if cmd_eq_ascii(param, "MAXMEMORY") {
-                    let val_s = ext_bytes_to_str_lossy(val_b)
-                    let parsed_mm = try parse_memory_bytes(val_s)
-                    match parsed_mm {
-                        .Ok(v) => node.config.maxmemory_bytes = v,
-                        .Err(_) => {
-                            let clean_v = eng_sanitize_resp_line(val_s)
-                            resp_write_error(mut reply_buf, "ERR Invalid argument '$clean_v' for CONFIG SET 'maxmemory'")
-                            return ExecOutcome.Replied
-                        },
-                    }
-                } else if cmd_eq_ascii(param, "MAXMEMORY-POLICY") {
-                    if cmd_eq_ascii(val_b, "NOEVICTION") {
-                        node.config.eviction = EvictionPolicy.NoEviction
-                    } else if cmd_eq_ascii(val_b, "VOLATILE-TTL") {
-                        node.config.eviction = EvictionPolicy.VolatileTtl
-                    } else if cmd_eq_ascii(val_b, "S3FIFO") || cmd_eq_ascii(val_b, "S3-FIFO") {
-                        node.config.eviction = EvictionPolicy.S3Fifo
-                    } else if cmd_eq_ascii(val_b, "SIEVE")
-                        || cmd_eq_ascii(val_b, "ALLKEYS-LRU")
-                        || cmd_eq_ascii(val_b, "ALLKEYS-LFU")
-                        || cmd_eq_ascii(val_b, "VOLATILE-LRU")
-                        || cmd_eq_ascii(val_b, "VOLATILE-LFU")
-                        || cmd_eq_ascii(val_b, "ALLKEYS-RANDOM")
-                        || cmd_eq_ascii(val_b, "VOLATILE-RANDOM")
-                    {
-                        node.config.eviction = EvictionPolicy.Sieve
-                    } else {
-                        let clean_v = eng_sanitize_resp_line(ext_bytes_to_str_lossy(val_b))
-                        resp_write_error(mut reply_buf, "ERR Invalid argument '$clean_v' for CONFIG SET 'maxmemory-policy'")
-                        return ExecOutcome.Replied
-                    }
-                } else if cmd_eq_ascii(param, "REQUIREPASS") {
-                    let pass = ext_bytes_to_str_lossy(val_b)
-                    node.auth.acl_enabled = !pass.is_empty()
-                    node.auth.requirepass = pass.clone()
-                    if pass.is_empty() {
-                        let rules: Vec<Vec<u8>> = [std.bytes.of_str("nopass")]
-                        let _ = node.acl.set_user("default", rules.view_of())
-                    } else {
-                        let p_rule = std.bytes.Bytes.with_capacity(1u64 + val_b.len())
-                        p_rule.push_byte('>')
-                        p_rule.push_bytes(val_b)
-                        let rules: Vec<Vec<u8>> = [
-                            std.bytes.of_str("resetpass"),
-                            std.bytes.Bytes.into_vec(move p_rule),
-                        ]
-                        let _ = node.acl.set_user("default", rules.view_of())
-                    }
-                } else if cmd_eq_ascii(param, "SLOWLOG-LOG-SLOWER-THAN") {
-                    if (try parse_i64_bytes(val_b)) is .Ok(v) {
-                        node.metrics.slowlog_threshold_us = if v < 0i64 { std.u64.MAX } else { v.to_u64() }
-                    } else {
-                        eng_write_kv_err(mut reply_buf, KvError.NotInteger)
-                        return ExecOutcome.Replied
-                    }
-                } else if cmd_eq_ascii(param, "SLOWLOG-MAX-LEN") {
-                    if (try parse_u64_bytes(val_b)) is .Ok(v) {
-                        node.metrics.slowlog_max_len = if v > MAX_SLOWLOG_ENTRIES { MAX_SLOWLOG_ENTRIES } else { v }
-                    } else {
-                        eng_write_kv_err(mut reply_buf, KvError.NotInteger)
-                        return ExecOutcome.Replied
-                    }
-                } else {
-                    let param_lower = eng_cmd_lower_ascii(param)
-                    if eng_is_tuning_knob(param_lower) {
-                        node.tuning_config.insert(move param_lower, ext_bytes_to_str_lossy(val_b))
-                    } else {
-                        let clean_p = eng_sanitize_resp_line(ext_bytes_to_str_lossy(param))
-                        resp_write_error(mut reply_buf, "ERR Unsupported CONFIG parameter: $clean_p")
-                        return ExecOutcome.Replied
-                    }
+            if node.vsr_node.router.num_nodes > 1u8 {
+                if eng_ext_validate_config_set_pairs(cmd.args.view_of()[2u64..cmd.args.len()]) is .Err(msg) {
+                    resp_write_error(mut reply_buf, msg)
+                    return ExecOutcome.Replied
                 }
-                pi += 2u64
+                let payload = eng_ext_encode_admin_cmd(
+                    ENG_ADMIN_CONFIG_SET,
+                    cmd.args.view_of()[2u64..cmd.args.len()],
+                )
+                let empty_khs: [u64; 0] = []
+                return eng_propose_multi_key(
+                    mut node,
+                    conn_id,
+                    resp3,
+                    0u16,
+                    0u16,
+                    empty_khs,
+                    move payload,
+                    now_ms,
+                    mut reply_buf,
+                    mut vsr_effects,
+                )
+            }
+            if eng_ext_apply_config_set_pairs(mut node, cmd.args.view_of()[2u64..cmd.args.len()]) is .Err(msg) {
+                resp_write_error(mut reply_buf, msg)
+                return ExecOutcome.Replied
             }
             resp_write_ok(mut reply_buf)
         } else if cmd_eq_ascii(sub, "RESETSTAT") {
@@ -9458,6 +10408,9 @@ priv fn eng_exec_single(
     }
 
     if cmd_eq_ascii(name, "DBSIZE") {
+        if !eng_check_cluster_scan_lease(node, now_ms, mut reply_buf) {
+            return ExecOutcome.Replied
+        }
         resp_write_int(mut reply_buf, node.total_keys(now_ms).to_i64())
         return ExecOutcome.Replied
     }
@@ -9471,6 +10424,7 @@ priv fn eng_exec_single(
             if !node.watched_keys.is_empty() {
                 eng_touch_all_watched_keys(mut node)
             }
+            eng_notify_flushdb_cold(mut node)
             resp_write_ok(mut reply_buf)
             return ExecOutcome.Replied
         }
@@ -9495,6 +10449,7 @@ priv fn eng_exec_single(
             if !node.watched_keys.is_empty() {
                 eng_touch_all_watched_keys(mut node)
             }
+            eng_notify_flushdb_cold(mut node)
             let ok_b = std.bytes.Bytes.new()
             resp_write_ok(mut ok_b)
             return eng_persist_standalone_wal_groups(
@@ -9567,7 +10522,68 @@ priv fn eng_exec_single(
     }
 
     if cmd_eq_ascii(name, "MEMORY") {
-        if cmd.args.len() < 3u64 || !cmd_eq_ascii(cmd.args[1u64].view_of(), "USAGE") {
+        if cmd.args.len() < 2u64 {
+            eng_write_arity_err(mut reply_buf, "memory")
+            return ExecOutcome.Replied
+        }
+        let sub = cmd.args[1u64].view_of()
+        if cmd_eq_ascii(sub, "PREFIXES") {
+            let limit: u64 = 16u64
+            if cmd.args.len() == 4u64 && cmd_eq_ascii(cmd.args[2u64].view_of(), "LIMIT") {
+                let .Ok(lim) = try parse_u64_bytes(cmd.args[3u64].view_of()) else {
+                    eng_write_kv_err(mut reply_buf, KvError.NotInteger)
+                    return ExecOutcome.Replied
+                }
+                limit = lim
+            } else if cmd.args.len() == 3u64 {
+                let .Ok(lim) = try parse_u64_bytes(cmd.args[2u64].view_of()) else {
+                    eng_write_kv_err(mut reply_buf, KvError.NotInteger)
+                    return ExecOutcome.Replied
+                }
+                limit = lim
+            } else if cmd.args.len() != 2u64 {
+                eng_write_arity_err(mut reply_buf, "memory|prefixes")
+                return ExecOutcome.Replied
+            }
+            let top = node.prefix_tracker.top_prefixes(limit)
+            resp_write_array_header(mut reply_buf, top.len())
+            for i in 0u64..top.len() {
+                resp_write_array_header(mut reply_buf, 3u64)
+                resp_write_bulk(mut reply_buf, top[i].prefix.view_of())
+                resp_write_int(mut reply_buf, top[i].key_count.to_i64())
+                resp_write_int(mut reply_buf, top[i].total_bytes.to_i64())
+            }
+            return ExecOutcome.Replied
+        }
+        if cmd_eq_ascii(sub, "BIGKEYS") {
+            let limit: u64 = 16u64
+            if cmd.args.len() == 4u64 && cmd_eq_ascii(cmd.args[2u64].view_of(), "LIMIT") {
+                let .Ok(lim) = try parse_u64_bytes(cmd.args[3u64].view_of()) else {
+                    eng_write_kv_err(mut reply_buf, KvError.NotInteger)
+                    return ExecOutcome.Replied
+                }
+                limit = lim
+            } else if cmd.args.len() == 3u64 {
+                let .Ok(lim) = try parse_u64_bytes(cmd.args[2u64].view_of()) else {
+                    eng_write_kv_err(mut reply_buf, KvError.NotInteger)
+                    return ExecOutcome.Replied
+                }
+                limit = lim
+            } else if cmd.args.len() != 2u64 {
+                eng_write_arity_err(mut reply_buf, "memory|bigkeys")
+                return ExecOutcome.Replied
+            }
+            let top = node.bigkey_tracker.top_k(limit)
+            resp_write_array_header(mut reply_buf, top.len())
+            for i in 0u64..top.len() {
+                resp_write_array_header(mut reply_buf, 3u64)
+                resp_write_bulk(mut reply_buf, top[i].key.view_of())
+                resp_write_int(mut reply_buf, top[i].size_bytes.to_i64())
+                resp_write_bulk_str(mut reply_buf, value_type_name(top[i].val_type))
+            }
+            return ExecOutcome.Replied
+        }
+        if cmd.args.len() < 3u64 || !cmd_eq_ascii(sub, "USAGE") {
             eng_write_arity_err(mut reply_buf, "memory")
             return ExecOutcome.Replied
         }
@@ -9601,6 +10617,9 @@ priv fn eng_exec_single(
     if cmd_eq_ascii(name, "KEYS") {
         if cmd.args.len() != 2u64 {
             eng_write_arity_err(mut reply_buf, "keys")
+            return ExecOutcome.Replied
+        }
+        if !eng_check_cluster_scan_lease(node, now_ms, mut reply_buf) {
             return ExecOutcome.Replied
         }
         let pat = cmd.args[1u64].view_of()
@@ -9667,6 +10686,9 @@ priv fn eng_exec_single(
     if cmd_eq_ascii(name, "RANDOMKEY") {
         if cmd.args.len() != 1u64 {
             eng_write_arity_err(mut reply_buf, "randomkey")
+            return ExecOutcome.Replied
+        }
+        if !eng_check_cluster_scan_lease(node, now_ms, mut reply_buf) {
             return ExecOutcome.Replied
         }
         let live_keys: Vec<Vec<u8>> = []
@@ -10014,6 +11036,9 @@ priv fn eng_exec_single(
     }
 
     if cmd_eq_ascii(name, "SCAN") {
+        if !eng_check_cluster_scan_lease(node, now_ms, mut reply_buf) {
+            return ExecOutcome.Replied
+        }
         eng_exec_scan(node, cmd, now_ms, mut reply_buf)
         return ExecOutcome.Replied
     }
@@ -10077,6 +11102,8 @@ priv fn eng_exec_single(
                 },
                 .None => resp_write_null(mut reply_buf, resp3),
             }
+            eng_maybe_observe_hotkey(mut node, key, h)
+            eng_maybe_on_key_read(mut node, key, conn_id)
         }
         return ExecOutcome.Replied
     }
@@ -10114,6 +11141,8 @@ priv fn eng_exec_single(
                     eng_touch_key_version(mut node, key)
                 }
             }
+            eng_maybe_observe_hotkey(mut node, key, h)
+            eng_maybe_on_key_read(mut node, key, conn_id)
         }
         resp_write_int(mut reply_buf, found)
         return ExecOutcome.Replied
@@ -10926,6 +11955,8 @@ priv fn eng_exec_single(
             .Done { outcome } => return outcome,
         }
         let _ = eng_exec_read_on_store(mut node.stores[gid.to_u64()], cmd, now_ms, resp3, mut reply_buf)
+        eng_maybe_observe_hotkey(mut node, key, 0u64)
+        eng_maybe_on_key_read(mut node, key, conn_id)
         return ExecOutcome.Replied
     }
 
@@ -10941,6 +11972,8 @@ priv fn eng_exec_single(
             .Done { outcome } => return outcome,
         }
         let _ = eng_exec_read_on_store(mut node.stores[gid.to_u64()], get_cmd, now_ms, resp3, mut reply_buf)
+        eng_maybe_observe_hotkey(mut node, key, 0u64)
+        eng_maybe_on_key_read(mut node, key, conn_id)
         return ExecOutcome.Replied
     }
 
@@ -11286,6 +12319,8 @@ pub fn SolenNode.new(cfg: ServerConfig) -> SolenNode fails { PlacementError } {
         }
     }
     let acl = AclRegistry.from_auth_config(auth)
+    let hk = HeavyKeeper.new()
+    hk.set_sample_mask(15u64)
     SolenNode {
         config: cfg.clone(),
         placement,
@@ -11298,6 +12333,13 @@ pub fn SolenNode.new(cfg: ServerConfig) -> SolenNode fails { PlacementError } {
         metrics: MetricsRegistry.new(),
         pubsub: PubSubHub.new(),
         blocking: BlockQueue.new(),
+        tracking: TrackingTable.new(),
+        kse: KeyspaceNotifier.new(),
+        hotkey: move hk,
+        prefix_tracker: PrefixTracker.new(),
+        bigkey_tracker: BigKeyTracker.new(),
+        out_pushes: [],
+        out_admin_ops: [],
         total_commands: 0u64,
         total_evictions: 0u64,
         total_expired: 0u64,
@@ -11315,8 +12357,14 @@ pub fn SolenNode.new(cfg: ServerConfig) -> SolenNode fails { PlacementError } {
         last_proxied_tx: [],
         client_meta: Map.new(),
         tuning_config: Map.new(),
+        functions: Map.new(),
         xread_waiters: [],
         mpop_waiters: [],
+        field_ttl_keys: [],
+        field_ttl_index: Map.new(),
+        field_ttl_cursor: 0u64,
+        active_writer_conn: 0u64,
+        skip_tracking_cmd_end: false,
         boot_ms: 0u64,
         next_req_id: req_seed,
         ttl_sweep_group: 0u64,
@@ -11494,7 +12542,18 @@ pub fn SolenNode.exec_command(
         node.metrics.record_command(arg_to_upper_ascii(name), 0u64, now_ms, cmd.args.view_of())
     }
 
-    eng_exec_command_inner(mut node, conn_id, resp3, cmd, now_ms, mut reply_buf, mut vsr_effects)
+    let prev_wc = node.active_writer_conn
+    node.active_writer_conn = conn_id
+    let out = eng_exec_command_inner(mut node, conn_id, resp3, cmd, now_ms, mut reply_buf, mut vsr_effects)
+    node.active_writer_conn = prev_wc
+    if node.tracking.enabled {
+        if node.skip_tracking_cmd_end {
+            node.skip_tracking_cmd_end = false
+        } else if conn_id != 0u64 {
+            node.tracking.on_command_end(conn_id)
+        }
+    }
+    out
 }
 
 priv fn eng_exec_command_inner(
@@ -11677,6 +12736,8 @@ pub const ENG_FAST_SMEMBERS: u8 = 51u8
 pub const ENG_FAST_BITCOUNT: u8 = 52u8
 pub const ENG_FAST_SISMEMBER: u8 = 53u8
 pub const ENG_FAST_SINTER2: u8 = 54u8
+pub const ENG_FAST_HKEYS: u8 = 55u8
+pub const ENG_FAST_HVALS: u8 = 56u8
 pub const ENG_FAST_FALLBACK: u8 = 255u8
 
 /// Returns `true` if `fast_op` is strictly read-only (does not mutate `WATCH` key versions).
@@ -11687,13 +12748,14 @@ pub fn eng_fast_op_is_readonly(fast_op: u8) -> bool {
         | ENG_FAST_ZCARD | ENG_FAST_ZRANK | ENG_FAST_STRLEN | ENG_FAST_EXISTS
         | ENG_FAST_LRANGE | ENG_FAST_ZSCORE | ENG_FAST_ZRANGE | ENG_FAST_GETBIT
         | ENG_FAST_XRANGE | ENG_FAST_HGETALL | ENG_FAST_PFCOUNT | ENG_FAST_GETRANGE
-        | ENG_FAST_SMEMBERS | ENG_FAST_BITCOUNT | ENG_FAST_SISMEMBER | ENG_FAST_SINTER2 => true,
+        | ENG_FAST_SMEMBERS | ENG_FAST_BITCOUNT | ENG_FAST_SISMEMBER | ENG_FAST_SINTER2
+        | ENG_FAST_HKEYS | ENG_FAST_HVALS => true,
         _ => false,
     }
 }
 
 /// Classifies a single-key command (key strictly at `arg[1]`) into a compact `u8` fast opcode once,
-/// using SWAR `u32` compares for 3- and 4-byte opcodes and eliminating duplicate matching across cores.
+/// using SWAR `u32`/`u64` compares for 3–8-byte opcodes and eliminating duplicate matching across cores.
 pub fn eng_classify_fast_single_key_op(op: [u8], argc: u64) -> u8 {
     let nlen = op.len()
     if nlen == 3u64 {
@@ -11723,7 +12785,7 @@ pub fn eng_classify_fast_single_key_op(op: [u8], argc: u64) -> u8 {
             0x706f7073u32 => if argc == 2u64 || argc == 3u64 { ENG_FAST_SPOP } else { ENG_FAST_NONE },
             0x6e656c78u32 => if argc == 2u64 { ENG_FAST_XLEN } else { ENG_FAST_NONE },
             0x64646178u32 => if argc == 5u64 { ENG_FAST_XADD } else if argc > 5u64 { ENG_FAST_FALLBACK } else { ENG_FAST_NONE },
-            0x72636e69u32 => if argc == 2u64 { ENG_FAST_INCR } else { ENG_FAST_NONE },
+            0x72636e69u32 => if argc == 2u64 { ENG_FAST_INCR } else if argc > 2u64 { ENG_FAST_FALLBACK } else { ENG_FAST_NONE },
             0x72636564u32 => if argc == 2u64 { ENG_FAST_DECR } else { ENG_FAST_NONE },
             0x6464617au32 => if argc == 4u64 { ENG_FAST_ZADD } else if argc > 4u64 { ENG_FAST_FALLBACK } else { ENG_FAST_NONE },
             0x6d65727au32 => if argc >= 3u64 { ENG_FAST_FALLBACK } else { ENG_FAST_NONE },
@@ -11733,91 +12795,58 @@ pub fn eng_classify_fast_single_key_op(op: [u8], argc: u64) -> u8 {
         }
     }
     if nlen == 5u64 {
-        let c0 = op[0u64] | 32u8
-        if c0 == 'l' && argc >= 3u64 && cmd_eq_ascii(op, "LPUSH") {
-            return if argc == 3u64 { ENG_FAST_LPUSH } else { ENG_FAST_FALLBACK }
+        return match eng_swar_lower_5(op) {
+            0x687375706cu64 => if argc == 3u64 { ENG_FAST_LPUSH } else if argc > 3u64 { ENG_FAST_FALLBACK } else { ENG_FAST_NONE },
+            0x6873757072u64 => if argc == 3u64 { ENG_FAST_RPUSH } else if argc > 3u64 { ENG_FAST_FALLBACK } else { ENG_FAST_NONE },
+            0x7465676d68u64 => if argc >= 3u64 { ENG_FAST_HMGET } else { ENG_FAST_NONE },
+            0x6472616373u64 => if argc == 2u64 { ENG_FAST_SCARD } else { ENG_FAST_NONE },
+            0x647261637au64 => if argc == 2u64 { ENG_FAST_ZCARD } else { ENG_FAST_NONE },
+            0x6b6e61727au64 => if argc == 3u64 { ENG_FAST_ZRANK } else { ENG_FAST_NONE },
+            0x6464616670u64 => if argc == 3u64 { ENG_FAST_PFADD } else if argc >= 2u64 { ENG_FAST_FALLBACK } else { ENG_FAST_NONE },
+            0x7379656b68u64 => if argc == 2u64 { ENG_FAST_HKEYS } else { ENG_FAST_NONE },
+            0x736c617668u64 => if argc == 2u64 { ENG_FAST_HVALS } else { ENG_FAST_NONE },
+            0x78656c6564u64 => if argc >= 2u64 { ENG_FAST_FALLBACK } else { ENG_FAST_NONE },
+            _ => ENG_FAST_NONE,
         }
-        if c0 == 'r' && argc >= 3u64 && cmd_eq_ascii(op, "RPUSH") {
-            return if argc == 3u64 { ENG_FAST_RPUSH } else { ENG_FAST_FALLBACK }
-        }
-        if c0 == 'h' && argc >= 3u64 && cmd_eq_ascii(op, "HMGET") { return ENG_FAST_HMGET }
-        if c0 == 's' && argc == 2u64 && cmd_eq_ascii(op, "SCARD") { return ENG_FAST_SCARD }
-        if c0 == 'z' {
-            if argc == 2u64 && cmd_eq_ascii(op, "ZCARD") { return ENG_FAST_ZCARD }
-            if argc == 3u64 && cmd_eq_ascii(op, "ZRANK") { return ENG_FAST_ZRANK }
-            return ENG_FAST_NONE
-        }
-        if c0 == 'p' && argc >= 2u64 && cmd_eq_ascii(op, "PFADD") {
-            return if argc == 3u64 { ENG_FAST_PFADD } else { ENG_FAST_FALLBACK }
-        }
-        return ENG_FAST_NONE
     }
     if nlen == 6u64 {
-        let c0 = op[0u64] | 32u8
-        if c0 == 's' {
-            if argc == 2u64 && cmd_eq_ascii(op, "STRLEN") { return ENG_FAST_STRLEN }
-            if argc == 4u64 && cmd_eq_ascii(op, "SETBIT") { return ENG_FAST_SETBIT }
-            return ENG_FAST_NONE
+        return match eng_swar_lower_6(op) {
+            0x6e656c727473u64 => if argc == 2u64 { ENG_FAST_STRLEN } else { ENG_FAST_NONE },
+            0x746962746573u64 => if argc == 4u64 { ENG_FAST_SETBIT } else { ENG_FAST_NONE },
+            0x737473697865u64 => if argc == 2u64 { ENG_FAST_EXISTS } else { ENG_FAST_NONE },
+            0x657269707865u64 => if argc == 3u64 { ENG_FAST_EXPIRE } else if argc > 3u64 { ENG_FAST_FALLBACK } else { ENG_FAST_NONE },
+            0x65726f63737au64 => if argc == 3u64 { ENG_FAST_ZSCORE } else { ENG_FAST_NONE },
+            0x65676e61727au64 => if argc == 4u64 { ENG_FAST_ZRANGE } else if argc > 4u64 { ENG_FAST_FALLBACK } else { ENG_FAST_NONE },
+            0x796272636e69u64 => if argc == 3u64 { ENG_FAST_INCRBY } else if argc > 3u64 { ENG_FAST_FALLBACK } else { ENG_FAST_NONE },
+            0x796272636564u64 => if argc == 3u64 { ENG_FAST_DECRBY } else { ENG_FAST_NONE },
+            0x646e65707061u64 => if argc == 3u64 { ENG_FAST_APPEND } else { ENG_FAST_NONE },
+            0x65676e61726cu64 => if argc == 4u64 { ENG_FAST_LRANGE } else { ENG_FAST_NONE },
+            0x746962746567u64 => if argc == 3u64 { ENG_FAST_GETBIT } else { ENG_FAST_NONE },
+            0x65676e617278u64 => if argc == 4u64 || argc == 6u64 { ENG_FAST_XRANGE } else { ENG_FAST_NONE },
+            _ => ENG_FAST_NONE,
         }
-        if c0 == 'e' {
-            if argc == 2u64 && cmd_eq_ascii(op, "EXISTS") { return ENG_FAST_EXISTS }
-            if argc >= 3u64 && cmd_eq_ascii(op, "EXPIRE") {
-                return if argc == 3u64 { ENG_FAST_EXPIRE } else { ENG_FAST_FALLBACK }
-            }
-            return ENG_FAST_NONE
-        }
-        if c0 == 'z' {
-            if argc == 3u64 && cmd_eq_ascii(op, "ZSCORE") { return ENG_FAST_ZSCORE }
-            if argc >= 4u64 && cmd_eq_ascii(op, "ZRANGE") {
-                return if argc == 4u64 { ENG_FAST_ZRANGE } else { ENG_FAST_FALLBACK }
-            }
-            return ENG_FAST_NONE
-        }
-        if c0 == 'i' && argc == 3u64 && cmd_eq_ascii(op, "INCRBY") { return ENG_FAST_INCRBY }
-        if c0 == 'd' && argc == 3u64 && cmd_eq_ascii(op, "DECRBY") { return ENG_FAST_DECRBY }
-        if c0 == 'a' && argc == 3u64 && cmd_eq_ascii(op, "APPEND") { return ENG_FAST_APPEND }
-        if c0 == 'l' && argc == 4u64 && cmd_eq_ascii(op, "LRANGE") { return ENG_FAST_LRANGE }
-        if c0 == 'g' && argc == 3u64 && cmd_eq_ascii(op, "GETBIT") { return ENG_FAST_GETBIT }
-        if c0 == 'x' && (argc == 4u64 || argc == 6u64) && cmd_eq_ascii(op, "XRANGE") { return ENG_FAST_XRANGE }
-        return ENG_FAST_NONE
     }
     if nlen == 7u64 {
-        let c0 = op[0u64] | 32u8
-        if c0 == 'h' {
-            if argc == 2u64 && cmd_eq_ascii(op, "HGETALL") { return ENG_FAST_HGETALL }
-            if argc == 4u64 && cmd_eq_ascii(op, "HINCRBY") { return ENG_FAST_HINCRBY }
-            if argc >= 6u64 && cmd_eq_ascii(op, "HEXPIRE") {
-                return if argc == 6u64 { ENG_FAST_HEXPIRE } else { ENG_FAST_FALLBACK }
-            }
-            return ENG_FAST_NONE
+        return match eng_swar_lower_7(op) {
+            0x6c6c6174656768u64 => if argc == 2u64 { ENG_FAST_HGETALL } else { ENG_FAST_NONE },
+            0x796272636e6968u64 => if argc == 4u64 { ENG_FAST_HINCRBY } else { ENG_FAST_NONE },
+            0x65726970786568u64 => if argc == 6u64 { ENG_FAST_HEXPIRE } else if argc > 6u64 { ENG_FAST_FALLBACK } else { ENG_FAST_NONE },
+            0x796272636e697au64 => if argc == 4u64 { ENG_FAST_ZINCRBY } else { ENG_FAST_NONE },
+            0x6e696d706f707au64 => if argc == 2u64 || argc == 3u64 { ENG_FAST_ZPOPMIN } else { ENG_FAST_NONE },
+            0x78616d706f707au64 => if argc == 2u64 || argc == 3u64 { ENG_FAST_ZPOPMAX } else { ENG_FAST_NONE },
+            0x746e756f636670u64 => if argc == 2u64 { ENG_FAST_PFCOUNT } else { ENG_FAST_NONE },
+            0x65726970786570u64 => if argc == 3u64 { ENG_FAST_PEXPIRE } else if argc > 3u64 { ENG_FAST_FALLBACK } else { ENG_FAST_NONE },
+            _ => ENG_FAST_NONE,
         }
-        if c0 == 'z' {
-            if argc == 4u64 && cmd_eq_ascii(op, "ZINCRBY") { return ENG_FAST_ZINCRBY }
-            if (argc == 2u64 || argc == 3u64) && cmd_eq_ascii(op, "ZPOPMIN") { return ENG_FAST_ZPOPMIN }
-            if (argc == 2u64 || argc == 3u64) && cmd_eq_ascii(op, "ZPOPMAX") { return ENG_FAST_ZPOPMAX }
-            return ENG_FAST_NONE
-        }
-        if c0 == 'p' {
-            if argc == 2u64 && cmd_eq_ascii(op, "PFCOUNT") { return ENG_FAST_PFCOUNT }
-            if argc >= 3u64 && cmd_eq_ascii(op, "PEXPIRE") {
-                return if argc == 3u64 { ENG_FAST_PEXPIRE } else { ENG_FAST_FALLBACK }
-            }
-            return ENG_FAST_NONE
-        }
-        return ENG_FAST_NONE
     }
     if nlen == 8u64 {
-        let c0 = op[0u64] | 32u8
-        if c0 == 'g' && argc == 4u64 && cmd_eq_ascii(op, "GETRANGE") { return ENG_FAST_GETRANGE }
-        if c0 == 's' {
-            if argc == 4u64 && cmd_eq_ascii(op, "SETRANGE") { return ENG_FAST_SETRANGE }
-            if argc == 2u64 && cmd_eq_ascii(op, "SMEMBERS") { return ENG_FAST_SMEMBERS }
-            return ENG_FAST_NONE
+        return match eng_swar_lower_8(op) {
+            0x65676e6172746567u64 => if argc == 4u64 { ENG_FAST_GETRANGE } else { ENG_FAST_NONE },
+            0x65676e6172746573u64 => if argc == 4u64 { ENG_FAST_SETRANGE } else { ENG_FAST_NONE },
+            0x737265626d656d73u64 => if argc == 2u64 { ENG_FAST_SMEMBERS } else { ENG_FAST_NONE },
+            0x746e756f63746962u64 => if argc == 2u64 { ENG_FAST_BITCOUNT } else if argc >= 3u64 && argc <= 5u64 { ENG_FAST_FALLBACK } else { ENG_FAST_NONE },
+            _ => ENG_FAST_NONE,
         }
-        if c0 == 'b' && argc >= 2u64 && argc <= 5u64 && cmd_eq_ascii(op, "BITCOUNT") {
-            return if argc == 2u64 { ENG_FAST_BITCOUNT } else { ENG_FAST_FALLBACK }
-        }
-        return ENG_FAST_NONE
     }
     if nlen == 9u64 && argc == 3u64 && (op[0u64] | 32u8) == 's' && cmd_eq_ascii(op, "SISMEMBER") {
         return ENG_FAST_SISMEMBER
@@ -12283,6 +13312,18 @@ priv fn eng_dispatch_fast_op(
             let s2 = spans[base + 2u64]
             .Some(eng_exec_sinter2_slice(mut node, conn_id, buf[s1.start..s1.end], buf[s2.start..s2.end], now_ms, resp3, mut reply_buf))
         },
+        ENG_FAST_HKEYS => {
+            node.total_commands += 1u64
+            node.metrics.record_hot_idx(MET_HOT_HKEYS)
+            let s1 = spans[base + 1u64]
+            .Some(eng_exec_hkeys_or_hvals_slice(mut node, conn_id, buf[s1.start..s1.end], true, now_ms, resp3, mut reply_buf))
+        },
+        ENG_FAST_HVALS => {
+            node.total_commands += 1u64
+            node.metrics.record_hot_idx(MET_HOT_HVALS)
+            let s1 = spans[base + 1u64]
+            .Some(eng_exec_hkeys_or_hvals_slice(mut node, conn_id, buf[s1.start..s1.end], false, now_ms, resp3, mut reply_buf))
+        },
         _ => .None,
     }
 }
@@ -12312,9 +13353,15 @@ pub fn SolenNode.exec_slice_routed(
     {
         node.route_hint_slot = pre_slot
         node.route_hint_gid = pre_gid
+        let prev_wc = node.active_writer_conn
+        node.active_writer_conn = conn_id
         let res = eng_dispatch_fast_op(mut node, conn_id, resp3, fast_op, buf, spans, cmd, now_ms, mut reply_buf)
+        node.active_writer_conn = prev_wc
         node.route_hint_gid = ENG_NO_GID
         if res is .Some(out) {
+            if node.tracking.enabled && conn_id != 0u64 {
+                node.tracking.on_command_end(conn_id)
+            }
             return out
         }
     }
@@ -12345,11 +13392,21 @@ pub fn SolenNode.exec_slice(
             node.total_commands += 1u64
             node.metrics.record_hot_idx(MET_HOT_PING)
             resp_write_pong(mut reply_buf)
+            if node.tracking.enabled && conn_id != 0u64 {
+                node.tracking.on_command_end(conn_id)
+            }
             return ExecOutcome.Replied
         }
         let fast_op = eng_classify_fast_single_key_op(name, argc)
         if fast_op != ENG_FAST_NONE && fast_op != ENG_FAST_FALLBACK {
-            if eng_dispatch_fast_op(mut node, conn_id, resp3, fast_op, buf, spans, cmd, now_ms, mut reply_buf) is .Some(out) {
+            let prev_wc = node.active_writer_conn
+            node.active_writer_conn = conn_id
+            let res = eng_dispatch_fast_op(mut node, conn_id, resp3, fast_op, buf, spans, cmd, now_ms, mut reply_buf)
+            node.active_writer_conn = prev_wc
+            if res is .Some(out) {
+                if node.tracking.enabled && conn_id != 0u64 {
+                    node.tracking.on_command_end(conn_id)
+                }
                 return out
             }
         }
@@ -12492,11 +13549,14 @@ pub fn SolenNode.on_tick(
                 let meta = node.stores[gidx].table.get_at_meta(loc.0, loc.1, loc.2)
                 if eng_is_expired(meta, now_ms) {
                     if node.stores[gidx].table.remove_at(loc.0, loc.1, loc.2, 0u64) is .Some(rm) {
-                        node.stores[gidx].table.sub_bytes(rm.2.approx_bytes())
+                        let old_b = rm.2.approx_bytes()
+                        node.stores[gidx].table.sub_bytes(old_b)
                         node.total_expired += 1u64
                         if !node.watched_keys.is_empty() {
                             eng_touch_key_version(mut node, key_view)
                         }
+                        eng_track_key_del_cold(mut node, key_view, old_b)
+                        eng_maybe_notify_mutated(mut node, KSE_EXPIRED, "expired", key_view, .None)
                     }
                 }
             }
@@ -12509,10 +13569,20 @@ pub fn SolenNode.on_tick(
         checked += 1u64
     }
     node.ttl_sweep_group = (node.ttl_sweep_group + 1u64) % n_stores
+    if !node.field_ttl_keys.is_empty() {
+        eng_sweep_field_ttl_tick(mut node, now_ms)
+    }
 }
 
-/// Cleans up per-connection `MULTI`, `WATCH`, `PubSub`, `Blocking`, and in-flight waiters on disconnect.
+/// Cleans up per-connection `CLIENT TRACKING` and reactive `OBSERVE` state on disconnect.
+pub fn SolenNode.on_client_disconnect_state(mut node: SolenNode, conn_id: u64) {
+    node.tracking.on_disconnect(conn_id)
+    node.kse.on_disconnect(conn_id)
+}
+
+/// Cleans up per-connection `MULTI`, `WATCH`, `PubSub`, `Blocking`, `Tracking`, `OBSERVE`, and in-flight waiters on disconnect.
 pub fn SolenNode.on_client_disconnect(mut node: SolenNode, conn_id: u64) {
+    node.on_client_disconnect_state(conn_id)
     let _ = node.multi_queues.remove(conn_id)
     let _ = node.multi_errored.remove(conn_id)
     let _ = node.client_meta.remove(conn_id)
@@ -12998,6 +14068,11 @@ pub fn SolenNode.reboot_volatile(
     node.pending_async_replies.clear()
     node.xread_waiters.clear()
     node.mpop_waiters.clear()
+    node.field_ttl_keys.clear()
+    node.field_ttl_index.clear()
+    node.field_ttl_cursor = 0u64
+    node.prefix_tracker.reset()
+    node.bigkey_tracker.reset()
 
     for g in 0u64..node.vsr_node.groups.len() {
         let cfg = node.vsr_node.groups[g].config
@@ -13069,6 +14144,97 @@ pub fn SolenNode.total_memory_bytes(node: SolenNode) -> u64 {
         total += node.stores[g].table.memory_bytes()
     }
     total
+}
+
+/// Drains all queued outbound tracking invalidation and reactive `OBSERVE` push frames.
+pub fn SolenNode.drain_pushes(mut node: SolenNode) -> Vec<(u64, Vec<u8>)> {
+    if node.out_pushes.is_empty() {
+        return []
+    }
+    std.mem.take(mut node.out_pushes)
+}
+
+/// Drains committed cluster-wide `ENG_OP_ADMIN_CMD` payloads applied on Core 0 so sibling
+/// cores on the same pod stay 100% consistent for `ACL`, `CONFIG`, and `FUNCTION` state.
+pub fn SolenNode.drain_replicated_admin_ops(mut node: SolenNode) -> Vec<Vec<u8>> {
+    if node.out_admin_ops.is_empty() {
+        return []
+    }
+    std.mem.take(mut node.out_admin_ops)
+}
+
+/// Applies one already-committed `ENG_OP_ADMIN_CMD` payload locally on a sibling core
+/// (without re-proposing to VSR or re-enqueuing `out_admin_ops`).
+pub fn SolenNode.apply_replicated_admin_op_local(mut node: SolenNode, payload: [u8]) {
+    let dummy = std.bytes.Bytes.new()
+    eng_ext_apply_admin_op(mut node, payload, false, mut dummy)
+}
+
+/// Returns `true` when `cmd` mutates KV or replicated admin state (used to fail-closed on WAL I/O errors).
+pub fn eng_is_write_command(cmd: RespCommand) -> bool {
+    if cmd.args.is_empty() {
+        return false
+    }
+    let name = cmd.args[0u64].view_of()
+    if eng_is_single_key_write_cmd(name) || eng_ext_is_single_key_write_cmd(name) {
+        return true
+    }
+    if cmd_eq_ascii(name, "CONFIG") {
+        return cmd.args.len() >= 2u64 && cmd_eq_ascii(cmd.args[1u64].view_of(), "SET")
+    }
+    if cmd_eq_ascii(name, "ACL") {
+        return cmd.args.len() >= 2u64
+            && (cmd_eq_ascii(cmd.args[1u64].view_of(), "SETUSER")
+                || cmd_eq_ascii(cmd.args[1u64].view_of(), "DELUSER"))
+    }
+    if cmd_eq_ascii(name, "FUNCTION") {
+        return cmd.args.len() >= 2u64
+            && (cmd_eq_ascii(cmd.args[1u64].view_of(), "LOAD")
+                || cmd_eq_ascii(cmd.args[1u64].view_of(), "DELETE")
+                || cmd_eq_ascii(cmd.args[1u64].view_of(), "FLUSH"))
+    }
+    if cmd_eq_ascii(name, "GEORADIUS") || cmd_eq_ascii(name, "GEORADIUSBYMEMBER") {
+        for i in 1u64..cmd.args.len() {
+            let tok = cmd.args[i].view_of()
+            if cmd_eq_ascii(tok, "STORE") || cmd_eq_ascii(tok, "STOREDIST") {
+                return true
+            }
+        }
+        return false
+    }
+    let specs = eng_ext_cmd_specs()
+    for i in 0u64..specs.len() {
+        if eng_ext_eq_ascii_lower(name, specs[i].name) {
+            return specs[i].is_write
+        }
+    }
+    false
+}
+
+/// Method wrapper for `eng_is_write_command` so callers can invoke `node.is_write_command(cmd)`.
+pub fn SolenNode.is_write_command(_node: SolenNode, cmd: RespCommand) -> bool {
+    eng_is_write_command(cmd)
+}
+
+/// Builds a Prometheus `TelemetrySnapshot` combining HeavyKeeper hot keys, BigKeyTracker,
+/// PrefixTracker, client-side tracking gauges, and WAL/disk/S3 health metrics.
+pub fn SolenNode.build_telemetry_snapshot(
+    node: SolenNode,
+    wal_io_failed: bool,
+    disk_free_bytes: u64,
+    s3_last_ts: u64,
+    s3_errs: u64,
+) -> TelemetrySnapshot {
+    let rep = build_telemetry_report(node.hotkey, node.bigkey_tracker, node.prefix_tracker, 16u64)
+    telemetry_report_to_snapshot(
+        rep,
+        node.tracking.client_count(),
+        node.tracking.tracked_entry_count(),
+        wal_io_failed,
+        disk_free_bytes,
+        s3_last_ts,
+        s3_errs,
+    )
 }
 
 /// Drains all queued outbound Pub/Sub push deliveries from `node` into `out` (expanding zero-clone

@@ -1,0 +1,804 @@
+namespace solen
+
+/// Default hard memory bound on tracked `(key, conn_id)` entries (Never-OOM; eliminates unbounded
+/// invalidation table growth such as Dragonfly #8944).
+pub const DEFAULT_MAX_TRACKED_KEYS: u64 = 100_000u64
+
+/// Hard cap on `BCAST` prefixes registered by a single client connection (Never-OOM).
+pub const MAX_TRACKING_PREFIXES_PER_CONN: u64 = 128u64
+
+/// Hard cap on simultaneously active tracking clients (Never-OOM).
+pub const MAX_TRACKING_CLIENTS: u64 = 65_536u64
+
+/// Parsed configuration for `CLIENT TRACKING ON ...`.
+@derive(Eq, Show)
+pub struct TrackingClientConfig {
+    pub redirect_id: u64 = 0u64
+    pub bcast: bool = false
+    pub optin: bool = false
+    pub optout: bool = false
+    pub noloop: bool = false
+    pub prefixes: Vec<Vec<u8>> = []
+}
+
+/// Snapshot returned by `CLIENT TRACKINGINFO`.
+@derive(Eq, Show)
+pub struct TrackingInfo {
+    pub enabled: bool
+    pub flags: Vec<str>
+    pub redirect: i64
+    pub prefixes: Vec<Vec<u8>>
+}
+
+/// One `(conn_id, gen)` subscriber stored under `key_subs[key]`.
+@derive(Copy, Eq, Show)
+priv struct TrkSub {
+    conn_id: u64
+    gen: u64
+}
+
+/// One FIFO ring entry tracking insertion order for bounded cap eviction.
+priv struct TrkFifoEntry {
+    key: Vec<u8>
+    conn_id: u64
+    gen: u64
+}
+
+/// Per-connection client-side caching state.
+priv struct TrkClientState {
+    conn_id: u64
+    gen: u64
+    resp3: bool
+    redirect_id: u64
+    bcast: bool
+    optin: bool
+    optout: bool
+    noloop: bool
+    /// Per-command `CLIENT CACHING` override: `0` = default, `1` = YES, `-1` = NO.
+    caching_next: i8
+    prefixes: Vec<Vec<u8>>
+}
+
+/// Bounded server-assisted client-side caching table supporting Redis/Valkey `CLIENT TRACKING`,
+/// `CLIENT CACHING`, `CLIENT GETREDIR`, and `CLIENT TRACKINGINFO`.
+///
+/// Hot-path guarantee: when `enabled == false` (0 active tracking clients), every hook exits
+/// in a single branch with zero hashing and zero heap allocation.
+pub struct TrackingTable {
+    pub enabled: bool
+    pub max_tracked_keys: u64
+    pub total_invalidations: u64
+    pub total_evictions: u64
+    priv next_gen: u64
+    priv clients: Map<u64, TrkClientState>
+    priv bcast_conns: Set<u64>
+    priv conn_resp3: Map<u64, bool>
+    priv key_subs: Map<Vec<u8>, Vec<TrkSub>>
+    priv fifo: std.VecDeque<TrkFifoEntry>
+    priv live_entries: u64
+}
+
+priv fn trk_sat_add_u64(a: u64, b: u64) -> u64 {
+    if a > std.u64.MAX - b {
+        std.u64.MAX
+    } else {
+        a + b
+    }
+}
+
+priv fn trk_sub_u64(a: u64, b: u64) -> u64 {
+    if a > b { a - b } else { 0u64 }
+}
+
+/// Encodes a single-key invalidation push frame in RESP3 (`>2\r\n$10\r\ninvalidate\r\n*1\r\n...`)
+/// or RESP2 (`*2\r\n$10\r\ninvalidate\r\n*1\r\n...`).
+pub fn tracking_encode_invalidation(key: [u8], resp3: bool) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(key.len() + 40u64)
+    pubsub_write_push_header(mut b, 2u64, resp3)
+    resp_write_bulk_str(mut b, "invalidate")
+    resp_write_array_header(mut b, 1u64)
+    resp_write_bulk(mut b, key)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Encodes a `FLUSHDB`/`FLUSHALL` null invalidation push frame in RESP3 (`>2\r\n$10\r\ninvalidate\r\n_\r\n`)
+/// or RESP2 (`*2\r\n$10\r\ninvalidate\r\n*-1\r\n`).
+pub fn tracking_encode_flush_invalidation(resp3: bool) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(32u64)
+    pubsub_write_push_header(mut b, 2u64, resp3)
+    resp_write_bulk_str(mut b, "invalidate")
+    resp_write_null_array(mut b, resp3)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Creates a new `TrackingTable` with the default `100_000` tracked-entry hard cap.
+pub fn TrackingTable.new() -> TrackingTable {
+    TrackingTable.with_max_keys(DEFAULT_MAX_TRACKED_KEYS)
+}
+
+/// Creates a new `TrackingTable` with an explicit hard cap on tracked `(key, conn_id)` entries.
+pub fn TrackingTable.with_max_keys(max_keys: u64) -> TrackingTable {
+    TrackingTable {
+        enabled: false,
+        max_tracked_keys: max_keys,
+        total_invalidations: 0u64,
+        total_evictions: 0u64,
+        next_gen: 1u64,
+        clients: Map.new<u64, TrkClientState>(),
+        bcast_conns: Set.new<u64>(),
+        conn_resp3: Map.new<u64, bool>(),
+        key_subs: Map.new<Vec<u8>, Vec<TrkSub>>(),
+        fifo: std.VecDeque.new<TrkFifoEntry>(),
+        live_entries: 0u64,
+    }
+}
+
+/// Records the RESP protocol mode (`true` = RESP3, `false` = RESP2) for `conn_id` so redirected
+/// invalidation pushes match the target connection's wire protocol.
+pub fn TrackingTable.set_conn_resp3(mut t: TrackingTable, conn_id: u64, resp3: bool) {
+    if t.conn_resp3.index_of_opt(conn_id) is .Some(idx) {
+        t.conn_resp3.with_value_mut(idx) { mut r3 => r3 = resp3 }
+    } else if t.conn_resp3.len() < MAX_TRACKING_CLIENTS {
+        t.conn_resp3.insert(conn_id, resp3)
+    }
+    if t.clients.index_of_opt(conn_id) is .Some(cidx) {
+        t.clients.with_value_mut(cidx) { mut cs => cs.resp3 = resp3 }
+    }
+}
+
+/// Returns the number of connections currently holding active tracking state.
+pub fn TrackingTable.client_count(t: TrackingTable) -> u64 {
+    t.clients.len()
+}
+
+/// Returns the number of live `(key, conn_id)` entries tracked in the invalidation table.
+pub fn TrackingTable.tracked_entry_count(t: TrackingTable) -> u64 {
+    t.live_entries
+}
+
+/// Returns the number of distinct keys currently present in the invalidation table.
+pub fn TrackingTable.tracked_key_count(t: TrackingTable) -> u64 {
+    t.key_subs.len()
+}
+
+/// Resolves whether push recipient `target_id` speaks RESP3 (falling back to `fallback_resp3`).
+priv fn trk_target_is_resp3(conn_resp3: Map<u64, bool>, target_id: u64, fallback_resp3: bool) -> bool {
+    if conn_resp3.index_of_opt(target_id) is .Some(idx) {
+        conn_resp3.values_view()[idx]
+    } else {
+        fallback_resp3
+    }
+}
+
+/// Returns `true` if `subs` contains `(conn_id, gen)`.
+priv fn trk_subs_contains(subs: [TrkSub], conn_id: u64, gen: u64) -> bool {
+    for i in 0u64..subs.len() {
+        if subs[i].conn_id == conn_id && subs[i].gen == gen {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns `true` if `key` matches any registered BCAST prefix in `prefixes`.
+priv fn trk_matches_any_prefix(key: [u8], prefixes: [Vec<u8>]) -> bool {
+    for i in 0u64..prefixes.len() {
+        if std.bytes.starts_with(key, prefixes[i].view_of()) {
+            return true
+        }
+    }
+    false
+}
+
+/// Appends invalidation frames for `key` to `out_pushes` for every deduplicated `(target_id, resp3)`
+/// pair in `targets`, encoding at most one RESP2 and one RESP3 frame per call.
+priv fn trk_emit_key_pushes(
+    key: [u8],
+    targets: [(u64, bool)],
+    mut out_pushes: Vec<(u64, Vec<u8>)>,
+) -> u64 {
+    if targets.is_empty() {
+        return 0u64
+    }
+    let r2_frame: Vec<u8> = []
+    let r3_frame: Vec<u8> = []
+    for i in 0u64..targets.len() {
+        let tid = targets[i].0
+        let is_r3 = targets[i].1
+        if is_r3 {
+            if r3_frame.is_empty() {
+                r3_frame = tracking_encode_invalidation(key, true)
+            }
+            out_pushes.push((tid, std.slice.to_vec(r3_frame.view_of())))
+        } else {
+            if r2_frame.is_empty() {
+                r2_frame = tracking_encode_invalidation(key, false)
+            }
+            out_pushes.push((tid, std.slice.to_vec(r2_frame.view_of())))
+        }
+    }
+    targets.len()
+}
+
+/// Collects live push recipients from `subs` (filtering stale gens and `NOLOOP` self-writes).
+priv fn trk_collect_sub_targets(
+    clients: Map<u64, TrkClientState>,
+    conn_resp3: Map<u64, bool>,
+    subs: [TrkSub],
+    writer_conn_id: u64,
+    mut seen_targets: Set<u64>,
+    mut targets: Vec<(u64, bool)>,
+) {
+    let vals = clients.values_view()
+    for i in 0u64..subs.len() {
+        let sub = subs[i]
+        let .Some(cidx) = clients.index_of_opt(sub.conn_id) else {
+            continue
+        }
+        let c_gen = vals[cidx].gen
+        if c_gen != sub.gen {
+            continue
+        }
+        let c_noloop = vals[cidx].noloop
+        if c_noloop && writer_conn_id != 0u64 && sub.conn_id == writer_conn_id {
+            continue
+        }
+        let c_redir = vals[cidx].redirect_id
+        let c_r3 = vals[cidx].resp3
+        let target_id = if c_redir != 0u64 { c_redir } else { sub.conn_id }
+        if seen_targets.insert(target_id) {
+            let is_r3 = trk_target_is_resp3(conn_resp3, target_id, c_r3)
+            targets.push((target_id, is_r3))
+        }
+    }
+}
+
+/// Compacts stale tombstones out of `t.fifo` in one linear pass so FIFO memory remains strictly bounded.
+priv fn trk_compact_fifo(mut t: TrackingTable) {
+    let n = t.fifo.len()
+    for _ in 0u64..n {
+        let .Some(ent) = t.fifo.pop_front() else {
+            break
+        }
+        let keep: bool = if t.clients.index_of_opt(ent.conn_id) is .Some(cidx) {
+            if t.clients.values_view()[cidx].gen == ent.gen {
+                if t.key_subs.index_of_slice_opt(ent.key.view_of()) is .Some(kidx) {
+                    trk_subs_contains(t.key_subs.values_view()[kidx].view_of(), ent.conn_id, ent.gen)
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+        if keep {
+            t.fifo.push_back(move ent)
+        }
+    }
+}
+
+/// Enables (or updates) client-side tracking for `conn_id` using Redis/Valkey validation rules.
+pub fn TrackingTable.enable(
+    mut t: TrackingTable,
+    conn_id: u64,
+    resp3: bool,
+    move cfg: TrackingClientConfig,
+) -> Result<(), str> {
+    if cfg.optin && cfg.optout {
+        return .Err("ERR You can't specify both OPTIN and OPTOUT")
+    }
+    if cfg.bcast && (cfg.optin || cfg.optout) {
+        return .Err("ERR OPTIN and OPTOUT are not compatible with BCAST")
+    }
+    if !cfg.bcast && !cfg.prefixes.is_empty() {
+        return .Err("ERR PREFIX option requires BCAST mode to be enabled")
+    }
+    if cfg.prefixes.len() > MAX_TRACKING_PREFIXES_PER_CONN {
+        return .Err("ERR too many tracking prefixes")
+    }
+    if !t.clients.contains(conn_id) && t.clients.len() >= MAX_TRACKING_CLIENTS {
+        return .Err("ERR max tracking clients exceeded")
+    }
+
+    // Deduplicate BCAST prefixes; empty list in BCAST mode registers "" (matches all keys).
+    let final_prefixes: Vec<Vec<u8>> = []
+    if cfg.bcast {
+        if cfg.prefixes.is_empty() {
+            final_prefixes.push([])
+        } else {
+            let seen_p: Set<Vec<u8>> = Set.new<Vec<u8>>()
+            for i in 0u64..cfg.prefixes.len() {
+                let p = cfg.prefixes[i].view_of()
+                if seen_p.insert(std.slice.to_vec(p)) {
+                    final_prefixes.push(std.slice.to_vec(p))
+                }
+            }
+        }
+    }
+
+    let gen = t.next_gen
+    t.next_gen = trk_sat_add_u64(t.next_gen, 1u64)
+
+    let state = TrkClientState {
+        conn_id,
+        gen,
+        resp3,
+        redirect_id: cfg.redirect_id,
+        bcast: cfg.bcast,
+        optin: cfg.optin,
+        optout: cfg.optout,
+        noloop: cfg.noloop,
+        caching_next: 0i8,
+        prefixes: move final_prefixes,
+    }
+    t.clients.insert(conn_id, move state)
+
+    if cfg.bcast {
+        let _ = t.bcast_conns.insert(conn_id)
+    } else {
+        let _ = t.bcast_conns.remove(conn_id)
+    }
+    t.set_conn_resp3(conn_id, resp3)
+    t.enabled = true
+    .Ok(())
+}
+
+/// Disables tracking for `conn_id` in O(1), clearing all tracking tables when active client count hits 0.
+pub fn TrackingTable.disable(mut t: TrackingTable, conn_id: u64) {
+    let _ = t.clients.remove(conn_id)
+    let _ = t.bcast_conns.remove(conn_id)
+    if t.clients.is_empty() {
+        t.enabled = false
+        t.key_subs.clear()
+        t.fifo.clear()
+        t.live_entries = 0u64
+    }
+}
+
+/// O(1) connection disconnect cleanup: removes client state, clears its `bcast_prefixes` membership,
+/// drops protocol metadata, and resets `enabled` to `false` when the last tracking client disconnects.
+pub fn TrackingTable.on_disconnect(mut t: TrackingTable, conn_id: u64) {
+    let _ = t.conn_resp3.remove(conn_id)
+    if !t.enabled {
+        return
+    }
+    t.disable(conn_id)
+}
+
+/// Handles `CLIENT CACHING YES|NO` for the next command executed by `conn_id`.
+pub fn TrackingTable.set_caching(mut t: TrackingTable, conn_id: u64, yes: bool) -> Result<(), str> {
+    let .Some(cidx) = t.clients.index_of_opt(conn_id) else {
+        return .Err("ERR CLIENT CACHING can be called only when the client is in tracking mode with OPTIN or OPTOUT mode enabled")
+    }
+    let optin = t.clients.values_view()[cidx].optin
+    let optout = t.clients.values_view()[cidx].optout
+    if !optin && !optout {
+        return .Err("ERR CLIENT CACHING can be called only when the client is in tracking mode with OPTIN or OPTOUT mode enabled")
+    }
+    if yes && !optin {
+        return .Err("ERR CLIENT CACHING YES is only valid when tracking is enabled in OPTIN mode")
+    }
+    if !yes && !optout {
+        return .Err("ERR CLIENT CACHING NO is only valid when tracking is enabled in OPTOUT mode")
+    }
+    let flag: i8 = if yes { 1i8 } else { -1i8 }
+    t.clients.with_value_mut(cidx) { mut cs =>
+        cs.caching_next = flag
+    }
+    .Ok(())
+}
+
+/// Resets per-command `CLIENT CACHING YES|NO` state after a command completes on `conn_id`.
+pub fn TrackingTable.on_command_end(mut t: TrackingTable, conn_id: u64) {
+    if !t.enabled {
+        return
+    }
+    if t.clients.index_of_opt(conn_id) is .Some(cidx) {
+        if t.clients.values_view()[cidx].caching_next != 0i8 {
+            t.clients.with_value_mut(cidx) { mut cs =>
+                cs.caching_next = 0i8
+            }
+        }
+    }
+}
+
+/// Returns the `CLIENT GETREDIR` integer (`-1` if tracking disabled, `0` if enabled without redirect,
+/// or the positive redirected connection ID).
+pub fn TrackingTable.get_redirect(t: TrackingTable, conn_id: u64) -> i64 {
+    let .Some(cidx) = t.clients.index_of_opt(conn_id) else {
+        return -1i64
+    }
+    t.clients.values_view()[cidx].redirect_id.to_i64()
+}
+
+/// Returns structured `CLIENT TRACKINGINFO` state for `conn_id`.
+pub fn TrackingTable.tracking_info(t: TrackingTable, conn_id: u64) -> TrackingInfo {
+    let .Some(cidx) = t.clients.index_of_opt(conn_id) else {
+        return TrackingInfo {
+            enabled: false,
+            flags: ["off"],
+            redirect: -1i64,
+            prefixes: [],
+        }
+    }
+    let vals = t.clients.values_view()
+    let flags: Vec<str> = ["on"]
+    if vals[cidx].bcast {
+        flags.push("bcast")
+    }
+    if vals[cidx].optin {
+        flags.push("optin")
+    }
+    if vals[cidx].optout {
+        flags.push("optout")
+    }
+    if vals[cidx].caching_next == 1i8 {
+        flags.push("caching-yes")
+    } else if vals[cidx].caching_next == -1i8 {
+        flags.push("caching-no")
+    }
+    if vals[cidx].noloop {
+        flags.push("noloop")
+    }
+    let prefixes: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(vals[cidx].prefixes.len())
+    for i in 0u64..vals[cidx].prefixes.len() {
+        prefixes.push(std.slice.to_vec(vals[cidx].prefixes[i].view_of()))
+    }
+    TrackingInfo {
+        enabled: true,
+        flags: move flags,
+        redirect: vals[cidx].redirect_id.to_i64(),
+        prefixes: move prefixes,
+    }
+}
+
+/// Records that `conn_id` read `key` (in default / `OPTIN` / `OPTOUT` mode).
+///
+/// When `max_tracked_keys` is reached, evicts the oldest tracked key from the FIFO ring AND emits
+/// invalidation push(es) to its live subscriber(s) into `out_pushes` so clients never hold stale data
+/// and server memory remains strictly bounded.
+pub fn TrackingTable.on_key_read(
+    mut t: TrackingTable,
+    key: [u8],
+    conn_id: u64,
+    mut out_pushes: Vec<(u64, Vec<u8>)>,
+) {
+    if !t.enabled {
+        return
+    }
+    let .Some(cidx) = t.clients.index_of_opt(conn_id) else {
+        return
+    }
+    let c_gen = t.clients.values_view()[cidx].gen
+    let c_bcast = t.clients.values_view()[cidx].bcast
+    let c_optin = t.clients.values_view()[cidx].optin
+    let c_optout = t.clients.values_view()[cidx].optout
+    let c_caching = t.clients.values_view()[cidx].caching_next
+
+    if c_bcast {
+        return
+    }
+    if c_optin && c_caching != 1i8 {
+        return
+    }
+    if c_optout && c_caching == -1i8 {
+        return
+    }
+    if t.max_tracked_keys == 0u64 {
+        return
+    }
+
+    // Deduplicate: do not double-insert an already-tracked (key, conn_id, gen).
+    if t.key_subs.index_of_slice_opt(key) is .Some(kidx) {
+        if trk_subs_contains(t.key_subs.values_view()[kidx].view_of(), conn_id, c_gen) {
+            return
+        }
+    }
+
+    // Hard memory cap: evict oldest live tracked key(s) and emit invalidations before inserting.
+    while t.live_entries >= t.max_tracked_keys {
+        let .Some(ev) = t.fifo.pop_front() else {
+            t.live_entries = 0u64
+            break
+        }
+        let still_present: bool = if t.key_subs.index_of_slice_opt(ev.key.view_of()) is .Some(ek_idx) {
+            trk_subs_contains(t.key_subs.values_view()[ek_idx].view_of(), ev.conn_id, ev.gen)
+        } else {
+            false
+        }
+        if !still_present {
+            continue
+        }
+        if t.key_subs.remove(ev.key) is .Some(subs) {
+            t.live_entries = trk_sub_u64(t.live_entries, subs.len())
+            let seen_targets: Set<u64> = Set.new<u64>()
+            let targets: Vec<(u64, bool)> = []
+            trk_collect_sub_targets(
+                t.clients,
+                t.conn_resp3,
+                subs.view_of(),
+                0u64,
+                mut seen_targets,
+                mut targets,
+            )
+            let sent = trk_emit_key_pushes(ev.key.view_of(), targets.view_of(), mut out_pushes)
+            t.total_invalidations = trk_sat_add_u64(t.total_invalidations, sent)
+            t.total_evictions = trk_sat_add_u64(t.total_evictions, 1u64)
+        }
+    }
+
+    // Keep FIFO tombstones strictly bounded under heavy mutate/disconnect churn.
+    let fifo_limit = trk_sat_add_u64(trk_sat_add_u64(t.max_tracked_keys, t.max_tracked_keys), 64u64)
+    if t.fifo.len() > fifo_limit {
+        trk_compact_fifo(mut t)
+    }
+
+    let sub = TrkSub { conn_id, gen: c_gen }
+    if t.key_subs.index_of_slice_opt(key) is .Some(kidx) {
+        t.key_subs.with_value_mut(kidx) { mut subs =>
+            subs.push(sub)
+        }
+    } else {
+        let subs: Vec<TrkSub> = Vec.with_capacity<TrkSub>(2u64)
+        subs.push(sub)
+        t.key_subs.insert(std.slice.to_vec(key), move subs)
+    }
+    t.fifo.push_back(TrkFifoEntry {
+        key: std.slice.to_vec(key),
+        conn_id,
+        gen: c_gen,
+    })
+    t.live_entries = trk_sat_add_u64(t.live_entries, 1u64)
+}
+
+/// Invalidates all tracking subscribers watching `key` (both per-key table and `BCAST` prefixes),
+/// respecting `NOLOOP` (`writer_conn_id`) and `REDIRECT`, and appends encoded RESP2/RESP3 push frames
+/// as `(target_conn_id, frame)` into `out_pushes`.
+pub fn TrackingTable.on_key_mutated(
+    mut t: TrackingTable,
+    key: [u8],
+    writer_conn_id: u64,
+    mut out_pushes: Vec<(u64, Vec<u8>)>,
+) {
+    if !t.enabled {
+        return
+    }
+
+    let seen_targets: Set<u64> = Set.new<u64>()
+    let targets: Vec<(u64, bool)> = []
+
+    // 1. Exact tracked-key subscribers (O(1) lookup, zero alloc on miss).
+    if t.key_subs.index_of_slice_opt(key).is_some() {
+        if t.key_subs.remove(std.slice.to_vec(key)) is .Some(subs) {
+            t.live_entries = trk_sub_u64(t.live_entries, subs.len())
+            trk_collect_sub_targets(
+                t.clients,
+                t.conn_resp3,
+                subs.view_of(),
+                writer_conn_id,
+                mut seen_targets,
+                mut targets,
+            )
+        }
+    }
+
+    // 2. BCAST prefix subscribers (skipped completely when no BCAST clients exist).
+    if !t.bcast_conns.is_empty() {
+        let bcast_ids = t.bcast_conns.items_view()
+        let vals = t.clients.values_view()
+        for i in 0u64..bcast_ids.len() {
+            let cid = bcast_ids[i]
+            let .Some(cidx) = t.clients.index_of_opt(cid) else {
+                continue
+            }
+            if !vals[cidx].bcast {
+                continue
+            }
+            if vals[cidx].noloop && writer_conn_id != 0u64 && cid == writer_conn_id {
+                continue
+            }
+            if !trk_matches_any_prefix(key, vals[cidx].prefixes.view_of()) {
+                continue
+            }
+            let redir = vals[cidx].redirect_id
+            let c_r3 = vals[cidx].resp3
+            let target_id = if redir != 0u64 { redir } else { cid }
+            if seen_targets.insert(target_id) {
+                let is_r3 = trk_target_is_resp3(t.conn_resp3, target_id, c_r3)
+                targets.push((target_id, is_r3))
+            }
+        }
+    }
+
+    let sent = trk_emit_key_pushes(key, targets.view_of(), mut out_pushes)
+    t.total_invalidations = trk_sat_add_u64(t.total_invalidations, sent)
+}
+
+/// Clears all tracked keys and emits a `NULL` invalidation push to every active tracking client
+/// (or its redirect target) on `FLUSHDB`/`FLUSHALL`.
+pub fn TrackingTable.on_flushdb(
+    mut t: TrackingTable,
+    mut out_pushes: Vec<(u64, Vec<u8>)>,
+) {
+    if !t.enabled {
+        return
+    }
+    t.key_subs.clear()
+    t.fifo.clear()
+    t.live_entries = 0u64
+
+    let seen_targets: Set<u64> = Set.new<u64>()
+    let r2_frame: Vec<u8> = []
+    let r3_frame: Vec<u8> = []
+    let sent: u64 = 0u64
+
+    let vals = t.clients.values_view()
+    for i in 0u64..vals.len() {
+        let cid = vals[i].conn_id
+        let redir = vals[i].redirect_id
+        let c_r3 = vals[i].resp3
+        let target_id = if redir != 0u64 { redir } else { cid }
+        if !seen_targets.insert(target_id) {
+            continue
+        }
+        let is_r3 = trk_target_is_resp3(t.conn_resp3, target_id, c_r3)
+        if is_r3 {
+            if r3_frame.is_empty() {
+                r3_frame = tracking_encode_flush_invalidation(true)
+            }
+            out_pushes.push((target_id, std.slice.to_vec(r3_frame.view_of())))
+        } else {
+            if r2_frame.is_empty() {
+                r2_frame = tracking_encode_flush_invalidation(false)
+            }
+            out_pushes.push((target_id, std.slice.to_vec(r2_frame.view_of())))
+        }
+        sent += 1u64
+    }
+    t.total_invalidations = trk_sat_add_u64(t.total_invalidations, sent)
+}
+
+/// Parses and executes `CLIENT TRACKING ON|OFF [REDIRECT id] [PREFIX p ...] [BCAST] [OPTIN] [OPTOUT] [NOLOOP]`,
+/// writing `+OK\r\n` or a Redis-compatible `-ERR ...\r\n` reply into `out`.
+/// `args` contains the tokens following `CLIENT TRACKING` (starting with `ON` or `OFF`).
+pub fn TrackingTable.exec_client_tracking(
+    mut t: TrackingTable,
+    conn_id: u64,
+    resp3: bool,
+    args: [Vec<u8>],
+    mut out: std.bytes.Bytes,
+) {
+    if args.is_empty() {
+        resp_write_error(mut out, "ERR syntax error")
+        return
+    }
+    let turn_on: bool = if cmd_eq_ascii(args[0u64].view_of(), "ON") {
+        true
+    } else if cmd_eq_ascii(args[0u64].view_of(), "OFF") {
+        false
+    } else {
+        resp_write_error(mut out, "ERR syntax error")
+        return
+    }
+
+    let cfg = TrackingClientConfig {}
+    let i: u64 = 1u64
+    while i < args.len() {
+        let tok = args[i].view_of()
+        if cmd_eq_ascii(tok, "REDIRECT") {
+            if i + 1u64 >= args.len() {
+                resp_write_error(mut out, "ERR syntax error")
+                return
+            }
+            let parsed = try parse_i64_bytes(args[i + 1u64].view_of())
+            let rid = match parsed {
+                .Ok(v) => v,
+                .Err(_) => {
+                    resp_write_error(mut out, "ERR Client ID is not valid")
+                    return
+                },
+            }
+            if rid < 0i64 {
+                resp_write_error(mut out, "ERR Client ID is not valid")
+                return
+            }
+            cfg.redirect_id = rid.to_u64()
+            i += 2u64
+        } else if cmd_eq_ascii(tok, "PREFIX") {
+            if i + 1u64 >= args.len() {
+                resp_write_error(mut out, "ERR syntax error")
+                return
+            }
+            if cfg.prefixes.len() >= MAX_TRACKING_PREFIXES_PER_CONN {
+                resp_write_error(mut out, "ERR too many tracking prefixes")
+                return
+            }
+            cfg.prefixes.push(std.slice.to_vec(args[i + 1u64].view_of()))
+            i += 2u64
+        } else if cmd_eq_ascii(tok, "BCAST") {
+            cfg.bcast = true
+            i += 1u64
+        } else if cmd_eq_ascii(tok, "OPTIN") {
+            cfg.optin = true
+            i += 1u64
+        } else if cmd_eq_ascii(tok, "OPTOUT") {
+            cfg.optout = true
+            i += 1u64
+        } else if cmd_eq_ascii(tok, "NOLOOP") {
+            cfg.noloop = true
+            i += 1u64
+        } else {
+            resp_write_error(mut out, "ERR syntax error")
+            return
+        }
+    }
+
+    if !turn_on {
+        t.disable(conn_id)
+        resp_write_ok(mut out)
+        return
+    }
+    match t.enable(conn_id, resp3, move cfg) {
+        .Ok(_) => resp_write_ok(mut out),
+        .Err(msg) => resp_write_error(mut out, msg),
+    }
+}
+
+/// Parses and executes `CLIENT CACHING YES|NO`, writing `+OK\r\n` or `-ERR ...\r\n` into `out`.
+/// `args` contains the token(s) following `CLIENT CACHING` (expected length 1: `YES` or `NO`).
+pub fn TrackingTable.exec_client_caching(
+    mut t: TrackingTable,
+    conn_id: u64,
+    args: [Vec<u8>],
+    mut out: std.bytes.Bytes,
+) {
+    if args.len() != 1u64 {
+        resp_write_error(mut out, "ERR wrong number of arguments for 'client|caching' command")
+        return
+    }
+    let yes: bool = if cmd_eq_ascii(args[0u64].view_of(), "YES") {
+        true
+    } else if cmd_eq_ascii(args[0u64].view_of(), "NO") {
+        false
+    } else {
+        resp_write_error(mut out, "ERR argument must be 'yes' or 'no'")
+        return
+    }
+    match t.set_caching(conn_id, yes) {
+        .Ok(_) => resp_write_ok(mut out),
+        .Err(msg) => resp_write_error(mut out, msg),
+    }
+}
+
+/// Writes the RESP integer reply for `CLIENT GETREDIR` into `out`.
+pub fn TrackingTable.write_getredir(t: TrackingTable, conn_id: u64, mut out: std.bytes.Bytes) {
+    resp_write_int(mut out, t.get_redirect(conn_id))
+}
+
+/// Writes the RESP2/RESP3 `CLIENT TRACKINGINFO` map/array reply into `out`.
+pub fn TrackingTable.write_trackinginfo(
+    t: TrackingTable,
+    conn_id: u64,
+    resp3: bool,
+    mut out: std.bytes.Bytes,
+) {
+    let info = t.tracking_info(conn_id)
+    resp_write_map_header(mut out, 3u64, resp3)
+
+    resp_write_bulk_str(mut out, "flags")
+    resp_write_array_header(mut out, info.flags.len())
+    for i in 0u64..info.flags.len() {
+        resp_write_bulk_str(mut out, info.flags[i])
+    }
+
+    resp_write_bulk_str(mut out, "redirect")
+    resp_write_int(mut out, info.redirect)
+
+    resp_write_bulk_str(mut out, "prefixes")
+    resp_write_array_header(mut out, info.prefixes.len())
+    for i in 0u64..info.prefixes.len() {
+        resp_write_bulk(mut out, info.prefixes[i].view_of())
+    }
+}

@@ -1,0 +1,2355 @@
+namespace solen
+
+/// Streaming chunk size for S3 file uploads and downloads (64 KiB — Never-OOM for multi-GB snapshots).
+pub const S3_CHUNK_BYTES: u64 = 65_536u64
+
+/// SigV4 payload hash header value for streaming uploads without buffering the file in RAM.
+pub const S3_UNSIGNED_PAYLOAD: str = "UNSIGNED-PAYLOAD"
+
+/// Lowercase SHA-256 hex digest of an empty payload (`""`).
+pub const S3_EMPTY_SHA256_HEX: str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+
+/// Hard cap on HTTP response header block bytes (64 KiB — fail-closed against header floods).
+priv const S3_MAX_HEADER_BYTES: u64 = 65_536u64
+
+/// Hard cap on in-memory `s3_get_object` / `s3_list_objects` responses (64 MiB — matches `MAX_RESP_BULK_BYTES`).
+priv const S3_MAX_MEMORY_BODY_BYTES: u64 = MAX_RESP_BULK_BYTES
+
+/// Hard cap on JSON manifest payload bytes (64 KiB).
+priv const S3_MAX_MANIFEST_BYTES: u64 = 65_536u64
+
+/// Minimum valid `"ASNP"` v2 snapshot file length (`36B` header + `4B` CRC32C trailer).
+priv const S3_MIN_ASNP_BYTES: u64 = 40u64
+
+/// Default network I/O timeout when `S3Config.timeout_ms == 0` (30 seconds).
+priv const S3_DEFAULT_TIMEOUT_MS: u64 = 30_000u64
+
+/// S3 / GCS / MinIO / Garage object-storage backup and cold-start auto-recovery configuration.
+/// Note: `r#region` escapes Blood's reserved `region` keyword.
+@derive(Eq, Show)
+pub struct S3Config {
+    pub enabled: bool = false
+    pub endpoint: str = ""
+    pub bucket: str = ""
+    pub prefix: str = ""
+    pub r#region: str = "us-east-1"
+    pub access_key: str = ""
+    pub secret_key: str = ""
+    pub session_token: str = ""
+    pub force_path_style: bool = true
+    pub interval_secs: u64 = 300u64
+    pub auto_restore: bool = false
+    pub timeout_ms: u64 = S3_DEFAULT_TIMEOUT_MS
+}
+
+/// Returns a disabled default `S3Config`.
+pub fn S3Config.disabled() -> S3Config {
+    S3Config {}
+}
+
+/// AWS SigV4 credential and region bundle.
+/// Note: `r#region` escapes Blood's reserved `region` keyword.
+@derive(Eq, Show)
+pub struct S3Credentials {
+    pub r#region: str = "us-east-1"
+    pub access_key: str = ""
+    pub secret_key: str = ""
+    pub session_token: str = ""
+}
+
+/// Extracts `S3Credentials` from an `S3Config`.
+pub fn S3Config.credentials(cfg: S3Config) -> S3Credentials {
+    S3Credentials {
+        r#region: cfg.r#region.clone(),
+        access_key: cfg.access_key.clone(),
+        secret_key: cfg.secret_key.clone(),
+        session_token: cfg.session_token.clone(),
+    }
+}
+
+/// Runtime fencing state supplied to `s3_fenced_cold_restore_group` (Layers 2 and 3).
+@derive(Copy, Eq, Show)
+pub struct S3RestoreFenceContext {
+    pub local_has_state: bool = false
+    pub live_peer_detected: bool = false
+}
+
+/// AWS Signature Version 4 (`AWS4-HMAC-SHA256`) signing outputs for one HTTP request.
+@derive(Eq, Show)
+pub struct S3SignedHeaders {
+    pub amz_date: str
+    pub date_stamp: str
+    pub payload_hash: str
+    pub canonical_uri: str
+    pub canonical_query: str
+    pub signed_headers: str
+    pub signature: str
+    pub authorization: str
+}
+
+/// Self-describing JSON manifest uploaded alongside each `"ASNP"` group snapshot in S3.
+@derive(Eq, Show)
+pub struct S3SnapshotManifest {
+    pub cluster_id: u64
+    pub node_id: u16
+    pub group_id: u16
+    pub config_epoch: u64
+    pub cp_op: u64
+    pub cp_view: u64
+    pub cp_checksum: u64
+    pub byte_len: u64
+    pub sha256_hex: str
+    pub created_at_ms: u64
+    pub object_key: str
+}
+
+/// Result of running the 5-layer fenced cold-start auto-recovery check for one consensus group.
+@derive(Eq, Show)
+pub enum S3RestoreFenceResult {
+    Skipped { reason: str }
+    Restored {
+        group_id: u16
+        cp_op: u64
+        cp_view: u64
+        cp_checksum: u64
+        local_snap_path: str
+    }
+    Failed { detail: str }
+}
+
+// ---------------------------------------------------------------------------
+// Hex, SHA-256, UTC Timestamp & URI Encoding Helpers
+// ---------------------------------------------------------------------------
+
+/// Encodes a 32-byte digest into a lowercase 64-character hex string.
+pub fn s3_digest_to_hex(digest: [u8; 32]) -> str {
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    for i in 0u64..32u64 {
+        let b = digest[i]
+        out.push_byte(std.enc.hex_digit_lower((b >> 4u8).to_u64()))
+        out.push_byte(std.enc.hex_digit_lower((b & 0x0fu8).to_u64()))
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Computes lowercase hex SHA-256 digest of `data`.
+pub fn s3_sha256_hex(data: [u8]) -> str {
+    let digest = std.crypto.sha256(data)
+    s3_digest_to_hex(digest)
+}
+
+priv fn s3_push_2digits(mut b: std.bytes.Bytes, v: u64) {
+    b.push_byte('0' + ((v / 10u64) % 10u64).to_u8())
+    b.push_byte('0' + (v % 10u64).to_u8())
+}
+
+priv fn s3_push_4digits(mut b: std.bytes.Bytes, v: u64) {
+    b.push_byte('0' + ((v / 1000u64) % 10u64).to_u8())
+    b.push_byte('0' + ((v / 100u64) % 10u64).to_u8())
+    b.push_byte('0' + ((v / 10u64) % 10u64).to_u8())
+    b.push_byte('0' + (v % 10u64).to_u8())
+}
+
+/// Converts UTC epoch milliseconds `now_ms` into AWS SigV4 `(amz_date, date_stamp)`
+/// (`"YYYYMMDDTHHMMSSZ"`, `"YYYYMMDD"`) using Howard Hinnant's civil-from-days formula.
+pub fn s3_format_amz_date(now_ms: u64) -> (str, str) {
+    let total_secs = now_ms / 1000u64
+    let days = total_secs / 86_400u64
+    let day_secs = total_secs % 86_400u64
+    let hour = day_secs / 3_600u64
+    let minute = (day_secs % 3_600u64) / 60u64
+    let second = day_secs % 60u64
+
+    // Civil date from Unix epoch days (1970-01-01 = day 0).
+    let z = days + 719_468u64
+    let era = z / 146_097u64
+    let doe = z - era * 146_097u64
+    let yoe = (doe - doe / 1_460u64 + doe / 36_524u64 - doe / 146_096u64) / 365u64
+    let y = yoe + era * 400u64
+    let doy = doe - (365u64 * yoe + yoe / 4u64 - yoe / 100u64)
+    let mp = (5u64 * doy + 2u64) / 153u64
+    let day = doy - (153u64 * mp + 2u64) / 5u64 + 1u64
+    let month = if mp < 10u64 { mp + 3u64 } else { mp - 9u64 }
+    let year = if month <= 2u64 { y + 1u64 } else { y }
+
+    let dstamp = std.bytes.Bytes.with_capacity(8u64)
+    s3_push_4digits(mut dstamp, year)
+    s3_push_2digits(mut dstamp, month)
+    s3_push_2digits(mut dstamp, day)
+
+    let full = std.bytes.Bytes.with_capacity(16u64)
+    full.push_bytes(dstamp.view_of())
+    full.push_byte('T')
+    s3_push_2digits(mut full, hour)
+    s3_push_2digits(mut full, minute)
+    s3_push_2digits(mut full, second)
+    full.push_byte('Z')
+
+    (std.bytes.Bytes.into_str_lossy(move full), std.bytes.Bytes.into_str_lossy(move dstamp))
+}
+
+priv fn s3_is_unreserved_uri_byte(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z')
+        || (b >= 'a' && b <= 'z')
+        || (b >= '0' && b <= '9')
+        || b == '-'
+        || b == '_'
+        || b == '.'
+        || b == '~'
+}
+
+/// AWS SigV4 percent-encoding (uppercase hex, preserving unreserved characters and optionally `'/'`).
+pub fn s3_uri_encode(raw: str, encode_slash: bool) -> str {
+    let src = std.bytes.of_str(raw)
+    let out = std.bytes.Bytes.with_capacity(src.len() + 16u64)
+    for i in 0u64..src.len() {
+        let b = src[i]
+        if s3_is_unreserved_uri_byte(b) || (!encode_slash && b == '/') {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_byte(std.enc.hex_digit_upper((b >> 4u8).to_u64()))
+            out.push_byte(std.enc.hex_digit_upper((b & 0x0fu8).to_u64()))
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Joins an optional S3 key `prefix` and `suffix` cleanly with a single `'/'` separator.
+pub fn s3_join_prefix(prefix: str, suffix: str) -> str {
+    let p_trimmed = s3_trim_slashes(prefix)
+    let s_trimmed = s3_trim_leading_slashes(suffix)
+    if p_trimmed.is_empty() {
+        return s_trimmed
+    }
+    if s_trimmed.is_empty() {
+        return p_trimmed
+    }
+    "$p_trimmed/$s_trimmed"
+}
+
+priv fn s3_trim_leading_slashes(s: str) -> str {
+    let n = s.len()
+    let lo: u64 = 0u64
+    while lo < n && s.byte(lo) == '/' {
+        lo += 1u64
+    }
+    let tail: view str = s[lo..n]
+    tail.to_owned()
+}
+
+priv fn s3_trim_slashes(s: str) -> str {
+    let n = s.len()
+    let lo: u64 = 0u64
+    while lo < n && s.byte(lo) == '/' {
+        lo += 1u64
+    }
+    let hi = n
+    while hi > lo && s.byte(hi - 1u64) == '/' {
+        hi -= 1u64
+    }
+    let mid: view str = s[lo..hi]
+    mid.to_owned()
+}
+
+/// Canonical S3 object key for the latest snapshot manifest of `group_id`.
+pub fn s3_manifest_key(cfg: S3Config, group_id: u16) -> str {
+    s3_join_prefix(cfg.prefix, "manifests/group-$group_id-latest.json")
+}
+
+/// Canonical S3 object key for one `"ASNP"` snapshot of `group_id` at `cp_op`.
+pub fn s3_snapshot_key(cfg: S3Config, group_id: u16, cp_op: u64) -> str {
+    s3_join_prefix(cfg.prefix, "snapshots/group-$group_id/op-$cp_op.asnp")
+}
+
+// ---------------------------------------------------------------------------
+// AWS Signature Version 4 (`AWS4-HMAC-SHA256`) Signing
+// ---------------------------------------------------------------------------
+
+priv fn s3_to_ascii_lower(s: str) -> str {
+    let src = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.with_capacity(src.len())
+    for i in 0u64..src.len() {
+        let b = src[i]
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Trims leading/trailing whitespace and collapses sequential spaces (AWS SigV4 header canonicalization).
+priv fn s3_canonicalize_header_val(s: str) -> str {
+    let trimmed = s.trim()
+    let src = std.bytes.of_str(trimmed)
+    let out = std.bytes.Bytes.with_capacity(src.len())
+    let prev_space = false
+    for i in 0u64..src.len() {
+        let b = src[i]
+        if b == ' ' || b == '\t' {
+            if !prev_space {
+                out.push_byte(' ')
+                prev_space = true
+            }
+        } else {
+            out.push_byte(b)
+            prev_space = false
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn s3_str_cmp_bytes(a: str, b: str) -> Ordering {
+    let na = a.len()
+    let nb = b.len()
+    let m = if na < nb { na } else { nb }
+    for i in 0u64..m {
+        let ca = a.byte(i)
+        let cb = b.byte(i)
+        if ca < cb {
+            return Ordering.Less
+        }
+        if ca > cb {
+            return Ordering.Greater
+        }
+    }
+    if na < nb {
+        Ordering.Less
+    } else if na > nb {
+        Ordering.Greater
+    } else {
+        Ordering.Equal
+    }
+}
+
+priv fn s3_sort_str_pairs(mut pairs: Vec<(str, str)>) {
+    let n = pairs.len()
+    if n < 2u64 {
+        return
+    }
+    // Simple in-place insertion sort (query params & headers are small, O(n^2) avoids closure issues).
+    for i in 1u64..n {
+        let j = i
+        while j > 0u64 {
+            let cmp_k = s3_str_cmp_bytes(pairs[j - 1u64].0, pairs[j].0)
+            let need_swap = match cmp_k {
+                .Greater => true,
+                .Less => false,
+                .Equal => s3_str_cmp_bytes(pairs[j - 1u64].1, pairs[j].1) is .Greater,
+            }
+            if !need_swap {
+                break
+            }
+            pairs.swap(j - 1u64, j)
+            j -= 1u64
+        }
+    }
+}
+
+priv fn s3_has_header(headers: [(str, str)], lower_name: str) -> bool {
+    for i in 0u64..headers.len() {
+        if headers[i].0 == lower_name {
+            return true
+        }
+    }
+    false
+}
+
+/// Computes exact AWS Signature Version 4 (`AWS4-HMAC-SHA256`) canonical request,
+/// signing key derivation (`AWS4`+secret -> date -> region -> `"s3"` -> `"aws4_request"`),
+/// signature hex, and `Authorization` header.
+pub fn s3_sign_request(
+    method: str,
+    host: str,
+    uri_path: str,
+    query_params: [(str, str)],
+    extra_headers: [(str, str)],
+    payload_sha256_hex: str,
+    creds: S3Credentials,
+    now_ms: u64,
+) -> S3SignedHeaders {
+    let (amz_date, date_stamp) = s3_format_amz_date(now_ms)
+
+    let normalized_path = if uri_path.is_empty() {
+        "/"
+    } else if uri_path.byte(0u64) != '/' {
+        "/$uri_path"
+    } else {
+        uri_path.clone()
+    }
+    let canonical_uri = s3_uri_encode(normalized_path, false)
+
+    // Canonical query string: URI-encode each (k, v) with encode_slash=true and sort lexicographically.
+    let enc_q: Vec<(str, str)> = Vec.with_capacity<(str, str)>(query_params.len())
+    for i in 0u64..query_params.len() {
+        enc_q.push((
+            s3_uri_encode(query_params[i].0, true),
+            s3_uri_encode(query_params[i].1, true),
+        ))
+    }
+    s3_sort_str_pairs(mut enc_q)
+    let cq_buf = std.bytes.Bytes.new()
+    for i in 0u64..enc_q.len() {
+        if i > 0u64 {
+            cq_buf.push_byte('&')
+        }
+        cq_buf.push_str(enc_q[i].0)
+        cq_buf.push_byte('=')
+        cq_buf.push_str(enc_q[i].1)
+    }
+    let canonical_query = std.bytes.Bytes.into_str_lossy(move cq_buf)
+
+    // Canonical headers: combine extra_headers + required SigV4 headers, deduplicate, and sort.
+    let hdrs: Vec<(str, str)> = Vec.with_capacity<(str, str)>(extra_headers.len() + 4u64)
+    for i in 0u64..extra_headers.len() {
+        let lname = s3_to_ascii_lower(extra_headers[i].0)
+        let cval = s3_canonicalize_header_val(extra_headers[i].1)
+        if !lname.is_empty() && !s3_has_header(hdrs.view_of(), lname) {
+            hdrs.push((move lname, move cval))
+        }
+    }
+    if !s3_has_header(hdrs.view_of(), "host") {
+        hdrs.push(("host", s3_canonicalize_header_val(host)))
+    }
+    if !s3_has_header(hdrs.view_of(), "x-amz-content-sha256") {
+        hdrs.push(("x-amz-content-sha256", payload_sha256_hex.clone()))
+    }
+    if !s3_has_header(hdrs.view_of(), "x-amz-date") {
+        hdrs.push(("x-amz-date", amz_date.clone()))
+    }
+    if !creds.session_token.is_empty() && !s3_has_header(hdrs.view_of(), "x-amz-security-token") {
+        hdrs.push(("x-amz-security-token", s3_canonicalize_header_val(creds.session_token)))
+    }
+    s3_sort_str_pairs(mut hdrs)
+
+    let ch_buf = std.bytes.Bytes.new()
+    let sh_buf = std.bytes.Bytes.new()
+    for i in 0u64..hdrs.len() {
+        ch_buf.push_str(hdrs[i].0)
+        ch_buf.push_byte(':')
+        ch_buf.push_str(hdrs[i].1)
+        ch_buf.push_byte('\n')
+        if i > 0u64 {
+            sh_buf.push_byte(';')
+        }
+        sh_buf.push_str(hdrs[i].0)
+    }
+    let signed_headers = std.bytes.Bytes.into_str_lossy(move sh_buf)
+
+    // Canonical request.
+    let creq = std.bytes.Bytes.with_capacity(256u64)
+    creq.push_str(method)
+    creq.push_byte('\n')
+    creq.push_str(canonical_uri)
+    creq.push_byte('\n')
+    creq.push_str(canonical_query)
+    creq.push_byte('\n')
+    creq.push_bytes(ch_buf.view_of())
+    creq.push_byte('\n')
+    creq.push_str(signed_headers)
+    creq.push_byte('\n')
+    creq.push_str(payload_sha256_hex)
+    let creq_hash = s3_sha256_hex(creq.view_of())
+
+    // String to sign.
+    let eff_region = if creds.r#region.is_empty() { "us-east-1" } else { creds.r#region }
+    let scope = "$date_stamp/$eff_region/s3/aws4_request"
+    let sts = std.bytes.Bytes.with_capacity(160u64)
+    sts.push_str("AWS4-HMAC-SHA256\n")
+    sts.push_str(amz_date)
+    sts.push_byte('\n')
+    sts.push_str(scope)
+    sts.push_byte('\n')
+    sts.push_str(creq_hash)
+
+    // Signing key derivation chain.
+    let k_secret = std.bytes.Bytes.with_capacity(4u64 + creds.secret_key.len())
+    k_secret.push_str("AWS4")
+    k_secret.push_str(creds.secret_key)
+    let ds_bytes = std.bytes.of_str(date_stamp)
+    let reg_bytes = std.bytes.of_str(eff_region)
+    let k_date = std.crypto.hmac_sha256(k_secret.view_of(), ds_bytes.view_of())
+    let k_region = std.crypto.hmac_sha256(k_date, reg_bytes.view_of())
+    let k_service = std.crypto.hmac_sha256(k_region, b"s3")
+    let k_signing = std.crypto.hmac_sha256(k_service, b"aws4_request")
+    let sig_digest = std.crypto.hmac_sha256(k_signing, sts.view_of())
+    let signature = s3_digest_to_hex(sig_digest)
+
+    let authorization = "AWS4-HMAC-SHA256 Credential=${creds.access_key}/$scope, SignedHeaders=$signed_headers, Signature=$signature"
+
+    S3SignedHeaders {
+        amz_date,
+        date_stamp,
+        payload_hash: payload_sha256_hex.clone(),
+        canonical_uri,
+        canonical_query,
+        signed_headers,
+        signature,
+        authorization,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic Zero-Dep JSON Codec for `S3SnapshotManifest`
+// ---------------------------------------------------------------------------
+
+priv fn s3_json_push_escaped_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte('"')
+    let raw = std.bytes.of_str(s)
+    for i in 0u64..raw.len() {
+        let b = raw[i]
+        if b == '"' {
+            out.push_str("\\\"")
+        } else if b == '\\' {
+            out.push_str("\\\\")
+        } else if b == '\n' {
+            out.push_str("\\n")
+        } else if b == '\r' {
+            out.push_str("\\r")
+        } else if b == '\t' {
+            out.push_str("\\t")
+        } else if b < 0x20u8 {
+            out.push_str("\\u00")
+            out.push_byte(std.enc.hex_digit_lower((b >> 4u8).to_u64()))
+            out.push_byte(std.enc.hex_digit_lower((b & 0x0fu8).to_u64()))
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte('"')
+}
+
+/// Encodes `m` into canonical, deterministic single-line JSON (zero external dependencies).
+pub fn s3_manifest_encode_json(m: S3SnapshotManifest) -> str {
+    let out = std.bytes.Bytes.with_capacity(320u64)
+    out.push_str("{\"cluster_id\":")
+    out.push_u64(m.cluster_id)
+    out.push_str(",\"node_id\":")
+    out.push_u64(m.node_id.to_u64())
+    out.push_str(",\"group_id\":")
+    out.push_u64(m.group_id.to_u64())
+    out.push_str(",\"config_epoch\":")
+    out.push_u64(m.config_epoch)
+    out.push_str(",\"cp_op\":")
+    out.push_u64(m.cp_op)
+    out.push_str(",\"cp_view\":")
+    out.push_u64(m.cp_view)
+    out.push_str(",\"cp_checksum\":")
+    out.push_u64(m.cp_checksum)
+    out.push_str(",\"byte_len\":")
+    out.push_u64(m.byte_len)
+    out.push_str(",\"sha256_hex\":")
+    s3_json_push_escaped_str(mut out, m.sha256_hex)
+    out.push_str(",\"created_at_ms\":")
+    out.push_u64(m.created_at_ms)
+    out.push_str(",\"object_key\":")
+    s3_json_push_escaped_str(mut out, m.object_key)
+    out.push_byte('}')
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn s3_json_skip_ws(buf: [u8], mut pos: u64) {
+    let n = buf.len()
+    while pos < n {
+        let b = buf[pos]
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+            pos += 1u64
+        } else {
+            break
+        }
+    }
+}
+
+priv fn s3_hex_nibble(c: u8) -> Option<u8> {
+    if c >= '0' && c <= '9' {
+        .Some(c - '0')
+    } else if c >= 'a' && c <= 'f' {
+        .Some(10u8 + (c - 'a'))
+    } else if c >= 'A' && c <= 'F' {
+        .Some(10u8 + (c - 'A'))
+    } else {
+        .None
+    }
+}
+
+priv fn s3_is_valid_sha256_hex(s: str) -> bool {
+    if s.len() != 64u64 {
+        return false
+    }
+    for i in 0u64..64u64 {
+        if s3_hex_nibble(s.byte(i)).is_none() {
+            return false
+        }
+    }
+    true
+}
+
+priv fn s3_json_parse_string(buf: [u8], mut pos: u64) -> Option<str> {
+    let n = buf.len()
+    if pos >= n || buf[pos] != '"' {
+        return .None
+    }
+    pos += 1u64
+    let out = std.bytes.Bytes.new()
+    while pos < n {
+        let b = buf[pos]
+        if b == '"' {
+            pos += 1u64
+            let s = try {
+                std.bytes.Bytes.into_str(move out)?
+            } catch {
+                std.Malformed { .. } => return .None,
+            }
+            return .Some(s)
+        }
+        if b < 0x20u8 {
+            return .None
+        }
+        if b == '\\' {
+            pos += 1u64
+            if pos >= n {
+                return .None
+            }
+            let esc = buf[pos]
+            pos += 1u64
+            if esc == '"' || esc == '\\' || esc == '/' {
+                out.push_byte(esc)
+            } else if esc == 'b' {
+                out.push_byte(8u8)
+            } else if esc == 'f' {
+                out.push_byte(12u8)
+            } else if esc == 'n' {
+                out.push_byte('\n')
+            } else if esc == 'r' {
+                out.push_byte('\r')
+            } else if esc == 't' {
+                out.push_byte('\t')
+            } else if esc == 'u' {
+                if pos + 4u64 > n {
+                    return .None
+                }
+                let .Some(h0) = s3_hex_nibble(buf[pos]) else { return .None }
+                let .Some(h1) = s3_hex_nibble(buf[pos + 1u64]) else { return .None }
+                let .Some(h2) = s3_hex_nibble(buf[pos + 2u64]) else { return .None }
+                let .Some(h3) = s3_hex_nibble(buf[pos + 3u64]) else { return .None }
+                pos += 4u64
+                let cp = (h0.to_u32() << 12u32)
+                    | (h1.to_u32() << 8u32)
+                    | (h2.to_u32() << 4u32)
+                    | h3.to_u32()
+                if cp >= 0xd800u32 && cp <= 0xdfffu32 {
+                    return .None
+                }
+                let _ = out.push_scalar(cp)
+            } else {
+                return .None
+            }
+        } else {
+            out.push_byte(b)
+            pos += 1u64
+        }
+    }
+    .None
+}
+
+priv fn s3_json_parse_u64(buf: [u8], mut pos: u64) -> Option<u64> {
+    let n = buf.len()
+    if pos >= n {
+        return .None
+    }
+    let c0 = buf[pos]
+    if c0 < '0' || c0 > '9' {
+        return .None
+    }
+    if c0 == '0' {
+        pos += 1u64
+        if pos < n && buf[pos] >= '0' && buf[pos] <= '9' {
+            return .None
+        }
+        return .Some(0u64)
+    }
+    let acc: u64 = 0u64
+    while pos < n {
+        let c = buf[pos]
+        if c < '0' || c > '9' {
+            break
+        }
+        let d = (c - '0').to_u64()
+        if acc > (std.u64.MAX - d) / 10u64 {
+            return .None
+        }
+        acc = acc * 10u64 + d
+        pos += 1u64
+    }
+    .Some(acc)
+}
+
+/// Strictly decodes an `S3SnapshotManifest` from JSON.
+/// Fail-closed: rejects oversized payloads, unknown/duplicate/missing fields, out-of-range `u16`s,
+/// invalid `sha256_hex`, empty `object_key`, malformed syntax, or trailing bytes.
+pub fn s3_manifest_decode_json(raw: str) -> Option<S3SnapshotManifest> {
+    let bytes = std.bytes.of_str(raw)
+    let buf = bytes.view_of()
+    let n = buf.len()
+    if n == 0u64 || n > S3_MAX_MANIFEST_BYTES {
+        return .None
+    }
+    let pos: u64 = 0u64
+    s3_json_skip_ws(buf, mut pos)
+    if pos >= n || buf[pos] != '{' {
+        return .None
+    }
+    pos += 1u64
+
+    let seen_mask: u32 = 0u32
+    let cluster_id: u64 = 0u64
+    let node_id: u16 = 0u16
+    let group_id: u16 = 0u16
+    let config_epoch: u64 = 0u64
+    let cp_op: u64 = 0u64
+    let cp_view: u64 = 0u64
+    let cp_checksum: u64 = 0u64
+    let byte_len: u64 = 0u64
+    let sha256_hex: str = ""
+    let created_at_ms: u64 = 0u64
+    let object_key: str = ""
+
+    s3_json_skip_ws(buf, mut pos)
+    if pos < n && buf[pos] == '}' {
+        return .None
+    }
+
+    loop {
+        s3_json_skip_ws(buf, mut pos)
+        let .Some(key) = s3_json_parse_string(buf, mut pos) else { return .None }
+        s3_json_skip_ws(buf, mut pos)
+        if pos >= n || buf[pos] != ':' {
+            return .None
+        }
+        pos += 1u64
+        s3_json_skip_ws(buf, mut pos)
+
+        if key == "cluster_id" {
+            if (seen_mask & (1u32 << 0u32)) != 0u32 { return .None }
+            let .Some(v) = s3_json_parse_u64(buf, mut pos) else { return .None }
+            cluster_id = v
+            seen_mask = seen_mask | (1u32 << 0u32)
+        } else if key == "node_id" {
+            if (seen_mask & (1u32 << 1u32)) != 0u32 { return .None }
+            let .Some(v) = s3_json_parse_u64(buf, mut pos) else { return .None }
+            if v > 65_535u64 { return .None }
+            node_id = v.to_u16()
+            seen_mask = seen_mask | (1u32 << 1u32)
+        } else if key == "group_id" {
+            if (seen_mask & (1u32 << 2u32)) != 0u32 { return .None }
+            let .Some(v) = s3_json_parse_u64(buf, mut pos) else { return .None }
+            if v > 65_535u64 { return .None }
+            group_id = v.to_u16()
+            seen_mask = seen_mask | (1u32 << 2u32)
+        } else if key == "config_epoch" {
+            if (seen_mask & (1u32 << 3u32)) != 0u32 { return .None }
+            let .Some(v) = s3_json_parse_u64(buf, mut pos) else { return .None }
+            config_epoch = v
+            seen_mask = seen_mask | (1u32 << 3u32)
+        } else if key == "cp_op" {
+            if (seen_mask & (1u32 << 4u32)) != 0u32 { return .None }
+            let .Some(v) = s3_json_parse_u64(buf, mut pos) else { return .None }
+            cp_op = v
+            seen_mask = seen_mask | (1u32 << 4u32)
+        } else if key == "cp_view" {
+            if (seen_mask & (1u32 << 5u32)) != 0u32 { return .None }
+            let .Some(v) = s3_json_parse_u64(buf, mut pos) else { return .None }
+            cp_view = v
+            seen_mask = seen_mask | (1u32 << 5u32)
+        } else if key == "cp_checksum" {
+            if (seen_mask & (1u32 << 6u32)) != 0u32 { return .None }
+            let .Some(v) = s3_json_parse_u64(buf, mut pos) else { return .None }
+            cp_checksum = v
+            seen_mask = seen_mask | (1u32 << 6u32)
+        } else if key == "byte_len" {
+            if (seen_mask & (1u32 << 7u32)) != 0u32 { return .None }
+            let .Some(v) = s3_json_parse_u64(buf, mut pos) else { return .None }
+            byte_len = v
+            seen_mask = seen_mask | (1u32 << 7u32)
+        } else if key == "sha256_hex" {
+            if (seen_mask & (1u32 << 8u32)) != 0u32 { return .None }
+            let .Some(s) = s3_json_parse_string(buf, mut pos) else { return .None }
+            sha256_hex = s
+            seen_mask = seen_mask | (1u32 << 8u32)
+        } else if key == "created_at_ms" {
+            if (seen_mask & (1u32 << 9u32)) != 0u32 { return .None }
+            let .Some(v) = s3_json_parse_u64(buf, mut pos) else { return .None }
+            created_at_ms = v
+            seen_mask = seen_mask | (1u32 << 9u32)
+        } else if key == "object_key" {
+            if (seen_mask & (1u32 << 10u32)) != 0u32 { return .None }
+            let .Some(s) = s3_json_parse_string(buf, mut pos) else { return .None }
+            object_key = s
+            seen_mask = seen_mask | (1u32 << 10u32)
+        } else {
+            return .None
+        }
+
+        s3_json_skip_ws(buf, mut pos)
+        if pos >= n {
+            return .None
+        }
+        if buf[pos] == ',' {
+            pos += 1u64
+            continue
+        }
+        if buf[pos] == '}' {
+            pos += 1u64
+            break
+        }
+        return .None
+    }
+
+    s3_json_skip_ws(buf, mut pos)
+    if pos != n {
+        return .None
+    }
+    if seen_mask != 0x07ffu32 {
+        return .None
+    }
+    if !s3_is_valid_sha256_hex(sha256_hex) || object_key.is_empty() {
+        return .None
+    }
+
+    .Some(S3SnapshotManifest {
+        cluster_id,
+        node_id,
+        group_id,
+        config_epoch,
+        cp_op,
+        cp_view,
+        cp_checksum,
+        byte_len,
+        sha256_hex,
+        created_at_ms,
+        object_key,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// ListObjectsV2 XML `<Key>...</Key>` Parser
+// ---------------------------------------------------------------------------
+
+priv fn s3_xml_unescape(s: str) -> str {
+    let raw = std.bytes.of_str(s)
+    let b = raw.view_of()
+    let n = b.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        if b[i] == '&' {
+            if i + 5u64 <= n && std.bytes.eq(b[i..(i + 5u64)], b"&amp;") {
+                out.push_byte('&')
+                i += 5u64
+                continue
+            }
+            if i + 4u64 <= n && std.bytes.eq(b[i..(i + 4u64)], b"&lt;") {
+                out.push_byte('<')
+                i += 4u64
+                continue
+            }
+            if i + 4u64 <= n && std.bytes.eq(b[i..(i + 4u64)], b"&gt;") {
+                out.push_byte('>')
+                i += 4u64
+                continue
+            }
+            if i + 6u64 <= n && std.bytes.eq(b[i..(i + 6u64)], b"&quot;") {
+                out.push_byte('"')
+                i += 6u64
+                continue
+            }
+            if i + 6u64 <= n && std.bytes.eq(b[i..(i + 6u64)], b"&apos;") {
+                out.push_byte('\'')
+                i += 6u64
+                continue
+            }
+        }
+        out.push_byte(b[i])
+        i += 1u64
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Extracts all `<Key>...</Key>` object names from an S3 `ListObjectsV2` XML response body.
+pub fn s3_parse_list_objects_xml(xml: str) -> Vec<str> {
+    let keys: Vec<str> = []
+    let pos: u64 = 0u64
+    let n = xml.len()
+    while pos < n {
+        let open = try {
+            xml.find_from("<Key>", pos)?
+        } catch {
+            std.NotFound {} => break,
+        }
+        let val_start = open + 5u64
+        let close = try {
+            xml.find_from("</Key>", val_start)?
+        } catch {
+            std.NotFound {} => break,
+        }
+        let raw_key: view str = xml[val_start..close]
+        keys.push(s3_xml_unescape(raw_key.to_owned()))
+        pos = close + 6u64
+    }
+    keys
+}
+
+// ---------------------------------------------------------------------------
+// Endpoint Parsing & Non-Blocking TCP / OpenSSL TLS HTTP/1.1 Transport
+// ---------------------------------------------------------------------------
+
+priv struct S3Endpoint {
+    use_tls: bool
+    connect_host: str
+    port: u16
+    http_host: str
+    uri_path: str
+}
+
+priv fn s3_parse_u16_port(s: str) -> Option<u16> {
+    if s.is_empty() || s.len() > 5u64 {
+        return .None
+    }
+    let acc: u64 = 0u64
+    for i in 0u64..s.len() {
+        let c = s.byte(i)
+        if c < '0' || c > '9' {
+            return .None
+        }
+        acc = acc * 10u64 + (c - '0').to_u64()
+    }
+    if acc == 0u64 || acc > 65_535u64 {
+        return .None
+    }
+    .Some(acc.to_u16())
+}
+
+priv fn s3_resolve_endpoint(cfg: S3Config, key: str) -> Result<S3Endpoint, str> {
+    let ep = cfg.endpoint.trim()
+    if ep.is_empty() {
+        return .Err("s3 endpoint is empty")
+    }
+    if cfg.bucket.is_empty() {
+        return .Err("s3 bucket is empty")
+    }
+
+    let use_tls = false
+    let rest: str = ""
+    if ep.starts_with("https://") {
+        use_tls = true
+        let tail: view str = ep[8u64..ep.len()]
+        rest = tail.to_owned()
+    } else if ep.starts_with("http://") {
+        use_tls = false
+        let tail: view str = ep[7u64..ep.len()]
+        rest = tail.to_owned()
+    } else {
+        return .Err("s3 endpoint must start with http:// or https://")
+    }
+
+    // Strip any trailing path from endpoint authority.
+    let authority = match try rest.find("/") {
+        .Ok(slash) => {
+            let auth_v: view str = rest[0u64..slash]
+            auth_v.to_owned()
+        },
+        .Err(std.NotFound {}) => rest,
+    }
+    if authority.is_empty() {
+        return .Err("s3 endpoint missing host")
+    }
+
+    let default_port: u16 = if use_tls { 443u16 } else { 80u16 }
+    let base_host: str = ""
+    let port: u16 = default_port
+
+    if authority.byte(0u64) == '[' {
+        let close_b = try {
+            authority.find("]")?
+        } catch {
+            std.NotFound {} => return .Err("malformed IPv6 host in s3 endpoint"),
+        }
+        let h_v: view str = authority[1u64..close_b]
+        base_host = h_v.to_owned()
+        let after = close_b + 1u64
+        if after < authority.len() {
+            if authority.byte(after) != ':' {
+                return .Err("malformed IPv6 port in s3 endpoint")
+            }
+            let p_v: view str = authority[(after + 1u64)..authority.len()]
+            let .Some(parsed_p) = s3_parse_u16_port(p_v.to_owned()) else {
+                return .Err("invalid port in s3 endpoint")
+            }
+            port = parsed_p
+        }
+    } else {
+        match try authority.find(":") {
+            .Ok(colon) => {
+                let h_v: view str = authority[0u64..colon]
+                let p_v: view str = authority[(colon + 1u64)..authority.len()]
+                base_host = h_v.to_owned()
+                let .Some(parsed_p) = s3_parse_u16_port(p_v.to_owned()) else {
+                    return .Err("invalid port in s3 endpoint")
+                }
+                port = parsed_p
+            },
+            .Err(std.NotFound {}) => {
+                base_host = authority
+            },
+        }
+    }
+
+    if base_host.is_empty() {
+        return .Err("s3 endpoint host is empty")
+    }
+
+    let trimmed_key = s3_trim_leading_slashes(key)
+    let connect_host = if cfg.force_path_style {
+        base_host.clone()
+    } else {
+        "${cfg.bucket}.$base_host"
+    }
+    let host_for_hdr = if connect_host.contains(":") { "[$connect_host]" } else { connect_host.clone() }
+    let http_host = if port == default_port {
+        host_for_hdr
+    } else {
+        "$host_for_hdr:$port"
+    }
+    let uri_path = if cfg.force_path_style {
+        if trimmed_key.is_empty() {
+            "/${cfg.bucket}"
+        } else {
+            "/${cfg.bucket}/$trimmed_key"
+        }
+    } else {
+        if trimmed_key.is_empty() {
+            "/"
+        } else {
+            "/$trimmed_key"
+        }
+    }
+
+    .Ok(S3Endpoint {
+        use_tls,
+        connect_host,
+        port,
+        http_host,
+        uri_path,
+    })
+}
+
+priv fn s3_resolve_addr(host: str, port: u16) -> Option<std.sys.SocketAddr> needs { std.sys.Dns } {
+    let h = host.trim()
+    if h.is_empty() {
+        return .None
+    }
+    if std.text.eq_ignore_ascii_case(h, "localhost") {
+        return .Some(std.sys.SocketAddr.localhost(port))
+    }
+    if (try std.sys.SocketAddr.parse_ip(h, port)) is .Ok(addr) {
+        return .Some(addr)
+    }
+    let ips = try {
+        std.sys.Dns.resolve(h)?
+    } catch {
+        std.sys.DnsError.InvalidHost { .. }
+        | std.sys.DnsError.NotFound { .. }
+        | std.sys.DnsError.TemporaryFailure { .. }
+        | std.sys.DnsError.ServerFailure { .. }
+        | std.sys.DnsError.OutOfMemory { .. }
+        | std.sys.DnsError.Platform { .. } => return .None,
+    }
+    for i in 0u64..ips.len() {
+        if (try std.sys.SocketAddr.parse_ip(ips[i], port)) is .Ok(addr) {
+            if addr.is_v4() {
+                return .Some(addr)
+            }
+        }
+    }
+    for i in 0u64..ips.len() {
+        if (try std.sys.SocketAddr.parse_ip(ips[i], port)) is .Ok(addr) {
+            return .Some(addr)
+        }
+    }
+    .None
+}
+
+/// Active TCP (+ optional OpenSSL TLS) connection with non-blocking readiness poller and deadline.
+priv struct S3Conn {
+    raw_fd: i32
+    poll: std.sys.Poller
+    registered: bool
+    evs: Vec<std.sys.PollEvent>
+    tls_ctx: Option<TlsClientCtx>
+    tls_conn: Option<TlsConn>
+    timer: std.time.Timer
+    timeout_ms: u64
+    scratch: Vec<u8>
+}
+
+priv fn s3_conn_close(move conn: S3Conn) needs { std.sys.Net, std.sys.Poll, OpenSslTls } {
+    let c = move conn
+    if std.mem.replace(mut c.tls_conn, Option<TlsConn>.None) is .Some(t) {
+        let tc = move t
+        tc.shutdown()
+        TlsConn.close(move tc)
+    }
+    if std.mem.replace(mut c.tls_ctx, Option<TlsClientCtx>.None) is .Some(ctx) {
+        TlsClientCtx.close(move ctx)
+    }
+    if c.registered && c.raw_fd >= 0i32 {
+        std.sys.Poll.deregister(mut c.poll, c.raw_fd) ?? ()
+    }
+    std.sys.Poll.close(mut c.poll) ?? ()
+    if c.raw_fd >= 0i32 {
+        let owned = std.os.from_raw(c.raw_fd)
+        std.sys.Net.close_quiet(move owned)
+    }
+}
+
+priv fn s3_conn_wait(mut conn: S3Conn, want_write: bool) -> bool needs { std.sys.Poll, std.sys.Clock } {
+    let elapsed = conn.timer.elapsed_ms()
+    if elapsed >= conn.timeout_ms {
+        return false
+    }
+    let rem_ms = conn.timeout_ms - elapsed
+    let interest = if want_write {
+        std.sys.Interest.of(std.sys.InterestFlag.Writable)
+    } else {
+        std.sys.Interest.of(std.sys.InterestFlag.Readable)
+    }
+    let tok = std.sys.Token { raw: 1u64 }
+    let reg_ok = if conn.registered {
+        (try std.sys.Poll.modify(mut conn.poll, conn.raw_fd, tok, interest)).is_ok()
+    } else {
+        let ok = (try std.sys.Poll.register(mut conn.poll, conn.raw_fd, tok, interest)).is_ok()
+        if ok {
+            conn.registered = true
+        }
+        ok
+    }
+    if !reg_ok {
+        return false
+    }
+    conn.evs.clear()
+    let wait_ns = rem_ms * 1_000_000u64
+    match try std.sys.Poll.wait(mut conn.poll, mut conn.evs, .Some(wait_ns)) {
+        .Ok(_) => {
+            if conn.evs.is_empty() {
+                conn.timer.elapsed_ms() < conn.timeout_ms
+            } else {
+                !conn.evs[0u64].error
+            }
+        },
+        .Err(err) => err.is_interrupted() && conn.timer.elapsed_ms() < conn.timeout_ms,
+    }
+}
+
+priv fn s3_conn_open(
+    ep: S3Endpoint,
+    timeout_ms: u64,
+) -> Result<S3Conn, str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Fs, OpenSslTls } {
+    let eff_timeout = if timeout_ms == 0u64 { S3_DEFAULT_TIMEOUT_MS } else { timeout_ms }
+    let .Some(addr) = s3_resolve_addr(ep.connect_host, ep.port) else {
+        return .Err("failed to resolve s3 host '${ep.connect_host}'")
+    }
+
+    let tls_ctx_opt: Option<TlsClientCtx> = if ep.use_tls {
+        let tcfg = TlsClientConfig {
+            ca_path: .None,
+            cert_path: .None,
+            key_path: .None,
+            server_name: .Some(ep.connect_host.clone()),
+        }
+        match TlsClientCtx.new(tcfg) {
+            .Ok(ctx) => .Some(move ctx),
+            .Err(msg) => return .Err("s3 TLS context init failed: $msg"),
+        }
+    } else {
+        .None
+    }
+
+    let timer = std.time.Timer.start()
+    let conn_sec = (eff_timeout / 1000u64).to_i64()
+    let conn_nsec = ((eff_timeout % 1000u64) * 1_000_000u64).to_i64()
+    let fd = try {
+        std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: conn_sec, nsec: conn_nsec }))?
+    } catch {
+        err => {
+            if std.mem.replace(mut tls_ctx_opt, Option<TlsClientCtx>.None) is .Some(ctx) {
+                TlsClientCtx.close(move ctx)
+            }
+            return .Err("s3 TCP connect failed: $err")
+        },
+    }
+    let nb_ok = (try std.sys.Net.set_nonblocking(fd, true)).is_ok()
+    let raw_fd = std.os.into_raw(move fd)
+    if !nb_ok {
+        let owned = std.os.from_raw(raw_fd)
+        std.sys.Net.close_quiet(move owned)
+        if std.mem.replace(mut tls_ctx_opt, Option<TlsClientCtx>.None) is .Some(ctx) {
+            TlsClientCtx.close(move ctx)
+        }
+        return .Err("s3 set_nonblocking failed")
+    }
+
+    let poll = try {
+        std.sys.Poll.open()?
+    } catch {
+        err => {
+            let owned = std.os.from_raw(raw_fd)
+            std.sys.Net.close_quiet(move owned)
+            if std.mem.replace(mut tls_ctx_opt, Option<TlsClientCtx>.None) is .Some(ctx) {
+                TlsClientCtx.close(move ctx)
+            }
+            return .Err("s3 poller open failed: $err")
+        },
+    }
+
+    let tls_conn_opt: Option<TlsConn> = if tls_ctx_opt is .Some(ctx) {
+        match ctx.connect_fd(raw_fd, .Some(ep.connect_host.clone())) {
+            .Ok(tc) => .Some(move tc),
+            .Err(msg) => {
+                std.sys.Poll.close(mut poll) ?? ()
+                let owned = std.os.from_raw(raw_fd)
+                std.sys.Net.close_quiet(move owned)
+                if std.mem.replace(mut tls_ctx_opt, Option<TlsClientCtx>.None) is .Some(c2) {
+                    TlsClientCtx.close(move c2)
+                }
+                return .Err("s3 TLS session init failed: $msg")
+            },
+        }
+    } else {
+        .None
+    }
+
+    let conn = S3Conn {
+        raw_fd,
+        poll: move poll,
+        registered: false,
+        evs: Vec.with_capacity<std.sys.PollEvent>(4u64),
+        tls_ctx: move tls_ctx_opt,
+        tls_conn: move tls_conn_opt,
+        timer,
+        timeout_ms: eff_timeout,
+        scratch: Vec.filled<u8>(S3_CHUNK_BYTES, 0u8),
+    }
+
+    // Complete non-blocking TLS handshake if https://.
+    if conn.tls_conn.is_some() {
+        loop {
+            let .Some(tc_raw) = std.mem.replace(mut conn.tls_conn, Option<TlsConn>.None) else {
+                s3_conn_close(move conn)
+                return .Err("internal TLS connection state lost")
+            }
+            let tc = move tc_raw
+            let hs = tc.handshake()
+            conn.tls_conn = .Some(move tc)
+            match hs {
+                .Complete => break,
+                .WantRead => {
+                    if !s3_conn_wait(mut conn, false) {
+                        s3_conn_close(move conn)
+                        return .Err("s3 TLS handshake timed out waiting for read")
+                    }
+                },
+                .WantWrite => {
+                    if !s3_conn_wait(mut conn, true) {
+                        s3_conn_close(move conn)
+                        return .Err("s3 TLS handshake timed out waiting for write")
+                    }
+                },
+                .Error { msg } => {
+                    s3_conn_close(move conn)
+                    return .Err("s3 TLS handshake failed: $msg")
+                },
+            }
+        }
+    }
+
+    .Ok(move conn)
+}
+
+priv fn s3_conn_write_all(
+    mut conn: S3Conn,
+    buf: std.bytes.Bytes,
+) -> Result<(), str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, OpenSslTls } {
+    let total = buf.len()
+    let off: u64 = 0u64
+    while off < total {
+        if conn.timer.elapsed_ms() >= conn.timeout_ms {
+            return .Err("s3 write timed out")
+        }
+        if conn.tls_conn.is_some() {
+            let .Some(tc_raw) = std.mem.replace(mut conn.tls_conn, Option<TlsConn>.None) else {
+                return .Err("TLS connection missing")
+            }
+            let tc = move tc_raw
+            let wr = tc.write(buf.view_of()[off..total])
+            conn.tls_conn = .Some(move tc)
+            match wr {
+                .Ok { bytes } => {
+                    if bytes == 0u64 {
+                        return .Err("s3 TLS write returned 0 bytes")
+                    }
+                    off += bytes
+                },
+                .WantRead => {
+                    if !s3_conn_wait(mut conn, false) {
+                        return .Err("s3 TLS write timed out")
+                    }
+                },
+                .WantWrite => {
+                    if !s3_conn_wait(mut conn, true) {
+                        return .Err("s3 TLS write timed out")
+                    }
+                },
+                .Eof => return .Err("s3 TLS peer closed during write"),
+                .Error { msg } => return .Err("s3 TLS write error: $msg"),
+            }
+        } else {
+            let f = std.os.from_raw(conn.raw_fd)
+            let res = try std.sys.Net.send_from(f, buf, off)
+            let _ = std.os.into_raw(move f)
+            match res {
+                .Ok(n) => {
+                    if n == 0u64 {
+                        return .Err("s3 TCP write returned 0 bytes")
+                    }
+                    off += n
+                },
+                .Err(err) => {
+                    if (err.kind is .WouldBlock) || err.is_interrupted() {
+                        if !s3_conn_wait(mut conn, true) {
+                            return .Err("s3 TCP write timed out")
+                        }
+                    } else {
+                        return .Err("s3 TCP write failed: $err")
+                    }
+                },
+            }
+        }
+    }
+    .Ok(())
+}
+
+/// Reads up to `max_bytes` into `into`, returning `Ok(0)` on clean EOF or `Ok(n)` on progress.
+priv fn s3_conn_read_some(
+    mut conn: S3Conn,
+    mut into: std.bytes.Bytes,
+    max_bytes: u64,
+) -> Result<u64, str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, OpenSslTls } {
+    let cap_bytes = if max_bytes > S3_CHUNK_BYTES { S3_CHUNK_BYTES } else { max_bytes }
+    if cap_bytes == 0u64 {
+        return .Ok(0u64)
+    }
+    loop {
+        if conn.timer.elapsed_ms() >= conn.timeout_ms {
+            return .Err("s3 read timed out")
+        }
+        if conn.tls_conn.is_some() {
+            let .Some(tc_raw) = std.mem.replace(mut conn.tls_conn, Option<TlsConn>.None) else {
+                return .Err("TLS connection missing")
+            }
+            let tc = move tc_raw
+            let rd = tc.read(mut conn.scratch.items.slice_mut(0u64, cap_bytes))
+            conn.tls_conn = .Some(move tc)
+            match rd {
+                .Ok { bytes } => {
+                    if bytes > 0u64 {
+                        into.push_bytes(conn.scratch.view_of()[0u64..bytes])
+                    }
+                    return .Ok(bytes)
+                },
+                .Eof => return .Ok(0u64),
+                .WantRead => {
+                    if !s3_conn_wait(mut conn, false) {
+                        return .Err("s3 TLS read timed out")
+                    }
+                },
+                .WantWrite => {
+                    if !s3_conn_wait(mut conn, true) {
+                        return .Err("s3 TLS read timed out waiting for write")
+                    }
+                },
+                .Error { msg } => return .Err("s3 TLS read error: $msg"),
+            }
+        } else {
+            let f = std.os.from_raw(conn.raw_fd)
+            let res = try std.sys.Net.recv_upto(f, mut into, cap_bytes)
+            let _ = std.os.into_raw(move f)
+            match res {
+                .Ok(n) => return .Ok(n),
+                .Err(err) => {
+                    if (err.kind is .WouldBlock) || err.is_interrupted() {
+                        if !s3_conn_wait(mut conn, false) {
+                            return .Err("s3 TCP read timed out")
+                        }
+                    } else {
+                        return .Err("s3 TCP read failed: $err")
+                    }
+                },
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// HTTP/1.1 Request Builder & Streaming Response Parser
+// ---------------------------------------------------------------------------
+
+priv fn s3_build_request_head(
+    method: str,
+    ep: S3Endpoint,
+    signed: S3SignedHeaders,
+    session_token: str,
+    content_length: Option<u64>,
+) -> std.bytes.Bytes {
+    let req = std.bytes.Bytes.with_capacity(512u64)
+    req.push_str(method)
+    req.push_byte(' ')
+    req.push_str(signed.canonical_uri)
+    if !signed.canonical_query.is_empty() {
+        req.push_byte('?')
+        req.push_str(signed.canonical_query)
+    }
+    req.push_str(" HTTP/1.1\r\n")
+    req.push_str("Host: ")
+    req.push_str(ep.http_host)
+    req.push_str("\r\n")
+    req.push_str("x-amz-date: ")
+    req.push_str(signed.amz_date)
+    req.push_str("\r\n")
+    req.push_str("x-amz-content-sha256: ")
+    req.push_str(signed.payload_hash)
+    req.push_str("\r\n")
+    if !session_token.is_empty() {
+        req.push_str("x-amz-security-token: ")
+        req.push_str(session_token)
+        req.push_str("\r\n")
+    }
+    if content_length is .Some(clen) {
+        req.push_str("Content-Length: ")
+        req.push_u64(clen)
+        req.push_str("\r\n")
+    }
+    req.push_str("Authorization: ")
+    req.push_str(signed.authorization)
+    req.push_str("\r\n")
+    req.push_str("Connection: close\r\n\r\n")
+    req
+}
+
+@derive(Copy, Eq)
+priv struct S3RespHead {
+    status: u16
+    chunked: bool
+    has_content_length: bool
+    content_length: u64
+    header_end: u64
+}
+
+priv fn s3_find_crlf(buf: [u8], from: u64) -> Option<u64> {
+    let n = buf.len()
+    if from + 1u64 >= n {
+        return .None
+    }
+    let i = from
+    while i + 1u64 < n {
+        if buf[i] == '\r' && buf[i + 1u64] == '\n' {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn s3_find_header_end(buf: [u8]) -> Option<u64> {
+    let n = buf.len()
+    if n < 4u64 {
+        return .None
+    }
+    let i: u64 = 0u64
+    while i + 3u64 < n {
+        if buf[i] == '\r' && buf[i + 1u64] == '\n' && buf[i + 2u64] == '\r' && buf[i + 3u64] == '\n' {
+            return .Some(i + 4u64)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn s3_parse_http_head(buf: [u8], header_end: u64) -> Result<S3RespHead, str> {
+    let .Some(line_end) = s3_find_crlf(buf, 0u64) else {
+        return .Err("malformed HTTP response status line")
+    }
+    let status_line = try {
+        std.text.from_utf8_slice(buf[0u64..line_end])?
+    } catch {
+        std.Malformed { .. } => return .Err("non-UTF8 HTTP status line"),
+    }
+    if !status_line.starts_with("HTTP/1.") {
+        return .Err("unsupported HTTP version in response")
+    }
+    let sp1 = try {
+        status_line.find(" ")?
+    } catch {
+        std.NotFound {} => return .Err("missing status code in HTTP response"),
+    }
+    let code_start = sp1 + 1u64
+    if code_start + 3u64 > status_line.len() {
+        return .Err("truncated HTTP status code")
+    }
+    let d0 = status_line.byte(code_start)
+    let d1 = status_line.byte(code_start + 1u64)
+    let d2 = status_line.byte(code_start + 2u64)
+    if d0 < '0' || d0 > '9' || d1 < '0' || d1 > '9' || d2 < '0' || d2 > '9' {
+        return .Err("invalid HTTP status code digits")
+    }
+    let status = ((d0 - '0').to_u16() * 100u16) + ((d1 - '0').to_u16() * 10u16) + (d2 - '0').to_u16()
+
+    let chunked = false
+    let has_content_length = false
+    let content_length: u64 = 0u64
+
+    let pos = line_end + 2u64
+    let hdr_limit = header_end - 2u64
+    while pos < hdr_limit {
+        let .Some(nl) = s3_find_crlf(buf, pos) else { break }
+        if nl == pos {
+            break
+        }
+        let line = try {
+            std.text.from_utf8_slice(buf[pos..nl])?
+        } catch {
+            std.Malformed { .. } => {
+                pos = nl + 2u64
+                continue
+            },
+        }
+        if (try line.find(":")) is .Ok(colon) {
+            let name_v: view str = line[0u64..colon]
+            let val_v: view str = line[(colon + 1u64)..line.len()]
+            let name = name_v.trim()
+            let val = val_v.trim()
+            if std.text.eq_ignore_ascii_case(name, "content-length") {
+                let parsed = try {
+                    std.num.parse_u64(val)?
+                } catch {
+                    std.Malformed { .. } | std.Overflow {} => return .Err("invalid Content-Length header"),
+                }
+                has_content_length = true
+                content_length = parsed
+            } else if std.text.eq_ignore_ascii_case(name, "transfer-encoding") {
+                let lval = s3_to_ascii_lower(val)
+                if lval.contains("chunked") {
+                    chunked = true
+                }
+            }
+        }
+        pos = nl + 2u64
+    }
+
+    .Ok(S3RespHead {
+        status,
+        chunked,
+        has_content_length,
+        content_length,
+        header_end,
+    })
+}
+
+priv fn s3_read_response_head(
+    mut conn: S3Conn,
+    mut rx: std.bytes.Bytes,
+) -> Result<S3RespHead, str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, OpenSslTls } {
+    loop {
+        if s3_find_header_end(rx.view_of()) is .Some(hend) {
+            return s3_parse_http_head(rx.view_of(), hend)
+        }
+        if rx.len() >= S3_MAX_HEADER_BYTES {
+            return .Err("HTTP response headers exceed 64 KiB cap")
+        }
+        let room = S3_MAX_HEADER_BYTES - rx.len()
+        let n = match s3_conn_read_some(mut conn, mut rx, room) {
+            .Ok(v) => v,
+            .Err(msg) => return .Err(msg),
+        }
+        if n == 0u64 {
+            return .Err("unexpected EOF while reading HTTP response headers")
+        }
+    }
+}
+
+priv fn s3_parse_chunk_size_line(line: [u8]) -> Option<u64> {
+    let n = line.len()
+    if n == 0u64 {
+        return .None
+    }
+    let acc: u64 = 0u64
+    let digits: u64 = 0u64
+    for i in 0u64..n {
+        let b = line[i]
+        if b == ';' || b == ' ' || b == '\t' {
+            break
+        }
+        let .Some(nib) = s3_hex_nibble(b) else { return .None }
+        if acc > (std.u64.MAX >> 4u64) {
+            return .None
+        }
+        acc = (acc << 4u64) | nib.to_u64()
+        digits += 1u64
+    }
+    if digits == 0u64 { .None } else { .Some(acc) }
+}
+
+/// Streams decoded HTTP body bytes either into an in-memory `mem_out` buffer (when `to_file == false`)
+/// or directly to `file_fd` while updating `sha` (when `to_file == true`).
+priv fn s3_stream_response_body(
+    mut conn: S3Conn,
+    head: S3RespHead,
+    mut rx: std.bytes.Bytes,
+    to_file: bool,
+    file_fd_raw: i32,
+    mut mem_out: Vec<u8>,
+    mut sha: std.crypto.Sha256,
+) -> Result<u64, str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, OpenSslTls } {
+    let written: u64 = 0u64
+
+    if head.chunked {
+        loop {
+            // Wait for chunk-size line ending in \r\n.
+            let line_end: u64 = 0u64
+            loop {
+                if s3_find_crlf(rx.view_of(), 0u64) is .Some(pos) {
+                    line_end = pos
+                    break
+                }
+                if rx.len() > 256u64 {
+                    return .Err("oversized HTTP chunk header")
+                }
+                let got = match s3_conn_read_some(mut conn, mut rx, S3_CHUNK_BYTES) {
+                    .Ok(n) => n,
+                    .Err(msg) => return .Err(msg),
+                }
+                if got == 0u64 {
+                    return .Err("unexpected EOF in HTTP chunked header")
+                }
+            }
+            let .Some(chunk_len) = s3_parse_chunk_size_line(rx.view_of()[0u64..line_end]) else {
+                return .Err("malformed HTTP chunk size")
+            }
+            rx.consume(line_end + 2u64)
+            if chunk_len == 0u64 {
+                return .Ok(written)
+            }
+            let rem = chunk_len
+            while rem > 0u64 {
+                if rx.is_empty() {
+                    let want = if rem < S3_CHUNK_BYTES { rem } else { S3_CHUNK_BYTES }
+                    let got = match s3_conn_read_some(mut conn, mut rx, want) {
+                        .Ok(n) => n,
+                        .Err(msg) => return .Err(msg),
+                    }
+                    if got == 0u64 {
+                        return .Err("unexpected EOF inside HTTP chunk body")
+                    }
+                }
+                let take = if rx.len() < rem { rx.len() } else { rem }
+                if !to_file && (take > S3_MAX_MEMORY_BODY_BYTES || written > S3_MAX_MEMORY_BODY_BYTES - take) {
+                    return .Err("s3 response body exceeds 64 MiB memory cap")
+                }
+                let slice = rx.view_of()[0u64..take]
+                sha.update(slice)
+                if to_file {
+                    let fd = std.os.from_raw(file_fd_raw)
+                    let wr = try std.sys.Fs.write_all(fd, slice)
+                    let _ = std.os.into_raw(move fd)
+                    if wr is .Err(io_err) {
+                        return .Err("file write error while streaming s3 object: $io_err")
+                    }
+                } else {
+                    mem_out.push_bytes(slice)
+                }
+                rx.consume(take)
+                written += take
+                rem -= take
+            }
+            // Consume trailing \r\n after chunk data.
+            while rx.len() < 2u64 {
+                let got = match s3_conn_read_some(mut conn, mut rx, S3_CHUNK_BYTES) {
+                    .Ok(n) => n,
+                    .Err(msg) => return .Err(msg),
+                }
+                if got == 0u64 {
+                    return .Err("unexpected EOF waiting for chunk terminator")
+                }
+            }
+            if rx.byte(0u64) != '\r' || rx.byte(1u64) != '\n' {
+                return .Err("missing CRLF after HTTP chunk")
+            }
+            rx.consume(2u64)
+        }
+    }
+
+    if head.has_content_length {
+        if !to_file && head.content_length > S3_MAX_MEMORY_BODY_BYTES {
+            return .Err("s3 response Content-Length exceeds 64 MiB memory cap")
+        }
+        let rem = head.content_length
+        while rem > 0u64 {
+            if rx.is_empty() {
+                let want = if rem < S3_CHUNK_BYTES { rem } else { S3_CHUNK_BYTES }
+                let got = match s3_conn_read_some(mut conn, mut rx, want) {
+                    .Ok(n) => n,
+                    .Err(msg) => return .Err(msg),
+                }
+                if got == 0u64 {
+                    return .Err("truncated HTTP response body")
+                }
+            }
+            let take = if rx.len() < rem { rx.len() } else { rem }
+            let slice = rx.view_of()[0u64..take]
+            sha.update(slice)
+            if to_file {
+                let fd = std.os.from_raw(file_fd_raw)
+                let wr = try std.sys.Fs.write_all(fd, slice)
+                let _ = std.os.into_raw(move fd)
+                if wr is .Err(io_err) {
+                    return .Err("file write error while streaming s3 object: $io_err")
+                }
+            } else {
+                mem_out.push_bytes(slice)
+            }
+            rx.consume(take)
+            written += take
+            rem -= take
+        }
+        return .Ok(written)
+    }
+
+    // EOF-delimited body (Connection: close without Content-Length).
+    loop {
+        if !rx.is_empty() {
+            let take = rx.len()
+            if !to_file && (take > S3_MAX_MEMORY_BODY_BYTES || written > S3_MAX_MEMORY_BODY_BYTES - take) {
+                return .Err("s3 response body exceeds 64 MiB memory cap")
+            }
+            let slice = rx.view_of()
+            sha.update(slice)
+            if to_file {
+                let fd = std.os.from_raw(file_fd_raw)
+                let wr = try std.sys.Fs.write_all(fd, slice)
+                let _ = std.os.into_raw(move fd)
+                if wr is .Err(io_err) {
+                    return .Err("file write error while streaming s3 object: $io_err")
+                }
+            } else {
+                mem_out.push_bytes(slice)
+            }
+            rx.clear()
+            written += take
+        }
+        let got = match s3_conn_read_some(mut conn, mut rx, S3_CHUNK_BYTES) {
+            .Ok(n) => n,
+            .Err(msg) => return .Err(msg),
+        }
+        if got == 0u64 {
+            return .Ok(written)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Public S3 HTTP/1.1 Operations (PUT, Streaming PUT, GET, Streaming GET, LIST)
+// ---------------------------------------------------------------------------
+
+/// Uploads an in-memory object `body` to S3 key `key` signed with exact SHA-256 AWS SigV4.
+pub fn s3_put_object(
+    cfg: S3Config,
+    key: str,
+    body: [u8],
+    now_ms: u64,
+) -> Result<(), str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Fs, OpenSslTls } {
+    if !cfg.enabled {
+        return .Err("s3 backup is disabled")
+    }
+    let ep = match s3_resolve_endpoint(cfg, key) {
+        .Ok(v) => v,
+        .Err(msg) => return .Err(msg),
+    }
+    let payload_hash = s3_sha256_hex(body)
+    let empty_q: Vec<(str, str)> = []
+    let empty_h: Vec<(str, str)> = []
+    let creds = cfg.credentials()
+    let signed = s3_sign_request(
+        "PUT",
+        ep.http_host,
+        ep.uri_path,
+        empty_q.view_of(),
+        empty_h.view_of(),
+        payload_hash,
+        creds,
+        now_ms,
+    )
+    let head_buf = s3_build_request_head("PUT", ep, signed, cfg.session_token, .Some(body.len()))
+    let conn = match s3_conn_open(ep, cfg.timeout_ms) {
+        .Ok(c) => c,
+        .Err(msg) => return .Err(msg),
+    }
+    if s3_conn_write_all(mut conn, head_buf) is .Err(msg) {
+        s3_conn_close(move conn)
+        return .Err(msg)
+    }
+    if body.len() > 0u64 {
+        let body_buf = std.bytes.Bytes.with_capacity(body.len())
+        body_buf.push_bytes(body)
+        if s3_conn_write_all(mut conn, body_buf) is .Err(msg) {
+            s3_conn_close(move conn)
+            return .Err(msg)
+        }
+    }
+    let rx = std.bytes.Bytes.with_capacity(4096u64)
+    let resp_res = s3_read_response_head(mut conn, mut rx)
+    s3_conn_close(move conn)
+    match resp_res {
+        .Ok(h) => {
+            if h.status >= 200u16 && h.status < 300u16 {
+                .Ok(())
+            } else {
+                .Err("s3 PUT '$key' failed with HTTP ${h.status}")
+            }
+        },
+        .Err(msg) => .Err(msg),
+    }
+}
+
+/// Streams a local file at `local_path` directly to S3 key `key` in 64 KiB chunks using
+/// `UNSIGNED-PAYLOAD` SigV4 signing so multi-gigabyte snapshots never load into RAM.
+pub fn s3_put_file(
+    cfg: S3Config,
+    key: str,
+    local_path: str,
+    now_ms: u64,
+) -> Result<(), str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Fs, OpenSslTls } {
+    if !cfg.enabled {
+        return .Err("s3 backup is disabled")
+    }
+    let ep = match s3_resolve_endpoint(cfg, key) {
+        .Ok(v) => v,
+        .Err(msg) => return .Err(msg),
+    }
+    let file_fd = try {
+        std.sys.Fs.open(local_path, std.sys.OpenHow.Read)?
+    } catch {
+        err => return .Err("failed to open '$local_path' for s3 upload: $err"),
+    }
+    let file_len_res = try std.sys.Fs.size(file_fd)
+    let file_raw = std.os.into_raw(move file_fd)
+    let file_len = match file_len_res {
+        .Ok(sz) => sz,
+        .Err(err) => {
+            std.sys.Fs.close_quiet(std.os.from_raw(file_raw))
+            return .Err("failed to stat '$local_path': $err")
+        },
+    }
+
+    let empty_q: Vec<(str, str)> = []
+    let empty_h: Vec<(str, str)> = []
+    let creds = cfg.credentials()
+    let signed = s3_sign_request(
+        "PUT",
+        ep.http_host,
+        ep.uri_path,
+        empty_q.view_of(),
+        empty_h.view_of(),
+        S3_UNSIGNED_PAYLOAD,
+        creds,
+        now_ms,
+    )
+    let head_buf = s3_build_request_head("PUT", ep, signed, cfg.session_token, .Some(file_len))
+    let conn = match s3_conn_open(ep, cfg.timeout_ms) {
+        .Ok(c) => c,
+        .Err(msg) => {
+            std.sys.Fs.close_quiet(std.os.from_raw(file_raw))
+            return .Err(msg)
+        },
+    }
+
+    if s3_conn_write_all(mut conn, head_buf) is .Err(msg) {
+        s3_conn_close(move conn)
+        std.sys.Fs.close_quiet(std.os.from_raw(file_raw))
+        return .Err(msg)
+    }
+
+    let chunk = std.bytes.Bytes.with_capacity(S3_CHUNK_BYTES)
+    let offset: u64 = 0u64
+    while offset < file_len {
+        chunk.clear()
+        let rem = file_len - offset
+        let want = if rem < S3_CHUNK_BYTES { rem } else { S3_CHUNK_BYTES }
+        let f = std.os.from_raw(file_raw)
+        let rd_res = try std.sys.Fs.read_at(f, offset, want, mut chunk)
+        let _ = std.os.into_raw(move f)
+        let got = match rd_res {
+            .Ok(n) => n,
+            .Err(err) => {
+                s3_conn_close(move conn)
+                std.sys.Fs.close_quiet(std.os.from_raw(file_raw))
+                return .Err("read error on '$local_path': $err")
+            },
+        }
+        if got == 0u64 {
+            s3_conn_close(move conn)
+            std.sys.Fs.close_quiet(std.os.from_raw(file_raw))
+            return .Err("unexpected EOF while streaming '$local_path'")
+        }
+        if s3_conn_write_all(mut conn, chunk) is .Err(msg) {
+            s3_conn_close(move conn)
+            std.sys.Fs.close_quiet(std.os.from_raw(file_raw))
+            return .Err(msg)
+        }
+        offset += got
+    }
+    std.sys.Fs.close_quiet(std.os.from_raw(file_raw))
+
+    let rx = std.bytes.Bytes.with_capacity(4096u64)
+    let resp_res = s3_read_response_head(mut conn, mut rx)
+    s3_conn_close(move conn)
+    match resp_res {
+        .Ok(h) => {
+            if h.status >= 200u16 && h.status < 300u16 {
+                .Ok(())
+            } else {
+                .Err("s3 PUT file '$key' failed with HTTP ${h.status}")
+            }
+        },
+        .Err(msg) => .Err(msg),
+    }
+}
+
+/// Best-effort removal of a temporary or partial file without silently discarding non-NotFound errors.
+priv fn s3_cleanup_tmp_file(path: str) needs { std.sys.Fs } {
+    match try std.sys.Fs.remove(path) {
+        .Ok(_) => {},
+        .Err(err) => {
+            if err.kind is .NotFound {
+                return
+            }
+        },
+    }
+}
+
+/// Fetches S3 object `key` into memory (bounded by `MAX_RESP_BULK_BYTES`), returning `.None`
+/// on 404, non-2xx status, timeout, or transport error.
+pub fn s3_get_object(
+    cfg: S3Config,
+    key: str,
+    now_ms: u64,
+) -> Option<Vec<u8>> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Fs, OpenSslTls } {
+    if !cfg.enabled {
+        return .None
+    }
+    let .Ok(ep) = s3_resolve_endpoint(cfg, key) else { return .None }
+    let empty_q: Vec<(str, str)> = []
+    let empty_h: Vec<(str, str)> = []
+    let creds = cfg.credentials()
+    let signed = s3_sign_request(
+        "GET",
+        ep.http_host,
+        ep.uri_path,
+        empty_q.view_of(),
+        empty_h.view_of(),
+        S3_EMPTY_SHA256_HEX,
+        creds,
+        now_ms,
+    )
+    let head_buf = s3_build_request_head("GET", ep, signed, cfg.session_token, .None)
+    let .Ok(conn) = s3_conn_open(ep, cfg.timeout_ms) else { return .None }
+    if s3_conn_write_all(mut conn, head_buf) is .Err(_) {
+        s3_conn_close(move conn)
+        return .None
+    }
+    let rx = std.bytes.Bytes.with_capacity(8192u64)
+    let .Ok(head) = s3_read_response_head(mut conn, mut rx) else {
+        s3_conn_close(move conn)
+        return .None
+    }
+    if head.status < 200u16 || head.status >= 300u16 {
+        s3_conn_close(move conn)
+        return .None
+    }
+    rx.consume(head.header_end)
+    let out: Vec<u8> = []
+    let sha = std.crypto.Sha256.new()
+    let body_res = s3_stream_response_body(mut conn, head, mut rx, false, -1i32, mut out, mut sha)
+    s3_conn_close(move conn)
+    match body_res {
+        .Ok(_) => .Some(move out),
+        .Err(_) => .None,
+    }
+}
+
+/// Streams S3 object `key` directly to `dest_path` in 64 KiB chunks while computing SHA-256 on the fly
+/// and calling `fsync` (`SyncMode.Stable`) before closing.
+/// Returns `.Some((bytes_written, sha256_digest))` on HTTP 2xx, or `.None` (deleting any partial file) on failure.
+pub fn s3_get_to_file(
+    cfg: S3Config,
+    key: str,
+    dest_path: str,
+    now_ms: u64,
+) -> Option<(u64, [u8; 32])> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Fs, OpenSslTls } {
+    if !cfg.enabled {
+        return .None
+    }
+    let .Ok(ep) = s3_resolve_endpoint(cfg, key) else { return .None }
+    let empty_q: Vec<(str, str)> = []
+    let empty_h: Vec<(str, str)> = []
+    let creds = cfg.credentials()
+    let signed = s3_sign_request(
+        "GET",
+        ep.http_host,
+        ep.uri_path,
+        empty_q.view_of(),
+        empty_h.view_of(),
+        S3_EMPTY_SHA256_HEX,
+        creds,
+        now_ms,
+    )
+    let head_buf = s3_build_request_head("GET", ep, signed, cfg.session_token, .None)
+    let .Ok(conn) = s3_conn_open(ep, cfg.timeout_ms) else { return .None }
+    if s3_conn_write_all(mut conn, head_buf) is .Err(_) {
+        s3_conn_close(move conn)
+        return .None
+    }
+    let rx = std.bytes.Bytes.with_capacity(S3_CHUNK_BYTES)
+    let .Ok(head) = s3_read_response_head(mut conn, mut rx) else {
+        s3_conn_close(move conn)
+        return .None
+    }
+    if head.status < 200u16 || head.status >= 300u16 {
+        s3_conn_close(move conn)
+        return .None
+    }
+    rx.consume(head.header_end)
+
+    let out_fd = try {
+        std.sys.Fs.open(dest_path, std.sys.OpenHow.Truncate)?
+    } catch {
+        std.sys.IoError { .. } => {
+            s3_conn_close(move conn)
+            return .None
+        },
+    }
+    let file_raw = std.os.into_raw(move out_fd)
+    let dummy_mem: Vec<u8> = []
+    let sha = std.crypto.Sha256.new()
+    let body_res = s3_stream_response_body(mut conn, head, mut rx, true, file_raw, mut dummy_mem, mut sha)
+    s3_conn_close(move conn)
+
+    match body_res {
+        .Ok(written) => {
+            let f = std.os.from_raw(file_raw)
+            let sync_ok = (try std.sys.Fs.sync(f, std.os.SyncMode.Stable)).is_ok()
+            std.sys.Fs.close_quiet(move f)
+            if !sync_ok {
+                s3_cleanup_tmp_file(dest_path)
+                return .None
+            }
+            .Some((written, sha.finish()))
+        },
+        .Err(_) => {
+            std.sys.Fs.close_quiet(std.os.from_raw(file_raw))
+            s3_cleanup_tmp_file(dest_path)
+            .None
+        },
+    }
+}
+
+/// Lists object keys matching `prefix` using S3 `ListObjectsV2` (`?list-type=2&prefix=...`),
+/// parsing `<Key>...</Key>` from the XML response body.
+pub fn s3_list_objects(
+    cfg: S3Config,
+    prefix: str,
+    now_ms: u64,
+) -> Vec<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Fs, OpenSslTls } {
+    if !cfg.enabled {
+        return []
+    }
+    let .Ok(ep) = s3_resolve_endpoint(cfg, "") else { return [] }
+    let q: Vec<(str, str)> = [("list-type", "2")]
+    if !prefix.is_empty() {
+        q.push(("prefix", prefix.clone()))
+    }
+    let empty_h: Vec<(str, str)> = []
+    let creds = cfg.credentials()
+    let signed = s3_sign_request(
+        "GET",
+        ep.http_host,
+        ep.uri_path,
+        q.view_of(),
+        empty_h.view_of(),
+        S3_EMPTY_SHA256_HEX,
+        creds,
+        now_ms,
+    )
+    let head_buf = s3_build_request_head("GET", ep, signed, cfg.session_token, .None)
+    let .Ok(conn) = s3_conn_open(ep, cfg.timeout_ms) else { return [] }
+    if s3_conn_write_all(mut conn, head_buf) is .Err(_) {
+        s3_conn_close(move conn)
+        return []
+    }
+    let rx = std.bytes.Bytes.with_capacity(8192u64)
+    let .Ok(head) = s3_read_response_head(mut conn, mut rx) else {
+        s3_conn_close(move conn)
+        return []
+    }
+    if head.status < 200u16 || head.status >= 300u16 {
+        s3_conn_close(move conn)
+        return []
+    }
+    rx.consume(head.header_end)
+    let out: Vec<u8> = []
+    let sha = std.crypto.Sha256.new()
+    let body_res = s3_stream_response_body(mut conn, head, mut rx, false, -1i32, mut out, mut sha)
+    s3_conn_close(move conn)
+    if body_res is .Err(_) {
+        return []
+    }
+    let xml = try {
+        std.text.from_utf8(out)?
+    } catch {
+        std.Malformed { .. } => return [],
+    }
+    s3_parse_list_objects_xml(xml)
+}
+
+// ---------------------------------------------------------------------------
+// Streaming Snapshot Upload + 5-Layer Fenced Cold-Start Auto-Recovery
+// ---------------------------------------------------------------------------
+
+/// Streams `local_path` in 64 KiB chunks to compute `(byte_len, sha256_hex)` without loading it into RAM.
+priv fn s3_hash_local_file(local_path: str) -> Result<(u64, str), str> needs { std.sys.Fs } {
+    let fd = try {
+        std.sys.Fs.open(local_path, std.sys.OpenHow.Read)?
+    } catch {
+        err => return .Err("failed to open '$local_path' for hashing: $err"),
+    }
+    let sz_res = try std.sys.Fs.size(fd)
+    let raw_fd = std.os.into_raw(move fd)
+    let total = match sz_res {
+        .Ok(sz) => sz,
+        .Err(err) => {
+            std.sys.Fs.close_quiet(std.os.from_raw(raw_fd))
+            return .Err("failed to stat '$local_path': $err")
+        },
+    }
+    let sha = std.crypto.Sha256.new()
+    let buf = std.bytes.Bytes.with_capacity(S3_CHUNK_BYTES)
+    let off: u64 = 0u64
+    while off < total {
+        buf.clear()
+        let rem = total - off
+        let want = if rem < S3_CHUNK_BYTES { rem } else { S3_CHUNK_BYTES }
+        let f = std.os.from_raw(raw_fd)
+        let rd = try std.sys.Fs.read_at(f, off, want, mut buf)
+        let _ = std.os.into_raw(move f)
+        let got = match rd {
+            .Ok(n) => n,
+            .Err(err) => {
+                std.sys.Fs.close_quiet(std.os.from_raw(raw_fd))
+                return .Err("read error hashing '$local_path': $err")
+            },
+        }
+        if got == 0u64 {
+            std.sys.Fs.close_quiet(std.os.from_raw(raw_fd))
+            return .Err("unexpected EOF hashing '$local_path'")
+        }
+        sha.update(buf.view_of())
+        off += got
+    }
+    std.sys.Fs.close_quiet(std.os.from_raw(raw_fd))
+    .Ok((total, s3_digest_to_hex(sha.finish())))
+}
+
+/// Streams an `"ASNP"` snapshot file from disk to S3, then atomically publishes its verified
+/// `S3SnapshotManifest` JSON at `s3_manifest_key(cfg, group_id)` (snapshot first, manifest second).
+pub fn s3_upload_snapshot_file(
+    cfg: S3Config,
+    local_path: str,
+    cluster_id: u64,
+    node_id: u16,
+    group_id: u16,
+    config_epoch: u64,
+    cp_op: u64,
+    cp_view: u64,
+    cp_checksum: u64,
+    now_ms: u64,
+) -> Result<S3SnapshotManifest, str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Fs, OpenSslTls } {
+    let (byte_len, sha256_hex) = match s3_hash_local_file(local_path) {
+        .Ok(pair) => pair,
+        .Err(msg) => return .Err(msg),
+    }
+    let obj_key = s3_snapshot_key(cfg, group_id, cp_op)
+    if s3_put_file(cfg, obj_key, local_path, now_ms) is .Err(msg) {
+        return .Err(msg)
+    }
+    let manifest = S3SnapshotManifest {
+        cluster_id,
+        node_id,
+        group_id,
+        config_epoch,
+        cp_op,
+        cp_view,
+        cp_checksum,
+        byte_len,
+        sha256_hex,
+        created_at_ms: now_ms,
+        object_key: obj_key,
+    }
+    let json_str = s3_manifest_encode_json(manifest)
+    let json_bytes = std.bytes.of_str(json_str)
+    let mkey = s3_manifest_key(cfg, group_id)
+    if s3_put_object(cfg, mkey, json_bytes.view_of(), now_ms) is .Err(msg) {
+        return .Err(msg)
+    }
+    .Ok(move manifest)
+}
+
+priv fn s3_verify_asnp_magic(path: str) -> bool needs { std.sys.Fs } {
+    let fd = try {
+        std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    let hdr = std.bytes.Bytes.with_capacity(4u64)
+    let rd = try std.sys.Fs.read_at(fd, 0u64, 4u64, mut hdr)
+    std.sys.Fs.close_quiet(move fd)
+    match rd {
+        .Ok(n) => n == 4u64 && std.bytes.eq(hdr.view_of(), b"ASNP"),
+        .Err(_) => false,
+    }
+}
+
+/// 5-layer fenced cold-start auto-recovery for consensus group `group_id`:
+/// 1. Layer 1: Skip if `!cfg.enabled || !cfg.auto_restore`.
+/// 2. Layer 2: Skip if `local_has_state` (never overwrite an existing local PVC).
+/// 3. Layer 3: Skip if `live_peer_detected` (quorum fence: recover from healthy VSR peers instead).
+/// 4. Layer 4: Fetch latest manifest, verify `expected_cluster_id == 0 || manifest.cluster_id == expected_cluster_id`
+///             and `manifest.group_id == group_id`.
+/// 5. Layer 5: Stream object to `<data_dir>/s3-restore-g<gid>.tmp`, verify exact `byte_len` + full SHA-256
+///             + `"ASNP"` magic header, `fsync`, and atomically rename to `<data_dir>/snap-g<gid>.bin`.
+///             On any verification failure, removes the temp file so zero partial files remain.
+pub fn s3_fenced_cold_restore_group(
+    cfg: S3Config,
+    data_dir: str,
+    expected_cluster_id: u64,
+    group_id: u16,
+    fence: S3RestoreFenceContext,
+    now_ms: u64,
+) -> S3RestoreFenceResult needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Fs, OpenSslTls } {
+    // Layer 1: Config gate.
+    if !cfg.enabled {
+        return S3RestoreFenceResult.Skipped { reason: "s3 backup disabled" }
+    }
+    if !cfg.auto_restore {
+        return S3RestoreFenceResult.Skipped { reason: "s3 auto_restore disabled" }
+    }
+    if data_dir.is_empty() {
+        return S3RestoreFenceResult.Failed { detail: "data_dir cannot be empty" }
+    }
+
+    // Layer 2: Local state / PVC protection fence.
+    if fence.local_has_state {
+        return S3RestoreFenceResult.Skipped { reason: "local state exists; refusing to overwrite PVC" }
+    }
+
+    // Layer 3: Live quorum peer fence.
+    if fence.live_peer_detected {
+        return S3RestoreFenceResult.Skipped { reason: "live cluster peer detected; recover from VSR quorum" }
+    }
+
+    // Layer 4: Fetch and verify manifest cluster_id + group_id identity.
+    let mkey = s3_manifest_key(cfg, group_id)
+    let .Some(mbytes) = s3_get_object(cfg, mkey, now_ms) else {
+        let existing = s3_list_objects(cfg, s3_join_prefix(cfg.prefix, "groups/g$group_id/"), now_ms)
+        return S3RestoreFenceResult.Failed {
+            detail: "manifest not found at s3 key '$mkey' (discovered ${existing.len()} objects under group prefix)",
+        }
+    }
+    let mtext = try {
+        std.text.from_utf8(mbytes)?
+    } catch {
+        std.Malformed { .. } => return S3RestoreFenceResult.Failed { detail: "manifest is not valid UTF-8" },
+    }
+    let .Some(manifest) = s3_manifest_decode_json(mtext) else {
+        return S3RestoreFenceResult.Failed { detail: "malformed s3 snapshot manifest JSON" }
+    }
+    if manifest.group_id != group_id {
+        return S3RestoreFenceResult.Failed {
+            detail: "manifest group_id mismatch: expected $group_id, got ${manifest.group_id}",
+        }
+    }
+    if expected_cluster_id != 0u64 && manifest.cluster_id != expected_cluster_id {
+        return S3RestoreFenceResult.Failed {
+            detail: "manifest cluster_id mismatch: expected $expected_cluster_id, got ${manifest.cluster_id}",
+        }
+    }
+    if manifest.byte_len < S3_MIN_ASNP_BYTES {
+        return S3RestoreFenceResult.Failed { detail: "manifest byte_len below minimum ASNP snapshot size" }
+    }
+
+    // Layer 5: Stream object to tmp file, verify exact byte_len + SHA-256 + "ASNP" magic, fsync, atomic rename.
+    if (try std.sys.Fs.make_dir_all(data_dir)).is_err() {
+        return S3RestoreFenceResult.Failed { detail: "failed to create data_dir '$data_dir'" }
+    }
+    let tmp_path = "$data_dir/s3-restore-g$group_id.tmp"
+    let final_path = "$data_dir/snap-g$group_id.bin"
+    s3_cleanup_tmp_file(tmp_path)
+
+    let .Some((written, digest)) = s3_get_to_file(cfg, manifest.object_key, tmp_path, now_ms) else {
+        s3_cleanup_tmp_file(tmp_path)
+        return S3RestoreFenceResult.Failed { detail: "failed to stream snapshot '${manifest.object_key}'" }
+    }
+    if written != manifest.byte_len {
+        s3_cleanup_tmp_file(tmp_path)
+        return S3RestoreFenceResult.Failed {
+            detail: "snapshot byte_len mismatch: expected ${manifest.byte_len}, got $written",
+        }
+    }
+    let actual_hex = s3_digest_to_hex(digest)
+    let want_hex = s3_to_ascii_lower(manifest.sha256_hex)
+    let actual_b = std.bytes.of_str(actual_hex)
+    let want_b = std.bytes.of_str(want_hex)
+    if !std.crypto.ct_eq(actual_b.view_of(), want_b.view_of()) {
+        s3_cleanup_tmp_file(tmp_path)
+        return S3RestoreFenceResult.Failed { detail: "snapshot SHA-256 checksum mismatch" }
+    }
+    if !s3_verify_asnp_magic(tmp_path) {
+        s3_cleanup_tmp_file(tmp_path)
+        return S3RestoreFenceResult.Failed { detail: "snapshot missing ASNP magic header" }
+    }
+
+    if (try std.sys.Fs.rename(tmp_path, final_path)).is_err() {
+        s3_cleanup_tmp_file(tmp_path)
+        return S3RestoreFenceResult.Failed { detail: "atomic rename of restored snapshot failed" }
+    }
+    if (try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(data_dir))).is_err() {
+        return S3RestoreFenceResult.Failed { detail: "parent directory fsync failed after restore" }
+    }
+
+    S3RestoreFenceResult.Restored {
+        group_id,
+        cp_op: manifest.cp_op,
+        cp_view: manifest.cp_view,
+        cp_checksum: manifest.cp_checksum,
+        local_snap_path: final_path,
+    }
+}
