@@ -781,6 +781,7 @@ def measure_redis_or_valkey_cluster_6pod(
     base_p = 17500 if engine == "redis" else 17600
     names = [f"bsvc-{engine}-c{i}" for i in range(6)]
     work = tempfile.mkdtemp(prefix=f"bsvc-{engine}-cl-")
+    os.chmod(work, 0o755)
     stop_containers(names)
     aof_tag = "aof" if aof_everysec else "noaof"
     label = f"{engine}-cluster-6pod-3m3r-{aof_tag}"
@@ -789,6 +790,7 @@ def measure_redis_or_valkey_cluster_6pod(
         for i in range(6):
             pdir = os.path.join(work, f"n{i}")
             os.makedirs(pdir, exist_ok=True)
+            os.chmod(pdir, 0o777)
             port = base_p + i
             cmd = [
                 "docker", "run", "-d", "--rm", "--name", names[i],
