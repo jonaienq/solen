@@ -1,89 +1,189 @@
 namespace solen
 
 /// Two-tier Redis/Valkey List representation:
-/// - `Packed`: contiguous length-framed blob (`elen(u16 LE) || elem`) within T1 bounds.
+/// - `Packed`: contiguous pre-framed RESP bulk strings (`$<elen>\r\n<elem>\r\n` per element) with O(1)
+///   exclusive byte end offsets in `ends` (`ends.len() <= T1_MAX_ELEMS`, `blob.len() <= T1_MAX_BLOB_BYTES <= 65535`).
 /// - `QuickList`: O(1) double-ended ring buffer (`std.VecDeque<Vec<u8>>`) with O(1) `LPUSH`,
 ///   `RPUSH`, `LPOP`, `RPOP`, `LINDEX`, and O(1) tracked `payload_bytes`.
 pub enum ListVal {
-    Packed { count: u64, blob: Vec<u8> }
+    /// Contiguous pre-framed RESP bulk strings (`$<elen>\r\n<elem>\r\n` per element) with O(1) exclusive byte end
+    /// offsets in `ends` (`ends.len() <= T1_MAX_ELEMS`, `blob.len() <= T1_MAX_BLOB_BYTES <= 65535`).
+    Packed { blob: Vec<u8>, ends: Vec<u16> }
     QuickList { items: std.VecDeque<Vec<u8>>, payload_bytes: u64 }
 }
 
-/// Converts a T1 packed list blob into an O(1) `VecDeque` ring buffer and its total payload bytes.
-priv fn lv_packed_to_deque(blob: [u8], expected_cap: u64) -> (std.VecDeque<Vec<u8>>, u64) {
+/// Byte length of the RESP bulk string header `$<elen>\r\n` for `elen <= 65535`.
+@inline
+priv fn lv_resp_hdr_len(elen: u64) -> u64 {
+    if elen < 10u64 {
+        4u64
+    } else if elen < 100u64 {
+        5u64
+    } else if elen < 1000u64 {
+        6u64
+    } else if elen < 10000u64 {
+        7u64
+    } else {
+        8u64
+    }
+}
+
+/// Total pre-framed RESP bulk string byte length `$<elen>\r\n<elem>\r\n` for `elen <= 65535`.
+@inline
+priv fn lv_resp_rec_len(elen: u64) -> u64 {
+    lv_resp_hdr_len(elen) + elen + 2u64
+}
+
+/// Appends one binary-safe RESP bulk string `$<elem.len()>\r\n<elem>\r\n` directly into `dst`.
+priv fn lv_push_resp_rec(mut dst: Vec<u8>, elem: [u8]) {
+    let n = elem.len()
+    if n < 10u64 {
+        // LE bytes: ['$', '0' + n, '\r', '\n']
+        dst.push_u32_le(0x0a0d_3024u32 | (n.to_u32() << 8u32))
+        if n > 0u64 {
+            dst.push_bytes(elem)
+        }
+        dst.push_u16_le(0x0a0du16)
+        return
+    }
+    if n < 100u64 {
+        let tens = (n * 205u64) >> 11u64
+        let ones = n - tens * 10u64
+        // LE bytes: ['$', '0' + tens, '0' + ones, '\r'] + '\n'
+        dst.push_u32_le(
+            0x0d30_3024u32 | (tens.to_u32() << 8u32) | (ones.to_u32() << 16u32),
+        )
+        dst.push_byte('\n')
+        dst.push_bytes(elem)
+        dst.push_u16_le(0x0a0du16)
+        return
+    }
+    if n < 1000u64 {
+        let hunds = (n * 41u64) >> 12u64
+        let rem = n - hunds * 100u64
+        let tens = (rem * 205u64) >> 11u64
+        let ones = rem - tens * 10u64
+        // LE bytes: ['$', '0' + hunds, '0' + tens, '0' + ones] + "\r\n"
+        dst.push_u32_le(
+            0x3030_3024u32
+                | (hunds.to_u32() << 8u32)
+                | (tens.to_u32() << 16u32)
+                | (ones.to_u32() << 24u32),
+        )
+        dst.push_u16_le(0x0a0du16)
+        dst.push_bytes(elem)
+        dst.push_u16_le(0x0a0du16)
+        return
+    }
+    if n < 10000u64 {
+        let thous = (n * 8389u64) >> 23u64
+        let rem1 = n - thous * 1000u64
+        let hunds = (rem1 * 41u64) >> 12u64
+        let rem2 = rem1 - hunds * 100u64
+        let tens = (rem2 * 205u64) >> 11u64
+        let ones = rem2 - tens * 10u64
+        // LE bytes: ['$', '0' + thous, '0' + hunds, '0' + tens] + ('0' + ones) + "\r\n"
+        dst.push_u32_le(
+            0x3030_3024u32
+                | (thous.to_u32() << 8u32)
+                | (hunds.to_u32() << 16u32)
+                | (tens.to_u32() << 24u32),
+        )
+        dst.push_byte(0x30u8 | ones.to_u8())
+        dst.push_u16_le(0x0a0du16)
+        dst.push_bytes(elem)
+        dst.push_u16_le(0x0a0du16)
+        return
+    }
+    dst.push_byte('$')
+    dst.push_u64(n)
+    dst.push_u16_le(0x0a0du16)
+    dst.push_bytes(elem)
+    dst.push_u16_le(0x0a0du16)
+}
+
+/// Extracts the binary-safe raw element slice from a pre-framed RESP bulk record `b[rec_start..rec_end]`.
+/// Scans only the 4..=8-byte `$<len>\r\n` header for `'\n'` starting at `rec_start + 3`, so arbitrary
+/// `\0`, `\r`, `\n`, and `$` bytes inside the element payload are never inspected.
+@inline
+priv fn lv_packed_elem_slice(b: [u8], rec_start: u64, rec_end: u64) -> [u8] {
+    let bn = b.len()
+    let limit = if rec_end <= bn { rec_end } else { bn }
+    if rec_start > limit || limit - rec_start < 6u64 {
+        return b""
+    }
+    let d_end = limit - 2u64
+    let pos = rec_start + 3u64
+    while pos < d_end && b[pos] != '\n' {
+        pos += 1u64
+    }
+    let d_start = pos + 1u64
+    if d_start <= d_end {
+        b[d_start..d_end]
+    } else {
+        b""
+    }
+}
+
+/// Converts a T1 packed RESP list blob and end-offset table into an O(1) `VecDeque` ring buffer
+/// and its total raw payload bytes.
+priv fn lv_packed_to_deque(blob: [u8], ends: [u16], expected_cap: u64) -> (std.VecDeque<Vec<u8>>, u64) {
     let dq = std.VecDeque.with_capacity<Vec<u8>>(expected_cap)
     let pb: u64 = 0u64
-    let n = blob.len()
-    let off: u64 = 0u64
-    while off + 2u64 <= n {
-        let elen = std.bytes.load_u16_le(blob, off).to_u64()
-        let e_start = off + 2u64
-        let e_end = e_start + elen
-        if e_end > n {
-            break
-        }
-        dq.push_back(std.slice.to_vec(blob[e_start..e_end]))
-        pb += elen
-        off = e_end
+    let rec_start: u64 = 0u64
+    for i in 0u64..ends.len() {
+        let rec_end = ends[i].to_u64()
+        let elem = lv_packed_elem_slice(blob, rec_start, rec_end)
+        pb += elem.len()
+        dq.push_back(std.slice.to_vec(elem))
+        rec_start = rec_end
     }
     (move dq, pb)
 }
 
-/// Locates the `(rec_start, elen)` of the last record in a non-empty packed list blob.
-priv fn lv_packed_last(blob: [u8]) -> Option<(u64, u64)> {
-    let n = blob.len()
-    let off: u64 = 0u64
-    let found = false
-    let last_start: u64 = 0u64
-    let last_len: u64 = 0u64
-    while off + 2u64 <= n {
-        let elen = std.bytes.load_u16_le(blob, off).to_u64()
-        let e_end = off + 2u64 + elen
-        if e_end > n {
-            break
-        }
-        found = true
-        last_start = off
-        last_len = elen
-        off = e_end
-    }
-    if found { .Some((last_start, last_len)) } else { .None }
-}
-
 /// Creates an empty T1 packed `ListVal`.
 pub fn ListVal.new() -> ListVal {
-    ListVal.Packed { count: 0u64, blob: [] }
+    ListVal.Packed { blob: [], ends: [] }
 }
 
 /// Number of elements in `l`.
 @inline
 pub fn ListVal.len(l: ListVal) -> u64 {
     match l {
-        .Packed { count, .. } => count,
+        .Packed { ends, .. } => ends.len(),
         .QuickList { items, .. } => items.len(),
     }
 }
 
 /// Prepends `elem` to the head of `l`, returning the new length.
 pub fn ListVal.lpush(mut l: ListVal, move elem: Vec<u8>) -> u64 {
-    let cur = std.mem.replace(mut l, ListVal.Packed { count: 0u64, blob: [] })
+    let cur = std.mem.replace(mut l, ListVal.Packed { blob: [], ends: [] })
     match move cur {
-        .Packed { count, blob } => {
+        .Packed { blob, ends } => {
             let elen = elem.len()
+            let count = ends.len()
             let new_count = count + 1u64
-            let new_bytes = blob.len() + 2u64 + elen
+            let rec_len = lv_resp_rec_len(elen)
+            let new_bytes = blob.len() + rec_len
             let fits_t1 = (new_count <= T1_MAX_ELEMS)
                 && (new_bytes <= T1_MAX_BLOB_BYTES)
                 && (elen <= CV_MAX_PACKED_ITEM_LEN)
             if fits_t1 {
                 let new_blob: Vec<u8> = Vec.with_capacity_u8(new_bytes)
-                new_blob.push_u16_le(elen.to_u16())
-                new_blob.push_bytes(elem.view_of())
-                new_blob.push_bytes(blob.view_of())
-                l = ListVal.Packed { count: new_count, blob: move new_blob }
+                lv_push_resp_rec(mut new_blob, elem.view_of())
+                if !blob.is_empty() {
+                    new_blob.push_bytes(blob.view_of())
+                }
+                let new_ends: Vec<u16> = Vec.with_capacity<u16>(new_count)
+                let add = rec_len.to_u16()
+                new_ends.push(add)
+                for i in 0u64..count {
+                    new_ends.push(ends[i] + add)
+                }
+                l = ListVal.Packed { blob: move new_blob, ends: move new_ends }
                 return new_count
             }
-            let (dq, pb) = lv_packed_to_deque(blob.view_of(), new_count + 16u64)
+            let (dq, pb) = lv_packed_to_deque(blob.view_of(), ends.view_of(), new_count + 16u64)
             dq.push_front(move elem)
             let final_len = dq.len()
             l = ListVal.QuickList { items: move dq, payload_bytes: pb + elen }
@@ -102,23 +202,26 @@ pub fn ListVal.lpush(mut l: ListVal, move elem: Vec<u8>) -> u64 {
 
 /// Appends `elem` to the tail of `l`, returning the new length.
 pub fn ListVal.rpush(mut l: ListVal, move elem: Vec<u8>) -> u64 {
-    let cur = std.mem.replace(mut l, ListVal.Packed { count: 0u64, blob: [] })
+    let cur = std.mem.replace(mut l, ListVal.Packed { blob: [], ends: [] })
     match move cur {
-        .Packed { count, blob } => {
+        .Packed { blob, ends } => {
             let buf = move blob
+            let ev = move ends
             let elen = elem.len()
+            let count = ev.len()
             let new_count = count + 1u64
-            let new_bytes = buf.len() + 2u64 + elen
+            let rec_len = lv_resp_rec_len(elen)
+            let new_bytes = buf.len() + rec_len
             let fits_t1 = (new_count <= T1_MAX_ELEMS)
                 && (new_bytes <= T1_MAX_BLOB_BYTES)
                 && (elen <= CV_MAX_PACKED_ITEM_LEN)
             if fits_t1 {
-                buf.push_u16_le(elen.to_u16())
-                buf.push_bytes(elem.view_of())
-                l = ListVal.Packed { count: new_count, blob: move buf }
+                lv_push_resp_rec(mut buf, elem.view_of())
+                ev.push(buf.len().to_u16())
+                l = ListVal.Packed { blob: move buf, ends: move ev }
                 return new_count
             }
-            let (dq, pb) = lv_packed_to_deque(buf.view_of(), new_count + 16u64)
+            let (dq, pb) = lv_packed_to_deque(buf.view_of(), ev.view_of(), new_count + 16u64)
             dq.push_back(move elem)
             let final_len = dq.len()
             l = ListVal.QuickList { items: move dq, payload_bytes: pb + elen }
@@ -137,27 +240,38 @@ pub fn ListVal.rpush(mut l: ListVal, move elem: Vec<u8>) -> u64 {
 
 /// Removes and returns the head element of `l`, or `.None` if empty.
 pub fn ListVal.lpop(mut l: ListVal) -> Option<Vec<u8>> {
-    let cur = std.mem.replace(mut l, ListVal.Packed { count: 0u64, blob: [] })
+    let cur = std.mem.replace(mut l, ListVal.Packed { blob: [], ends: [] })
     match move cur {
-        .Packed { count, blob } => {
+        .Packed { blob, ends } => {
             let buf = move blob
-            if count == 0u64 || buf.len() < 2u64 {
-                l = ListVal.Packed { count: 0u64, blob: move buf }
+            let ev = move ends
+            let count = ev.len()
+            if count == 0u64 {
+                l = ListVal.Packed { blob: [], ends: [] }
                 return .None
             }
-            let elen = std.bytes.load_u16_le(buf.view_of(), 0u64).to_u64()
-            let rec_end = 2u64 + elen
-            if rec_end > buf.len() {
-                l = ListVal.Packed { count: 0u64, blob: [] }
+            let first_end = ev[0u64].to_u64()
+            if first_end > buf.len() {
+                l = ListVal.Packed { blob: [], ends: [] }
                 return .None
             }
-            let elem = std.slice.to_vec(buf.view_of()[2u64..rec_end])
-            if rec_end >= buf.len() {
+            let elem = std.slice.to_vec(lv_packed_elem_slice(buf.view_of(), 0u64, first_end))
+            if count == 1u64 {
+                l = ListVal.Packed { blob: [], ends: [] }
+                return .Some(move elem)
+            }
+            if first_end >= buf.len() {
                 buf.clear()
             } else {
-                buf.consume(rec_end)
+                buf.consume(first_end)
             }
-            l = ListVal.Packed { count: count - 1u64, blob: move buf }
+            let delta = first_end.to_u16()
+            let new_count = count - 1u64
+            for i in 0u64..new_count {
+                ev[i] = ev[i + 1u64] - delta
+            }
+            ev.truncate(new_count)
+            l = ListVal.Packed { blob: move buf, ends: move ev }
             .Some(move elem)
         },
         .QuickList { items, payload_bytes } => {
@@ -180,24 +294,30 @@ pub fn ListVal.lpop(mut l: ListVal) -> Option<Vec<u8>> {
 
 /// Removes and returns the tail element of `l`, or `.None` if empty.
 pub fn ListVal.rpop(mut l: ListVal) -> Option<Vec<u8>> {
-    let cur = std.mem.replace(mut l, ListVal.Packed { count: 0u64, blob: [] })
+    let cur = std.mem.replace(mut l, ListVal.Packed { blob: [], ends: [] })
     match move cur {
-        .Packed { count, blob } => {
+        .Packed { blob, ends } => {
             let buf = move blob
+            let ev = move ends
+            let count = ev.len()
             if count == 0u64 {
-                l = ListVal.Packed { count: 0u64, blob: move buf }
+                l = ListVal.Packed { blob: [], ends: [] }
                 return .None
             }
-            let last_opt = lv_packed_last(buf.view_of())
-            let .Some(last) = last_opt else {
-                l = ListVal.Packed { count: 0u64, blob: [] }
+            let last_end = ev[count - 1u64].to_u64()
+            let prev_end: u64 = if count == 1u64 { 0u64 } else { ev[count - 2u64].to_u64() }
+            if last_end > buf.len() || prev_end > last_end {
+                l = ListVal.Packed { blob: [], ends: [] }
                 return .None
             }
-            let rec_start = last.0
-            let elen = last.1
-            let elem = std.slice.to_vec(buf.view_of()[(rec_start + 2u64)..(rec_start + 2u64 + elen)])
-            buf.truncate(rec_start)
-            l = ListVal.Packed { count: count - 1u64, blob: move buf }
+            let elem = std.slice.to_vec(lv_packed_elem_slice(buf.view_of(), prev_end, last_end))
+            if count == 1u64 {
+                l = ListVal.Packed { blob: [], ends: [] }
+                return .Some(move elem)
+            }
+            ev.truncate(count - 1u64)
+            buf.truncate(prev_end)
+            l = ListVal.Packed { blob: move buf, ends: move ev }
             .Some(move elem)
         },
         .QuickList { items, payload_bytes } => {
@@ -221,7 +341,8 @@ pub fn ListVal.rpop(mut l: ListVal) -> Option<Vec<u8>> {
 /// Writes inclusive `[start..=stop]` list elements directly into `out` with zero intermediate `Vec` allocations.
 pub fn ListVal.write_lrange_resp(l: ListVal, start: i64, stop: i64, mut out: std.bytes.Bytes) {
     match l {
-        .Packed { count, blob } => {
+        .Packed { blob, ends } => {
+            let count = ends.len()
             let .Some(bounds) = btree_normalize_range(count, start, stop) else {
                 resp_write_array_header(mut out, 0u64)
                 return
@@ -229,68 +350,16 @@ pub fn ListVal.write_lrange_resp(l: ListVal, start: i64, stop: i64, mut out: std
             let lo = bounds.0
             let hi = bounds.1
             let want = hi - lo + 1u64
+            let byte_start: u64 = if lo == 0u64 { 0u64 } else { ends[lo - 1u64].to_u64() }
+            let byte_end = ends[hi].to_u64()
             let b = blob.view_of()
-            let n = b.len()
-            if want == count {
-                out.reserve(n + want * 10u64 + 32u64)
-                resp_write_array_header(mut out, want)
-                let off: u64 = 0u64
-                let idx: u64 = 0u64
-                while off + 2u64 <= n && idx < want {
-                    let elen = std.bytes.load_u16_le(b, off).to_u64()
-                    let e_start = off + 2u64
-                    let e_end = e_start + elen
-                    if e_end > n {
-                        break
-                    }
-                    resp_write_bulk_prealloc(mut out, b[e_start..e_end])
-                    idx += 1u64
-                    off = e_end
-                }
+            if byte_start > byte_end || byte_end > b.len() {
+                resp_write_array_header(mut out, 0u64)
                 return
             }
-            let start_off: u64 = 0u64
-            let idx: u64 = 0u64
-            if lo > 0u64 {
-                while start_off + 2u64 <= n && idx < lo {
-                    let elen = std.bytes.load_u16_le(b, start_off).to_u64()
-                    let e_end = start_off + 2u64 + elen
-                    if e_end > n {
-                        break
-                    }
-                    idx += 1u64
-                    start_off = e_end
-                }
-            }
-            // Pre-scan only the `want` element lengths (exact reservation — avoids 9x over-alloc on LRANGE 0 9!)
-            let scan_off = start_off
-            let scan_cur = idx
-            let exact_data: u64 = 0u64
-            while scan_off + 2u64 <= n && scan_cur <= hi {
-                let elen = std.bytes.load_u16_le(b, scan_off).to_u64()
-                let e_end = scan_off + 2u64 + elen
-                if e_end > n {
-                    break
-                }
-                exact_data += elen
-                scan_cur += 1u64
-                scan_off = e_end
-            }
-            out.reserve(exact_data + want * 9u64 + 16u64)
+            out.reserve((byte_end - byte_start) + 12u64)
             resp_write_array_header(mut out, want)
-            let off = start_off
-            let cur = idx
-            while off + 2u64 <= n && cur <= hi {
-                let elen = std.bytes.load_u16_le(b, off).to_u64()
-                let e_start = off + 2u64
-                let e_end = e_start + elen
-                if e_end > n {
-                    break
-                }
-                resp_write_bulk_prealloc(mut out, b[e_start..e_end])
-                cur += 1u64
-                off = e_end
-            }
+            out.push_bytes(b[byte_start..byte_end])
         },
         .QuickList { items, payload_bytes } => {
             let total = items.len()
@@ -334,25 +403,14 @@ pub fn ListVal.lindex(l: ListVal, idx: i64) -> Option<Vec<u8>> {
     }
     let target = pos.to_u64()
     match l {
-        .Packed { blob, .. } => {
+        .Packed { blob, ends } => {
+            let rec_start: u64 = if target == 0u64 { 0u64 } else { ends[target - 1u64].to_u64() }
+            let rec_end = ends[target].to_u64()
             let b = blob.view_of()
-            let bn = b.len()
-            let off: u64 = 0u64
-            let cur_i: u64 = 0u64
-            while off + 2u64 <= bn {
-                let elen = std.bytes.load_u16_le(b, off).to_u64()
-                let e_start = off + 2u64
-                let e_end = e_start + elen
-                if e_end > bn {
-                    break
-                }
-                if cur_i == target {
-                    return .Some(std.slice.to_vec(b[e_start..e_end]))
-                }
-                cur_i += 1u64
-                off = e_end
+            if rec_start > rec_end || rec_end > b.len() {
+                return .None
             }
-            .None
+            .Some(std.slice.to_vec(lv_packed_elem_slice(b, rec_start, rec_end)))
         },
         .QuickList { items, .. } => {
             match items.get(target) {
@@ -367,7 +425,7 @@ pub fn ListVal.lindex(l: ListVal, idx: i64) -> Option<Vec<u8>> {
 pub fn ListVal.ltrim(mut l: ListVal, start: i64, stop: i64) {
     let total = ListVal.len(l)
     let bounds_opt = btree_normalize_range(total, start, stop)
-    let cur = std.mem.replace(mut l, ListVal.Packed { count: 0u64, blob: [] })
+    let cur = std.mem.replace(mut l, ListVal.Packed { blob: [], ends: [] })
     let .Some(bounds) = bounds_opt else {
         return
     }
@@ -378,25 +436,23 @@ pub fn ListVal.ltrim(mut l: ListVal, start: i64, stop: i64) {
         return
     }
     match move cur {
-        .Packed { blob, .. } => {
+        .Packed { blob, ends } => {
             let b = blob.view_of()
-            let n = b.len()
-            let new_blob: Vec<u8> = []
-            let off: u64 = 0u64
-            let idx: u64 = 0u64
-            while off + 2u64 <= n && idx <= hi {
-                let elen = std.bytes.load_u16_le(b, off).to_u64()
-                let e_end = off + 2u64 + elen
-                if e_end > n {
-                    break
-                }
-                if idx >= lo {
-                    new_blob.push_bytes(b[off..e_end])
-                }
-                idx += 1u64
-                off = e_end
+            let byte_start: u64 = if lo == 0u64 { 0u64 } else { ends[lo - 1u64].to_u64() }
+            let byte_end = ends[hi].to_u64()
+            if byte_start > byte_end || byte_end > b.len() {
+                return
             }
-            l = ListVal.Packed { count: hi - lo + 1u64, blob: move new_blob }
+            let keep_bytes = byte_end - byte_start
+            let keep_count = hi - lo + 1u64
+            let new_blob: Vec<u8> = Vec.with_capacity_u8(keep_bytes)
+            new_blob.push_bytes(b[byte_start..byte_end])
+            let new_ends: Vec<u16> = Vec.with_capacity<u16>(keep_count)
+            let delta = byte_start.to_u16()
+            for i in lo..=hi {
+                new_ends.push(ends[i] - delta)
+            }
+            l = ListVal.Packed { blob: move new_blob, ends: move new_ends }
         },
         .QuickList { items, payload_bytes } => {
             let dq = move items
@@ -432,28 +488,27 @@ pub fn ListVal.lrem(mut l: ListVal, count: i64, elem: [u8]) -> u64 {
         (-count).to_u64()
     }
 
-    let cur = std.mem.replace(mut l, ListVal.Packed { count: 0u64, blob: [] })
+    let cur = std.mem.replace(mut l, ListVal.Packed { blob: [], ends: [] })
     match move cur {
-        .Packed { count: cnt, blob } => {
+        .Packed { blob, ends } => {
+            let cnt = ends.len()
+            if cnt == 0u64 {
+                l = ListVal.Packed { blob: [], ends: [] }
+                return 0u64
+            }
             let b = blob.view_of()
-            let n = b.len()
             let total_matches: u64 = 0u64
             if from_tail {
-                let scan: u64 = 0u64
-                while scan + 2u64 <= n {
-                    let elen = std.bytes.load_u16_le(b, scan).to_u64()
-                    let e_start = scan + 2u64
-                    let e_end = e_start + elen
-                    if e_end > n {
-                        break
-                    }
-                    if std.bytes.eq(b[e_start..e_end], elem) {
+                let rec_start: u64 = 0u64
+                for i in 0u64..cnt {
+                    let rec_end = ends[i].to_u64()
+                    if std.bytes.eq(lv_packed_elem_slice(b, rec_start, rec_end), elem) {
                         total_matches += 1u64
                     }
-                    scan = e_end
+                    rec_start = rec_end
                 }
                 if total_matches == 0u64 {
-                    l = ListVal.Packed { count: cnt, blob: move blob }
+                    l = ListVal.Packed { blob: move blob, ends: move ends }
                     return 0u64
                 }
             }
@@ -464,19 +519,14 @@ pub fn ListVal.lrem(mut l: ListVal, count: i64, elem: [u8]) -> u64 {
                 0u64
             }
 
-            let new_blob: Vec<u8> = Vec.with_capacity_u8(n)
-            let new_count: u64 = 0u64
+            let new_blob: Vec<u8> = Vec.with_capacity_u8(b.len())
+            let new_ends: Vec<u16> = Vec.with_capacity<u16>(cnt)
             let removed: u64 = 0u64
             let seen_matches: u64 = 0u64
-            let off: u64 = 0u64
-            while off + 2u64 <= n {
-                let elen = std.bytes.load_u16_le(b, off).to_u64()
-                let e_start = off + 2u64
-                let e_end = e_start + elen
-                if e_end > n {
-                    break
-                }
-                let is_match = std.bytes.eq(b[e_start..e_end], elem)
+            let rec_start: u64 = 0u64
+            for i in 0u64..cnt {
+                let rec_end = ends[i].to_u64()
+                let is_match = std.bytes.eq(lv_packed_elem_slice(b, rec_start, rec_end), elem)
                 let should_drop = if !is_match {
                     false
                 } else if remove_all {
@@ -494,12 +544,16 @@ pub fn ListVal.lrem(mut l: ListVal, count: i64, elem: [u8]) -> u64 {
                 if should_drop {
                     removed += 1u64
                 } else {
-                    new_blob.push_bytes(b[off..e_end])
-                    new_count += 1u64
+                    new_blob.push_bytes(b[rec_start..rec_end])
+                    new_ends.push(new_blob.len().to_u16())
                 }
-                off = e_end
+                rec_start = rec_end
             }
-            l = ListVal.Packed { count: new_count, blob: move new_blob }
+            if new_ends.is_empty() {
+                l = ListVal.Packed { blob: [], ends: [] }
+            } else {
+                l = ListVal.Packed { blob: move new_blob, ends: move new_ends }
+            }
             removed
         },
         .QuickList { items, payload_bytes } => {
@@ -572,81 +626,66 @@ pub fn ListVal.lset(mut l: ListVal, idx: i64, move elem: Vec<u8>) -> Result<(), 
     }
     let target = pos.to_u64()
 
-    let cur = std.mem.replace(mut l, ListVal.Packed { count: 0u64, blob: [] })
+    let cur = std.mem.replace(mut l, ListVal.Packed { blob: [], ends: [] })
     match move cur {
-        .Packed { count, blob } => {
+        .Packed { blob, ends } => {
+            let ev = move ends
+            let count = ev.len()
             let b = blob.view_of()
             let bn = b.len()
-            let off: u64 = 0u64
-            let cur_i: u64 = 0u64
-            let rec_start: u64 = 0u64
-            let rec_end: u64 = 0u64
-            let found = false
-            while off + 2u64 <= bn {
-                let elen = std.bytes.load_u16_le(b, off).to_u64()
-                let e_end = off + 2u64 + elen
-                if e_end > bn {
-                    break
-                }
-                if cur_i == target {
-                    rec_start = off
-                    rec_end = e_end
-                    found = true
-                    break
-                }
-                cur_i += 1u64
-                off = e_end
-            }
-            if !found {
-                l = ListVal.Packed { count, blob: move blob }
+            let rec_start: u64 = if target == 0u64 { 0u64 } else { ev[target - 1u64].to_u64() }
+            let rec_end = ev[target].to_u64()
+            if rec_start > rec_end || rec_end > bn {
+                l = ListVal.Packed { blob: move blob, ends: move ev }
                 return .Err("ERR index out of range")
             }
 
+            let old_rec_len = rec_end - rec_start
             let new_elen = elem.len()
-            let new_bytes = bn - (rec_end - rec_start) + 2u64 + new_elen
+            let new_rec_len = lv_resp_rec_len(new_elen)
+            let new_bytes = (bn - old_rec_len) + new_rec_len
             let fits_t1 = (new_bytes <= T1_MAX_BLOB_BYTES) && (new_elen <= CV_MAX_PACKED_ITEM_LEN)
             if fits_t1 {
                 let new_blob: Vec<u8> = Vec.with_capacity_u8(new_bytes)
                 if rec_start > 0u64 {
                     new_blob.push_bytes(b[0u64..rec_start])
                 }
-                new_blob.push_u16_le(new_elen.to_u16())
-                new_blob.push_bytes(elem.view_of())
+                lv_push_resp_rec(mut new_blob, elem.view_of())
                 if rec_end < bn {
                     new_blob.push_bytes(b[rec_end..bn])
                 }
-                l = ListVal.Packed { count, blob: move new_blob }
+                if new_rec_len != old_rec_len {
+                    if new_rec_len > old_rec_len {
+                        let add = (new_rec_len - old_rec_len).to_u16()
+                        for i in target..count {
+                            ev[i] = ev[i] + add
+                        }
+                    } else {
+                        let sub = (old_rec_len - new_rec_len).to_u16()
+                        for i in target..count {
+                            ev[i] = ev[i] - sub
+                        }
+                    }
+                }
+                l = ListVal.Packed { blob: move new_blob, ends: move ev }
                 return .Ok(())
             }
 
             // Exceeds T1 bounds: upgrade to `QuickList` while substituting `target`.
             let dq = std.VecDeque.with_capacity<Vec<u8>>(count + 16u64)
             let pb: u64 = 0u64
-            let p1: u64 = 0u64
-            while p1 + 2u64 <= rec_start {
-                let elen = std.bytes.load_u16_le(b, p1).to_u64()
-                let e_start = p1 + 2u64
-                let e_end = e_start + elen
-                if e_end > rec_start {
-                    break
+            let r_start: u64 = 0u64
+            for i in 0u64..count {
+                let r_end = ev[i].to_u64()
+                if i == target {
+                    pb += new_elen
+                    dq.push_back(std.mem.take(mut elem))
+                } else {
+                    let sl = lv_packed_elem_slice(b, r_start, r_end)
+                    pb += sl.len()
+                    dq.push_back(std.slice.to_vec(sl))
                 }
-                dq.push_back(std.slice.to_vec(b[e_start..e_end]))
-                pb += elen
-                p1 = e_end
-            }
-            pb += new_elen
-            dq.push_back(move elem)
-            let p2 = rec_end
-            while p2 + 2u64 <= bn {
-                let elen = std.bytes.load_u16_le(b, p2).to_u64()
-                let e_start = p2 + 2u64
-                let e_end = e_start + elen
-                if e_end > bn {
-                    break
-                }
-                dq.push_back(std.slice.to_vec(b[e_start..e_end]))
-                pb += elen
-                p2 = e_end
+                r_start = r_end
             }
             l = ListVal.QuickList { items: move dq, payload_bytes: pb }
             .Ok(())
@@ -718,24 +757,18 @@ pub fn ListVal.lpos(
     let compared: u64 = 0u64
 
     match l {
-        .Packed { count, blob } => {
+        .Packed { blob, ends } => {
+            let n = ends.len()
             let b = blob.view_of()
-            let bn = b.len()
             if !from_tail {
-                let off: u64 = 0u64
-                let idx: u64 = 0u64
-                while off + 2u64 <= bn {
+                let rec_start: u64 = 0u64
+                for idx in 0u64..n {
                     if maxlen > 0u64 && compared >= maxlen {
                         break
                     }
-                    let elen = std.bytes.load_u16_le(b, off).to_u64()
-                    let e_start = off + 2u64
-                    let e_end = e_start + elen
-                    if e_end > bn {
-                        break
-                    }
+                    let rec_end = ends[idx].to_u64()
                     compared += 1u64
-                    if std.bytes.eq(b[e_start..e_end], elem) {
+                    if std.bytes.eq(lv_packed_elem_slice(b, rec_start, rec_end), elem) {
                         if skipped < skip_matches {
                             skipped += 1u64
                         } else {
@@ -745,35 +778,20 @@ pub fn ListVal.lpos(
                             }
                         }
                     }
-                    idx += 1u64
-                    off = e_end
+                    rec_start = rec_end
                 }
                 return out
             }
 
-            let spans: Vec<(u64, u64)> = Vec.with_capacity<(u64, u64)>(count)
-            let off: u64 = 0u64
-            while off + 2u64 <= bn {
-                let elen = std.bytes.load_u16_le(b, off).to_u64()
-                let e_start = off + 2u64
-                let e_end = e_start + elen
-                if e_end > bn {
-                    break
-                }
-                spans.push((e_start, e_end))
-                off = e_end
-            }
-            if spans.is_empty() {
-                return out
-            }
-            let idx = spans.len() - 1u64
-            loop {
+            for step in 0u64..n {
                 if maxlen > 0u64 && compared >= maxlen {
                     break
                 }
+                let idx = (n - 1u64) - step
+                let rec_start: u64 = if idx == 0u64 { 0u64 } else { ends[idx - 1u64].to_u64() }
+                let rec_end = ends[idx].to_u64()
                 compared += 1u64
-                let sp = spans[idx]
-                if std.bytes.eq(b[sp.0..sp.1], elem) {
+                if std.bytes.eq(lv_packed_elem_slice(b, rec_start, rec_end), elem) {
                     if skipped < skip_matches {
                         skipped += 1u64
                     } else {
@@ -783,10 +801,6 @@ pub fn ListVal.lpos(
                         }
                     }
                 }
-                if idx == 0u64 {
-                    break
-                }
-                idx -= 1u64
             }
             out
         },
@@ -819,7 +833,7 @@ pub fn ListVal.lpos(
 /// Approximate memory usage in bytes (O(1)).
 pub fn ListVal.approx_bytes(l: ListVal) -> u64 {
     match l {
-        .Packed { blob, .. } => 48u64 + blob.len(),
+        .Packed { blob, ends } => 64u64 + blob.len() + ends.len() * 2u64,
         .QuickList { items, payload_bytes } => 48u64 + items.len() * 24u64 + payload_bytes,
     }
 }
@@ -828,9 +842,10 @@ pub fn ListVal.approx_bytes(l: ListVal) -> u64 {
 /// the first occurrence of `pivot` in `l`. Returns `-1` if `pivot` is not found (without mutating `l`),
 /// or the new list length (`>= 1`) after insertion. Preserves T1 Packed -> T2 QuickList bounds and exact `payload_bytes`.
 pub fn ListVal.insert(mut l: ListVal, before: bool, pivot: [u8], move elem: Vec<u8>) -> i64 {
-    let cur = std.mem.replace(mut l, ListVal.Packed { count: 0u64, blob: [] })
+    let cur = std.mem.replace(mut l, ListVal.Packed { blob: [], ends: [] })
     match move cur {
-        .Packed { count, blob } => {
+        .Packed { blob, ends } => {
+            let count = ends.len()
             let b = blob.view_of()
             let bn = b.len()
             let found = false
@@ -838,67 +853,69 @@ pub fn ListVal.insert(mut l: ListVal, before: bool, pivot: [u8], move elem: Vec<
             let rec_start: u64 = 0u64
             let rec_end: u64 = 0u64
             let off: u64 = 0u64
-            let idx: u64 = 0u64
-            while off + 2u64 <= bn {
-                let rlen = std.bytes.load_u16_le(b, off).to_u64()
-                let rs = off + 2u64
-                let re = rs + rlen
-                if re > bn {
-                    break
-                }
-                if rlen == pivot.len() && std.bytes.eq(b[rs..re], pivot) {
+            for i in 0u64..count {
+                let r_end = ends[i].to_u64()
+                let sl = lv_packed_elem_slice(b, off, r_end)
+                if sl.len() == pivot.len() && std.bytes.eq(sl, pivot) {
                     found = true
-                    found_idx = idx
+                    found_idx = i
                     rec_start = off
-                    rec_end = re
+                    rec_end = r_end
                     break
                 }
-                idx += 1u64
-                off = re
+                off = r_end
             }
             if !found {
-                l = ListVal.Packed { count, blob: move blob }
+                l = ListVal.Packed { blob: move blob, ends: move ends }
                 return -1i64
             }
             let ins_len = elem.len()
             let new_count = count + 1u64
-            let new_bytes = bn + 2u64 + ins_len
+            let rec_len = lv_resp_rec_len(ins_len)
+            let new_bytes = bn + rec_len
             let fits_t1 = (new_count <= T1_MAX_ELEMS)
                 && (new_bytes <= T1_MAX_BLOB_BYTES)
                 && (ins_len <= CV_MAX_PACKED_ITEM_LEN)
             if fits_t1 {
                 let split_pos = if before { rec_start } else { rec_end }
+                let ins_idx = if before { found_idx } else { found_idx + 1u64 }
                 let new_blob: Vec<u8> = Vec.with_capacity_u8(new_bytes)
-                new_blob.push_bytes(b[0u64..split_pos])
-                new_blob.push_u16_le(ins_len.to_u16())
-                new_blob.push_bytes(elem.view_of())
-                new_blob.push_bytes(b[split_pos..bn])
-                l = ListVal.Packed { count: new_count, blob: move new_blob }
+                if split_pos > 0u64 {
+                    new_blob.push_bytes(b[0u64..split_pos])
+                }
+                lv_push_resp_rec(mut new_blob, elem.view_of())
+                if split_pos < bn {
+                    new_blob.push_bytes(b[split_pos..bn])
+                }
+                let new_ends: Vec<u16> = Vec.with_capacity<u16>(new_count)
+                for i in 0u64..ins_idx {
+                    new_ends.push(ends[i])
+                }
+                new_ends.push((split_pos + rec_len).to_u16())
+                let add = rec_len.to_u16()
+                for i in ins_idx..count {
+                    new_ends.push(ends[i] + add)
+                }
+                l = ListVal.Packed { blob: move new_blob, ends: move new_ends }
                 return new_count.to_i64()
             }
             let dq = std.VecDeque.with_capacity<Vec<u8>>(new_count + 16u64)
             let pb: u64 = 0u64
-            let scan_off: u64 = 0u64
-            let cur_i: u64 = 0u64
-            while scan_off + 2u64 <= bn {
-                let rlen = std.bytes.load_u16_le(b, scan_off).to_u64()
-                let rs = scan_off + 2u64
-                let re = rs + rlen
-                if re > bn {
-                    break
-                }
+            let scan_start: u64 = 0u64
+            for cur_i in 0u64..count {
+                let scan_end = ends[cur_i].to_u64()
+                let sl = lv_packed_elem_slice(b, scan_start, scan_end)
                 if before && cur_i == found_idx {
                     dq.push_back(std.mem.take(mut elem))
                     pb += ins_len
                 }
-                dq.push_back(std.slice.to_vec(b[rs..re]))
-                pb += rlen
+                dq.push_back(std.slice.to_vec(sl))
+                pb += sl.len()
                 if !before && cur_i == found_idx {
                     dq.push_back(std.mem.take(mut elem))
                     pb += ins_len
                 }
-                cur_i += 1u64
-                scan_off = re
+                scan_start = scan_end
             }
             let final_len = dq.len().to_i64()
             l = ListVal.QuickList { items: move dq, payload_bytes: pb }

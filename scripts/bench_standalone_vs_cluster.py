@@ -793,7 +793,7 @@ def measure_redis_or_valkey_cluster_6pod(
             os.chmod(pdir, 0o777)
             port = base_p + i
             cmd = [
-                "docker", "run", "-d", "--rm", "--name", names[i],
+                "docker", "run", "-d", "--name", names[i],
                 "--network", "host",
                 "-v", f"{pdir}:/data",
                 image,
@@ -809,12 +809,21 @@ def measure_redis_or_valkey_cluster_6pod(
                 "--save", "",
                 "--appendonly", "yes" if aof_everysec else "no",
             ]
+            if engine == "redis":
+                # Redis 8.12+ enables cluster-bus-port-protected-mode by default and exits
+                # immediately unless tls-cluster is enabled or protected mode is disabled.
+                cmd.extend(["--cluster-bus-port-protected-mode", "no"])
             if aof_everysec:
                 cmd.extend(["--appendfsync", "everysec"])
             run(cmd, check=True)
 
         for i in range(6):
-            wait_port(HOST, base_p + i, timeout=25.0)
+            try:
+                wait_port(HOST, base_p + i, timeout=25.0)
+            except TimeoutError:
+                logs = run(["docker", "logs", names[i]], check=False, capture=True)
+                print(f"!!! [{label}] container {names[i]} failed to open port {base_p + i}:\n{logs.stdout}\n{logs.stderr}", flush=True)
+                raise
 
         addrs = [f"127.0.0.1:{base_p + i}" for i in range(6)]
         run(

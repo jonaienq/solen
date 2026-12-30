@@ -1285,10 +1285,63 @@ priv fn rx_drain_ready_slots(
     if ready_prefix > 0u64 {
         pending_slots.drop_front(ready_prefix)
     }
-    if pending_slots.is_empty() && !pending_raw.is_empty() {
+    if pending_slots.is_empty() {
         if pending_raw.cap() > 2_097_152u64 {
             pending_raw = std.bytes.Bytes.new()
+        } else if !pending_raw.is_empty() {
+            pending_raw.clear()
+        }
+    }
+}
+
+/// Single-pass pre-reserved drain for the `head_seq == seq` fast path: scans contiguous ready
+/// tail slots first so `write_buf.reserve(head_bytes.len() + tail_bytes)` runs ONCE.
+@inline
+priv fn rx_drain_head_with_slice(
+    mut pending_slots: Vec<RxReplySlot>,
+    mut pending_raw: std.bytes.Bytes,
+    mut write_buf: std.bytes.Bytes,
+    head_bytes: [u8],
+) {
+    let n_slots = pending_slots.len()
+    let ready_prefix: u64 = 1u64
+    let tail_bytes: u64 = 0u64
+    while ready_prefix < n_slots {
+        if pending_slots[ready_prefix] is .ReadySpan { len, .. } {
+            tail_bytes += len
+            ready_prefix += 1u64
+        } else if pending_slots[ready_prefix] is .Ready { bytes: ref_b, .. } {
+            tail_bytes += ref_b.len()
+            ready_prefix += 1u64
         } else {
+            break
+        }
+    }
+    let total_bytes = head_bytes.len() + tail_bytes
+    if total_bytes > 0u64 {
+        write_buf.reserve(total_bytes)
+        if !head_bytes.is_empty() {
+            write_buf.push_bytes(head_bytes)
+        }
+        if tail_bytes > 0u64 {
+            let i: u64 = 1u64
+            while i < ready_prefix {
+                if pending_slots[i] is .ReadySpan { off, len, .. } {
+                    if len > 0u64 {
+                        write_buf.push_bytes(pending_raw.view_range(off, off + len))
+                    }
+                } else if pending_slots[i] is .Ready { bytes: ref_b, .. } {
+                    write_buf.push_bytes(ref_b.view_of())
+                }
+                i += 1u64
+            }
+        }
+    }
+    pending_slots.drop_front(ready_prefix)
+    if pending_slots.is_empty() {
+        if pending_raw.cap() > 2_097_152u64 {
+            pending_raw = std.bytes.Bytes.new()
+        } else if !pending_raw.is_empty() {
             pending_raw.clear()
         }
     }
@@ -1490,13 +1543,12 @@ priv fn rx_apply_reply_slot(
     }
     if pending_slots[0u64] is .Pending { seq: head_seq } {
         if head_seq == seq {
-            write_buf.push_bytes(bytes.view_of())
-            rx_drain_ready_slots(mut pending_slots, mut pending_raw, mut write_buf, 1u64)
+            rx_drain_head_with_slice(mut pending_slots, mut pending_raw, mut write_buf, bytes.view_of())
             return
         }
     }
-    let finalized_head: bool = false
     if rx_find_reply_slot_idx(pending_slots.view_of(), seq) is .Some(idx) {
+        let finalized_head: bool = false
         let placeholder = RxReplySlot.Pending { seq }
         let old = std.mem.replace(mut pending_slots[idx], move placeholder)
         let updated: RxReplySlot = match move old {
@@ -1683,14 +1735,15 @@ priv fn rx_apply_reply_slot(
             },
         }
         let _ = std.mem.replace(mut pending_slots[idx], move updated)
+        if idx == 0u64 {
+            rx_drain_ready_slots(
+                mut pending_slots,
+                mut pending_raw,
+                mut write_buf,
+                if finalized_head { 1u64 } else { 0u64 },
+            )
+        }
     }
-
-    rx_drain_ready_slots(
-        mut pending_slots,
-        mut pending_raw,
-        mut write_buf,
-        if finalized_head { 1u64 } else { 0u64 },
-    )
 }
 
 /// Zero-copy hot path applying a completed cross-core reply slice directly into `pending_slots` / `write_buf`,
@@ -1708,8 +1761,7 @@ priv fn rx_apply_reply_slot_slice(
     }
     if pending_slots[0u64] is .Pending { seq: head_seq } {
         if head_seq == seq {
-            write_buf.push_bytes(rep_bytes)
-            rx_drain_ready_slots(mut pending_slots, mut pending_raw, mut write_buf, 1u64)
+            rx_drain_head_with_slice(mut pending_slots, mut pending_raw, mut write_buf, rep_bytes)
             return
         }
     }
@@ -1918,11 +1970,164 @@ priv fn rx_apply_reply_slot_slice(
         },
     }
     let _ = std.mem.replace(mut pending_slots[idx], move updated)
-    rx_drain_ready_slots(
-        mut pending_slots,
-        mut pending_raw,
-        mut write_buf,
-        if finalized_head { 1u64 } else { 0u64 },
+    if idx == 0u64 {
+        rx_drain_ready_slots(
+            mut pending_slots,
+            mut pending_raw,
+            mut write_buf,
+            if finalized_head { 1u64 } else { 0u64 },
+        )
+    }
+}
+
+@inline
+priv fn rx_apply_reply_slot_batch_run(
+    mut pending_slots: Vec<RxReplySlot>,
+    mut pending_raw: std.bytes.Bytes,
+    mut write_buf: std.bytes.Bytes,
+    raw_v: [u8],
+    items: [RxFastRespMeta],
+    ri: u64,
+    run_end: u64,
+) {
+    if pending_slots.is_empty() || ri >= run_end {
+        return
+    }
+    // Pass 1: Contiguous prefix scan — ZERO pending_raw copy, SINGLE write_buf.reserve, SINGLE drop_front.
+    let n_slots = pending_slots.len()
+    let prefix_end: u64 = 0u64
+    let bk: u64 = ri
+    let total_out: u64 = 0u64
+    while prefix_end < n_slots {
+        if pending_slots[prefix_end] is .ReadySpan { len, .. } {
+            total_out += len
+            prefix_end += 1u64
+        } else if pending_slots[prefix_end] is .Ready { bytes: ref_b, .. } {
+            total_out += ref_b.len()
+            prefix_end += 1u64
+        } else if pending_slots[prefix_end] is .Pending { seq: s } {
+            if bk < run_end && items[bk].seq == s {
+                let m = items[bk]
+                if m.end > m.start {
+                    total_out += m.end - m.start
+                }
+                bk += 1u64
+                prefix_end += 1u64
+            } else {
+                break
+            }
+        } else {
+            break
+        }
+    }
+    if prefix_end > 0u64 {
+        if total_out > 0u64 {
+            write_buf.reserve(total_out)
+            let i: u64 = 0u64
+            let wbk: u64 = ri
+            while i < prefix_end {
+                if pending_slots[i] is .ReadySpan { off, len, .. } {
+                    if len > 0u64 {
+                        write_buf.push_bytes(pending_raw.view_range(off, off + len))
+                    }
+                } else if pending_slots[i] is .Ready { bytes: ref_b, .. } {
+                    write_buf.push_bytes(ref_b.view_of())
+                } else if pending_slots[i] is .Pending { .. } {
+                    let m = items[wbk]
+                    if m.end > m.start {
+                        write_buf.push_bytes(raw_v[m.start..m.end])
+                    }
+                    wbk += 1u64
+                }
+                i += 1u64
+            }
+        }
+        pending_slots.drop_front(prefix_end)
+        if pending_slots.is_empty() {
+            if pending_raw.cap() > 2_097_152u64 {
+                pending_raw = std.bytes.Bytes.new()
+            } else if !pending_raw.is_empty() {
+                pending_raw.clear()
+            }
+        }
+    }
+    // Pass 2: Remaining items bk..run_end (non-head pending replies or cold/fanout slots).
+    if bk < run_end && !pending_slots.is_empty() {
+        if !(pending_slots[0u64] is .Cold { .. }) {
+            let rem_bytes: u64 = 0u64
+            let rk: u64 = bk
+            while rk < run_end {
+                let m = items[rk]
+                if m.end > m.start {
+                    rem_bytes += m.end - m.start
+                }
+                rk += 1u64
+            }
+            if rem_bytes > 0u64 {
+                let need = if pending_raw.cap() == 0u64 && rem_bytes < 2048u64 {
+                    2048u64
+                } else {
+                    rem_bytes
+                }
+                pending_raw.reserve(need)
+            }
+        }
+        let k: u64 = bk
+        while k < run_end {
+            if pending_slots.is_empty() {
+                break
+            }
+            let m = items[k]
+            let rep = raw_v[m.start..m.end]
+            if rx_find_reply_slot_idx(pending_slots.view_of(), m.seq) is .Some(idx) {
+                let is_pending_tail = idx > 0u64 && (pending_slots[idx] is .Pending { .. })
+                if is_pending_tail {
+                    let rslot = rx_make_ready_span(mut pending_raw, m.seq, rep)
+                    pending_slots[idx] = move rslot
+                } else {
+                    rx_apply_reply_slot_slice(
+                        mut pending_slots,
+                        mut pending_raw,
+                        mut write_buf,
+                        m.seq,
+                        m.part_idx,
+                        rep,
+                    )
+                }
+            }
+            k += 1u64
+        }
+    }
+}
+
+/// Applies a contiguous per-connection run `items[ri..run_end]` from a `FastRespBatch` in a single
+/// pass: drains newly-unblocked head replies directly into `write_buf` with one `reserve` and one
+/// `drop_front`, then writes remaining non-head replies into pre-reserved `pending_raw`.
+priv fn rx_apply_mc_reply_batch_run(
+    mut cst: RxMcClientState,
+    raw_v: [u8],
+    items: [RxFastRespMeta],
+    ri: u64,
+    run_end: u64,
+) {
+    if cst.is_blocked {
+        let k: u64 = ri
+        while k < run_end {
+            if items[k].seq == cst.blocked_seq {
+                cst.is_blocked = false
+                break
+            }
+            k += 1u64
+        }
+    }
+    rx_apply_reply_slot_batch_run(
+        mut cst.pending_slots,
+        mut cst.pending_raw,
+        mut cst.write_buf,
+        raw_v,
+        items,
+        ri,
+        run_end,
     )
 }
 

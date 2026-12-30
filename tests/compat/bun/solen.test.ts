@@ -56,7 +56,10 @@ async function waitForPing(port: number, timeoutMs = 15_000): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   let lastErr: unknown = null;
   while (Date.now() < deadline) {
-    const c = new RedisClient(`redis://127.0.0.1:${port}`);
+    const c = new RedisClient(`redis://127.0.0.1:${port}`, {
+      autoReconnect: false,
+      connectionTimeout: 1000,
+    });
     try {
       await c.connect();
       const pong = await c.ping();
@@ -78,7 +81,10 @@ async function waitForClusterReady(ports: number[], timeoutMs = 30_000): Promise
   while (Date.now() < deadline) {
     let okCount = 0;
     for (const p of ports) {
-      const c = new RedisClient(`redis://127.0.0.1:${p}`);
+      const c = new RedisClient(`redis://127.0.0.1:${p}`, {
+        autoReconnect: false,
+        connectionTimeout: 1000,
+      });
       try {
         await c.connect();
         const r = await c.send("CLUSTER", ["READY"]);
