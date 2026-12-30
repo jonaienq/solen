@@ -1277,3 +1277,193 @@ priv fn rx_metrics_conn_new(fd: i32, now_ms: u64) -> RxMetricsConn {
         deadline_ms: now_ms + RX_METRICS_CONN_TIMEOUT_MS,
     }
 }
+
+// ===========================================================================
+// Background Async DNS Resolver (zero blocking `getaddrinfo` on reactor)
+// ===========================================================================
+
+priv const RX_DNS_CACHE_TTL_MS: u64 = 30_000u64
+priv const RX_DNS_INFLIGHT_STALE_MS: u64 = 15_000u64
+
+priv struct RxDnsReq {
+    host: str
+    port: u16
+}
+
+priv struct RxDnsRes {
+    host: str
+    port: u16
+    addr: Option<std.sys.SocketAddr>
+}
+
+@derive(Copy)
+priv struct RxDnsCacheEntry {
+    addr: std.sys.SocketAddr
+    expires_ms: u64
+}
+
+priv struct RxDnsClient {
+    cache: Map<str, RxDnsCacheEntry>
+    in_flight: Map<str, u64>
+}
+
+priv fn rx_dns_client_new() -> RxDnsClient {
+    RxDnsClient {
+        cache: Map.new<str, RxDnsCacheEntry>(),
+        in_flight: Map.new<str, u64>(),
+    }
+}
+
+/// Persistent off-thread DNS resolver running on `std.tasks.PoolTasks`.
+priv fn rx_dns_worker_loop(
+    req_ch: std.sync.Channel<RxDnsReq>,
+    res_ch: std.sync.Channel<RxDnsRes>,
+    waker: std.sys.Waker,
+) needs { std.sys.Dns } {
+    loop {
+        let .Ok(req) = try std.sync.Channel.recv(req_ch) else { break }
+        let addr = rx_resolve_addr(req.host, req.port)
+        let _ = std.sync.Channel.try_send(
+            res_ch,
+            RxDnsRes {
+                host: req.host,
+                port: req.port,
+                addr,
+            },
+        )
+        waker.wake()
+    }
+}
+
+/// Resolves `host:port` strictly without blocking the reactor thread.
+priv fn rx_dns_resolve_nonblocking(
+    mut dns: RxDnsClient,
+    mut pending_reqs: Vec<RxDnsReq>,
+    host: str,
+    port: u16,
+    now_ms: u64,
+) -> Option<std.sys.SocketAddr> {
+    let h = host.trim()
+    if h.is_empty() || h == "0.0.0.0" {
+        return .Some(std.sys.SocketAddr.unspecified(port))
+    }
+    if h == "::" {
+        return .Some(std.sys.SocketAddr.unspecified_v6(port))
+    }
+    if std.text.eq_ignore_ascii_case(h, "localhost") {
+        return .Some(std.sys.SocketAddr.localhost(port))
+    }
+    if (try std.sys.SocketAddr.parse_ip(h, port)) is .Ok(addr) {
+        return .Some(addr)
+    }
+    let key = "$h:$port"
+    if dns.cache.get_view(key) is .Some(ent) {
+        if now_ms < ent.expires_ms {
+            return .Some(ent.addr)
+        }
+    }
+    let already = match dns.in_flight.lookup(key) {
+        .Some(ts) => now_ms < ts + RX_DNS_INFLIGHT_STALE_MS,
+        .None => false,
+    }
+    if !already {
+        pending_reqs.push(RxDnsReq { host: h.clone(), port })
+        dns.in_flight.insert(key, now_ms)
+    }
+    .None
+}
+
+/// Invalidates cached DNS entries for `host` (e.g. after peer disconnect so restarted Kubernetes
+/// pods pick up their new pod IP asynchronously on reconnect).
+priv fn rx_dns_invalidate_host(mut dns: RxDnsClient, host: str) {
+    let h = host.trim()
+    let prefix = "$h:"
+    let keys = dns.cache.keys()
+    for i in 0u64..keys.len() {
+        if keys[i].starts_with(prefix) {
+            let _ = dns.cache.remove(keys[i])
+        }
+    }
+}
+
+/// Drains completed async DNS results into `dns.cache`, returning resolved hostnames for immediate
+/// peer reconnect wakeup.
+priv fn rx_dns_drain_results(
+    mut dns: RxDnsClient,
+    res_ch: std.sync.Channel<RxDnsRes>,
+    now_ms: u64,
+) -> Vec<str> {
+    let resolved_hosts: Vec<str> = []
+    loop {
+        let .Ok(res) = std.sync.Channel.try_recv(res_ch) else { break }
+        let key = "${res.host}:${res.port}"
+        let _ = dns.in_flight.remove(key)
+        if res.addr is .Some(addr) {
+            dns.cache.insert(key, RxDnsCacheEntry { addr, expires_ms: now_ms + RX_DNS_CACHE_TTL_MS })
+            resolved_hosts.push(res.host)
+        }
+    }
+    resolved_hosts
+}
+
+/// Drains completed async DNS results and immediately retries any disconnected peer matching
+/// a newly resolved hostname (zero blocking `getaddrinfo` on reactor).
+priv fn rx_cluster_drain_dns_done(
+    mut st: RxClusterState,
+    mut poll: std.sys.Poller,
+    opt_tune_ring: Option<std.sys.Uring>,
+    dns_res_ch: std.sync.Channel<RxDnsRes>,
+    now_ms: u64,
+) needs { std.sys.Poll, std.sys.Net, std.sys.Dns, OpenSslTls } {
+    let hosts = rx_dns_drain_results(mut st.dns, dns_res_ch, now_ms)
+    if hosts.is_empty() || st.draining {
+        return
+    }
+    let pids = st.peers.keys()
+    for pi in 0u64..pids.len() {
+        let pid = pids[pi]
+        let wants = match st.peers.get_view(pid) {
+            .Some(pv) => {
+                if pv.state != RxPeerState.Disconnected {
+                    false
+                } else {
+                    let ph = pv.spec.host.trim()
+                    for hi in 0u64..hosts.len() {
+                        if hosts[hi] == ph {
+                            break true
+                        }
+                    } else {
+                        false
+                    }
+                }
+            },
+            .None => false,
+        }
+        if wants {
+            if st.peers.remove(pid) is .Some(p_raw) {
+                let p = move p_raw
+                p.next_retry_ms = 0u64
+                let nonce = rx_next_bus_auth_nonce(mut st)
+                let became_connected = rx_peer_try_connect(
+                    mut poll,
+                    opt_tune_ring,
+                    st.cluster_tls_cli_ctx,
+                    mut st.dns,
+                    mut st.pending_dns_reqs,
+                    mut p,
+                    st.core_id.to_u16(),
+                    now_ms,
+                    st.limits.cluster_secret,
+                    st.self_node_id,
+                    nonce,
+                    rx_cluster_should_send_hello(st),
+                )
+                st.peers.insert(pid, move p)
+                if became_connected {
+                    st.node.placement.on_pod_recovered(pid)
+                    rx_cluster_gossip_mesh_to_peer(mut st, mut poll, opt_tune_ring, pid, now_ms)
+                }
+            }
+        }
+    }
+}

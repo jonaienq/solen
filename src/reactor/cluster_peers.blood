@@ -340,7 +340,19 @@ priv struct RxClusterState {
     last_s3_backup_ms: u64
     last_wal_recovery_ms: u64
     node: SolenNode
-    wal: WalStore
+    wal_client: RxWalClient
+    snap_mgr: RxSnapMgr
+    dns: RxDnsClient
+    pending_disk_jobs: Vec<RxDiskJob>
+    pending_dns_reqs: Vec<RxDnsReq>
+    disk_free_bytes: Shared<Atomic<u64>>
+    next_disk_req_id: u64
+    rdb_waiters: Map<u64, RxS3ExplicitWaiter>
+    rdb_gather_conn_id: Option<u64> = .None
+    save_waiters: Vec<RxS3ExplicitWaiter>
+    rdbload_waiters: Vec<RxClusterRdbloadWaiter> = []
+    released_vsr: Vec<vsr.Effect>
+    received_snap_in_flight: Vec<u16>
     write_batcher: GroupWriteBatcher
     clients: Map<u64, RxClusterClientConn>
     metrics_conns: Map<u64, RxMetricsConn>
@@ -856,6 +868,8 @@ priv fn rx_peer_try_connect(
     mut poll: std.sys.Poller,
     opt_tune_ring: Option<std.sys.Uring>,
     cluster_tls_cli: Option<TlsClientCtx>,
+    mut dns: RxDnsClient,
+    mut pending_dns_reqs: Vec<RxDnsReq>,
     mut p: RxPeerConn,
     core_port_off: u16,
     now_ms: u64,
@@ -863,11 +877,17 @@ priv fn rx_peer_try_connect(
     self_node_id: u16,
     auth_nonce: u64,
     send_hello: bool,
-) -> bool needs { std.sys.Poll, std.sys.Net, std.sys.Dns, OpenSslTls } {
+) -> bool needs { std.sys.Poll, std.sys.Net, OpenSslTls } {
     if p.state != RxPeerState.Disconnected || now_ms < p.next_retry_ms {
         return false
     }
-    let .Some(addr) = rx_resolve_addr(p.spec.host, p.spec.cluster_port + core_port_off) else {
+    let .Some(addr) = rx_dns_resolve_nonblocking(
+        mut dns,
+        mut pending_dns_reqs,
+        p.spec.host,
+        p.spec.cluster_port + core_port_off,
+        now_ms,
+    ) else {
         rx_peer_schedule_retry(mut p, now_ms)
         return false
     }
@@ -1064,13 +1084,17 @@ priv fn rx_cluster_gossip_mesh_to_peer(
             continue
         }
         let grp = st.node.vsr_node.groups[g]
-        let ok_gossip_cfg = (grp.retired && grp.config_epoch > 0u64)
-            || (!grp.retired && (grp.status is .Normal) && (grp.config_epoch > 0u64 || grp.is_primary()))
+        let ok_gossip_cfg = !rx_wal_client_group_has_unsynced_view_cfg(st.wal_client, st.node, g.to_u16())
+            && ((grp.retired && grp.config_epoch > 0u64)
+                || (!grp.retired
+                    && !(grp.status is .Recovering)
+                    && (grp.config_epoch > 0u64 || ((grp.status is .Normal) && grp.is_primary()))))
         if ok_gossip_cfg {
+            let safe_view = rx_group_config_advertised_view(grp)
             let frame = BusFrame.GroupConfig {
                 group_id: g.to_u16(),
                 config_epoch: grp.config_epoch,
-                view: grp.view,
+                view: safe_view,
                 commit_op: grp.commit_op,
                 cp_checksum: grp.last_committed_checksum,
                 voters: grp.voters.clone(),
@@ -1157,13 +1181,17 @@ priv fn rx_cluster_gossip_mesh_to_inbound(mut st: RxClusterState, inbound_id: u6
             continue
         }
         let grp = st.node.vsr_node.groups[g]
-        let ok_gossip_cfg = (grp.retired && grp.config_epoch > 0u64)
-            || (!grp.retired && (grp.status is .Normal) && (grp.config_epoch > 0u64 || grp.is_primary()))
+        let ok_gossip_cfg = !rx_wal_client_group_has_unsynced_view_cfg(st.wal_client, st.node, g.to_u16())
+            && ((grp.retired && grp.config_epoch > 0u64)
+                || (!grp.retired
+                    && !(grp.status is .Recovering)
+                    && (grp.config_epoch > 0u64 || ((grp.status is .Normal) && grp.is_primary()))))
         if ok_gossip_cfg {
+            let safe_view = rx_group_config_advertised_view(grp)
             let frame = BusFrame.GroupConfig {
                 group_id: g.to_u16(),
                 config_epoch: grp.config_epoch,
-                view: grp.view,
+                view: safe_view,
                 commit_op: grp.commit_op,
                 cp_checksum: grp.last_committed_checksum,
                 voters: grp.voters.clone(),
@@ -1231,6 +1259,7 @@ priv fn rx_cluster_on_inbound_peer_identified(
         if st.peers.remove(nid) is .Some(p_raw) {
             let p = move p_raw
             let _ = rx_peer_disconnect(mut poll, mut p, now_ms)
+            rx_dns_invalidate_host(mut st.dns, p.spec.host)
             p.next_retry_ms = 0u64
             p.last_inb_reset_ms = now_ms
             let became_connected: bool = false
@@ -1239,6 +1268,8 @@ priv fn rx_cluster_on_inbound_peer_identified(
                 mut poll,
                 opt_tune_ring,
                 st.cluster_tls_cli_ctx,
+                mut st.dns,
+                mut st.pending_dns_reqs,
                 mut p,
                 st.core_id.to_u16(),
                 now_ms,
@@ -1284,6 +1315,8 @@ priv fn rx_cluster_peer_watchdog_tick(
                     mut poll,
                     opt_tune_ring,
                     st.cluster_tls_cli_ctx,
+                    mut st.dns,
+                    mut st.pending_dns_reqs,
                     mut p,
                     core_port_off,
                     now_ms,
@@ -1299,6 +1332,7 @@ priv fn rx_cluster_peer_watchdog_tick(
                 && now_ms >= p.connect_start_ms + RX_PEER_CONNECT_TIMEOUT_MS
             {
                 let _ = rx_peer_disconnect(mut poll, mut p, now_ms)
+                rx_dns_invalidate_host(mut st.dns, p.spec.host)
                 dead_peers.push(pid)
             } else if p.state == RxPeerState.Connected {
                 if !p.tls_ready
@@ -1306,6 +1340,7 @@ priv fn rx_cluster_peer_watchdog_tick(
                     && now_ms >= p.connected_at_ms + RX_PEER_PONG_TIMEOUT_MS
                 {
                     let _ = rx_peer_disconnect(mut poll, mut p, now_ms)
+                    rx_dns_invalidate_host(mut st.dns, p.spec.host)
                     dead_peers.push(pid)
                     crashed_now = true
                 } else if p.tls_ready {
@@ -1316,6 +1351,7 @@ priv fn rx_cluster_peer_watchdog_tick(
                     }
                     if p.connected_at_ms > 0u64 && now_ms >= alive_ref + RX_PEER_PONG_TIMEOUT_MS {
                         let _ = rx_peer_disconnect(mut poll, mut p, now_ms)
+                        rx_dns_invalidate_host(mut st.dns, p.spec.host)
                         dead_peers.push(pid)
                         crashed_now = true
                     } else if p.last_ping_sent_ms == 0u64
@@ -1349,6 +1385,148 @@ priv fn rx_cluster_peer_watchdog_tick(
 
 /// Lightweight 2-second cluster anti-entropy gossip & placement self-heal (0% hot-path cost)
 /// ensuring restarted or retired pods always converge to authoritative active peers and primaries.
+/// N1 sender view selector: advertise `grp.view` in `Normal`, else established `grp.log_view`
+/// (NEVER an unconfirmed `ViewChange` `disk_view` promise).
+priv fn rx_group_config_advertised_view(grp: vsr.Replica) -> u64 {
+    if grp.status is .Normal { grp.view } else { grp.log_view }
+}
+
+/// N1 + P1-1 safety wrapper around `vsr.Replica.install_membership` for higher-epoch `GroupConfig`:
+/// - Never truncates prepared entries above `commit_op` on `GroupConfig` (Vanlightly Defects #1/#2:
+///   during normal reconfiguration, backups hold the prepared ops + `Reconfig` entry in their ring
+///   before `Commit` arrives; truncating them destroys committed entries across a quorum!).
+/// - Instead, whenever a continuing multi-node voter retains an uncommitted suffix (`op > commit_op`),
+///   keeps `ring` intact, marks `node.unverified_suffix[gidx] = true`, stays in `ViewChange` without
+///   bumping `view`/`disk_view` when `max(prev_view, prev_disk_view) < view`, and immediately requests
+///   `GetState(from_op = commit_op)` so `NewState`/`StartView` verifies the hash chain via
+///   `install_view_log(..., keep_local = false)` before committing or discarding any suffix.
+/// - Never inflates `log_view` above local log/snapshot support, and never wakes a lagging or
+///   freshly-joining multi-node voter up as an unelected `Normal` primary (N1).
+priv fn rx_cluster_apply_higher_epoch_membership(
+    mut node: SolenNode,
+    gidx: u64,
+    config_epoch: u64,
+    move voters: Vec<u16>,
+    view: u64,
+    now_ms: u64,
+    mut raw_fx: Vec<vsr.Effect>,
+) {
+    if gidx >= node.vsr_node.groups.len() {
+        return
+    }
+    let prev_view = node.vsr_node.groups[gidx].view
+    let prev_log_view = node.vsr_node.groups[gidx].log_view
+    let prev_disk_view = node.vsr_node.groups[gidx].disk_view
+    let prev_tip = if node.vsr_node.groups[gidx].max_buffered_op > node.vsr_node.groups[gidx].op {
+        node.vsr_node.groups[gidx].max_buffered_op
+    } else {
+        node.vsr_node.groups[gidx].op
+    }
+    let had_uncommitted = !node.vsr_node.groups[gidx].retired
+        && prev_tip > node.vsr_node.groups[gidx].commit_op
+    let install_view = if had_uncommitted && prev_view < view && prev_disk_view < view {
+        prev_view
+    } else {
+        view
+    }
+    let _ = node.vsr_node.groups[gidx].install_membership(
+        config_epoch,
+        move voters,
+        install_view,
+        0u64,
+        0u64,
+        0u64,
+        now_ms,
+        mut raw_fx,
+    )
+    if node.vsr_node.groups[gidx].retired {
+        if gidx < node.unverified_suffix_since_ms.len() {
+            node.unverified_suffix_since_ms[gidx] = 0u64
+        }
+        return
+    }
+    let max_supported_lv = if node.vsr_node.groups[gidx].checkpoint_view > prev_log_view {
+        node.vsr_node.groups[gidx].checkpoint_view
+    } else {
+        prev_log_view
+    }
+    if node.vsr_node.groups[gidx].log_view > max_supported_lv {
+        node.vsr_node.groups[gidx].log_view = max_supported_lv
+    }
+    let n_v = node.vsr_node.groups[gidx].config.cluster_size
+    let post_tip = if node.vsr_node.groups[gidx].max_buffered_op > node.vsr_node.groups[gidx].op {
+        node.vsr_node.groups[gidx].max_buffered_op
+    } else {
+        node.vsr_node.groups[gidx].op
+    }
+    if had_uncommitted
+        && post_tip > node.vsr_node.groups[gidx].commit_op
+        && n_v > 1u8
+    {
+        if gidx < node.unverified_suffix_since_ms.len() {
+            node.unverified_suffix_since_ms[gidx] = if now_ms == 0u64 { 1u64 } else { now_ms }
+        }
+        let gid = node.vsr_node.groups[gidx].config.group_id
+        let my_rep = node.vsr_node.groups[gidx].config.replica_id
+        // `install_membership` already reset `lease_valid_until_ms`, `svc_votes_mask`,
+        // `dvc_received_mask`, `dvc_quorum_won`, and `vc_backoff_shift`; parking in `ViewChange`
+        // prevents normal primary writes and ensures `NewState` runs `install_view_log(..., false)`.
+        node.vsr_node.groups[gidx].status = vsr.ReplicaStatus.ViewChange
+        let target_p = vsr.primary_for_view(gid, view, n_v)
+        // P0-A: Only send `GetState` when `target_p` is another voter; if `view` maps to self,
+        // stay in `ViewChange` and let normal election resolve it (never pull from a non-primary!).
+        if target_p != my_rep {
+            let gs_view = if node.vsr_node.groups[gidx].view <= view {
+                node.vsr_node.groups[gidx].view
+            } else {
+                view
+            }
+            raw_fx.push(vsr.Effect.Send {
+                to: target_p,
+                msg: vsr.Message.GetState {
+                    group_id: gid,
+                    view: gs_view,
+                    from: my_rep,
+                    from_op: node.vsr_node.groups[gidx].commit_op,
+                },
+            })
+        }
+        return
+    }
+    if gidx < node.unverified_suffix_since_ms.len() {
+        node.unverified_suffix_since_ms[gidx] = 0u64
+    }
+    if n_v > 1u8
+        && (node.vsr_node.groups[gidx].status is .Normal)
+        && node.vsr_node.groups[gidx].is_primary()
+    {
+        let tgt_rep = (node.vsr_node.groups[gidx].config.replica_id + 1u8) % n_v
+        let _ = node.vsr_node.groups[gidx].transfer_leadership(tgt_rep, now_ms, mut raw_fx)
+    }
+}
+
+/// Keeps `placement.primary_node` pointed at `GroupConfig.view`'s primary while a continuing voter
+/// is parked verifying an uncommitted suffix, and returns the physical primary node id for `view`.
+priv fn rx_cluster_group_config_primary_for_view(
+    mut st: RxClusterState,
+    group_id: u16,
+    gidx: u64,
+    view: u64,
+    voters: [u16],
+) -> u16 {
+    let p_idx = vsr.primary_for_view(group_id, view, voters.len().to_u8()).to_u64()
+    let p_nid = if p_idx < voters.len() { voters[p_idx] } else { voters[0u64] }
+    if !st.node.vsr_node.groups[gidx].retired
+        && gidx < st.node.unverified_suffix_since_ms.len()
+        && st.node.unverified_suffix_since_ms[gidx] > 0u64
+        && gidx < st.node.placement.groups.len()
+    {
+        st.node.placement.groups[gidx].primary_node = p_nid
+        rx_cluster_sync_sibling_placement(mut st, group_id)
+    }
+    p_nid
+}
+
 priv fn rx_cluster_gossip_tick(
     mut st: RxClusterState,
     mut poll: std.sys.Poller,
@@ -1468,11 +1646,16 @@ priv fn rx_cluster_gossip_tick(
                 continue
             }
             let grp = st.node.vsr_node.groups[g]
-            if !grp.retired && (grp.status is .Normal) && grp.is_primary() {
+            if !rx_wal_client_group_has_unsynced_view_cfg(st.wal_client, st.node, g.to_u16())
+                && !grp.retired
+                && !(grp.status is .Recovering)
+                && (((grp.status is .Normal) && grp.is_primary()) || (!(grp.status is .Normal) && grp.config_epoch > 0u64))
+            {
+                let safe_view = rx_group_config_advertised_view(grp)
                 let frame = BusFrame.GroupConfig {
                     group_id: g.to_u16(),
                     config_epoch: grp.config_epoch,
-                    view: grp.view,
+                    view: safe_view,
                     commit_op: grp.commit_op,
                     cp_checksum: grp.last_committed_checksum,
                     voters: grp.voters.clone(),
@@ -1504,6 +1687,8 @@ priv fn rx_enqueue_peer_vsr_frame(
             mut poll,
             opt_tune_ring,
             st.cluster_tls_cli_ctx,
+            mut st.dns,
+            mut st.pending_dns_reqs,
             mut p,
             st.core_id.to_u16(),
             now_ms,
@@ -1546,6 +1731,8 @@ priv fn rx_enqueue_peer_add_frame(
             mut poll,
             opt_tune_ring,
             st.cluster_tls_cli_ctx,
+            mut st.dns,
+            mut st.pending_dns_reqs,
             mut p,
             st.core_id.to_u16(),
             now_ms,
@@ -1600,6 +1787,8 @@ priv fn rx_enqueue_peer_proxy_frame(
             mut poll,
             opt_tune_ring,
             st.cluster_tls_cli_ctx,
+            mut st.dns,
+            mut st.pending_dns_reqs,
             mut p,
             st.core_id.to_u16(),
             now_ms,
@@ -1699,6 +1888,7 @@ priv fn rx_cluster_flush_all_peers(
             p.tls_want_read = want_r
             if !ok_w || !rx_peer_update_watch(mut poll, mut p) {
                 let _ = rx_peer_disconnect(mut poll, mut p, now_ms)
+                rx_dns_invalidate_host(mut st.dns, p.spec.host)
                 dead_peers.push(pid)
             }
         }
@@ -1739,6 +1929,7 @@ priv fn rx_cluster_flush_all_peers(
                     }
                 } else if retry.len() >= 256u64 {
                     let _ = rx_peer_disconnect(mut poll, mut p, now_ms)
+                    rx_dns_invalidate_host(mut st.dns, p.spec.host)
                     drop_sat = true
                 } else {
                     retry.push((pid, vcid))
@@ -1775,6 +1966,7 @@ priv fn rx_cluster_flush_all_peers(
                 p.tls_want_read = want_r
                 if !ok_w || !rx_peer_update_watch(mut poll, mut p) {
                     let _ = rx_peer_disconnect(mut poll, mut p, now_ms)
+                    rx_dns_invalidate_host(mut st.dns, p.spec.host)
                     dead_peers.push(pid)
                 }
             }
@@ -1988,7 +2180,7 @@ priv fn rx_cluster_sync_wal_io_failed(
     mut vsr_effects: Vec<vsr.Effect>,
 ) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Stdio, OpenSslTls } {
     let was_failed = st.wal_io_failed
-    let now_failed = rx_wal_check_io_err(mut st.wal, mut st.wal_io_failed)
+    let now_failed = rx_wal_client_check_io_err(mut st.wal_client, mut st.wal_io_failed)
     if !was_failed && now_failed {
         std.sys.Stdio.eprintln("solen: WAL I/O failure detected — abdicating primary leadership and gating writes with MISCONF")
         let abd_fx: Vec<vsr.Effect> = []
@@ -2190,6 +2382,8 @@ priv fn rx_cluster_register_peer_inner(
                 mut poll,
                 opt_tune_ring,
                 st.cluster_tls_cli_ctx,
+                mut st.dns,
+                mut st.pending_dns_reqs,
                 mut p,
                 st.core_id.to_u16(),
                 now_ms,
@@ -2212,7 +2406,11 @@ priv fn rx_cluster_register_peer_inner(
                 continue
             }
             let grp = st.node.vsr_node.groups[g]
-            if !grp.retired && (grp.status is .Normal) && grp.is_primary() {
+            if !rx_wal_client_group_has_unsynced_view_cfg(st.wal_client, st.node, g.to_u16())
+                && !grp.retired
+                && (grp.status is .Normal)
+                && grp.is_primary()
+            {
                 let frame = BusFrame.GroupConfig {
                     group_id: g.to_u16(),
                     config_epoch: grp.config_epoch,
@@ -2263,11 +2461,11 @@ priv fn rx_cluster_broadcast_group_config(
         return
     }
     let grp = st.node.vsr_node.groups[gidx]
-    if grp.retired || !(grp.status is .Normal) {
+    if grp.retired || (grp.status is .Recovering) || rx_wal_client_group_has_unsynced_view_cfg(st.wal_client, st.node, group_id) {
         return
     }
     let ep = grp.config_epoch
-    let vw = grp.view
+    let vw = rx_group_config_advertised_view(grp)
     let cop = grp.commit_op
     let cck = grp.last_committed_checksum
     let vs = grp.voters.clone()

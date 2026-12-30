@@ -1792,10 +1792,13 @@ def test_scenario_4_codec_parity_json_guard_and_4c_rename(bin_path: str) -> None
                 assert c.cmd(*args) == 250
             assert c.cmd("ZEXPIRE", "big:zset", "600", "MEMBERS", "10", *[f"zm:{i:04d}" for i in range(10)]) == [1] * 10
 
-            # Snapshot -> SIGKILL -> restart!
+            # Snapshot -> SIGKILL -> restart! (BGSAVE is now truly asynchronous off-reactor.)
             bg = c.cmd("BGSAVE")
             assert isinstance(bg, str) and "Background saving" in bg
-            assert glob.glob(os.path.join(ddir, "node-0", "snap-g*.bin"))
+            t_bg = time.monotonic()
+            while not glob.glob(os.path.join(ddir, "node-0", "snap-g*.bin")):
+                assert time.monotonic() - t_bg < 10.0, "async BGSAVE did not commit snap-g*.bin within 10s"
+                time.sleep(0.05)
 
         kill_proc(proc, signal.SIGKILL)
         proc = spawn_codec()
@@ -3493,9 +3496,10 @@ def test_scenario_7_corrupt_snapshot_quarantine(bin_path: str) -> None:
             assert time.monotonic() - t_all20 < 10.0, "pod 2 did not reach DBSIZE=20"
             time.sleep(0.05)
 
-        # Clean stop pod 2, parse wal-000001.log, and corrupt an interior gid=0 record strictly AFTER
-        # the last gid=1 record and strictly BEFORE the final gid=0 record!
-        cl7c.stop_pod_clean(2)
+        # Kill pod 2 with SIGKILL (avoiding clean-drain leadership transfer writing a trailing
+        # `WAL_TAG_VIEW` for gid=1 after the gid=0 records), parse wal-000001.log, and corrupt an
+        # interior gid=0 record strictly AFTER the last gid=1 record and strictly BEFORE the final gid=0 record!
+        cl7c.kill_pod(2, signal.SIGKILL)
         node2_dir = os.path.join(cl7c.data_dirs[2], "node-2")
         wal2_path = os.path.join(node2_dir, "wal-000001.log")
         assert os.path.isfile(wal2_path), f"missing {wal2_path}"

@@ -1331,6 +1331,10 @@ priv struct RxClientConn {
     watched_mask: u8
     closing: bool
     is_blocked: bool
+    pending_wal_writes: u64
+    pending_bg_ops: u64
+    deferred_reply_tail: std.bytes.Bytes
+    closing_err_tail: std.bytes.Bytes = std.bytes.Bytes.new()
     last_active_ms: u64
     queued_cmds: std.VecDeque<RespCommand>
 }
@@ -1353,148 +1357,12 @@ priv fn rx_client_conn_new(fd: i32, conn_id: u64, now_ms: u64) -> RxClientConn {
         watched_mask: RX_WATCH_NONE,
         closing: false,
         is_blocked: false,
+        pending_wal_writes: 0u64,
+        pending_bg_ops: 0u64,
+        deferred_reply_tail: std.bytes.Bytes.new(),
         last_active_ms: now_ms,
         queued_cmds: std.VecDeque.new<RespCommand>(),
     }
-}
-
-/// Per-group WAL segment GC safe for multi-core (`cores > 1`) and scaled (`replicas > RF`) clusters:
-/// marks unowned/retired groups as `WAL_GROUP_RETIRED_CP` and active owned groups with their durable
-/// disk checkpoint op from `wal.disk_checkpoint_ops()`.
-priv fn rx_wal_gc_for_node(
-    mut wal: WalStore,
-    node: SolenNode,
-) needs { std.sys.Fs, std.sys.Stdio } {
-    if !wal.enabled {
-        return
-    }
-    let disk_cps = wal.disk_checkpoint_ops()
-    let ng = node.vsr_node.groups.len()
-    let min_cp_by_group: Vec<u64> = Vec.with_capacity<u64>(ng)
-    for g in 0u64..ng {
-        if !node.owns_group(g) || node.vsr_node.groups[g].retired {
-            min_cp_by_group.push(WAL_GROUP_RETIRED_CP)
-        } else if g < disk_cps.len() {
-            min_cp_by_group.push(disk_cps[g])
-        } else {
-            min_cp_by_group.push(0u64)
-        }
-    }
-    match try wal.gc_segments_for_groups(min_cp_by_group.view_of()) {
-        .Ok(del) => {
-            if del > 0u64 {
-                std.sys.Stdio.eprintln("solen: WAL GC removed $del obsolete segments")
-            }
-        },
-        .Err(e) => std.sys.Stdio.eprintln("solen: WAL segment GC failed: $e"),
-    }
-}
-
-/// Persists an `"ASNP"` v3 WAL snapshot for `group_id`, embedding the reserved Group 0
-/// cluster-wide admin-state sentinel (`eng_admin_meta_key()`) when `group_id == 0` so ACL/CONFIG/FUNCTION
-/// state survives WAL compaction and S3 cold-start restores without leaking into live `DashTable`.
-priv fn rx_wal_persist_group_snapshot_v3_inner(
-    mut wal: WalStore,
-    mut node: SolenNode,
-    group_id: u16,
-    now_ms: u64,
-    write_meta: bool,
-) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let injected_admin = group_id == 0u16
-        && 0u64 < node.stores.len()
-        && node.admin_epoch > 0u64
-    let sentinel: Vec<u8> = if injected_admin { eng_admin_meta_key() } else { [] }
-    let sh: u64 = 0u64
-    if injected_admin {
-        let admin_blob = node.encode_admin_state()
-        let admin_val = CompactVal.from_string_bytes(move admin_blob)
-        let vb = admin_val.approx_bytes()
-        sh = hash_key(sentinel.view_of())
-        let meta = EntryMeta { expire_at_ms: NO_EXPIRE, slot: 0u16, val_type: ValueType.String }
-        if node.stores[0u64].table.put(sentinel.clone(), sh, meta, move admin_val, vb) is .Some(old_v) {
-            node.stores[0u64].table.sub_bytes(old_v.approx_bytes())
-        }
-    }
-    let res = if write_meta {
-        try wal.persist_group_snapshot_v3(mut node, group_id, now_ms)
-    } else {
-        try wal.persist_group_snapshot_v3_no_meta(mut node, group_id, now_ms)
-    }
-    if injected_admin {
-        if node.stores[0u64].table.locate(sentinel.view_of(), sh) is .Some(loc) {
-            if node.stores[0u64].table.remove_at(loc.0, loc.1, loc.2, 0u64) is .Some(rm) {
-                node.stores[0u64].table.sub_bytes(rm.2.approx_bytes())
-            }
-        }
-    }
-    match res {
-        .Ok(_) => {},
-        .Err(e) => fail e,
-    }
-}
-
-priv fn rx_wal_persist_group_snapshot_v3(
-    mut wal: WalStore,
-    mut node: SolenNode,
-    group_id: u16,
-    now_ms: u64,
-) needs { std.sys.Fs } fails { std.sys.IoError } {
-    rx_wal_persist_group_snapshot_v3_inner(mut wal, mut node, group_id, now_ms, true)?
-}
-
-priv fn rx_wal_persist_group_snapshot_v3_no_meta(
-    mut wal: WalStore,
-    mut node: SolenNode,
-    group_id: u16,
-    now_ms: u64,
-) needs { std.sys.Fs } fails { std.sys.IoError } {
-    rx_wal_persist_group_snapshot_v3_inner(mut wal, mut node, group_id, now_ms, false)?
-}
-
-/// Flushes owned-group `"ASNP"` v3 streaming snapshots, persists ping-pong superblocks ONCE for
-/// the batch, and runs per-group WAL GC whenever `SAVE`/`BGSAVE` requested a snapshot.
-priv fn rx_wal_flush_save_and_gc(
-    mut wal: WalStore,
-    mut node: SolenNode,
-    now_ms: u64,
-) needs { std.sys.Fs, std.sys.Stdio } {
-    if !node.take_save_requested() {
-        return
-    }
-    if !wal.enabled {
-        return
-    }
-    let ng = node.vsr_node.groups.len()
-    let any_ok: bool = false
-    for g in 0u64..ng {
-        if node.owns_group(g) && !node.vsr_node.groups[g].retired {
-            match try rx_wal_persist_group_snapshot_v3_no_meta(mut wal, mut node, g.to_u16(), now_ms) {
-                .Ok(_) => { any_ok = true },
-                .Err(e) => std.sys.Stdio.eprintln("solen: SAVE snapshot persist failed for group $g: $e"),
-            }
-        }
-    }
-    if any_ok {
-        match try wal.persist_meta(node) {
-            .Ok(_) => rx_wal_gc_for_node(mut wal, node),
-            .Err(e) => std.sys.Stdio.eprintln("solen: SAVE superblock persist failed: $e"),
-        }
-    }
-}
-
-/// Checks `wal.has_io_err()` / `wal.is_io_failed()`, logs any newly latched error via
-/// `wal.take_last_err()`, and latches `wal_io_failed`.
-priv fn rx_wal_check_io_err(
-    mut wal: WalStore,
-    mut wal_io_failed: bool,
-) -> bool needs { std.sys.Stdio } {
-    if wal.enabled && (wal.is_io_failed() || wal.has_io_err()) {
-        if wal.take_last_err() is .Some(msg) {
-            std.sys.Stdio.eprintln("solen: WAL I/O failure latched: $msg")
-        }
-        wal_io_failed = true
-    }
-    wal.enabled && wal_io_failed
 }
 
 priv fn rx_u64_atomic_load(handle: Shared<Atomic<u64>>) -> u64 {
@@ -1570,25 +1438,6 @@ priv fn rx_disk_stall_watchdog_loop(
     }
 }
 
-/// Latches `wal.mark_disk_stalled()` and `node.set_disk_stalled(true)` when the watchdog
-/// reports an active or unrecovered disk stall (`stall_state >= 1`). Once recovery succeeds
-/// and clears `stall_state = 0`, subsequent ticks with `sync_watch == 0` will NOT re-latch.
-priv fn rx_sync_disk_stall_latch(
-    mut wal: WalStore,
-    mut node: SolenNode,
-    stall_state: Shared<Atomic<u64>>,
-    sync_watch: Shared<Atomic<u64>>,
-) {
-    if !wal.enabled {
-        return
-    }
-    let ss = rx_u64_atomic_load(stall_state)
-    if ss >= 1u64 && !wal.is_disk_stalled() && (wal_sync_watch_load(sync_watch) != 0u64 || !wal.is_io_failed()) {
-        wal.mark_disk_stalled()
-        node.set_disk_stalled(true)
-    }
-}
-
 /// Returns `true` when a periodic snapshot/WAL-GC or S3 backup with `interval_secs` is due.
 /// Under tick-lag shedding (`shed_elastic == true`), defers only up to `2 * interval_secs`
 /// so periodic snapshots, WAL GC, and S3 backups are never starved indefinitely.
@@ -1616,126 +1465,3 @@ priv fn rx_periodic_due(
     now_ms - last_ms >= hard_interval_ms
 }
 
-/// Periodic 5-second disk-space/health auto-recovery probe when `wal_io_failed` or `disk_stalled`
-/// is latched. Verifies durable write+sync+unlink headroom, re-establishes `.solen-ballast` (when
-/// configured), retries any buffered WAL flush, resets `stall_state = 0`, and clears both
-/// `wal_io_failed` and `node.disk_stalled` so the pod heals without a restart.
-/// Any pending WAL operations flushed during recovery are delivered to `node.on_wal_written`
-/// (populating `out_vsr` and `completed`) so no previously stalled op ever hangs after recovery.
-priv fn rx_wal_try_auto_recover(
-    mut wal: WalStore,
-    mut node: SolenNode,
-    mut wal_io_failed: bool,
-    ballast_bytes: u64,
-    sync_watch: Shared<Atomic<u64>>,
-    stall_state: Shared<Atomic<u64>>,
-    now_ms: u64,
-    mut out_vsr: Vec<vsr.Effect>,
-    mut completed: Vec<CompletedReply>,
-) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, OpenSslTls } {
-    if !wal.enabled || (!wal_io_failed && !wal.is_disk_stalled()) {
-        return false
-    }
-    let was_stalled = wal.is_disk_stalled() || node.disk_stalled
-    let probe_path = "${wal.wal_dir}/.solen-space-probe"
-    let probe_bytes = std.bytes.Bytes.zeroed(4096u64)
-    let probe_ok: bool = try {
-        std.sys.Fs.write_durable(probe_path, probe_bytes.view_of(), std.os.SyncMode.Ordered)?
-        std.sys.Fs.remove(probe_path)?
-        true
-    } catch {
-        std.sys.IoError { .. } => {
-            let _ = try {
-                std.sys.Fs.remove(probe_path)?
-                true
-            } catch {
-                std.sys.IoError { .. } => false,
-            }
-            false
-        },
-    }
-    if !probe_ok {
-        return false
-    }
-    if ballast_bytes > 0u64 {
-        // Best-effort 5%-capped ballast restoration (matching boot semantics in `open_with_ballast`)
-        // so recovery on small volumes never loops on an uncapped ballast allocation.
-        match try wal.ensure_ballast_capped(ballast_bytes) {
-            .Ok(_) => {},
-            .Err(e) => std.sys.Stdio.eprintln("solen: warning: best-effort WAL ballast re-arm skipped during recovery: $e"),
-        }
-    }
-    // Clear stall_state before tracked flush so a fresh stall during flush re-trips it.
-    // Call `flush_sync_tracked` unconditionally (even when `write_buf` is empty) so any
-    // `(gid, op)` pairs stranded in `pending_ops` after a failed segment rotation are delivered.
-    rx_u64_atomic_store(stall_state, 0u64)
-    wal.clear_io_failed()
-    let synced_opt: Option<Vec<(u16, u64)>> = try {
-        .Some(wal.flush_sync_tracked(sync_watch)?)
-    } catch {
-        std.sys.IoError { .. } => .None,
-    }
-    let .Some(synced) = move synced_opt else {
-        if was_stalled {
-            wal.mark_disk_stalled()
-            rx_u64_atomic_store(stall_state, 1u64)
-        }
-        wal_io_failed = true
-        return false
-    }
-    if wal.durability == DurabilityMode.QuorumDurable && !synced.is_empty() {
-        for pair in move synced {
-            let (gid, op) = pair
-            let sub_fx: Vec<vsr.Effect> = []
-            node.on_wal_written(gid, op, now_ms, mut sub_fx, mut completed)
-            let gidx = gid.to_u64()
-            if gidx < node.vsr_node.groups.len() {
-                wal.record_commit(gid, node.vsr_node.groups[gidx].commit_op)
-            }
-            for s in move sub_fx {
-                out_vsr.push(move s)
-            }
-        }
-        if wal.has_pending() {
-            let cw_ok: bool = try {
-                let _ = wal.flush_sync_tracked(sync_watch)?
-                true
-            } catch {
-                std.sys.IoError { .. } => false,
-            }
-            if !cw_ok {
-                if was_stalled {
-                    wal.mark_disk_stalled()
-                    rx_u64_atomic_store(stall_state, 1u64)
-                }
-                wal_io_failed = true
-                return false
-            }
-        }
-    }
-    let meta_ok: bool = try {
-        wal.persist_meta(node)?
-        true
-    } catch {
-        std.sys.IoError { .. } => false,
-    }
-    if !meta_ok {
-        if was_stalled {
-            wal.mark_disk_stalled()
-            rx_u64_atomic_store(stall_state, 1u64)
-        }
-        wal_io_failed = true
-        return false
-    }
-    if rx_u64_atomic_load(stall_state) >= 1u64 {
-        wal.mark_disk_stalled()
-        node.set_disk_stalled(true)
-        wal_io_failed = true
-        return false
-    }
-    wal.clear_io_failed()
-    node.set_disk_stalled(false)
-    wal_io_failed = false
-    std.sys.Stdio.eprintln("solen: disk health recovered — cleared WAL I/O failure and disk_stalled state automatically")
-    true
-}

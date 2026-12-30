@@ -622,6 +622,58 @@ def run_standalone_profile(
 
 
 # ---------------------------------------------------------------------------
+def detect_fs_info(path: str) -> Dict[str, str]:
+    """Detects mount source, filesystem type, and mount target for `path` (fail-closed tmpfs guard)."""
+    os.makedirs(path, exist_ok=True)
+    fstype = "unknown"
+    source = "unknown"
+    target = "unknown"
+    if platform.system() == "Linux":
+        r = run(["findmnt", "-no", "SOURCE,FSTYPE,TARGET", "-T", path], check=False, capture=True)
+        if r.returncode == 0 and r.stdout.strip():
+            parts = r.stdout.strip().split(None, 2)
+            if len(parts) >= 3:
+                source, fstype, target = parts[0], parts[1], parts[2]
+        if fstype == "unknown":
+            r2 = run(["stat", "-f", "-c", "%T", path], check=False, capture=True)
+            if r2.returncode == 0 and r2.stdout.strip():
+                fstype = r2.stdout.strip().lower()
+    else:
+        r = run(["df", "-T", path], check=False, capture=True)
+        if r.returncode == 0:
+            lines = [ln for ln in r.stdout.splitlines() if ln.strip()]
+            if len(lines) >= 2:
+                parts = lines[-1].split()
+                if len(parts) >= 2:
+                    source, fstype = parts[0], parts[1]
+        if fstype == "unknown":
+            r2 = run(["df", "-h", path], check=False, capture=True)
+            if r2.returncode == 0:
+                lines = [ln for ln in r2.stdout.splitlines() if ln.strip()]
+                if len(lines) >= 2:
+                    parts = lines[-1].split()
+                    source = parts[0]
+                    target = parts[-1]
+                    fstype = "apfs" if platform.system() == "Darwin" else "unknown"
+    return {
+        "data_root": os.path.abspath(path),
+        "fstype": fstype,
+        "mount_source": source,
+        "mount_target": target,
+    }
+
+
+def require_real_disk(data_root: str, allow_tmpfs: bool, label: str) -> Dict[str, str]:
+    info = detect_fs_info(data_root)
+    if not allow_tmpfs and info["fstype"].lower() in ("tmpfs", "ramfs", "devtmpfs", "unknown", ""):
+        raise RuntimeError(
+            f"REFUSING to benchmark disk-backed mode '{label}' on unverified/memory filesystem "
+            f"({info['fstype']} at {info['data_root']}). Pass --data-root on a real disk "
+            f"(e.g. $HOME/.cache/solen-bench) or explicitly pass --allow-tmpfs."
+        )
+    return info
+
+
 # Cluster / HA Mode Matrix (Solen, Redis Cluster, Valkey Cluster, Dragonfly)
 # ---------------------------------------------------------------------------
 
@@ -633,15 +685,26 @@ def measure_solen_cluster_config(
     proxy_redirects: bool,
     use_hmac: bool,
     repeats: int,
+    data_root: str,
+    allow_tmpfs: bool = False,
 ) -> Dict[str, Any]:
     base_c = 17479
     base_b = 27479
     peers = ",".join(f"{i}=127.0.0.1:{base_c + i}:{base_b + i * 10}" for i in range(3))
-    work = tempfile.mkdtemp(prefix=f"bsvc-solen-{durability}-{cores_per_pod}c-")
+    label = f"solen-3pod-{durability}-{cores_per_pod}c-{'proxy' if proxy_redirects else 'direct'}"
+    fs_info = (
+        require_real_disk(data_root, allow_tmpfs, label)
+        if durability != "quorum-ram"
+        else detect_fs_info(data_root)
+    )
+    work = tempfile.mkdtemp(prefix=f"bsvc-solen-{durability}-{cores_per_pod}c-", dir=data_root)
     names = [f"bsvc-solen-p{i}" for i in range(3)]
     stop_containers(names)
-    label = f"solen-3pod-{durability}-{cores_per_pod}c-{'proxy' if proxy_redirects else 'direct'}"
-    print(f"\n==> [{label}] starting 3-pod RF=3 Solen cluster (hmac={use_hmac})...", flush=True)
+    print(
+        f"\n==> [{label}] starting 3-pod RF=3 Solen cluster (hmac={use_hmac}, "
+        f"fs={fs_info['fstype']} on {fs_info['mount_source']} @ {work})...",
+        flush=True,
+    )
     try:
         procs = []
         for i in range(3):
@@ -754,10 +817,16 @@ def measure_solen_cluster_config(
         for i in range(3):
             r = run(["docker", "exec", client_container, "valkey-cli", "-p", str(base_c + i), "DBSIZE"], check=False, capture=True)
             dbsizes.append(r.stdout.strip())
+        dur_sem = (
+            "synchronous_quorum_fdatasync"
+            if durability == "quorum-durable"
+            else ("synchronous_quorum_ram_wal_1s" if durability == "quorum-ram-wal" else "synchronous_quorum_ram")
+        )
         return {
             "engine": "solen",
             "topology": f"3 pods RF=3 Multi-VSR+ synchronous quorum ({durability}, {cores_per_pod}c/pod, {'proxy' if proxy_redirects else 'cluster-aware direct'}, HMAC={'on' if use_hmac else 'off'})",
-            "durability_semantics": "synchronous_quorum_fdatasync" if durability == "quorum-durable" else "synchronous_quorum_ram",
+            "durability_semantics": dur_sem,
+            "storage": fs_info,
             "tag_ports": tag_ports,
             "post_dbsize_per_pod": dbsizes,
             **data,
@@ -776,16 +845,27 @@ def measure_redis_or_valkey_cluster_6pod(
     cli_bin: str,
     aof_everysec: bool,
     repeats: int,
+    data_root: str,
+    allow_tmpfs: bool = False,
 ) -> Dict[str, Any]:
     """Starts a real 6-pod (3 Masters + 3 Replicas) Redis/Valkey Cluster (1c/pod) and benchmarks 12-tag Core 6."""
     base_p = 17500 if engine == "redis" else 17600
     names = [f"bsvc-{engine}-c{i}" for i in range(6)]
-    work = tempfile.mkdtemp(prefix=f"bsvc-{engine}-cl-")
-    os.chmod(work, 0o755)
-    stop_containers(names)
     aof_tag = "aof" if aof_everysec else "noaof"
     label = f"{engine}-cluster-6pod-3m3r-{aof_tag}"
-    print(f"\n==> [{label}] starting 6-pod (3M+3R) {engine} Cluster (aof_everysec={aof_everysec})...", flush=True)
+    fs_info = (
+        require_real_disk(data_root, allow_tmpfs, label)
+        if aof_everysec
+        else detect_fs_info(data_root)
+    )
+    work = tempfile.mkdtemp(prefix=f"bsvc-{engine}-cl-", dir=data_root)
+    os.chmod(work, 0o755)
+    stop_containers(names)
+    print(
+        f"\n==> [{label}] starting 6-pod (3M+3R) {engine} Cluster (aof_everysec={aof_everysec}, "
+        f"fs={fs_info['fstype']} on {fs_info['mount_source']} @ {work})...",
+        flush=True,
+    )
     try:
         for i in range(6):
             pdir = os.path.join(work, f"n{i}")
@@ -869,6 +949,7 @@ def measure_redis_or_valkey_cluster_6pod(
             "version": ver,
             "topology": f"6 pods (3 Masters + 3 Replicas, 1c/pod, async replication, AOF={'everysec' if aof_everysec else 'off'})",
             "durability_semantics": "async_replication_aof_everysec" if aof_everysec else "async_replication_ram",
+            "storage": fs_info,
             "tag_ports": tag_ports,
             "post_dbsize_per_pod": dbsizes,
             **data,
@@ -1047,19 +1128,39 @@ def main() -> None:
     ap.add_argument("--skip-standalone-1c", action="store_true")
     ap.add_argument("--skip-standalone-4c", action="store_true")
     ap.add_argument("--skip-cluster", action="store_true")
+    ap.add_argument(
+        "--data-root",
+        default=os.path.join(os.path.expanduser("~"), ".cache", "solen-bench"),
+        help="Real-disk directory for WAL/AOF benchmark volumes (refuses tmpfs unless --allow-tmpfs)",
+    )
+    ap.add_argument("--allow-tmpfs", action="store_true", help="Explicitly allow tmpfs for disk-backed modes (for debugging only)")
+    ap.add_argument(
+        "--cluster-filter",
+        default="",
+        help="Optional comma-separated subset of cluster_ha config keys to run",
+    )
     ap.add_argument("--commit", default="unknown")
     ap.add_argument("--out", required=True)
     args = ap.parse_args()
 
     args.solen_bin = os.path.abspath(args.solen_bin)
+    args.data_root = os.path.abspath(os.path.expanduser(args.data_root))
+    os.makedirs(args.data_root, exist_ok=True)
+    storage_info = detect_fs_info(args.data_root)
     cli_name = "bsvc-client"
     start_client_container(cli_name, args.valkey_image, args.client_cpus)
 
+    want_cluster = {k.strip() for k in args.cluster_filter.split(",") if k.strip()}
+
+    def run_cl(key: str) -> bool:
+        return (not want_cluster) or (key in want_cluster)
+
     doc: Dict[str, Any] = {
-        "schema_version": 2,
+        "schema_version": 3,
         "generated_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "solen_commit": args.commit,
         "machine": {"platform": platform.platform(), "arch": platform.machine(), "cpus": os.cpu_count()},
+        "storage": storage_info,
         "group_tags": [{"group": i, "tag": t, "slot": s} for i, (t, s) in enumerate(GROUP_TAGS)],
     }
     try:
@@ -1073,31 +1174,44 @@ def main() -> None:
             )
         if not args.skip_cluster:
             cl: Dict[str, Any] = {}
-            cl["solen-cluster-3pod-quorum-ram-1c"] = measure_solen_cluster_config(
-                cli_name, args.solen_bin, "quorum-ram", 1, False, True, args.cluster_repeats,
-            )
-            cl["solen-cluster-3pod-quorum-ram-2c"] = measure_solen_cluster_config(
-                cli_name, args.solen_bin, "quorum-ram", 2, False, True, args.cluster_repeats,
-            )
-            cl["solen-cluster-3pod-quorum-ram-2c-proxy"] = measure_solen_cluster_config(
-                cli_name, args.solen_bin, "quorum-ram", 2, True, True, args.cluster_repeats,
-            )
-            cl["solen-cluster-3pod-quorum-durable-1c"] = measure_solen_cluster_config(
-                cli_name, args.solen_bin, "quorum-durable", 1, False, True, args.cluster_repeats,
-            )
-            cl["redis-cluster-6pod-3m3r-noaof"] = measure_redis_or_valkey_cluster_6pod(
-                cli_name, "redis", args.redis_image, "redis-server", "redis-cli", False, args.cluster_repeats,
-            )
-            cl["redis-cluster-6pod-3m3r-aof"] = measure_redis_or_valkey_cluster_6pod(
-                cli_name, "redis", args.redis_image, "redis-server", "redis-cli", True, args.cluster_repeats,
-            )
-            cl["valkey-cluster-6pod-3m3r-noaof"] = measure_redis_or_valkey_cluster_6pod(
-                cli_name, "valkey", args.valkey_image, "valkey-server", "valkey-cli", False, args.cluster_repeats,
-            )
-            cl["valkey-cluster-6pod-3m3r-aof"] = measure_redis_or_valkey_cluster_6pod(
-                cli_name, "valkey", args.valkey_image, "valkey-server", "valkey-cli", True, args.cluster_repeats,
-            )
-            cl.update(measure_dragonfly_cluster_and_ha(cli_name, args.dragonfly_image, args.server_cpus_4c, args.cluster_repeats))
+            if run_cl("solen-cluster-3pod-quorum-ram-1c"):
+                cl["solen-cluster-3pod-quorum-ram-1c"] = measure_solen_cluster_config(
+                    cli_name, args.solen_bin, "quorum-ram", 1, False, True, args.cluster_repeats, args.data_root, args.allow_tmpfs,
+                )
+            if run_cl("solen-cluster-3pod-quorum-ram-2c"):
+                cl["solen-cluster-3pod-quorum-ram-2c"] = measure_solen_cluster_config(
+                    cli_name, args.solen_bin, "quorum-ram", 2, False, True, args.cluster_repeats, args.data_root, args.allow_tmpfs,
+                )
+            if run_cl("solen-cluster-3pod-quorum-ram-2c-proxy"):
+                cl["solen-cluster-3pod-quorum-ram-2c-proxy"] = measure_solen_cluster_config(
+                    cli_name, args.solen_bin, "quorum-ram", 2, True, True, args.cluster_repeats, args.data_root, args.allow_tmpfs,
+                )
+            if run_cl("solen-cluster-3pod-quorum-ram-wal-1c"):
+                cl["solen-cluster-3pod-quorum-ram-wal-1c"] = measure_solen_cluster_config(
+                    cli_name, args.solen_bin, "quorum-ram-wal", 1, False, True, args.cluster_repeats, args.data_root, args.allow_tmpfs,
+                )
+            if run_cl("solen-cluster-3pod-quorum-durable-1c"):
+                cl["solen-cluster-3pod-quorum-durable-1c"] = measure_solen_cluster_config(
+                    cli_name, args.solen_bin, "quorum-durable", 1, False, True, args.cluster_repeats, args.data_root, args.allow_tmpfs,
+                )
+            if run_cl("redis-cluster-6pod-3m3r-noaof"):
+                cl["redis-cluster-6pod-3m3r-noaof"] = measure_redis_or_valkey_cluster_6pod(
+                    cli_name, "redis", args.redis_image, "redis-server", "redis-cli", False, args.cluster_repeats, args.data_root, args.allow_tmpfs,
+                )
+            if run_cl("redis-cluster-6pod-3m3r-aof"):
+                cl["redis-cluster-6pod-3m3r-aof"] = measure_redis_or_valkey_cluster_6pod(
+                    cli_name, "redis", args.redis_image, "redis-server", "redis-cli", True, args.cluster_repeats, args.data_root, args.allow_tmpfs,
+                )
+            if run_cl("valkey-cluster-6pod-3m3r-noaof"):
+                cl["valkey-cluster-6pod-3m3r-noaof"] = measure_redis_or_valkey_cluster_6pod(
+                    cli_name, "valkey", args.valkey_image, "valkey-server", "valkey-cli", False, args.cluster_repeats, args.data_root, args.allow_tmpfs,
+                )
+            if run_cl("valkey-cluster-6pod-3m3r-aof"):
+                cl["valkey-cluster-6pod-3m3r-aof"] = measure_redis_or_valkey_cluster_6pod(
+                    cli_name, "valkey", args.valkey_image, "valkey-server", "valkey-cli", True, args.cluster_repeats, args.data_root, args.allow_tmpfs,
+                )
+            if run_cl("dragonfly"):
+                cl.update(measure_dragonfly_cluster_and_ha(cli_name, args.dragonfly_image, args.server_cpus_4c, args.cluster_repeats))
             doc["cluster_ha"] = cl
     finally:
         stop_containers([cli_name])

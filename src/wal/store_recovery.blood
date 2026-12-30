@@ -18,6 +18,7 @@ pub struct WalStore {
     pub last_io_err: Option<str>
     pub total_flushes: u64
     pub total_records: u64
+    pub unsynced_writes: bool = false
     pub last_recovery_corrupted_groups: Vec<u16>
     priv active_seg: u64
     priv active_bytes: u64
@@ -418,51 +419,31 @@ pub fn WalStore.record_entry(mut wal: WalStore, group_id: u16, entry: vsr.LogEnt
     let _ = wal.record_entry_checked(group_id, entry)
 }
 
-/// Buffers a durable view bump (`Effect.PersistView`, VSR Defect #5).
-pub fn WalStore.record_view(mut wal: WalStore, group_id: u16, view: u64) {
-    if !wal.enabled {
-        return
-    }
-    let body = std.bytes.Bytes.with_capacity(8u64)
-    body.push_u64_le(view)
-    let _ = wal_append_frame(mut wal, WAL_TAG_VIEW, group_id, body.view_of())
-}
-
-/// Buffers a committed op watermark so cold restarts know which WAL tail entries were quorum-committed.
-pub fn WalStore.record_commit(mut wal: WalStore, group_id: u16, commit_op: u64) {
-    if !wal.enabled || commit_op == 0u64 {
-        return
-    }
-    let body = std.bytes.Bytes.with_capacity(8u64)
-    body.push_u64_le(commit_op)
-    let _ = wal_append_frame(mut wal, WAL_TAG_COMMIT, group_id, body.view_of())
-}
-
-/// Buffers a committed membership reconfiguration record (`config_epoch`, `voters`).
-pub fn WalStore.record_config(mut wal: WalStore, group_id: u16, config_epoch: u64, voters: [u16]) {
-    if !wal.enabled || voters.len() == 0u64 {
-        return
-    }
-    let body = std.bytes.Bytes.with_capacity(10u64 + voters.len() * 2u64)
-    body.push_u64_le(config_epoch)
-    body.push_u16_le(voters.len().to_u16())
-    for i in 0u64..voters.len() {
-        body.push_u16_le(voters[i])
-    }
-    let _ = wal_append_frame(mut wal, WAL_TAG_CONFIG, group_id, body.view_of())
-}
-
-/// Returns `true` if `wal` has buffered bytes awaiting a flush.
-pub fn WalStore.has_pending(wal: WalStore) -> bool {
-    wal.enabled && !wal.write_buf.is_empty()
-}
-
 /// Rotates to `active_seg + 1` using strict open-before-close semantics: opens and syncs the new
 /// segment and parent directory BEFORE closing the previous `fd`, so an `ENOSPC` rotation failure
 /// never leaves `wal.fd_raw = -1`. Automatically releases `.solen-ballast` and retries once on `ENOSPC`.
 pub fn WalStore.force_rotate(mut wal: WalStore) needs { std.sys.Fs } fails { std.sys.IoError } {
     if !wal.enabled {
         return
+    }
+    // Flush any un-fsynced `QuorumRamWalAsync` writes on the outgoing segment BEFORE rotating
+    // so `wal.unsynced_writes` strictly tracks only the currently open `wal.fd_raw` and later
+    // superblock / commit-tag syncs never outrun an un-fsynced rotated segment (Round-5 P1).
+    if wal.unsynced_writes && wal.fd_raw >= 0i32 {
+        let old_fd = std.os.from_raw(wal.fd_raw)
+        let pre_sync_err: Option<std.sys.IoError> = try {
+            std.sys.Fs.sync(old_fd, std.os.SyncMode.Ordered)?
+            .None
+        } catch {
+            err => .Some(err),
+        }
+        wal.fd_raw = std.os.into_raw(move old_fd)
+        if pre_sync_err is .Some(err) {
+            wal.io_failed = true
+            wal.last_io_err = .Some("WAL force_rotate pre-sync failed")
+            fail err
+        }
+        wal.unsynced_writes = false
     }
     let next_seg = wal.active_seg + 1u64
     let path = wal_segment_path(wal.wal_dir, next_seg)
@@ -601,86 +582,12 @@ priv fn wal_flush_impl(
     std.mem.take(mut wal.pending_ops)
 }
 
-/// Writes buffered WAL records and calls `SyncMode.Ordered` (`fdatasync`) while recording
-/// monotonic ns start/clear timestamps in lock-free `sync_watch` for the disk stall watchdog.
-/// Zero clock/atomic overhead when `!wal.enabled` (RF=1 / `quorum-ram`) or `write_buf.is_empty()`.
-pub fn WalStore.flush_sync_tracked(
-    mut wal: WalStore,
-    sync_watch: Shared<Atomic<u64>>,
-) -> Vec<(u16, u64)> needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
-    if wal.io_failed || wal.disk_stalled || wal.last_io_err.is_some() {
-        fail std.sys.io_of(std.os.EIO, wal.wal_dir)
-    }
-    if !wal.enabled {
-        wal.write_buf.clear()
-        return std.mem.take(mut wal.pending_ops)
-    }
-    if wal.fd_raw < 0i32 {
-        wal.io_failed = true
-        wal.last_io_err = .Some("WAL active descriptor closed")
-        fail std.sys.io_of(std.os.EIO, wal.wal_dir)
-    }
-    if wal.write_buf.is_empty() {
-        return std.mem.take(mut wal.pending_ops)
-    }
-
-    let last_good_off = wal.active_bytes
-    let fd = std.os.from_raw(wal.fd_raw)
-    let write_res: Option<std.sys.IoError> = try {
-        std.sys.Fs.write_all(fd, wal.write_buf.view_of())?
-        wal_fs_sync_tracked(fd, std.os.SyncMode.Ordered, sync_watch)?
-        .None
-    } catch {
-        err => .Some(err),
-    }
-    if write_res is .Some(err) {
-        let _ = wal_rollback_fd_best_effort(fd, last_good_off)
-        wal.fd_raw = std.os.into_raw(move fd)
-        if wal_is_enospc(err) && wal.release_ballast() {
-            let fd2 = std.os.from_raw(wal.fd_raw)
-            let retry_res: Option<std.sys.IoError> = try {
-                std.sys.Fs.write_all(fd2, wal.write_buf.view_of())?
-                wal_fs_sync_tracked(fd2, std.os.SyncMode.Ordered, sync_watch)?
-                .None
-            } catch {
-                err2 => .Some(err2),
-            }
-            if retry_res is .Some(err2) {
-                let _ = wal_rollback_fd_best_effort(fd2, last_good_off)
-                wal.fd_raw = std.os.into_raw(move fd2)
-                wal.io_failed = true
-                wal.last_io_err = .Some("WAL flush ENOSPC after ballast release")
-                fail err2
-            }
-            wal.fd_raw = std.os.into_raw(move fd2)
-        } else {
-            wal.io_failed = true
-            wal.last_io_err = .Some("WAL flush_sync I/O failure")
-            fail err
-        }
-    } else {
-        wal.fd_raw = std.os.into_raw(move fd)
-    }
-
-    wal.active_bytes += wal.write_buf.len()
-    wal.write_buf.clear()
-    wal.total_flushes += 1u64
-    wal_maybe_rotate(mut wal)?
-    std.mem.take(mut wal.pending_ops)
-}
-
 /// Writes all buffered WAL records in one syscall and calls `SyncMode.Ordered` (`fdatasync`),
 /// returning the list of `(group_id, op)` entries now durable on disk.
 /// Fails closed if `io_failed` / `last_io_err` is latched or if write/sync errors (rolling back
 /// partial writes via `ftruncate` and releasing `.solen-ballast` on `ENOSPC`).
 pub fn WalStore.flush_sync(mut wal: WalStore) -> Vec<(u16, u64)> needs { std.sys.Fs } fails { std.sys.IoError } {
     wal_flush_impl(mut wal, true)?
-}
-
-/// Writes buffered WAL records without calling `fdatasync` (used between periodic sync ticks in `quorum-ram-wal`).
-/// Fails closed if `io_failed` / `last_io_err` is latched or if write errors.
-pub fn WalStore.flush_nosync(mut wal: WalStore) -> Vec<(u16, u64)> needs { std.sys.Fs } fails { std.sys.IoError } {
-    wal_flush_impl(mut wal, false)?
 }
 
 /// Computes the highest overall `WAL_TAG_ENTRY` op and sparse per-group `(group_id, max_op)` pairs
@@ -891,61 +798,8 @@ pub fn WalStore.persist_meta(mut wal: WalStore, node: SolenNode) needs { std.sys
     if !wal.enabled {
         return
     }
-    let ng = node.vsr_node.groups.len()
-    let next_gen = wal.meta_gen + 1u64
-    let out = std.bytes.Bytes.with_capacity(64u64 + ng * 66u64)
-    out.push_u32_le(WAL_META_MAGIC)
-    out.push_byte(WAL_META_VERSION_V2)
-    out.push_byte(0u8)
-    out.push_u16_le(ng.to_u16())
-    out.push_u64_le(next_gen)
-    out.push_u64_le(wal.cluster_id)
-    out.push_u16_le(wal.node_id)
-    for g in 0u64..ng {
-        let grp = node.vsr_node.groups[g]
-        // Only record checkpoint anchors that have actually been fsynced in `snap-g<g>.bin`,
-        // never unpersisted in-memory checkpoints, so cold restarts never skip WAL history.
-        let cp_op = if g < wal.disk_cp_op.len() { wal.disk_cp_op[g] } else { 0u64 }
-        let cp_view = if g < wal.disk_cp_view.len() { wal.disk_cp_view[g] } else { 0u64 }
-        let cp_ck = if g < wal.disk_cp_ck.len() { wal.disk_cp_ck[g] } else { 0u64 }
-        out.push_u16_le(g.to_u16())
-        out.push_u64_le(grp.disk_view)
-        out.push_u64_le(grp.config_epoch)
-        out.push_u64_le(cp_op)
-        out.push_u64_le(cp_view)
-        out.push_u64_le(cp_ck)
-        out.push_u64_le(grp.commit_op)
-        out.push_u16_le(grp.voters.len().to_u16())
-        for vi in 0u64..grp.voters.len() {
-            out.push_u16_le(grp.voters[vi])
-        }
-    }
-    let crc = std.hash.crc32c(out.view_of())
-    out.push_u32_le(crc)
-
-    let target_path = if (next_gen & 1u64) == 1u64 {
-        wal_meta_a_path(wal.wal_dir)
-    } else {
-        wal_meta_b_path(wal.wal_dir)
-    }
-    let write_err: Option<std.sys.IoError> = try {
-        std.sys.Fs.write_durable(target_path, out.view_of(), std.os.SyncMode.Stable)?
-        wal_sync_dir(wal.wal_dir)?
-        .None
-    } catch {
-        err => .Some(err),
-    }
-    if write_err is .Some(err) {
-        if wal_is_enospc(err) && wal.release_ballast() {
-            std.sys.Fs.write_durable(target_path, out.view_of(), std.os.SyncMode.Stable)?
-            wal_sync_dir(wal.wal_dir)?
-        } else {
-            wal.io_failed = true
-            wal.last_io_err = .Some("WAL persist_meta failed")
-            fail err
-        }
-    }
-    wal.meta_gen = next_gen
+    let snap = wal_capture_meta_snapshot(node)
+    wal.persist_meta_from_snapshot(snap)?
 }
 
 /// Removes `<wal_dir>/recovering-g<gid>.flag` (if present) + dir-fsync, and removes `gid`
@@ -999,13 +853,10 @@ pub fn WalStore.persist_group_snapshot_v3_no_meta(
     if gidx >= node.vsr_node.groups.len() || gidx >= node.stores.len() {
         return
     }
-    let cop = node.vsr_node.groups[gidx].commit_op
-    if cop > node.vsr_node.groups[gidx].checkpoint_op {
-        let _ = node.vsr_node.groups[gidx].take_checkpoint(cop)
+    if node.vsr_node.groups[gidx].status is .Recovering {
+        return
     }
-    let cp_op = node.vsr_node.groups[gidx].checkpoint_op
-    let cp_view = node.vsr_node.groups[gidx].checkpoint_view
-    let cp_ck = node.vsr_node.groups[gidx].checkpoint_checksum
+    let (cp_op, cp_view, cp_ck) = wal_effective_snap_anchor(node.vsr_node.groups[gidx])
 
     let spath = wal_snap_path(wal.wal_dir, group_id)
     let writer = match try WalSnapWriter.create(spath, group_id, cp_op, cp_view, cp_ck) {
@@ -1122,6 +973,7 @@ pub fn WalStore.persist_group_snapshot_v3_no_meta(
         wal.disk_cp_view[gidx] = cp_view
         wal.disk_cp_ck[gidx] = cp_ck
     }
+    wal_advance_ram_checkpoint_after_snap(mut node, gidx, cp_op, cp_view, cp_ck)
     if !(node.vsr_node.groups[gidx].status is .Recovering) {
         wal.clear_group_recovery_flag(group_id)?
     }
@@ -1150,52 +1002,6 @@ priv fn wal_persist_group_snapshot(
     now_ms: u64,
 ) needs { std.sys.Fs } fails { std.sys.IoError } {
     wal.persist_group_snapshot_v3(mut node, group_id, now_ms)?
-}
-
-/// Durably persists a CRC32C-verified snapshot received over the cluster bus (learner join or
-/// lagging-backup catchup) wrapped in `"ASNP"` v2 envelope alongside ping-pong superblocks.
-pub fn WalStore.persist_received_snapshot(
-    mut wal: WalStore,
-    node: SolenNode,
-    group_id: u16,
-    cp_op: u64,
-    cp_view: u64,
-    cp_ck: u64,
-    data: [u8],
-) needs { std.sys.Fs } fails { std.sys.IoError } {
-    if !wal.enabled {
-        return
-    }
-    let gidx = group_id.to_u64()
-    if gidx >= node.vsr_node.groups.len() {
-        return
-    }
-    let wrapped = wal_encode_snap_v2(group_id, cp_op, cp_view, cp_ck, data)
-    let spath = wal_snap_path(wal.wal_dir, group_id)
-    let write_err: Option<std.sys.IoError> = try {
-        std.sys.Fs.write_durable(spath, wrapped.view_of(), std.os.SyncMode.Stable)?
-        wal_sync_dir(wal.wal_dir)?
-        .None
-    } catch {
-        err => .Some(err),
-    }
-    if write_err is .Some(err) {
-        if wal_is_enospc(err) && wal.release_ballast() {
-            std.sys.Fs.write_durable(spath, wrapped.view_of(), std.os.SyncMode.Stable)?
-            wal_sync_dir(wal.wal_dir)?
-        } else {
-            wal.io_failed = true
-            wal.last_io_err = .Some("WAL persist_received_snapshot failed")
-            fail err
-        }
-    }
-    if gidx < wal.disk_cp_op.len() {
-        wal.disk_cp_op[gidx] = cp_op
-        wal.disk_cp_view[gidx] = cp_view
-        wal.disk_cp_ck[gidx] = cp_ck
-    }
-    wal.persist_meta(node)?
-    wal.clear_group_recovery_flag(group_id)?
 }
 
 /// Parses and CRC32C-verifies one superblock file (`meta-a.bin`, `meta-b.bin`, or legacy `meta.bin`).
@@ -2045,6 +1851,23 @@ pub fn WalStore.recover_into_node_detailed(
     }
     if !quarantined_files.is_empty() && !persisted_meta {
         wal.persist_meta(node)?
+    }
+    // Round-6 P2 #3: flush any page-cache-only tail in the reopened active segment to stable
+    // storage before clearing `unsynced_writes` so post-SIGKILL recovery never leaves recovered
+    // entries un-fsynced ahead of a future superblock write.
+    if wal.enabled && wal.fd_raw >= 0i32 {
+        let rfd = std.os.from_raw(wal.fd_raw)
+        let rsync: Option<std.sys.IoError> = try {
+            std.sys.Fs.sync(rfd, std.os.SyncMode.Ordered)?
+            .None
+        } catch {
+            err => .Some(err),
+        }
+        wal.fd_raw = std.os.into_raw(move rfd)
+        if rsync is .Some(err) {
+            fail err
+        }
+        wal.unsynced_writes = false
     }
 
     WalRecoverReport {

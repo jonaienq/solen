@@ -699,7 +699,7 @@ priv fn rx_cluster_drive_client(
                 }
                 continue
             }
-            if rx_wal_check_io_err(mut st.wal, mut st.wal_io_failed) {
+            if rx_wal_client_check_io_err(mut st.wal_client, mut st.wal_io_failed) {
                 rx_cluster_sync_wal_io_failed(mut st, mut poll, opt_tune_ring, client_listen_raw, now_ms, mut vsr_effects)
                 if st.node.is_write_command(cmd) {
                     rx_cluster_flush_write_batcher(
@@ -720,6 +720,25 @@ priv fn rx_cluster_drive_client(
                     }
                     continue
                 }
+            }
+            if rx_wal_client_is_backlog_full(st.wal_client) && st.node.is_write_command(cmd) {
+                rx_cluster_flush_write_batcher(
+                    mut st,
+                    mut poll,
+                    opt_tune_ring,
+                    client_listen_raw,
+                    mut c,
+                    mut first_op_cmds,
+                    mut batch_seen_groups,
+                    now_ms,
+                    mut tmp_reply,
+                    mut vsr_effects,
+                )
+                rx_cluster_emit_local_reply(mut c, b"-TRYAGAIN WAL flush backlog full\r\n")
+                if rx_cluster_client_pending_write(c) > MAX_CONN_WRITE_BUF {
+                    return false
+                }
+                continue
             }
             if !c.resp3
                 && cmd_eq_ascii(op, "PING")
@@ -1159,6 +1178,10 @@ priv fn rx_cluster_drive_client(
                     mut tmp_reply,
                     mut vsr_effects,
                 )
+                if !st.rdb_waiters.is_empty() || st.rdb_gather_conn_id.is_some() {
+                    rx_cluster_emit_local_reply(mut c, b"-ERR Background RDB saving already in progress\r\n")
+                    continue
+                }
                 let rdb_path = try {
                     std.text.from_utf8_slice(cmd.args[2u64].view_of())?
                 } catch {
@@ -1167,6 +1190,7 @@ priv fn rx_cluster_drive_client(
                         continue
                     },
                 }
+                st.rdb_gather_conn_id = .Some(cid)
                 let seq = c.next_seq
                 c.next_seq += 1u64
                 c.pending_slots.push(rx_cold_slot(seq, RxColdReplySlot.RdbGather {
@@ -1177,15 +1201,28 @@ priv fn rx_cluster_drive_client(
                     parts: Vec.filled<Option<Vec<u8>>>(st.num_cores, .None),
                 }))
                 let (loc_cnt, loc_raw) = rx_encode_node_rdb_entries(st.node, now_ms)
-                rx_apply_rdb_dump_resp(
+                if rx_apply_rdb_dump_resp_collect(
                     mut c.pending_slots,
-                    mut c.pending_raw,
-                    mut c.write_buf,
                     seq,
                     st.core_id,
                     loc_cnt,
                     move loc_raw,
-                )
+                ) is .Some((done_path, done_bytes)) {
+                    let req_id = st.next_disk_req_id
+                    st.next_disk_req_id += 1u64
+                    st.rdb_waiters.insert(req_id, RxS3ExplicitWaiter {
+                        is_proxy_req: false,
+                        inbound_id_or_reply_core: st.core_id,
+                        req_id_or_conn_id: cid,
+                        seq,
+                        part_idx: 0u64,
+                    })
+                    st.pending_disk_jobs.push(RxDiskJob.RdbWrite {
+                        req_id,
+                        rdb_path: move done_path,
+                        bytes: move done_bytes,
+                    })
+                }
                 for tc in 0u64..st.num_cores {
                     if tc != st.core_id {
                         st.extra_core_msgs.push((tc, RxCoreMsg.RdbDumpReq {
@@ -1584,6 +1621,40 @@ priv fn rx_cluster_drive_client(
                                     first_err: move cf_err,
                                 })
                             }
+                        } else if rx_is_sync_save_cmd(cmd) {
+                            let waiter = RxS3ExplicitWaiter {
+                                is_proxy_req: false,
+                                inbound_id_or_reply_core: st.core_id,
+                                req_id_or_conn_id: cid,
+                                seq,
+                                part_idx: tc,
+                            }
+                            if rx_cluster_start_save_for_waiter(mut st, waiter, now_ms) is .Some(imm_rep) {
+                                rx_apply_reply_slot(mut c.pending_slots, mut c.pending_raw, mut c.write_buf, seq, tc, move imm_rep)
+                            }
+                            rx_cluster_sync_wal_io_failed(mut st, mut poll, opt_tune_ring, client_listen_raw, now_ms, mut vsr_effects)
+                        } else if rx_is_rdbload_cmd(cmd) {
+                            let waiter = RxS3ExplicitWaiter {
+                                is_proxy_req: false,
+                                inbound_id_or_reply_core: st.core_id,
+                                req_id_or_conn_id: cid,
+                                seq,
+                                part_idx: tc,
+                            }
+                            if rx_cluster_start_rdbload_for_waiter(mut st, cmd, waiter, now_ms, mut vsr_effects) is .Some(imm_rep) {
+                                rx_apply_reply_slot(mut c.pending_slots, mut c.pending_raw, mut c.write_buf, seq, tc, move imm_rep)
+                            }
+                        } else if rx_is_bgsave_rdb_cmd(cmd) {
+                            let waiter = RxS3ExplicitWaiter {
+                                is_proxy_req: false,
+                                inbound_id_or_reply_core: st.core_id,
+                                req_id_or_conn_id: cid,
+                                seq,
+                                part_idx: tc,
+                            }
+                            if rx_cluster_start_bgsave_rdb_for_waiter(mut st, cmd, waiter, now_ms) is .Some(imm_rep) {
+                                rx_apply_reply_slot(mut c.pending_slots, mut c.pending_raw, mut c.write_buf, seq, tc, move imm_rep)
+                            }
                         } else if rx_is_bgsave_s3_cmd(cmd) {
                             let waiter = RxS3ExplicitWaiter {
                                 is_proxy_req: false,
@@ -1892,6 +1963,64 @@ priv fn rx_cluster_drive_client(
                 mut tmp_reply,
                 mut vsr_effects,
             )
+            if rx_is_sync_save_cmd(cmd) {
+                let seq = c.next_seq
+                c.next_seq += 1u64
+                c.pending_slots.push(RxReplySlot.Pending { seq })
+                let waiter = RxS3ExplicitWaiter {
+                    is_proxy_req: false,
+                    inbound_id_or_reply_core: st.core_id,
+                    req_id_or_conn_id: cid,
+                    seq,
+                    part_idx: 0u64,
+                }
+                if rx_cluster_start_save_for_waiter(mut st, waiter, now_ms) is .Some(imm_rep) {
+                    rx_apply_reply_slot(mut c.pending_slots, mut c.pending_raw, mut c.write_buf, seq, 0u64, move imm_rep)
+                }
+                rx_cluster_sync_wal_io_failed(mut st, mut poll, opt_tune_ring, client_listen_raw, now_ms, mut vsr_effects)
+                if rx_cluster_client_pending_write(c) > MAX_CONN_WRITE_BUF {
+                    return false
+                }
+                continue
+            }
+            if rx_is_rdbload_cmd(cmd) {
+                let seq = c.next_seq
+                c.next_seq += 1u64
+                c.pending_slots.push(RxReplySlot.Pending { seq })
+                let waiter = RxS3ExplicitWaiter {
+                    is_proxy_req: false,
+                    inbound_id_or_reply_core: st.core_id,
+                    req_id_or_conn_id: cid,
+                    seq,
+                    part_idx: 0u64,
+                }
+                if rx_cluster_start_rdbload_for_waiter(mut st, cmd, waiter, now_ms, mut vsr_effects) is .Some(imm_rep) {
+                    rx_apply_reply_slot(mut c.pending_slots, mut c.pending_raw, mut c.write_buf, seq, 0u64, move imm_rep)
+                }
+                if rx_cluster_client_pending_write(c) > MAX_CONN_WRITE_BUF {
+                    return false
+                }
+                continue
+            }
+            if rx_is_bgsave_rdb_cmd(cmd) {
+                let seq = c.next_seq
+                c.next_seq += 1u64
+                c.pending_slots.push(RxReplySlot.Pending { seq })
+                let waiter = RxS3ExplicitWaiter {
+                    is_proxy_req: false,
+                    inbound_id_or_reply_core: st.core_id,
+                    req_id_or_conn_id: cid,
+                    seq,
+                    part_idx: 0u64,
+                }
+                if rx_cluster_start_bgsave_rdb_for_waiter(mut st, cmd, waiter, now_ms) is .Some(imm_rep) {
+                    rx_apply_reply_slot(mut c.pending_slots, mut c.pending_raw, mut c.write_buf, seq, 0u64, move imm_rep)
+                }
+                if rx_cluster_client_pending_write(c) > MAX_CONN_WRITE_BUF {
+                    return false
+                }
+                continue
+            }
             if rx_is_bgsave_s3_cmd(cmd) {
                 let seq = c.next_seq
                 c.next_seq += 1u64

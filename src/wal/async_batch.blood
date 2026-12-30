@@ -1,0 +1,862 @@
+namespace solen
+
+/// Sendable per-group superblock metadata captured on the reactor thread for off-thread `persist_meta`.
+pub struct WalMetaGroupSnap {
+    pub group_id: u16
+    pub disk_view: u64
+    pub config_epoch: u64
+    pub commit_op: u64
+    pub voters: Vec<u16>
+}
+
+/// Sendable full-node superblock metadata snapshot (zero references to `SolenNode`).
+pub struct WalMetaSnapshot {
+    pub groups: Vec<WalMetaGroupSnap>
+}
+
+priv fn wal_ops_contain(ops: [(u16, u64, u64)], gid: u16, op: u64, ck: u64) -> bool {
+    for i in 0u64..ops.len() {
+        if ops[i].0 == gid && ops[i].1 == op && ops[i].2 == ck {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns the highest contiguous `commit_op` for group `g` whose current ring entries are
+/// durably flushed (`slot.durable_local == true`) or carried in `staged_ops` of the batch
+/// currently being written (P1-B). Starts scanning at `max(checkpoint_op, scan_floor) + 1`
+/// (Round-5 Finding 4) so hot-path `WAL_TAG_COMMIT` piggybacking checks only newly committed ops.
+pub fn wal_durable_commit_op_for_group(
+    node: SolenNode,
+    g: u64,
+    scan_floor: u64,
+    staged_ops: [(u16, u64, u64)],
+) -> u64 {
+    if g >= node.vsr_node.groups.len() {
+        return 0u64
+    }
+    let grp = node.vsr_node.groups[g]
+    if grp.retired || grp.commit_op <= grp.checkpoint_op || node.config.durability == DurabilityMode.QuorumRam {
+        return grp.commit_op
+    }
+    let floor = if scan_floor > grp.checkpoint_op && scan_floor <= grp.commit_op {
+        scan_floor
+    } else {
+        grp.checkpoint_op
+    }
+    if grp.commit_op <= floor {
+        return floor
+    }
+    let cap = grp.ring.capacity()
+    let oldest = if grp.op >= cap { grp.op - cap + 1u64 } else { 1u64 }
+    let scan_start = if floor + 1u64 > oldest { floor + 1u64 } else { oldest }
+    let safe = scan_start - 1u64
+    let gid = g.to_u16()
+    let op = scan_start
+    while op <= grp.commit_op {
+        let is_dur = match grp.ring.get_view(op) {
+            .Some(slot) => {
+                !(slot.state is .Empty)
+                    && !(slot.state is .Corrupted)
+                    && (slot.durable_local || wal_ops_contain(staged_ops, gid, op, slot.checksum))
+            },
+            .None => true,
+        }
+        if !is_dur {
+            // Round-6 P2 #5: if the ring wrapped past `floor + 1` and the oldest resident slot is
+            // still undurable, evicted slots `(floor + 1)..(oldest - 1)` may also be undurable.
+            if op == scan_start && scan_start > floor + 1u64 {
+                return floor
+            }
+            break
+        }
+        safe = op
+        op += 1u64
+    }
+    safe
+}
+
+/// Advances RAM `checkpoint_op` and compacts VSR ring slots strictly AFTER a snapshot at `cp_op`
+/// has durably committed on disk (`SnapCommitted` / synchronous `persist_group_snapshot_v3_no_meta`,
+/// Round-5 F2 + Round-6 P1). Handles ring wraps (> 1,024 ops committed during the snapshot) using
+/// the committed `(cp_op, cp_view, cp_ck)` anchor already fsynced in `snap-g<g>.bin`, and requires
+/// `log_view >= view` so a catching-up backup never stamps a higher `view` onto `checkpoint_view`.
+pub fn wal_advance_ram_checkpoint_after_snap(
+    mut node: SolenNode,
+    gidx: u64,
+    cp_op: u64,
+    cp_view: u64,
+    cp_ck: u64,
+) {
+    if gidx >= node.vsr_node.groups.len() || node.vsr_node.groups[gidx].retired {
+        return
+    }
+    let grp = node.vsr_node.groups[gidx]
+    if cp_op <= grp.checkpoint_op
+        || cp_op > grp.commit_op
+        || !(grp.status is .Normal)
+        || grp.log_view < grp.view
+    {
+        return
+    }
+    if node.vsr_node.groups[gidx].take_checkpoint(cp_op) {
+        eng_drain_ring_op_bytes(mut node, gidx, cp_op)
+        return
+    }
+    // Slot `cp_op` was overwritten while snapshot fsynced (> 1,024 committed ops in flight):
+    // advance the RAM checkpoint anchor directly from the durably committed snapshot metadata.
+    node.vsr_node.groups[gidx].checkpoint_op = cp_op
+    if cp_view > node.vsr_node.groups[gidx].checkpoint_view {
+        node.vsr_node.groups[gidx].checkpoint_view = cp_view
+    }
+    node.vsr_node.groups[gidx].checkpoint_checksum = cp_ck
+    node.vsr_node.groups[gidx].ring.compact_through(cp_op)
+    eng_drain_ring_op_bytes(mut node, gidx, cp_op)
+}
+
+/// Captures durable superblock metadata from `node` into a pure value struct for off-thread persistence.
+pub fn wal_capture_meta_snapshot(node: SolenNode) -> WalMetaSnapshot {
+    let ng = node.vsr_node.groups.len()
+    let groups: Vec<WalMetaGroupSnap> = Vec.with_capacity<WalMetaGroupSnap>(ng)
+    let empty_ops: [(u16, u64, u64); 0] = []
+    for g in 0u64..ng {
+        let grp = node.vsr_node.groups[g]
+        let safe_commit = wal_durable_commit_op_for_group(node, g, 0u64, empty_ops)
+        groups.push(WalMetaGroupSnap {
+            group_id: g.to_u16(),
+            disk_view: grp.disk_view,
+            config_epoch: grp.config_epoch,
+            commit_op: safe_commit,
+            voters: grp.voters.clone(),
+        })
+    }
+    WalMetaSnapshot { groups }
+}
+
+/// Extracts `(group_id, disk_view, config_epoch)` triples from a `WalMetaSnapshot` so the reactor
+/// can advance its per-group `synced_view`/`synced_epoch` watermarks once disk persistence commits.
+pub fn wal_meta_snap_extract_views_epochs(snap: WalMetaSnapshot) -> Vec<(u16, u64, u64)> {
+    let out: Vec<(u16, u64, u64)> = Vec.with_capacity<(u16, u64, u64)>(snap.groups.len())
+    for i in 0u64..snap.groups.len() {
+        let g = snap.groups[i]
+        out.push((g.group_id, g.disk_view, g.config_epoch))
+    }
+    out
+}
+
+/// Captures per-group conservative WAL GC watermarks (`0` = preserve, `WAL_GROUP_RETIRED_CP` = retired)
+/// without reading `WalStore.disk_cp_op` on the reactor thread; the background disk worker intersects
+/// these (`commit_op` for owned active groups, Round-6 P1) with its authoritative `wal.disk_cp_op[g]`
+/// before deleting rotated segments, so a delayed RAM checkpoint never stalls WAL GC core-wide.
+pub fn wal_capture_gc_bounds(node: SolenNode) -> Vec<u64> {
+    let ng = node.vsr_node.groups.len()
+    let out: Vec<u64> = Vec.with_capacity<u64>(ng)
+    for g in 0u64..ng {
+        if !node.owns_group(g) {
+            out.push(0u64)
+        } else if node.vsr_node.groups[g].retired {
+            out.push(WAL_GROUP_RETIRED_CP)
+        } else {
+            out.push(node.vsr_node.groups[g].commit_op)
+        }
+    }
+    out
+}
+
+/// Pure-RAM WAL staging buffer used on the reactor thread to encode CRC32C-framed records across
+/// all client and peer sockets in a poll batch before handing ONE group-committed byte buffer to
+/// the background disk worker thread.
+pub struct WalStagedBatch {
+    pub buf: std.bytes.Bytes
+    pub ops: Vec<(u16, u64, u64)>
+    pub view_bumps: Vec<(u16, u64)>
+    pub epoch_bumps: Vec<(u16, u64)>
+    pub max_op: u64
+    pub max_by_group: Vec<(u16, u64)>
+    pub record_count: u64
+}
+
+pub fn WalStagedBatch.new() -> WalStagedBatch {
+    WalStagedBatch {
+        buf: std.bytes.Bytes.with_capacity(4096u64),
+        ops: [],
+        view_bumps: [],
+        epoch_bumps: [],
+        max_op: 0u64,
+        max_by_group: [],
+        record_count: 0u64,
+    }
+}
+
+pub fn WalStagedBatch.is_empty(b: WalStagedBatch) -> bool {
+    b.buf.is_empty() && b.ops.is_empty()
+}
+
+pub fn WalStagedBatch.byte_len(b: WalStagedBatch) -> u64 {
+    b.buf.len()
+}
+
+pub fn WalStagedBatch.clear(mut b: WalStagedBatch) {
+    b.buf.clear()
+    b.ops.clear()
+    b.view_bumps.clear()
+    b.epoch_bumps.clear()
+    b.max_op = 0u64
+    b.max_by_group.clear()
+    b.record_count = 0u64
+}
+
+priv fn wal_staged_append_frame(mut b: WalStagedBatch, tag: u8, group_id: u16, body: [u8]) -> bool {
+    if body.len() > WAL_MAX_RECORD_BYTES {
+        return false
+    }
+    let start = b.buf.len()
+    b.buf.push_u32_le(WAL_MAGIC)
+    b.buf.push_byte(tag)
+    b.buf.push_byte(0u8)
+    b.buf.push_u16_le(group_id)
+    b.buf.push_u32_le(body.len().to_u32())
+    b.buf.push_bytes(body)
+    let end = b.buf.len()
+    let crc = std.hash.crc32c(b.buf.view_range(start, end))
+    b.buf.push_u32_le(crc)
+    b.record_count += 1u64
+    true
+}
+
+priv fn wal_staged_bump_group_max(mut b: WalStagedBatch, group_id: u16, op: u64) {
+    if op > b.max_op {
+        b.max_op = op
+    }
+    for i in 0u64..b.max_by_group.len() {
+        if b.max_by_group[i].0 == group_id {
+            if op > b.max_by_group[i].1 {
+                b.max_by_group[i].1 = op
+            }
+            return
+        }
+    }
+    b.max_by_group.push((group_id, op))
+}
+
+/// Encodes one `vsr.LogEntry` (`WAL_TAG_ENTRY`) into the reactor staging buffer (zero disk I/O).
+pub fn WalStagedBatch.record_entry_checked(
+    mut b: WalStagedBatch,
+    group_id: u16,
+    entry: vsr.LogEntry,
+) -> Result<(), str> {
+    let plen = entry.payload.len()
+    if plen > vsr.MAX_FRAME_BYTES {
+        return .Err("WAL entry payload exceeds MAX_FRAME_BYTES")
+    }
+    let body = std.bytes.Bytes.with_capacity(60u64 + plen)
+    body.push_u64_le(entry.op)
+    body.push_u64_le(entry.view)
+    body.push_u64_le(entry.parent_checksum)
+    body.push_u64_le(entry.checksum)
+    body.push_u64_le(entry.leader_ts_ms)
+    body.push_u64_le(entry.client_id)
+    body.push_u64_le(entry.client_req_id)
+    body.push_u32_le(plen.to_u32())
+    body.push_bytes(entry.payload.view_of())
+    if !wal_staged_append_frame(mut b, WAL_TAG_ENTRY, group_id, body.view_of()) {
+        return .Err("WAL record exceeds WAL_MAX_RECORD_BYTES")
+    }
+    wal_staged_bump_group_max(mut b, group_id, entry.op)
+    b.ops.push((group_id, entry.op, entry.checksum))
+    .Ok(())
+}
+
+/// Encodes one `WAL_TAG_VIEW` record (VSR Defect #5) into the staging buffer.
+pub fn WalStagedBatch.record_view(mut b: WalStagedBatch, group_id: u16, view: u64) -> bool {
+    let body = std.bytes.Bytes.with_capacity(8u64)
+    body.push_u64_le(view)
+    if !wal_staged_append_frame(mut b, WAL_TAG_VIEW, group_id, body.view_of()) {
+        return false
+    }
+    b.view_bumps.push((group_id, view))
+    true
+}
+
+/// Encodes one `WAL_TAG_COMMIT` watermark into the staging buffer (piggybacked, zero extra fsync).
+pub fn WalStagedBatch.record_commit(mut b: WalStagedBatch, group_id: u16, commit_op: u64) -> bool {
+    if commit_op == 0u64 {
+        return true
+    }
+    let body = std.bytes.Bytes.with_capacity(8u64)
+    body.push_u64_le(commit_op)
+    wal_staged_append_frame(mut b, WAL_TAG_COMMIT, group_id, body.view_of())
+}
+
+/// Encodes one `WAL_TAG_CONFIG` membership change record into the staging buffer.
+pub fn WalStagedBatch.record_config(
+    mut b: WalStagedBatch,
+    group_id: u16,
+    config_epoch: u64,
+    voters: [u16],
+) -> bool {
+    if voters.is_empty() {
+        return true
+    }
+    let body = std.bytes.Bytes.with_capacity(10u64 + voters.len() * 2u64)
+    body.push_u64_le(config_epoch)
+    body.push_u16_le(voters.len().to_u16())
+    for i in 0u64..voters.len() {
+        body.push_u16_le(voters[i])
+    }
+    if !wal_staged_append_frame(mut b, WAL_TAG_CONFIG, group_id, body.view_of()) {
+        return false
+    }
+    b.epoch_bumps.push((group_id, config_epoch))
+    true
+}
+
+/// Persists dual ping-pong superblocks (`meta-a.bin` / `meta-b.bin`) from a Sendable `WalMetaSnapshot`.
+pub fn WalStore.persist_meta_from_snapshot(
+    mut wal: WalStore,
+    snap: WalMetaSnapshot,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !wal.enabled {
+        return
+    }
+    // Round-5 P1: In `QuorumRamWalAsync`, earlier batches may have been written to `wal.fd_raw`
+    // with `do_sync = false` and marked `durable_local` in RAM. Sync the active WAL segment to
+    // disk BEFORE committing `meta-a/b.bin` so a power loss can never leave a persisted
+    // `commit_op` ahead of an un-fsynced replacement entry!
+    if wal.unsynced_writes && wal.fd_raw >= 0i32 {
+        let fd = std.os.from_raw(wal.fd_raw)
+        let sync_res: Option<std.sys.IoError> = try {
+            std.sys.Fs.sync(fd, std.os.SyncMode.Ordered)?
+            .None
+        } catch {
+            err => .Some(err),
+        }
+        wal.fd_raw = std.os.into_raw(move fd)
+        if sync_res is .Some(err) {
+            wal.io_failed = true
+            wal.last_io_err = .Some("WAL persist_meta active segment sync failed")
+            fail err
+        }
+        wal.unsynced_writes = false
+    }
+    let ng = snap.groups.len()
+    let next_gen = wal.meta_gen + 1u64
+    let out = std.bytes.Bytes.with_capacity(64u64 + ng * 66u64)
+    out.push_u32_le(WAL_META_MAGIC)
+    out.push_byte(WAL_META_VERSION_V2)
+    out.push_byte(0u8)
+    out.push_u16_le(ng.to_u16())
+    out.push_u64_le(next_gen)
+    out.push_u64_le(wal.cluster_id)
+    out.push_u16_le(wal.node_id)
+    for g in 0u64..ng {
+        let grp = snap.groups[g]
+        // Only record checkpoint anchors that have actually been fsynced in `snap-g<g>.bin`,
+        // never unpersisted in-memory checkpoints, so cold restarts never skip WAL history.
+        let cp_op = if g < wal.disk_cp_op.len() { wal.disk_cp_op[g] } else { 0u64 }
+        let cp_view = if g < wal.disk_cp_view.len() { wal.disk_cp_view[g] } else { 0u64 }
+        let cp_ck = if g < wal.disk_cp_ck.len() { wal.disk_cp_ck[g] } else { 0u64 }
+        out.push_u16_le(grp.group_id)
+        out.push_u64_le(grp.disk_view)
+        out.push_u64_le(grp.config_epoch)
+        out.push_u64_le(cp_op)
+        out.push_u64_le(cp_view)
+        out.push_u64_le(cp_ck)
+        out.push_u64_le(grp.commit_op)
+        out.push_u16_le(grp.voters.len().to_u16())
+        for vi in 0u64..grp.voters.len() {
+            out.push_u16_le(grp.voters[vi])
+        }
+    }
+    let crc = std.hash.crc32c(out.view_of())
+    out.push_u32_le(crc)
+
+    let target_path = if (next_gen & 1u64) == 1u64 {
+        wal_meta_a_path(wal.wal_dir)
+    } else {
+        wal_meta_b_path(wal.wal_dir)
+    }
+    let write_err: Option<std.sys.IoError> = try {
+        std.sys.Fs.write_durable(target_path, out.view_of(), std.os.SyncMode.Stable)?
+        wal_sync_dir(wal.wal_dir)?
+        .None
+    } catch {
+        err => .Some(err),
+    }
+    if write_err is .Some(err) {
+        if wal_is_enospc(err) && wal.release_ballast() {
+            std.sys.Fs.write_durable(target_path, out.view_of(), std.os.SyncMode.Stable)?
+            wal_sync_dir(wal.wal_dir)?
+        } else {
+            wal.io_failed = true
+            wal.last_io_err = .Some("WAL persist_meta failed")
+            fail err
+        }
+    }
+    wal.meta_gen = next_gen
+}
+
+/// Runs conservative per-group WAL GC intersecting reactor `gc_bounds` with `wal.disk_checkpoint_ops()`.
+pub fn WalStore.gc_segments_with_bounds(
+    mut wal: WalStore,
+    gc_bounds: [u64],
+) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !wal.enabled || gc_bounds.is_empty() {
+        return 0u64
+    }
+    let disk_cps = wal.disk_checkpoint_ops()
+    let ng = gc_bounds.len()
+    let eff: Vec<u64> = Vec.with_capacity<u64>(ng)
+    for g in 0u64..ng {
+        let b = gc_bounds[g]
+        if b == 0u64 || b == WAL_GROUP_RETIRED_CP {
+            eff.push(b)
+        } else {
+            let disk_op = if g < disk_cps.len() { disk_cps[g] } else { 0u64 }
+            eff.push(if disk_op < b { disk_op } else { b })
+        }
+    }
+    wal.gc_segments_for_groups(eff.view_of())?
+}
+
+/// Returns the effective `(cp_op, cp_view, cp_ck)` header label for a live snapshot of `grp`
+/// (P0-2: if `take_checkpoint` was skipped outside `Normal`, label with `commit_op`, established
+/// `max(log_view, checkpoint_view)`, and `last_committed_checksum` so restart never double-applies).
+pub fn wal_effective_snap_anchor(grp: vsr.Replica) -> (u64, u64, u64) {
+    if grp.commit_op > grp.checkpoint_op {
+        let cp_view = if grp.log_view > grp.checkpoint_view { grp.log_view } else { grp.checkpoint_view }
+        (grp.commit_op, cp_view, grp.last_committed_checksum)
+    } else {
+        (grp.checkpoint_op, grp.checkpoint_view, grp.checkpoint_checksum)
+    }
+}
+
+priv fn wal_peek_record_len(bytes: [u8], off: u64) -> u64 {
+    if off + WAL_HEADER_BYTES > bytes.len() {
+        return bytes.len() - off
+    }
+    let b0 = bytes[off + 8u64].to_u64()
+    let b1 = bytes[off + 9u64].to_u64()
+    let b2 = bytes[off + 10u64].to_u64()
+    let b3 = bytes[off + 11u64].to_u64()
+    let body_len = b0 | (b1 << 8u64) | (b2 << 16u64) | (b3 << 24u64)
+    let rec_len = WAL_HEADER_BYTES + body_len + WAL_TRAILER_BYTES
+    if off + rec_len > bytes.len() {
+        bytes.len() - off
+    } else {
+        rec_len
+    }
+}
+
+/// Finds the largest contiguous WAL frame boundary slice `bytes[off..end]` fitting within `budget`
+/// bytes (always taking at least one complete frame so large individual records make progress).
+priv fn wal_next_chunk_end(bytes: [u8], off: u64, budget: u64) -> u64 {
+    let cur = off
+    while cur < bytes.len() {
+        let rec_len = wal_peek_record_len(bytes, cur)
+        if rec_len == 0u64 {
+            return bytes.len()
+        }
+        if cur > off && (cur - off) + rec_len > budget {
+            return cur
+        }
+        cur += rec_len
+    }
+    cur
+}
+
+priv fn wal_write_chunk_tracked(
+    mut wal: WalStore,
+    chunk: [u8],
+    do_sync: bool,
+    sync_watch: Shared<Atomic<u64>>,
+) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let last_good_off = wal.active_bytes
+    let fd = std.os.from_raw(wal.fd_raw)
+    let write_res: Option<std.sys.IoError> = try {
+        if !chunk.is_empty() {
+            std.sys.Fs.write_all(fd, chunk)?
+        }
+        if do_sync {
+            wal_fs_sync_tracked(fd, std.os.SyncMode.Ordered, sync_watch)?
+        }
+        .None
+    } catch {
+        err => .Some(err),
+    }
+    if write_res is .Some(err) {
+        if !chunk.is_empty() {
+            let _ = wal_rollback_fd_best_effort(fd, last_good_off)
+        }
+        wal.fd_raw = std.os.into_raw(move fd)
+        if wal_is_enospc(err) && wal.release_ballast() {
+            let fd2 = std.os.from_raw(wal.fd_raw)
+            let retry_res: Option<std.sys.IoError> = try {
+                if !chunk.is_empty() {
+                    std.sys.Fs.write_all(fd2, chunk)?
+                }
+                if do_sync {
+                    wal_fs_sync_tracked(fd2, std.os.SyncMode.Ordered, sync_watch)?
+                }
+                .None
+            } catch {
+                err2 => .Some(err2),
+            }
+            if retry_res is .Some(err2) {
+                if !chunk.is_empty() {
+                    let _ = wal_rollback_fd_best_effort(fd2, last_good_off)
+                }
+                wal.fd_raw = std.os.into_raw(move fd2)
+                wal.io_failed = true
+                wal.last_io_err = .Some("WAL async flush ENOSPC after ballast release")
+                fail err2
+            }
+            wal.fd_raw = std.os.into_raw(move fd2)
+        } else {
+            wal.io_failed = true
+            wal.last_io_err = .Some(if do_sync { "WAL async flush_sync I/O failure" } else { "WAL async flush_nosync I/O failure" })
+            fail err
+        }
+    } else {
+        wal.fd_raw = std.os.into_raw(move fd)
+    }
+}
+
+/// Appends one pre-encoded `WalStagedBatch` to the active WAL segment on the background disk
+/// worker thread, splitting on WAL frame boundaries and rotating whenever a batch would exceed
+/// `WAL_SEGMENT_MAX_BYTES` (64 MiB) so no segment ever approaches `WAL_MAX_READ_SEGMENT` (P0-1).
+pub fn WalStore.flush_raw_batch_tracked(
+    mut wal: WalStore,
+    bytes: [u8],
+    max_op: u64,
+    max_by_group: [(u16, u64)],
+    record_count: u64,
+    do_sync: bool,
+    sync_watch: Shared<Atomic<u64>>,
+) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    if wal.io_failed || wal.disk_stalled || wal.last_io_err.is_some() {
+        fail std.sys.io_of(std.os.EIO, wal.wal_dir)
+    }
+    if !wal.enabled {
+        return
+    }
+    if wal.fd_raw < 0i32 {
+        wal.io_failed = true
+        wal.last_io_err = .Some("WAL active descriptor closed")
+        fail std.sys.io_of(std.os.EIO, wal.wal_dir)
+    }
+    if bytes.is_empty() {
+        if !do_sync || !wal.unsynced_writes {
+            return
+        }
+        wal_write_chunk_tracked(mut wal, [], true, sync_watch)?
+        wal.total_flushes += 1u64
+        wal.unsynced_writes = false
+        wal_maybe_rotate(mut wal)?
+        return
+    }
+
+    // Fast path (0 overhead): whole batch fits cleanly inside the current 64 MiB segment.
+    if wal.active_bytes + bytes.len() <= WAL_SEGMENT_MAX_BYTES {
+        wal_write_chunk_tracked(mut wal, bytes, do_sync, sync_watch)?
+        wal.active_bytes += bytes.len()
+        wal.total_records += record_count
+        if max_op > wal.active_seg_max_op {
+            wal.active_seg_max_op = max_op
+        }
+        for i in 0u64..max_by_group.len() {
+            let gidx = max_by_group[i].0.to_u64()
+            let gop = max_by_group[i].1
+            if gidx < wal.active_seg_max_by_group.len() && gop > wal.active_seg_max_by_group[gidx] {
+                wal.active_seg_max_by_group[gidx] = gop
+            }
+        }
+        wal.total_flushes += 1u64
+        wal.unsynced_writes = !do_sync
+        wal_maybe_rotate(mut wal)?
+        return
+    }
+
+    // Slow path (P0-1): split on WAL record boundaries and rotate between <= 64 MiB segments.
+    let off: u64 = 0u64
+    while off < bytes.len() {
+        let first_len = wal_peek_record_len(bytes, off)
+        if wal.active_bytes > 0u64 && wal.active_bytes + first_len > WAL_SEGMENT_MAX_BYTES {
+            if do_sync || wal.unsynced_writes {
+                wal_write_chunk_tracked(mut wal, [], true, sync_watch)?
+                wal.unsynced_writes = false
+            }
+            wal.force_rotate()?
+        }
+        let budget = if WAL_SEGMENT_MAX_BYTES > wal.active_bytes {
+            WAL_SEGMENT_MAX_BYTES - wal.active_bytes
+        } else {
+            0u64
+        }
+        let chunk_end = wal_next_chunk_end(bytes, off, budget)
+        let chunk = bytes[off..chunk_end]
+        let is_last = chunk_end >= bytes.len()
+        let sync_this = do_sync || !is_last
+        wal_write_chunk_tracked(mut wal, chunk, sync_this, sync_watch)?
+        wal.active_bytes += chunk.len()
+        if max_op > wal.active_seg_max_op {
+            wal.active_seg_max_op = max_op
+        }
+        for i in 0u64..max_by_group.len() {
+            let gidx = max_by_group[i].0.to_u64()
+            let gop = max_by_group[i].1
+            if gidx < wal.active_seg_max_by_group.len() && gop > wal.active_seg_max_by_group[gidx] {
+                wal.active_seg_max_by_group[gidx] = gop
+            }
+        }
+        wal.unsynced_writes = !sync_this
+        off = chunk_end
+        if !is_last || wal.active_bytes >= WAL_SEGMENT_MAX_BYTES {
+            if wal.unsynced_writes {
+                wal_write_chunk_tracked(mut wal, [], true, sync_watch)?
+                wal.unsynced_writes = false
+            }
+            wal.force_rotate()?
+        }
+    }
+    wal.total_records += record_count
+    wal.total_flushes += 1u64
+}
+
+/// Completes a staged `"ASNP"` v3 snapshot (`tmp_path`) off the reactor thread:
+/// `SyncMode.Stable` fsync -> atomic `rename(tmp_path, final_path)` -> `wal_sync_dir` ->
+/// update `wal.disk_cp_*` -> optional `clear_group_recovery_flag` -> optional `persist_meta` -> WAL GC.
+/// Returns `true` iff `persist_meta_from_snapshot` actually persisted `meta_snap` (P2-1).
+pub fn WalStore.commit_staged_snapshot_tracked(
+    mut wal: WalStore,
+    tmp_path: str,
+    final_path: str,
+    parent_dir: str,
+    group_id: u16,
+    cp_op: u64,
+    cp_view: u64,
+    cp_ck: u64,
+    clear_recovery_flag: bool,
+    meta_snap: Option<WalMetaSnapshot>,
+    gc_bounds: [u64],
+    sync_watch: Shared<Atomic<u64>>,
+) -> bool needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    if !wal.enabled {
+        let _ = wal_remove_best_effort(tmp_path)
+        return false
+    }
+    if wal.io_failed || wal.disk_stalled || wal.last_io_err.is_some() {
+        let _ = wal_remove_best_effort(tmp_path)
+        fail std.sys.io_of(std.os.EIO, wal.wal_dir)
+    }
+    // P0-7: Never overwrite a newer on-disk snapshot (e.g. a received checkpoint) with an older cursor.
+    let gidx = group_id.to_u64()
+    if gidx < wal.disk_cp_op.len() && cp_op < wal.disk_cp_op[gidx] {
+        let _ = wal_remove_best_effort(tmp_path)
+        return false
+    }
+    let raw = match wal_open_raw(tmp_path, std.sys.OpenHow.ReadWrite) {
+        .Ok(r) => r,
+        .Err(e) => {
+            let _ = wal_remove_best_effort(tmp_path)
+            wal.io_failed = true
+            wal.last_io_err = .Some("WAL commit_staged_snapshot open failed")
+            fail e
+        },
+    }
+    let fd = std.os.from_raw(raw)
+    let sync_err: Option<std.sys.IoError> = try {
+        wal_fs_sync_tracked(fd, std.os.SyncMode.Stable, sync_watch)?
+        .None
+    } catch {
+        err => .Some(err),
+    }
+    std.sys.Fs.close_quiet(move fd)
+    if sync_err is .Some(err) {
+        let _ = wal_remove_best_effort(tmp_path)
+        wal.io_failed = true
+        wal.last_io_err = .Some("WAL commit_staged_snapshot fsync failed")
+        fail err
+    }
+
+    let rename_err: Option<std.sys.IoError> = try {
+        std.sys.Fs.rename(tmp_path, final_path)?
+        if !parent_dir.is_empty() {
+            wal_sync_dir(parent_dir)?
+        }
+        .None
+    } catch {
+        err => .Some(err),
+    }
+    if rename_err is .Some(err) {
+        let _ = wal_remove_best_effort(tmp_path)
+        wal.io_failed = true
+        wal.last_io_err = .Some("WAL commit_staged_snapshot rename failed")
+        fail err
+    }
+
+    if gidx < wal.disk_cp_op.len() {
+        wal.disk_cp_op[gidx] = cp_op
+        wal.disk_cp_view[gidx] = cp_view
+        wal.disk_cp_ck[gidx] = cp_ck
+    }
+    if clear_recovery_flag {
+        wal.clear_group_recovery_flag(group_id)?
+    }
+    let meta_written: bool = false
+    if meta_snap is .Some(ms) {
+        wal.persist_meta_from_snapshot(ms)?
+        meta_written = true
+    }
+    if !gc_bounds.is_empty() {
+        let _ = wal.gc_segments_with_bounds(gc_bounds)?
+    }
+    meta_written
+}
+
+/// Off-thread DISK-BEFORE-VSR persistence for a received cluster-bus checkpoint blob
+/// (learner join or lagging-backup catch-up): durable `ASNP` v2 write + dir-sync + `disk_cp_*`
+/// update + `persist_meta` + recovery-flag clear + optional WAL GC.
+/// Returns `true` iff `persist_meta_from_snapshot` actually persisted `meta_snap` (P2-1).
+pub fn WalStore.persist_received_snapshot_bg(
+    mut wal: WalStore,
+    group_id: u16,
+    cp_op: u64,
+    cp_view: u64,
+    cp_ck: u64,
+    is_learner: bool,
+    data: [u8],
+    meta_snap: WalMetaSnapshot,
+    gc_bounds: [u64],
+    sync_watch: Shared<Atomic<u64>>,
+) -> bool needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    if !wal.enabled {
+        return false
+    }
+    if wal.io_failed || wal.disk_stalled || wal.last_io_err.is_some() {
+        fail std.sys.io_of(std.os.EIO, wal.wal_dir)
+    }
+    // P0-7: Never regress a non-learner group's on-disk snapshot with a stale duplicate checkpoint.
+    let gidx_chk = group_id.to_u64()
+    if !is_learner && gidx_chk < wal.disk_cp_op.len() && cp_op < wal.disk_cp_op[gidx_chk] {
+        return false
+    }
+    let wrapped = wal_encode_snap_v2(group_id, cp_op, cp_view, cp_ck, data)
+    let spath = wal_snap_path(wal.wal_dir, group_id)
+    let t0 = std.sys.Clock.now()
+    wal_sync_watch_enter(sync_watch, if t0 == 0u64 { 1u64 } else { t0 })
+    let write_err: Option<std.sys.IoError> = try {
+        std.sys.Fs.write_durable(spath, wrapped.view_of(), std.os.SyncMode.Stable)?
+        wal_sync_dir(wal.wal_dir)?
+        .None
+    } catch {
+        err => .Some(err),
+    }
+    wal_sync_watch_exit(sync_watch)
+    if write_err is .Some(err) {
+        if wal_is_enospc(err) && wal.release_ballast() {
+            let t1 = std.sys.Clock.now()
+            wal_sync_watch_enter(sync_watch, if t1 == 0u64 { 1u64 } else { t1 })
+            let retry_err: Option<std.sys.IoError> = try {
+                std.sys.Fs.write_durable(spath, wrapped.view_of(), std.os.SyncMode.Stable)?
+                wal_sync_dir(wal.wal_dir)?
+                .None
+            } catch {
+                err2 => .Some(err2),
+            }
+            wal_sync_watch_exit(sync_watch)
+            if retry_err is .Some(err2) {
+                wal.io_failed = true
+                wal.last_io_err = .Some("WAL persist_received_snapshot_bg failed after ballast release")
+                fail err2
+            }
+        } else {
+            wal.io_failed = true
+            wal.last_io_err = .Some("WAL persist_received_snapshot_bg failed")
+            fail err
+        }
+    }
+    let gidx = group_id.to_u64()
+    if gidx < wal.disk_cp_op.len() {
+        wal.disk_cp_op[gidx] = cp_op
+        wal.disk_cp_view[gidx] = cp_view
+        wal.disk_cp_ck[gidx] = cp_ck
+    }
+    wal.persist_meta_from_snapshot(meta_snap)?
+    wal.clear_group_recovery_flag(group_id)?
+    if !gc_bounds.is_empty() {
+        let _ = wal.gc_segments_with_bounds(gc_bounds)?
+    }
+    true
+}
+
+/// Off-thread ENOSPC / disk-stall auto-recovery probe executed on the background disk worker.
+/// Also retries any failed WAL batch (`retry_bytes`) durably before returning `true`.
+pub fn WalStore.auto_recover_bg(
+    mut wal: WalStore,
+    ballast_bytes: u64,
+    meta_snap: WalMetaSnapshot,
+    retry_bytes: [u8],
+    retry_max_op: u64,
+    retry_max_by_group: [(u16, u64)],
+    retry_record_count: u64,
+    sync_watch: Shared<Atomic<u64>>,
+    stall_state: Shared<Atomic<u64>>,
+) -> bool needs { std.sys.Fs, std.sys.Clock, OpenSslTls } {
+    if !wal.enabled {
+        return false
+    }
+    let was_stalled = wal.is_disk_stalled()
+    let probe_path = "${wal.wal_dir}/.solen-space-probe"
+    let probe_bytes = std.bytes.Bytes.zeroed(4096u64)
+    let probe_ok: bool = try {
+        std.sys.Fs.write_durable(probe_path, probe_bytes.view_of(), std.os.SyncMode.Ordered)?
+        let _ = wal_remove_best_effort(probe_path)
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !probe_ok {
+        let _ = wal_remove_best_effort(probe_path)
+        return false
+    }
+    if ballast_bytes > 0u64 {
+        let _ = try {
+            let _ = wal.ensure_ballast_capped(ballast_bytes)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+    }
+    stall_state.with { a => a.store(0u64, std.sync.Ordering.Release) }
+    wal.clear_io_failed()
+    let sync_ok: bool = try {
+        wal.flush_raw_batch_tracked(
+            retry_bytes,
+            retry_max_op,
+            retry_max_by_group,
+            retry_record_count,
+            true,
+            sync_watch,
+        )?
+        wal.persist_meta_from_snapshot(meta_snap)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !sync_ok {
+        if was_stalled {
+            wal.mark_disk_stalled()
+            stall_state.with { a => a.store(1u64, std.sync.Ordering.Release) }
+        }
+        return false
+    }
+    let post_stall = stall_state.with { a => a.load(std.sync.Ordering.Acquire) }
+    if post_stall >= 1u64 {
+        wal.mark_disk_stalled()
+        return false
+    }
+    wal.clear_io_failed()
+    true
+}

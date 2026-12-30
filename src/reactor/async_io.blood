@@ -1,0 +1,2496 @@
+namespace solen
+
+priv const RX_WAL_ASYNC_SYNC_MS: u64 = 1_000u64
+priv const RX_WAL_MAX_STAGED_BYTES: u64 = 67_108_864u64
+priv const RX_WAL_HARD_STAGED_BYTES: u64 = 536_870_912u64
+priv const RX_FREE_PROBE_INTERVAL_MS: u64 = 5_000u64
+priv const RX_SNAP_SEGS_PER_TICK: u64 = 16u64
+priv const RX_SNAP_OV_PER_TICK: u64 = 128u64
+priv const RX_SNAP_COW_PER_TICK: u64 = 256u64
+
+// ===========================================================================
+// 1. Background Disk I/O Worker (owns `WalStore`, eliminates all reactor fsync)
+// ===========================================================================
+
+priv enum RxDiskJob {
+    WalFlush {
+        seq: u64
+        bytes: Vec<u8>
+        ops: Vec<(u16, u64, u64)>
+        view_bumps: Vec<(u16, u64)>
+        epoch_bumps: Vec<(u16, u64)>
+        max_op: u64
+        max_by_group: Vec<(u16, u64)>
+        record_count: u64
+        do_sync: bool
+        meta_snap: Option<WalMetaSnapshot>
+    },
+    CommitSnap {
+        group_id: u16
+        snap_gen: u64
+        tmp_path: str
+        final_path: str
+        parent_dir: str
+        cp_op: u64
+        cp_view: u64
+        cp_ck: u64
+        clear_recovery_flag: bool
+        meta_snap: Option<WalMetaSnapshot>
+        gc_bounds: Vec<u64>
+        is_periodic: bool
+    },
+    WriteReceivedSnap {
+        group_id: u16
+        cp_op: u64
+        cp_view: u64
+        cp_ck: u64
+        is_learner: bool
+        holds_rx_slot: bool
+        inbound_id_opt: Option<u64>
+        data: Vec<u8>
+        meta_snap: WalMetaSnapshot
+        gc_bounds: Vec<u64>
+    },
+    PersistMeta {
+        meta_snap: WalMetaSnapshot
+        gc_bounds: Vec<u64>
+    },
+    RdbWrite {
+        req_id: u64
+        rdb_path: str
+        bytes: Vec<u8>
+    },
+    AdminStateWrite {
+        req_id: u64
+        ack_inbound_id: Option<u64>
+        ack_peer_node: Option<u16>
+        admin_epoch: u64
+        wal_dir: str
+        bytes: Vec<u8>
+    },
+    AutoRecover {
+        ballast_bytes: u64
+        meta_snap: WalMetaSnapshot
+        captured_view_cfg_epoch: u64
+    },
+    ProbeFreeBytes,
+    Shutdown {
+        meta_snap: WalMetaSnapshot
+    },
+}
+
+priv enum RxDiskDone {
+    WalFlush {
+        seq: u64
+        ok: bool
+        ops: Vec<(u16, u64, u64)>
+        view_bumps: Vec<(u16, u64)>
+        epoch_bumps: Vec<(u16, u64)>
+        synced_views_epochs: Vec<(u16, u64, u64)>
+        io_failed: bool
+        err: Option<str>
+    },
+    SnapCommitted {
+        group_id: u16
+        snap_gen: u64
+        ok: bool
+        cp_op: u64
+        cp_view: u64
+        cp_ck: u64
+        clear_recovery_flag: bool
+        is_periodic: bool
+        synced_views_epochs: Vec<(u16, u64, u64)>
+        io_failed: bool
+        err: Option<str>
+    },
+    ReceivedSnapPersisted {
+        ok: bool
+        group_id: u16
+        cp_op: u64
+        cp_view: u64
+        cp_ck: u64
+        is_learner: bool
+        holds_rx_slot: bool
+        inbound_id_opt: Option<u64>
+        data: Vec<u8>
+        synced_views_epochs: Vec<(u16, u64, u64)>
+        io_failed: bool
+        err: Option<str>
+    },
+    MetaPersisted {
+        ok: bool
+        synced_views_epochs: Vec<(u16, u64, u64)>
+        io_failed: bool
+        err: Option<str>
+    },
+    RdbWrite {
+        req_id: u64
+        ok: bool
+    },
+    AdminStateWrite {
+        req_id: u64
+        ok: bool
+        ack_inbound_id: Option<u64>
+        ack_peer_node: Option<u16>
+        admin_epoch: u64
+    },
+    AutoRecover {
+        recovered: bool
+        flushed_ops: Vec<(u16, u64, u64)>
+        flushed_max_seq: u64
+        synced_views_epochs: Vec<(u16, u64, u64)>
+        captured_view_cfg_epoch: u64
+    },
+}
+
+priv struct RxFailedWalBatch {
+    bytes: Vec<u8>
+    ops: Vec<(u16, u64, u64)>
+    max_seq: u64
+    max_op: u64
+    max_by_group: Vec<(u16, u64)>
+    record_count: u64
+}
+
+priv fn rx_failed_wal_batch_append(
+    mut dst: RxFailedWalBatch,
+    seq: u64,
+    bytes: [u8],
+    move ops: Vec<(u16, u64, u64)>,
+    max_op: u64,
+    move max_by_group: Vec<(u16, u64)>,
+    record_count: u64,
+) {
+    if seq > dst.max_seq {
+        dst.max_seq = seq
+    }
+    for i in 0u64..bytes.len() {
+        dst.bytes.push(bytes[i])
+    }
+    for op in move ops {
+        dst.ops.push(op)
+    }
+    if max_op > dst.max_op {
+        dst.max_op = max_op
+    }
+    for pair in move max_by_group {
+        let (gid, gop) = pair
+        let found = for i in 0u64..dst.max_by_group.len() {
+            if dst.max_by_group[i].0 == gid {
+                if gop > dst.max_by_group[i].1 {
+                    dst.max_by_group[i].1 = gop
+                }
+                break true
+            }
+        } else {
+            false
+        }
+        if !found {
+            dst.max_by_group.push((gid, gop))
+        }
+    }
+    dst.record_count += record_count
+}
+
+/// Persistent off-thread disk worker running on `std.tasks.PoolTasks`.
+/// Exclusively owns `WalStore` for the lifetime of the reactor scope so WAL appends,
+/// `fdatasync`s, v3 snapshot commits, `persist_meta`, WAL GC, `BGSAVE RDB`, `admin-state.bin`,
+/// `AutoRecover`, and `statvfs` probes run strictly FIFO off the reactor event loop.
+priv fn rx_disk_worker_loop(
+    wal_init_ch: std.sync.Channel<WalStore>,
+    job_ch: std.sync.Channel<RxDiskJob>,
+    done_ch: std.sync.Channel<RxDiskDone>,
+    waker: std.sys.Waker,
+    sync_watch: Shared<Atomic<u64>>,
+    stall_state: Shared<Atomic<u64>>,
+    free_bytes_atomic: Shared<Atomic<u64>>,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, OpenSslTls } {
+    let .Ok(wal) = try std.sync.Channel.recv(wal_init_ch) else { return }
+    let failed_wal_retry: Option<RxFailedWalBatch> = .None
+    if wal.enabled {
+        rx_u64_atomic_store(free_bytes_atomic, wal.probe_free_bytes())
+    }
+    loop {
+        let .Ok(job) = try std.sync.Channel.recv(job_ch) else { break }
+        match move job {
+            RxDiskJob.WalFlush {
+                seq,
+                bytes,
+                ops,
+                view_bumps,
+                epoch_bumps,
+                max_op,
+                max_by_group,
+                record_count,
+                do_sync,
+                meta_snap,
+            } => {
+                let meta_ve: Vec<(u16, u64, u64)> = match meta_snap {
+                    .Some(ms) => wal_meta_snap_extract_views_epochs(ms),
+                    .None => [],
+                }
+                let err_msg: Option<str> = match try wal.flush_raw_batch_tracked(
+                    bytes.view_of(),
+                    max_op,
+                    max_by_group.view_of(),
+                    record_count,
+                    do_sync,
+                    sync_watch,
+                ) {
+                    .Ok(_) => {
+                        if move meta_snap is .Some(ms) {
+                            match try wal.persist_meta_from_snapshot(ms) {
+                                .Ok(_) => .None,
+                                .Err(e) => .Some("WAL persist_meta failed: $e"),
+                            }
+                        } else {
+                            .None
+                        }
+                    },
+                    .Err(e) => {
+                        if wal.has_io_err() {
+                            if wal.take_last_err() is .Some(detail) {
+                                .Some(move detail)
+                            } else {
+                                .Some("WAL flush failed: $e")
+                            }
+                        } else {
+                            .Some("WAL flush failed: $e")
+                        }
+                    },
+                }
+                let ok = err_msg.is_none()
+                let done_ops: Vec<(u16, u64, u64)> = if ok {
+                    move ops
+                } else {
+                    if !bytes.is_empty() {
+                        match std.mem.replace(mut failed_wal_retry, .None) {
+                            .Some(prev) => {
+                                rx_failed_wal_batch_append(
+                                    mut prev,
+                                    seq,
+                                    bytes.view_of(),
+                                    move ops,
+                                    max_op,
+                                    move max_by_group,
+                                    record_count,
+                                )
+                                failed_wal_retry = .Some(move prev)
+                            },
+                            .None => {
+                                failed_wal_retry = .Some(RxFailedWalBatch {
+                                    bytes: move bytes,
+                                    ops: move ops,
+                                    max_seq: seq,
+                                    max_op,
+                                    max_by_group: move max_by_group,
+                                    record_count,
+                                })
+                            },
+                        }
+                    }
+                    []
+                }
+                let _ = std.sync.Channel.send(
+                    done_ch,
+                    RxDiskDone.WalFlush {
+                        seq,
+                        ok,
+                        ops: move done_ops,
+                        view_bumps: if ok && do_sync { move view_bumps } else { [] },
+                        epoch_bumps: if ok && do_sync { move epoch_bumps } else { [] },
+                        synced_views_epochs: if ok { move meta_ve } else { [] },
+                        io_failed: wal.is_io_failed(),
+                        err: move err_msg,
+                    },
+                )
+                waker.wake()
+            },
+            RxDiskJob.CommitSnap {
+                group_id,
+                snap_gen,
+                tmp_path,
+                final_path,
+                parent_dir,
+                cp_op,
+                cp_view,
+                cp_ck,
+                clear_recovery_flag,
+                meta_snap,
+                gc_bounds,
+                is_periodic,
+            } => {
+                let meta_ve: Vec<(u16, u64, u64)> = match meta_snap {
+                    .Some(ms) => wal_meta_snap_extract_views_epochs(ms),
+                    .None => [],
+                }
+                let (err_msg, meta_written): (Option<str>, bool) = match try wal.commit_staged_snapshot_tracked(
+                    tmp_path,
+                    final_path,
+                    parent_dir,
+                    group_id,
+                    cp_op,
+                    cp_view,
+                    cp_ck,
+                    clear_recovery_flag,
+                    meta_snap,
+                    gc_bounds.view_of(),
+                    sync_watch,
+                ) {
+                    .Ok(mw) => (.None, mw),
+                    .Err(e) => (.Some("WAL snapshot commit failed: $e"), false),
+                }
+                let ok = err_msg.is_none()
+                let _ = std.sync.Channel.send(
+                    done_ch,
+                    RxDiskDone.SnapCommitted {
+                        group_id, snap_gen, ok, cp_op, cp_view, cp_ck,
+                        clear_recovery_flag, is_periodic,
+                        synced_views_epochs: if ok && meta_written { move meta_ve } else { [] },
+                        io_failed: wal.is_io_failed(), err: move err_msg,
+                    },
+                )
+                waker.wake()
+            },
+            RxDiskJob.WriteReceivedSnap {
+                group_id,
+                cp_op,
+                cp_view,
+                cp_ck,
+                is_learner,
+                holds_rx_slot,
+                inbound_id_opt,
+                data,
+                meta_snap,
+                gc_bounds,
+            } => {
+                let meta_ve = wal_meta_snap_extract_views_epochs(meta_snap)
+                let (err_msg, meta_written): (Option<str>, bool) = match try wal.persist_received_snapshot_bg(
+                    group_id,
+                    cp_op,
+                    cp_view,
+                    cp_ck,
+                    is_learner,
+                    data.view_of(),
+                    meta_snap,
+                    gc_bounds.view_of(),
+                    sync_watch,
+                ) {
+                    .Ok(mw) => (.None, mw),
+                    .Err(e) => (.Some("WAL received snapshot persist failed: $e"), false),
+                }
+                let ok = err_msg.is_none()
+                let _ = std.sync.Channel.send(
+                    done_ch,
+                    RxDiskDone.ReceivedSnapPersisted {
+                        ok,
+                        group_id,
+                        cp_op,
+                        cp_view,
+                        cp_ck,
+                        is_learner,
+                        holds_rx_slot,
+                        inbound_id_opt,
+                        data: if ok { move data } else { [] },
+                        synced_views_epochs: if ok && meta_written { move meta_ve } else { [] },
+                        io_failed: wal.is_io_failed(),
+                        err: move err_msg,
+                    },
+                )
+                waker.wake()
+            },
+            RxDiskJob.PersistMeta { meta_snap, gc_bounds } => {
+                let meta_ve = wal_meta_snap_extract_views_epochs(meta_snap)
+                let err_msg: Option<str> = match try wal.persist_meta_from_snapshot(meta_snap) {
+                    .Ok(_) => {
+                        if !gc_bounds.is_empty() {
+                            if (try wal.gc_segments_with_bounds(gc_bounds.view_of())) is .Err(ge) {
+                                std.sys.Stdio.eprintln("solen: background WAL GC error after persist_meta: $ge")
+                            }
+                        }
+                        .None
+                    },
+                    .Err(e) => .Some("WAL persist_meta failed: $e"),
+                }
+                let ok = err_msg.is_none()
+                let _ = std.sync.Channel.send(
+                    done_ch,
+                    RxDiskDone.MetaPersisted {
+                        ok,
+                        synced_views_epochs: if ok { move meta_ve } else { [] },
+                        io_failed: wal.is_io_failed(),
+                        err: move err_msg,
+                    },
+                )
+                waker.wake()
+            },
+            RxDiskJob.RdbWrite { req_id, rdb_path, bytes } => {
+                let ok = try {
+                    std.sys.Fs.write_durable(rdb_path, bytes.view_of(), std.os.SyncMode.Stable)?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+                let _ = std.sync.Channel.send(done_ch, RxDiskDone.RdbWrite { req_id, ok })
+                waker.wake()
+            },
+            RxDiskJob.AdminStateWrite { req_id, ack_inbound_id, ack_peer_node, admin_epoch, wal_dir, bytes } => {
+                let ok = wal_persist_admin_state(wal_dir, bytes.view_of()).is_ok()
+                let _ = std.sync.Channel.send(
+                    done_ch,
+                    RxDiskDone.AdminStateWrite {
+                        req_id,
+                        ok,
+                        ack_inbound_id,
+                        ack_peer_node,
+                        admin_epoch,
+                    },
+                )
+                waker.wake()
+            },
+            RxDiskJob.AutoRecover { ballast_bytes, meta_snap, captured_view_cfg_epoch } => {
+                let meta_ve = wal_meta_snap_extract_views_epochs(meta_snap)
+                let (recovered, flushed_ops, flushed_max_seq): (bool, Vec<(u16, u64, u64)>, u64) = match std.mem.replace(mut failed_wal_retry, .None) {
+                    .Some(rb) => {
+                        let ok = wal.auto_recover_bg(
+                            ballast_bytes,
+                            meta_snap,
+                            rb.bytes.view_of(),
+                            rb.max_op,
+                            rb.max_by_group.view_of(),
+                            rb.record_count,
+                            sync_watch,
+                            stall_state,
+                        )
+                        if ok {
+                            (true, move rb.ops, rb.max_seq)
+                        } else {
+                            failed_wal_retry = .Some(move rb)
+                            (false, [], 0u64)
+                        }
+                    },
+                    .None => {
+                        let ok = wal.auto_recover_bg(
+                            ballast_bytes,
+                            meta_snap,
+                            [],
+                            0u64,
+                            [],
+                            0u64,
+                            sync_watch,
+                            stall_state,
+                        )
+                        (ok, [], 0u64)
+                    },
+                }
+                if wal.enabled {
+                    rx_u64_atomic_store(free_bytes_atomic, wal.probe_free_bytes())
+                }
+                let _ = std.sync.Channel.send(
+                    done_ch,
+                    RxDiskDone.AutoRecover {
+                        recovered,
+                        flushed_ops: move flushed_ops,
+                        flushed_max_seq,
+                        synced_views_epochs: if recovered { move meta_ve } else { [] },
+                        captured_view_cfg_epoch,
+                    },
+                )
+                waker.wake()
+            },
+            RxDiskJob.ProbeFreeBytes => {
+                if wal.enabled {
+                    rx_u64_atomic_store(free_bytes_atomic, wal.probe_free_bytes())
+                }
+            },
+            RxDiskJob.Shutdown { meta_snap } => {
+                if wal.enabled {
+                    if (try wal.flush_raw_batch_tracked([], 0u64, [], 0u64, true, sync_watch)) is .Err(fe) {
+                        std.sys.Stdio.eprintln("solen: shutdown WAL flush failed: $fe")
+                    }
+                    if (try wal.persist_meta_from_snapshot(meta_snap)) is .Err(me) {
+                        std.sys.Stdio.eprintln("solen: shutdown WAL persist_meta failed: $me")
+                    }
+                    wal.close()
+                }
+                break
+            },
+        }
+    }
+    if wal.enabled {
+        wal.close()
+    }
+}
+
+// ===========================================================================
+// 2. Reactor-Side WAL Client (per-tick group commit + Vanlightly #5 gating)
+// ===========================================================================
+
+priv struct RxWalClient {
+    enabled: bool
+    durability: DurabilityMode
+    wal_dir: str
+    io_failed: bool
+    disk_stalled: bool
+    last_io_err: Option<str>
+    corrupted_groups: Vec<u16>
+    next_seq: u64
+    flush_in_flight: bool
+    unsynced_writes_sent: bool
+    last_async_sync_ms: u64
+    last_free_probe_ms: u64
+    auto_recover_in_flight: bool
+    view_cfg_epoch: u64
+    needs_full_resync_on_recover: bool
+    last_piggybacked_commit: Vec<u64>
+    staged: WalStagedBatch
+    staged_view_groups: Vec<u16>
+    staged_needs_meta: bool
+    staged_held_vsr: Vec<vsr.Effect>
+    in_flight_view_groups: Vec<u16>
+    in_flight_held_vsr: Vec<vsr.Effect>
+    retry_view_groups: Vec<u16>
+    retry_held_vsr: Vec<vsr.Effect>
+    recovery_snap_pending_groups: Vec<u16>
+    recovery_snap_min_gen: Vec<u64>
+    min_durable_flush_seq: Vec<u64>
+    synced_view: Vec<u64>
+    synced_epoch: Vec<u64>
+}
+
+priv fn rx_wal_client_from_store(wal: WalStore, node: SolenNode, init_ms: u64) -> RxWalClient {
+    let ng = node.vsr_node.groups.len()
+    let sv: Vec<u64> = Vec.with_capacity<u64>(ng)
+    let se: Vec<u64> = Vec.with_capacity<u64>(ng)
+    for g in 0u64..ng {
+        sv.push(node.vsr_node.groups[g].disk_view)
+        se.push(node.vsr_node.groups[g].config_epoch)
+    }
+    RxWalClient {
+        enabled: wal.enabled,
+        durability: wal.durability,
+        wal_dir: wal.wal_dir.clone(),
+        io_failed: wal.is_io_failed(),
+        disk_stalled: wal.is_disk_stalled(),
+        last_io_err: wal.last_io_err.clone(),
+        corrupted_groups: wal.last_recovery_corrupted_groups.clone(),
+        next_seq: 1u64,
+        flush_in_flight: false,
+        unsynced_writes_sent: false,
+        last_async_sync_ms: init_ms,
+        last_free_probe_ms: init_ms,
+        auto_recover_in_flight: false,
+        view_cfg_epoch: 0u64,
+        needs_full_resync_on_recover: false,
+        last_piggybacked_commit: Vec.filled<u64>(ng, 0u64),
+        staged: WalStagedBatch.new(),
+        staged_view_groups: [],
+        staged_needs_meta: false,
+        staged_held_vsr: [],
+        in_flight_view_groups: [],
+        in_flight_held_vsr: [],
+        retry_view_groups: [],
+        retry_held_vsr: [],
+        recovery_snap_pending_groups: [],
+        recovery_snap_min_gen: Vec.filled<u64>(ng, 0u64),
+        min_durable_flush_seq: Vec.filled<u64>(ng, 0u64),
+        synced_view: move sv,
+        synced_epoch: move se,
+    }
+}
+
+priv fn rx_vec_u64_ensure_len(mut v: Vec<u64>, need: u64) {
+    if v.len() < need {
+        v.reserve(need - v.len())
+        while v.len() < need {
+            v.push(0u64)
+        }
+    }
+}
+
+priv fn rx_wal_client_record_synced_ve(
+    mut wc: RxWalClient,
+    view_bumps: [(u16, u64)],
+    epoch_bumps: [(u16, u64)],
+) {
+    for i in 0u64..view_bumps.len() {
+        let g = view_bumps[i].0.to_u64()
+        let v = view_bumps[i].1
+        rx_vec_u64_ensure_len(mut wc.synced_view, g + 1u64)
+        if v > wc.synced_view[g] {
+            wc.synced_view[g] = v
+        }
+    }
+    for i in 0u64..epoch_bumps.len() {
+        let g = epoch_bumps[i].0.to_u64()
+        let ep = epoch_bumps[i].1
+        rx_vec_u64_ensure_len(mut wc.synced_epoch, g + 1u64)
+        if ep > wc.synced_epoch[g] {
+            wc.synced_epoch[g] = ep
+        }
+    }
+}
+
+priv fn rx_wal_client_record_synced_meta(mut wc: RxWalClient, synced_ve: [(u16, u64, u64)]) {
+    for i in 0u64..synced_ve.len() {
+        let g = synced_ve[i].0.to_u64()
+        let dv = synced_ve[i].1
+        let ep = synced_ve[i].2
+        rx_vec_u64_ensure_len(mut wc.synced_view, g + 1u64)
+        rx_vec_u64_ensure_len(mut wc.synced_epoch, g + 1u64)
+        if dv > wc.synced_view[g] {
+            wc.synced_view[g] = dv
+        }
+        if ep > wc.synced_epoch[g] {
+            wc.synced_epoch[g] = ep
+        }
+    }
+}
+
+priv fn rx_vec_u16_contains(v: [u16], gid: u16) -> bool {
+    for i in 0u64..v.len() {
+        if v[i] == gid {
+            return true
+        }
+    }
+    false
+}
+
+priv fn rx_vec_u16_push_unique(mut v: Vec<u16>, gid: u16) {
+    if !rx_vec_u16_contains(v.view_of(), gid) {
+        v.push(gid)
+    }
+}
+
+priv fn rx_vec_u16_remove(mut v: Vec<u16>, gid: u16) {
+    let out: Vec<u16> = Vec.with_capacity<u16>(v.len())
+    for i in 0u64..v.len() {
+        if v[i] != gid {
+            out.push(v[i])
+        }
+    }
+    v = move out
+}
+
+priv fn rx_wal_client_is_backlog_full(wc: RxWalClient) -> bool {
+    wc.enabled && wc.staged.byte_len() >= RX_WAL_MAX_STAGED_BYTES
+}
+
+priv fn rx_wal_client_has_pending_work(wc: RxWalClient) -> bool {
+    wc.enabled && (wc.flush_in_flight || !wc.staged.is_empty() || wc.unsynced_writes_sent)
+}
+
+/// Returns `true` if `gid` has an unsynced view/config change (including unstaged `vsr_effects`
+/// not yet drained into `wc.staged`, N4) or a pending post-recovery snapshot, so `GroupConfig`
+/// and `LeaderChanged` MUST NOT advertise it yet.
+priv fn rx_wal_client_group_has_unsynced_view_cfg(wc: RxWalClient, node: SolenNode, gid: u16) -> bool {
+    if !wc.enabled {
+        return false
+    }
+    let gidx = gid.to_u64()
+    let ram_ahead = if gidx < node.vsr_node.groups.len() {
+        let sv = if gidx < wc.synced_view.len() { wc.synced_view[gidx] } else { 0u64 }
+        let se = if gidx < wc.synced_epoch.len() { wc.synced_epoch[gidx] } else { 0u64 }
+        let grp = node.vsr_node.groups[gidx]
+        grp.disk_view > sv || grp.config_epoch > se
+    } else {
+        false
+    }
+    ram_ahead
+        || wc.io_failed
+        || wc.disk_stalled
+        || rx_vec_u16_contains(wc.staged_view_groups.view_of(), gid)
+        || rx_vec_u16_contains(wc.in_flight_view_groups.view_of(), gid)
+        || rx_vec_u16_contains(wc.retry_view_groups.view_of(), gid)
+        || rx_vec_u16_contains(wc.recovery_snap_pending_groups.view_of(), gid)
+}
+
+priv fn rx_vsr_effect_group_id(eff: vsr.Effect) -> Option<u16> {
+    match eff {
+        vsr.Effect.Send { msg, .. } => .Some(rx_vsr_msg_group_id(msg)),
+        vsr.Effect.ConfigChanged { group_id, .. } => .Some(group_id),
+        vsr.Effect.LeaderChanged { group_id, .. } => .Some(group_id),
+        _ => .None,
+    }
+}
+
+/// Delivers `node.on_wal_written` ONLY if the ring slot at `op` still holds the exact entry
+/// (`checksum`) that was flushed to disk, preventing stale flushes from marking a replaced
+/// post-ViewChange entry durable (P0-6).
+priv fn rx_apply_wal_written_checked(
+    mut node: SolenNode,
+    gid: u16,
+    op: u64,
+    checksum: u64,
+    now_ms: u64,
+    mut out_vsr: Vec<vsr.Effect>,
+    mut completed: Vec<CompletedReply>,
+) {
+    let gidx = gid.to_u64()
+    if gidx >= node.vsr_node.groups.len() {
+        return
+    }
+    let matches = match node.vsr_node.groups[gidx].ring.get_view(op) {
+        .Some(slot) => !(slot.state is .Empty) && !(slot.state is .Corrupted) && slot.checksum == checksum,
+        .None => false,
+    }
+    if !matches {
+        return
+    }
+    let sub_fx: Vec<vsr.Effect> = []
+    node.on_wal_written(gid, op, now_ms, mut sub_fx, mut completed)
+    for s in move sub_fx {
+        out_vsr.push(move s)
+    }
+}
+
+priv fn rx_staged_ops_contains(ops: [(u16, u64, u64)], gid: u16, op: u64, ck: u64) -> bool {
+    for i in 0u64..ops.len() {
+        if ops[i].0 == gid && ops[i].1 == op && ops[i].2 == ck {
+            return true
+        }
+    }
+    false
+}
+
+/// Checks whether any owned non-retired group has a ring entry with `!durable_local` that is
+/// missing from `wc.staged.ops` (e.g., dropped during a long outage). Only applies in
+/// `QuorumDurable` (N3: `QuorumRamWalAsync` never marks `durable_local`).
+priv fn rx_wal_client_find_ring_gap_groups(wc: RxWalClient, node: SolenNode) -> Vec<u16> {
+    let gap_groups: Vec<u16> = []
+    if wc.durability != DurabilityMode.QuorumDurable {
+        return gap_groups
+    }
+    let ng = node.vsr_node.groups.len()
+    for g in 0u64..ng {
+        if !node.owns_group(g) || node.vsr_node.groups[g].retired {
+            continue
+        }
+        let grp = node.vsr_node.groups[g]
+        let gid = g.to_u16()
+        let end_op = if grp.max_buffered_op > grp.op { grp.max_buffered_op } else { grp.op }
+        if end_op == 0u64 {
+            continue
+        }
+        let cap = grp.ring.capacity()
+        let oldest = if end_op >= cap { end_op - cap + 1u64 } else { 1u64 }
+        let start_op = if grp.checkpoint_op + 1u64 > oldest { grp.checkpoint_op + 1u64 } else { oldest }
+        if start_op > end_op {
+            continue
+        }
+        for op in start_op..=end_op {
+            if grp.ring.get_view(op) is .Some(slot) {
+                if !(slot.state is .Empty)
+                    && !(slot.state is .Corrupted)
+                    && !slot.durable_local
+                    && !rx_staged_ops_contains(wc.staged.ops.view_of(), gid, op, slot.checksum)
+                {
+                    gap_groups.push(gid)
+                    break
+                }
+            }
+        }
+    }
+    gap_groups
+}
+
+/// Re-stages every undurable ring entry with `op > min_op_exclusive` for `group_id` in strictly
+/// ascending `op` order so WAL replay never hits a gap after a recovery snapshot commits.
+priv fn rx_wal_client_restage_group_after_snap(
+    mut wc: RxWalClient,
+    node: SolenNode,
+    group_id: u16,
+    min_op_exclusive: u64,
+) {
+    let gidx = group_id.to_u64()
+    if gidx >= node.vsr_node.groups.len() || !node.owns_group(gidx) || node.vsr_node.groups[gidx].retired {
+        return
+    }
+    let grp = node.vsr_node.groups[gidx]
+    let end_op = if grp.max_buffered_op > grp.op { grp.max_buffered_op } else { grp.op }
+    if end_op <= min_op_exclusive {
+        return
+    }
+    let cap = grp.ring.capacity()
+    let oldest = if end_op >= cap { end_op - cap + 1u64 } else { 1u64 }
+    let start_op = if min_op_exclusive + 1u64 > oldest { min_op_exclusive + 1u64 } else { oldest }
+    for op in start_op..=end_op {
+        let should_stage = match grp.ring.get_view(op) {
+            .Some(slot) => {
+                !(slot.state is .Empty)
+                    && !(slot.state is .Corrupted)
+                    && !slot.durable_local
+                    && !rx_staged_ops_contains(wc.staged.ops.view_of(), group_id, op, slot.checksum)
+            },
+            .None => false,
+        }
+        if should_stage {
+            if grp.ring.clone_entry(op) is .Some(ent) {
+                if wc.staged.record_entry_checked(group_id, ent) is .Err(msg) {
+                    wc.io_failed = true
+                    wc.needs_full_resync_on_recover = true
+                    wc.last_io_err = .Some(msg)
+                    return
+                }
+            }
+        }
+    }
+}
+
+/// Completes any undurable ring ops already covered by a committed snapshot (`<= cp_op`) in
+/// `QuorumDurable` mode, then restages every undurable op `> cp_op` in ascending order.
+priv fn rx_wal_client_complete_and_restage_after_snap(
+    mut wc: RxWalClient,
+    mut node: SolenNode,
+    group_id: u16,
+    cp_op: u64,
+    now_ms: u64,
+    mut out_vsr: Vec<vsr.Effect>,
+    mut completed: Vec<CompletedReply>,
+) {
+    let gidx = group_id.to_u64()
+    if wc.durability == DurabilityMode.QuorumDurable
+        && gidx < node.vsr_node.groups.len()
+        && node.owns_group(gidx)
+        && !node.vsr_node.groups[gidx].retired
+        && cp_op > 0u64
+    {
+        let end_op = if node.vsr_node.groups[gidx].max_buffered_op > node.vsr_node.groups[gidx].op {
+            node.vsr_node.groups[gidx].max_buffered_op
+        } else {
+            node.vsr_node.groups[gidx].op
+        }
+        let cap = node.vsr_node.groups[gidx].ring.capacity()
+        let oldest = if end_op >= cap { end_op - cap + 1u64 } else { 1u64 }
+        let limit_op = if cp_op < end_op { cp_op } else { end_op }
+        if oldest <= limit_op {
+            let covered: Vec<(u64, u64)> = []
+            for op in oldest..=limit_op {
+                if node.vsr_node.groups[gidx].ring.get_view(op) is .Some(slot) {
+                    if !(slot.state is .Empty) && !(slot.state is .Corrupted) && !slot.durable_local {
+                        covered.push((op, slot.checksum))
+                    }
+                }
+            }
+            for i in 0u64..covered.len() {
+                rx_apply_wal_written_checked(
+                    mut node,
+                    group_id,
+                    covered[i].0,
+                    covered[i].1,
+                    now_ms,
+                    mut out_vsr,
+                    mut completed,
+                )
+            }
+        }
+    }
+    // P0-3: Stamp `min_durable_flush_seq[gidx] = wc.next_seq` so any older in-flight `WalFlush`
+    // queued BEFORE this snapshot + restage cannot ack ops above a WAL gap!
+    rx_vec_u64_ensure_len(mut wc.min_durable_flush_seq, gidx + 1u64)
+    if wc.next_seq > wc.min_durable_flush_seq[gidx] {
+        wc.min_durable_flush_seq[gidx] = wc.next_seq
+    }
+    rx_wal_client_restage_group_after_snap(mut wc, node, group_id, cp_op)
+}
+
+/// Marks `gid` as requiring a fresh post-overflow/post-outage recovery snapshot, aborting any
+/// stale active cursor (N5) and stamping `recovery_snap_min_gen` + `min_durable_flush_seq` so
+/// older in-flight snapshots or flushes cannot clear the barrier or ack ops above a gap (P0-3).
+priv fn rx_wal_client_mark_recovery_snap_pending(
+    mut wc: RxWalClient,
+    mut snap_mgr: RxSnapMgr,
+    mut node: SolenNode,
+    gid: u16,
+) needs { std.sys.Fs } {
+    rx_snap_mgr_abort_group(mut snap_mgr, mut node, gid)
+    let g = gid.to_u64()
+    rx_vec_u64_ensure_len(mut wc.recovery_snap_min_gen, g + 1u64)
+    wc.recovery_snap_min_gen[g] = snap_mgr.next_gen
+    rx_vec_u64_ensure_len(mut wc.min_durable_flush_seq, g + 1u64)
+    if wc.next_seq > wc.min_durable_flush_seq[g] {
+        wc.min_durable_flush_seq[g] = wc.next_seq
+    }
+    rx_vec_u16_push_unique(mut wc.recovery_snap_pending_groups, gid)
+    rx_snap_mgr_enqueue(mut snap_mgr, gid, false, false)
+}
+
+/// Shared `RxDiskDone.AutoRecover` completion handler (P0-3 / P0-4 / N3 / N5):
+/// - If `captured_view_cfg_epoch != wc.view_cfg_epoch`, keeps `io_failed` latched and re-queues
+///   `AutoRecover` with a fresh `meta_snap` without releasing any held frames (returns `false`).
+/// - Otherwise clears `io_failed`/`disk_stalled`, kicks any needed fresh recovery snapshots,
+///   queues any remaining staged WAL batch, and releases unblocked held VSR effects (returns `true`).
+priv fn rx_wal_client_finish_auto_recover(
+    mut wc: RxWalClient,
+    mut snap_mgr: RxSnapMgr,
+    mut node: SolenNode,
+    mut pending_disk_jobs: Vec<RxDiskJob>,
+    mut released_vsr: Vec<vsr.Effect>,
+    ballast_bytes: u64,
+    captured_view_cfg_epoch: u64,
+    now_ms: u64,
+) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    wc.retry_view_groups.clear()
+    let retry_held = std.mem.take(mut wc.retry_held_vsr)
+    if captured_view_cfg_epoch != wc.view_cfg_epoch {
+        for h in move retry_held {
+            wc.staged_held_vsr.push(move h)
+        }
+        wc.auto_recover_in_flight = true
+        pending_disk_jobs.push(RxDiskJob.AutoRecover {
+            ballast_bytes,
+            meta_snap: wal_capture_meta_snapshot(node),
+            captured_view_cfg_epoch: wc.view_cfg_epoch,
+        })
+        return false
+    }
+    for h in move retry_held {
+        released_vsr.push(move h)
+    }
+    let gap_groups: Vec<u16> = if wc.needs_full_resync_on_recover {
+        wc.needs_full_resync_on_recover = false
+        wc.staged.clear()
+        if !wc.staged_view_groups.is_empty() {
+            wc.staged_needs_meta = true
+        }
+        let all_g: Vec<u16> = []
+        for g in 0u64..node.vsr_node.groups.len() {
+            if node.owns_group(g) && !node.vsr_node.groups[g].retired {
+                all_g.push(g.to_u16())
+            }
+        }
+        move all_g
+    } else {
+        rx_wal_client_find_ring_gap_groups(wc, node)
+    }
+    for gi in 0u64..gap_groups.len() {
+        rx_wal_client_mark_recovery_snap_pending(mut wc, mut snap_mgr, mut node, gap_groups[gi])
+    }
+    wc.io_failed = false
+    wc.disk_stalled = false
+    wc.last_io_err = .None
+    node.set_disk_stalled(false)
+    std.sys.Stdio.eprintln("solen: WAL disk recovered — resuming normal write operations")
+    rx_wal_client_ensure_recovery_snaps_queued(mut wc, mut snap_mgr, node, mut released_vsr)
+    if !wc.recovery_snap_pending_groups.is_empty() {
+        rx_snap_mgr_tick(mut snap_mgr, mut wc, mut node, mut pending_disk_jobs, now_ms)
+    }
+    let _ = rx_wal_client_maybe_queue_flush(mut wc, node, mut pending_disk_jobs, now_ms, false)
+    if !wc.flush_in_flight && wc.staged.is_empty() {
+        rx_wal_client_release_unblocked_held(mut wc, node, mut released_vsr)
+    }
+    true
+}
+
+/// Immediately starts fresh recovery snapshots if staging overflowed on a healthy disk (N2+N5).
+priv fn rx_wal_client_handle_pending_resync(
+    mut wc: RxWalClient,
+    mut snap_mgr: RxSnapMgr,
+    mut node: SolenNode,
+    mut pending_jobs: Vec<RxDiskJob>,
+    now_ms: u64,
+) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    if !wc.enabled || wc.io_failed || wc.disk_stalled || !wc.needs_full_resync_on_recover {
+        return false
+    }
+    wc.needs_full_resync_on_recover = false
+    wc.staged.clear()
+    if !wc.staged_view_groups.is_empty() {
+        wc.staged_needs_meta = true
+    }
+    let any_q: bool = false
+    for g in 0u64..node.vsr_node.groups.len() {
+        if node.owns_group(g) && !node.vsr_node.groups[g].retired {
+            rx_wal_client_mark_recovery_snap_pending(mut wc, mut snap_mgr, mut node, g.to_u16())
+            any_q = true
+        }
+    }
+    if any_q {
+        rx_snap_mgr_tick(mut snap_mgr, mut wc, mut node, mut pending_jobs, now_ms)
+    }
+    true
+}
+
+/// Ensures no group in `recovery_snap_pending_groups` is ever stranded without a fresh queued,
+/// active, or in-flight snapshot (N3: heals ENOSPC/abort/FLUSHALL drops), and prunes retired groups.
+priv fn rx_wal_client_ensure_recovery_snaps_queued(
+    mut wc: RxWalClient,
+    mut snap_mgr: RxSnapMgr,
+    node: SolenNode,
+    mut released_vsr: Vec<vsr.Effect>,
+) {
+    if !wc.enabled || wc.recovery_snap_pending_groups.is_empty() {
+        return
+    }
+    let kept: Vec<u16> = Vec.with_capacity<u16>(wc.recovery_snap_pending_groups.len())
+    let pruned: bool = false
+    for i in 0u64..wc.recovery_snap_pending_groups.len() {
+        let gid = wc.recovery_snap_pending_groups[i]
+        let gidx = gid.to_u64()
+        if gidx >= node.vsr_node.groups.len() || !node.owns_group(gidx) || node.vsr_node.groups[gidx].retired {
+            pruned = true
+            continue
+        }
+        kept.push(gid)
+    }
+    if pruned {
+        wc.recovery_snap_pending_groups = move kept
+        rx_wal_client_release_unblocked_held(mut wc, node, mut released_vsr)
+    }
+    if wc.io_failed || wc.disk_stalled {
+        return
+    }
+    for i in 0u64..wc.recovery_snap_pending_groups.len() {
+        let gid = wc.recovery_snap_pending_groups[i]
+        let gidx = gid.to_u64()
+        let min_gen = if gidx < wc.recovery_snap_min_gen.len() { wc.recovery_snap_min_gen[gidx] } else { 0u64 }
+        if !rx_snap_mgr_has_fresh_group(snap_mgr, gid, min_gen) {
+            rx_snap_mgr_enqueue(mut snap_mgr, gid, false, false)
+        }
+    }
+}
+
+/// P0-2 safety invariant: on WAL-enabled multi-node boot, never wake up as a `Normal` primary
+/// because another quorum of backups may have durably committed op N while this pod crashed
+/// before its own `WalFlush` finished. Starting every would-be primary in `ViewChange` forces
+/// a fresh view and `DoViewChange` quorum intersecting the committing backups before any read
+/// or new proposal can proceed.
+priv fn rx_cluster_enforce_restart_view_change(
+    mut node: SolenNode,
+    init_ms: u64,
+    mut boot_fx: Vec<vsr.Effect>,
+) {
+    let ng = node.vsr_node.groups.len()
+    for g in 0u64..ng {
+        if !node.owns_group(g) {
+            continue
+        }
+        let grp = node.vsr_node.groups[g]
+        if !grp.retired && grp.config.cluster_size > 1u8 && (grp.status is .Normal) && grp.is_primary() {
+            let target_rep = (grp.config.replica_id + 1u8) % grp.config.cluster_size
+            let _ = node.vsr_node.groups[g].transfer_leadership(target_rep, init_ms, mut boot_fx)
+        }
+    }
+}
+
+/// Stages VSR persistence effects into `wc.staged` (pure RAM, zero disk I/O).
+///
+/// Strict Vanlightly Defect #5 + P0-1/P0-3/P0-4/P1-6 enforcement:
+/// - Every `PersistView` / `ConfigChanged` bumps `wc.view_cfg_epoch` (even while `io_failed`)
+///   and marks its `group_id` in `wc.staged_view_groups`.
+/// - `Persist` / `RepairPersist` are STILL staged while `io_failed` up to `RX_WAL_MAX_STAGED_BYTES`
+///   (latching `needs_full_resync_on_recover` on cap overflow) so recovery leaves zero WAL holes.
+/// - All outgoing `Send`, `ConfigChanged`, and `LeaderChanged` frames for any group with an
+///   unsynced view/config or pending recovery snapshot are held until the corresponding durable
+///   disk completion finishes, then released via `released_vsr` bypassing `stage_effects`.
+priv fn rx_wal_client_stage_effects(
+    mut wc: RxWalClient,
+    node: SolenNode,
+    move effs: Vec<vsr.Effect>,
+    mut out_vsr: Vec<vsr.Effect>,
+) {
+    if !wc.enabled {
+        for eff in move effs {
+            match move eff {
+                vsr.Effect.Persist { .. }
+                | vsr.Effect.RepairPersist { .. }
+                | vsr.Effect.PersistView { .. } => {},
+                other => out_vsr.push(move other),
+            }
+        }
+        return
+    }
+
+    // Pass 1: record all persistence effects first so same-batch `Send`/`LeaderChanged` frames
+    // emitted after `PersistView`/`ConfigChanged` see the group in `staged_view_groups` immediately.
+    // N2: while healthy allow up to `RX_WAL_HARD_STAGED_BYTES` (512 MiB) so large `RDBLOAD` /
+    // bursts flush durably; during disk outages cap at `RX_WAL_MAX_STAGED_BYTES` (64 MiB).
+    let cap_bytes = if wc.io_failed || wc.disk_stalled {
+        RX_WAL_MAX_STAGED_BYTES
+    } else {
+        RX_WAL_HARD_STAGED_BYTES
+    }
+    let deferred: Vec<vsr.Effect> = []
+    for eff in move effs {
+        match move eff {
+            vsr.Effect.Persist { entry } => {
+                if rx_resolve_entry_group_id(node, entry) is .Some(gid) {
+                    if wc.needs_full_resync_on_recover || wc.staged.byte_len() >= cap_bytes {
+                        wc.needs_full_resync_on_recover = true
+                    } else if wc.staged.record_entry_checked(gid, entry) is .Err(msg) {
+                        wc.io_failed = true
+                        wc.needs_full_resync_on_recover = true
+                        wc.last_io_err = .Some(msg)
+                    }
+                }
+            },
+            vsr.Effect.RepairPersist { entry } => {
+                if rx_resolve_entry_group_id(node, entry) is .Some(gid) {
+                    if wc.needs_full_resync_on_recover || wc.staged.byte_len() >= cap_bytes {
+                        wc.needs_full_resync_on_recover = true
+                    } else if wc.staged.record_entry_checked(gid, entry) is .Err(msg) {
+                        wc.io_failed = true
+                        wc.needs_full_resync_on_recover = true
+                        wc.last_io_err = .Some(msg)
+                    }
+                }
+            },
+            vsr.Effect.PersistView { group_id, view } => {
+                wc.view_cfg_epoch += 1u64
+                rx_vec_u16_push_unique(mut wc.staged_view_groups, group_id)
+                if wc.needs_full_resync_on_recover || wc.staged.byte_len() >= cap_bytes {
+                    wc.staged_needs_meta = true
+                } else if !wc.staged.record_view(group_id, view) {
+                    wc.io_failed = true
+                    wc.staged_needs_meta = true
+                    wc.last_io_err = .Some("WAL record_view failed")
+                }
+            },
+            vsr.Effect.ConfigChanged { group_id, config_epoch, voters, retired } => {
+                wc.view_cfg_epoch += 1u64
+                rx_vec_u16_push_unique(mut wc.staged_view_groups, group_id)
+                wc.staged_needs_meta = true
+                if !wc.needs_full_resync_on_recover && wc.staged.byte_len() < cap_bytes {
+                    if !wc.staged.record_config(group_id, config_epoch, voters.view_of()) {
+                        wc.io_failed = true
+                        wc.last_io_err = .Some("WAL record_config failed")
+                    }
+                }
+                deferred.push(vsr.Effect.ConfigChanged {
+                    group_id,
+                    config_epoch,
+                    voters: move voters,
+                    retired,
+                })
+            },
+            other => deferred.push(move other),
+        }
+    }
+
+    // Pass 2: route non-persist effects — hold any Send/ConfigChanged/LeaderChanged belonging to
+    // a group with an unsynced view/config or recovery snapshot. While `io_failed`/`disk_stalled`,
+    // keep ConfigChanged/LeaderChanged held in `staged_held_vsr` and suppress wire `Send`s so
+    // nothing unsynced can leak onto the network.
+    let disk_down = wc.io_failed || wc.disk_stalled
+    for eff in move deferred {
+        match move eff {
+            vsr.Effect.Send { to, msg } => {
+                if disk_down {
+                    continue
+                }
+                let gid = rx_vsr_msg_group_id(msg)
+                if rx_vec_u16_contains(wc.staged_view_groups.view_of(), gid)
+                    || rx_vec_u16_contains(wc.recovery_snap_pending_groups.view_of(), gid)
+                {
+                    wc.staged_held_vsr.push(vsr.Effect.Send { to, msg: move msg })
+                } else if rx_vec_u16_contains(wc.in_flight_view_groups.view_of(), gid) {
+                    wc.in_flight_held_vsr.push(vsr.Effect.Send { to, msg: move msg })
+                } else if rx_vec_u16_contains(wc.retry_view_groups.view_of(), gid) {
+                    wc.retry_held_vsr.push(vsr.Effect.Send { to, msg: move msg })
+                } else {
+                    out_vsr.push(vsr.Effect.Send { to, msg: move msg })
+                }
+            },
+            vsr.Effect.ConfigChanged { group_id, config_epoch, voters, retired } => {
+                wc.staged_held_vsr.push(vsr.Effect.ConfigChanged {
+                    group_id,
+                    config_epoch,
+                    voters: move voters,
+                    retired,
+                })
+            },
+            vsr.Effect.LeaderChanged { group_id, view, primary } => {
+                if disk_down
+                    || rx_vec_u16_contains(wc.staged_view_groups.view_of(), group_id)
+                    || rx_vec_u16_contains(wc.recovery_snap_pending_groups.view_of(), group_id)
+                {
+                    wc.staged_held_vsr.push(vsr.Effect.LeaderChanged { group_id, view, primary })
+                } else if rx_vec_u16_contains(wc.in_flight_view_groups.view_of(), group_id) {
+                    wc.in_flight_held_vsr.push(vsr.Effect.LeaderChanged { group_id, view, primary })
+                } else if rx_vec_u16_contains(wc.retry_view_groups.view_of(), group_id) {
+                    wc.retry_held_vsr.push(vsr.Effect.LeaderChanged { group_id, view, primary })
+                } else {
+                    out_vsr.push(vsr.Effect.LeaderChanged { group_id, view, primary })
+                }
+            },
+            other => {
+                if !disk_down {
+                    out_vsr.push(move other)
+                }
+            },
+        }
+    }
+}
+
+/// Queues ONE group-committed `RxDiskJob.WalFlush` into `pending_jobs` when no flush is in flight.
+/// Piggybacks advanced `WAL_TAG_COMMIT` watermarks into the same batch (zero extra fsync).
+priv fn rx_wal_client_maybe_queue_flush(
+    mut wc: RxWalClient,
+    node: SolenNode,
+    mut pending_jobs: Vec<RxDiskJob>,
+    now_ms: u64,
+    force_sync: bool,
+) -> bool {
+    if !wc.enabled || wc.io_failed || wc.disk_stalled || wc.flush_in_flight {
+        return false
+    }
+    let has_view_or_cfg = !wc.staged_view_groups.is_empty() || wc.staged_needs_meta
+    let periodic_sync_due = wc.durability == DurabilityMode.QuorumRamWalAsync
+        && (wc.unsynced_writes_sent || !wc.staged.is_empty())
+        && now_ms >= wc.last_async_sync_ms + RX_WAL_ASYNC_SYNC_MS
+    let want_sync = force_sync
+        || wc.durability == DurabilityMode.QuorumDurable
+        || has_view_or_cfg
+        || periodic_sync_due
+
+    if wc.staged.is_empty() && !has_view_or_cfg && !(want_sync && wc.unsynced_writes_sent) {
+        return false
+    }
+
+    // Piggyback advanced commit watermarks into non-empty batches (never triggers a 2nd fsync),
+    // capped at contiguous durable-or-in-this-batch entries (P1-B) and skipping pending-snap groups.
+    if !wc.staged.is_empty() {
+        let ng = node.vsr_node.groups.len()
+        if wc.last_piggybacked_commit.len() < ng {
+            wc.last_piggybacked_commit.reserve(ng - wc.last_piggybacked_commit.len())
+            while wc.last_piggybacked_commit.len() < ng {
+                wc.last_piggybacked_commit.push(0u64)
+            }
+        }
+        for g in 0u64..ng {
+            let gid = g.to_u16()
+            if node.vsr_node.groups[g].retired {
+                wc.last_piggybacked_commit[g] = 0u64
+                continue
+            }
+            if rx_vec_u16_contains(wc.recovery_snap_pending_groups.view_of(), gid) {
+                continue
+            }
+            let prev_pb = wc.last_piggybacked_commit[g]
+            if node.vsr_node.groups[g].commit_op <= prev_pb {
+                continue
+            }
+            let cop = wal_durable_commit_op_for_group(node, g, prev_pb, wc.staged.ops.view_of())
+            if cop > prev_pb {
+                if wc.staged.record_commit(gid, cop) {
+                    wc.last_piggybacked_commit[g] = cop
+                }
+            }
+        }
+    }
+
+    let seq = wc.next_seq
+    wc.next_seq += 1u64
+    let batch = std.mem.replace(mut wc.staged, WalStagedBatch.new())
+    let meta_snap: Option<WalMetaSnapshot> = if wc.staged_needs_meta {
+        .Some(wal_capture_meta_snapshot(node))
+    } else {
+        .None
+    }
+    wc.staged_needs_meta = false
+    wc.in_flight_view_groups = std.mem.take(mut wc.staged_view_groups)
+    // Keep any effects belonging to groups still awaiting a post-ENOSPC recovery snapshot in
+    // `staged_held_vsr` so they are not released before their snapshot commits.
+    let all_staged_held = std.mem.take(mut wc.staged_held_vsr)
+    let release_with_batch: Vec<vsr.Effect> = []
+    if wc.recovery_snap_pending_groups.is_empty() {
+        release_with_batch = move all_staged_held
+    } else {
+        for eff in move all_staged_held {
+            let blocked_by_snap = match rx_vsr_effect_group_id(eff) {
+                .Some(gid) => rx_vec_u16_contains(wc.recovery_snap_pending_groups.view_of(), gid),
+                .None => false,
+            }
+            if blocked_by_snap {
+                wc.staged_held_vsr.push(move eff)
+            } else {
+                release_with_batch.push(move eff)
+            }
+        }
+    }
+    wc.in_flight_held_vsr = move release_with_batch
+    wc.flush_in_flight = true
+    if want_sync {
+        wc.last_async_sync_ms = now_ms
+        wc.unsynced_writes_sent = false
+    } else if !batch.buf.is_empty() {
+        wc.unsynced_writes_sent = true
+    }
+
+    let bytes = std.bytes.Bytes.into_vec(move batch.buf)
+    pending_jobs.push(RxDiskJob.WalFlush {
+        seq,
+        bytes: move bytes,
+        ops: move batch.ops,
+        view_bumps: move batch.view_bumps,
+        epoch_bumps: move batch.epoch_bumps,
+        max_op: batch.max_op,
+        max_by_group: move batch.max_by_group,
+        record_count: batch.record_count,
+        do_sync: want_sync,
+        meta_snap: move meta_snap,
+    })
+    true
+}
+
+/// Checks `wc.io_failed` / `wc.last_io_err` and latches `wal_io_failed` (zero syscalls).
+priv fn rx_wal_client_check_io_err(mut wc: RxWalClient, mut wal_io_failed: bool) -> bool needs { std.sys.Stdio } {
+    if wc.enabled && (wc.io_failed || wc.disk_stalled || wc.last_io_err.is_some()) {
+        if std.mem.replace(mut wc.last_io_err, .None) is .Some(msg) {
+            std.sys.Stdio.eprintln("solen: WAL I/O failure latched (rejecting writes with MISCONF): $msg")
+        }
+        wc.io_failed = true
+        wal_io_failed = true
+    }
+    wc.enabled && wal_io_failed
+}
+
+/// Synchronizes the watchdog's `stall_state` atomic into `wc.disk_stalled` and `node.disk_stalled`.
+priv fn rx_sync_disk_stall_latch_client(
+    mut wc: RxWalClient,
+    mut node: SolenNode,
+    stall_state: Shared<Atomic<u64>>,
+    sync_watch: Shared<Atomic<u64>>,
+) {
+    if !wc.enabled {
+        return
+    }
+    let ss = rx_u64_atomic_load(stall_state)
+    if ss >= 1u64 && !wc.disk_stalled && (wal_sync_watch_load(sync_watch) != 0u64 || !wc.io_failed) {
+        wc.disk_stalled = true
+        wc.io_failed = true
+        wc.last_io_err = .Some("WAL fsync disk stall detected")
+    }
+    node.set_disk_stalled(wc.disk_stalled)
+}
+
+/// Shared P0-3 + P1-B gate applying flushed `(gid, op, checksum)` completions across both
+/// `WalFlushDone` and both reactor `AutoRecover` handlers:
+/// - Skips any op when `gate_resync && wc.needs_full_resync_on_recover`, `seq < min_durable_flush_seq[g]`,
+///   or `gid` has a pending recovery snapshot (P0-3).
+/// - In `QuorumDurable`, calls `rx_apply_wal_written_checked` (marking `durable_local` and
+///   advancing VSR quorum commits / `PrepareOk`).
+/// - In `QuorumRamWalAsync`, marks matching ring entries `durable_local = true` once written to
+///   the active WAL fd; `force_rotate` and `persist_meta_from_snapshot` sync any pending
+///   `unsynced_writes` before rotating or committing `meta-a/b.bin` (Round-5 P1).
+priv fn rx_wal_apply_flushed_ops_gated(
+    wc: RxWalClient,
+    mut node: SolenNode,
+    seq: u64,
+    gate_resync: bool,
+    move ops: Vec<(u16, u64, u64)>,
+    now_ms: u64,
+    mut new_vsr: Vec<vsr.Effect>,
+    mut completed: Vec<CompletedReply>,
+) {
+    if ops.is_empty() || (gate_resync && wc.needs_full_resync_on_recover) {
+        return
+    }
+    let is_qd = wc.durability == DurabilityMode.QuorumDurable
+    let is_ram_wal = wc.durability == DurabilityMode.QuorumRamWalAsync
+    if !is_qd && !is_ram_wal {
+        return
+    }
+    for triple in move ops {
+        let (gid, op, ck) = triple
+        let gidx = gid.to_u64()
+        let min_seq = if gidx < wc.min_durable_flush_seq.len() { wc.min_durable_flush_seq[gidx] } else { 0u64 }
+        if seq < min_seq || rx_vec_u16_contains(wc.recovery_snap_pending_groups.view_of(), gid) {
+            continue
+        }
+        if is_qd {
+            rx_apply_wal_written_checked(mut node, gid, op, ck, now_ms, mut new_vsr, mut completed)
+        } else if gidx < node.vsr_node.groups.len() {
+            let ck_ok = match node.vsr_node.groups[gidx].ring.get_view(op) {
+                .Some(slot) => !(slot.state is .Empty) && !(slot.state is .Corrupted) && slot.checksum == ck && !slot.durable_local,
+                .None => false,
+            }
+            if ck_ok {
+                let rep_id = node.vsr_node.groups[gidx].config.replica_id
+                let _ = node.vsr_node.groups[gidx].ring.mark_durable(op, rep_id)
+            }
+        }
+    }
+}
+
+/// Completes an in-flight `WalFlush` result from the disk worker:
+/// - Delivers `on_wal_written` (checksum-verified, P0-6) pushing any new sub-effects into `new_vsr`.
+/// - Releases Defect #5 held VSR frames into `released_vsr` (bypassing `stage_effects`, P0-1).
+/// - On I/O failure, preserves `wc.staged` and moves in-flight held frames into `retry_*` so
+///   `AutoRecover` leaves zero WAL holes and zero stranded standalone writes (P0-4/P0-5).
+priv fn rx_wal_client_on_flush_done(
+    mut wc: RxWalClient,
+    mut node: SolenNode,
+    seq: u64,
+    ok: bool,
+    move ops: Vec<(u16, u64, u64)>,
+    view_bumps: [(u16, u64)],
+    epoch_bumps: [(u16, u64)],
+    synced_views_epochs: [(u16, u64, u64)],
+    io_failed: bool,
+    move err: Option<str>,
+    now_ms: u64,
+    mut released_vsr: Vec<vsr.Effect>,
+    mut new_vsr: Vec<vsr.Effect>,
+    mut completed: Vec<CompletedReply>,
+) needs { std.sys.Stdio } {
+    wc.flush_in_flight = false
+    let inflight_groups = std.mem.take(mut wc.in_flight_view_groups)
+    let held = std.mem.take(mut wc.in_flight_held_vsr)
+    if !ok || io_failed {
+        wc.io_failed = true
+        if wc.durability == DurabilityMode.QuorumRamWalAsync { wc.needs_full_resync_on_recover = true }
+        if move err is .Some(msg) {
+            std.sys.Stdio.eprintln("solen: $msg")
+            wc.last_io_err = .Some(move msg)
+        }
+        for i in 0u64..inflight_groups.len() {
+            rx_vec_u16_push_unique(mut wc.retry_view_groups, inflight_groups[i])
+        }
+        for h in move held {
+            wc.retry_held_vsr.push(move h)
+        }
+        return
+    }
+    rx_wal_client_record_synced_ve(mut wc, view_bumps, epoch_bumps)
+    rx_wal_client_record_synced_meta(mut wc, synced_views_epochs)
+    for h in move held {
+        released_vsr.push(move h)
+    }
+    // P2-2: Release any `staged_held_vsr` effects unblocked by this flush completing alongside an
+    // earlier snapshot commit so held `LeaderChanged`/`ConfigChanged` effects never strand.
+    rx_wal_client_release_unblocked_held(mut wc, node, mut released_vsr)
+    rx_wal_apply_flushed_ops_gated(wc, mut node, seq, false, move ops, now_ms, mut new_vsr, mut completed)
+}
+
+/// Releases any `wc.staged_held_vsr` effects belonging to `group_id` into `released_vsr` once
+/// `group_id` is no longer blocked by unsynced view/config or pending recovery snapshots.
+priv fn rx_wal_client_release_unblocked_held(
+    mut wc: RxWalClient,
+    node: SolenNode,
+    mut released_vsr: Vec<vsr.Effect>,
+) {
+    if wc.staged_held_vsr.is_empty() {
+        return
+    }
+    let all = std.mem.take(mut wc.staged_held_vsr)
+    for eff in move all {
+        let blocked = match rx_vsr_effect_group_id(eff) {
+            .Some(gid) => rx_wal_client_group_has_unsynced_view_cfg(wc, node, gid),
+            .None => wc.io_failed || wc.disk_stalled,
+        }
+        if blocked {
+            wc.staged_held_vsr.push(move eff)
+        } else {
+            released_vsr.push(move eff)
+        }
+    }
+}
+
+// ===========================================================================
+// 3. Incremental Forkless CoW Group Snapshot Stepper (zero reactor stalls)
+// ===========================================================================
+
+@derive(Copy)
+priv struct RxSnapReq {
+    group_id: u16
+    is_periodic: bool
+    clear_recovery_flag: bool
+}
+
+priv struct RxSnapCursor {
+    group_id: u16
+    snap_gen: u64
+    cp_op: u64
+    cp_view: u64
+    cp_ck: u64
+    snap_ver: u64
+    started_ms: u64
+    writer: WalSnapWriter
+    seg_idx: u64
+    ov_idx: u64
+    cow_idx: u64
+    phase: u8
+    is_periodic: bool
+    clear_recovery_flag: bool
+}
+
+priv struct RxSnapMgr {
+    queue: Vec<RxSnapReq>
+    active: Option<RxSnapCursor>
+    disk_in_flight_group: Option<(u16, u64)>
+    next_gen: u64
+}
+
+priv fn rx_snap_mgr_new() -> RxSnapMgr {
+    RxSnapMgr {
+        queue: [],
+        active: .None,
+        disk_in_flight_group: .None,
+        next_gen: 1u64,
+    }
+}
+
+priv fn rx_snap_mgr_disk_in_flight(mgr: RxSnapMgr) -> bool {
+    mgr.disk_in_flight_group.is_some()
+}
+
+priv fn rx_snap_mgr_is_idle(mgr: RxSnapMgr) -> bool {
+    mgr.active.is_none() && mgr.queue.is_empty() && mgr.disk_in_flight_group.is_none()
+}
+
+priv fn rx_snap_mgr_has_fresh_group(mgr: RxSnapMgr, gid: u16, min_gen: u64) -> bool {
+    if mgr.active is .Some(cur) {
+        if cur.group_id == gid && cur.snap_gen >= min_gen {
+            return true
+        }
+    }
+    if mgr.disk_in_flight_group is .Some((dg, dgen)) {
+        if dg == gid && dgen >= min_gen {
+            return true
+        }
+    }
+    for i in 0u64..mgr.queue.len() {
+        if mgr.queue[i].group_id == gid {
+            return true
+        }
+    }
+    false
+}
+
+priv fn rx_snap_mgr_enqueue(mut mgr: RxSnapMgr, gid: u16, is_periodic: bool, clear_recovery_flag: bool) {
+    if mgr.active is .Some(cur) {
+        if cur.group_id == gid {
+            return
+        }
+    }
+    for i in 0u64..mgr.queue.len() {
+        if mgr.queue[i].group_id == gid {
+            if clear_recovery_flag {
+                mgr.queue[i].clear_recovery_flag = true
+            }
+            return
+        }
+    }
+    mgr.queue.push(RxSnapReq {
+        group_id: gid,
+        is_periodic,
+        clear_recovery_flag,
+    })
+}
+
+priv fn rx_snap_mgr_pop_front(mut mgr: RxSnapMgr) -> Option<RxSnapReq> {
+    if mgr.queue.is_empty() {
+        return .None
+    }
+    let old = std.mem.take(mut mgr.queue)
+    let first: Option<RxSnapReq> = .None
+    for i in 0u64..old.len() {
+        if i == 0u64 {
+            first = .Some(old[i])
+        } else {
+            mgr.queue.push(old[i])
+        }
+    }
+    first
+}
+
+/// Aborts any in-progress or queued CoW snapshot on `group_id` before store replacement/FLUSHALL/checkpoint.
+priv fn rx_snap_mgr_abort_group(mut mgr: RxSnapMgr, mut node: SolenNode, group_id: u16) needs { std.sys.Fs } {
+    if !mgr.queue.is_empty() {
+        let kept: Vec<RxSnapReq> = Vec.with_capacity<RxSnapReq>(mgr.queue.len())
+        for i in 0u64..mgr.queue.len() {
+            if mgr.queue[i].group_id != group_id {
+                kept.push(mgr.queue[i])
+            }
+        }
+        mgr.queue = move kept
+    }
+    let should_abort = match mgr.active {
+        .Some(cur) => cur.group_id == group_id,
+        .None => false,
+    }
+    if should_abort {
+        if std.mem.replace(mut mgr.active, .None) is .Some(cur_raw) {
+            let cur = move cur_raw
+            cur.writer.abort()
+            let gidx = cur.group_id.to_u64()
+            if gidx < node.stores.len() {
+                node.stores[gidx].table.end_snapshot()
+            }
+        }
+    }
+}
+
+/// Aborts any active CoW snapshot cursor on clean shutdown (leaves previous committed files intact).
+priv fn rx_snap_mgr_abort_all(mut mgr: RxSnapMgr, mut node: SolenNode) needs { std.sys.Fs } {
+    mgr.queue.clear()
+    if std.mem.replace(mut mgr.active, .None) is .Some(cur_raw) {
+        let cur = move cur_raw
+        cur.writer.abort()
+        let gidx = cur.group_id.to_u64()
+        if gidx < node.stores.len() {
+            node.stores[gidx].table.end_snapshot()
+        }
+    }
+}
+
+/// Advances incremental CoW snapshot staging by at most `RX_SNAP_SEGS_PER_TICK` segments per tick
+/// (~1 ms max on reactor), then hands off blocking `SyncMode.Stable` + rename + dir-fsync +
+/// `persist_meta` + WAL GC to `rx_disk_worker_loop` via `RxDiskJob.CommitSnap`.
+priv fn rx_snap_mgr_tick(
+    mut mgr: RxSnapMgr,
+    mut wc: RxWalClient,
+    mut node: SolenNode,
+    mut pending_jobs: Vec<RxDiskJob>,
+    now_ms: u64,
+) needs { std.sys.Fs, std.sys.Stdio } {
+    if !wc.enabled || wc.io_failed || wc.disk_stalled {
+        return
+    }
+    if mgr.active.is_none() {
+        if mgr.disk_in_flight_group.is_some() {
+            return
+        }
+        let .Some(req) = rx_snap_mgr_pop_front(mut mgr) else { return }
+        let gidx = req.group_id.to_u64()
+        if gidx >= node.vsr_node.groups.len() || gidx >= node.stores.len() {
+            return
+        }
+        if !node.owns_group(gidx)
+            || node.vsr_node.groups[gidx].retired
+            || (node.vsr_node.groups[gidx].status is .Recovering)
+        {
+            return
+        }
+        let (cp_op, cp_view, cp_ck) = wal_effective_snap_anchor(node.vsr_node.groups[gidx])
+        let spath = wal_snap_path(wc.wal_dir, req.group_id)
+        let writer = match try WalSnapWriter.create(spath, req.group_id, cp_op, cp_view, cp_ck) {
+            .Ok(w) => move w,
+            .Err(e) => {
+                let msg = "incremental v3 snapshot create failed for group ${req.group_id}: $e"
+                std.sys.Stdio.eprintln("solen: $msg")
+                wc.io_failed = true
+                wc.last_io_err = .Some(move msg)
+                return
+            },
+        }
+        let snap_ver = node.stores[gidx].table.begin_snapshot()
+        let snap_gen = mgr.next_gen
+        mgr.next_gen += 1u64
+        mgr.active = .Some(RxSnapCursor {
+            group_id: req.group_id,
+            snap_gen,
+            cp_op,
+            cp_view,
+            cp_ck,
+            snap_ver,
+            started_ms: now_ms,
+            writer: move writer,
+            seg_idx: 0u64,
+            ov_idx: 0u64,
+            cow_idx: 0u64,
+            phase: 0u8,
+            is_periodic: req.is_periodic,
+            clear_recovery_flag: req.clear_recovery_flag,
+        })
+    }
+
+    let .Some(cur_raw) = std.mem.replace(mut mgr.active, .None) else { return }
+    let cur = move cur_raw
+    let gidx = cur.group_id.to_u64()
+    if gidx >= node.stores.len()
+        || gidx >= node.vsr_node.groups.len()
+        || node.vsr_node.groups[gidx].retired
+        || !node.stores[gidx].table.snapshot_active
+        || node.stores[gidx].table.snapshot_version != cur.snap_ver
+    {
+        cur.writer.abort()
+        if gidx < node.stores.len()
+            && node.stores[gidx].table.snapshot_active
+            && node.stores[gidx].table.snapshot_version == cur.snap_ver
+        {
+            node.stores[gidx].table.end_snapshot()
+        }
+        // N7 + N3: if the snapshot cursor was aborted by an in-place reset (e.g. `FLUSHALL`)
+        // while this group is still owned and active, re-enqueue so `SAVE` and recovery finish.
+        if gidx < node.stores.len()
+            && gidx < node.vsr_node.groups.len()
+            && node.owns_group(gidx)
+            && !node.vsr_node.groups[gidx].retired
+        {
+            rx_snap_mgr_enqueue(mut mgr, cur.group_id, cur.is_periodic, cur.clear_recovery_flag)
+        }
+        return
+    }
+
+    let val_scratch = std.bytes.Bytes.with_capacity(256u64)
+    let stream_err: Option<std.sys.IoError> = try {
+        if cur.phase == 0u8 {
+            let num_segs = node.stores[gidx].table.segment_count()
+            let end_seg = if cur.seg_idx + RX_SNAP_SEGS_PER_TICK < num_segs {
+                cur.seg_idx + RX_SNAP_SEGS_PER_TICK
+            } else {
+                num_segs
+            }
+            for si in cur.seg_idx..end_seg {
+                for bi in 0u64..DASH_TOTAL_BUCKETS {
+                    if !node.stores[gidx].table.bucket_needs_snapshot(si, bi, cur.snap_ver) {
+                        continue
+                    }
+                    let occ = node.stores[gidx].table.segments[si].buckets[bi].occupied
+                    if occ != 0u16 {
+                        let m: u32 = occ.to_u32()
+                        while m != 0u32 {
+                            let slot = std.u32.trailing_zeros(m).to_u64()
+                            m = m & (m - 1u32)
+                            if slot >= DASH_SLOTS {
+                                continue
+                            }
+                            let key_view = node.stores[gidx].table.segments[si].buckets[bi].keys[slot].view_of()
+                            if node.stores[gidx].table.cow_has_key(key_view) {
+                                continue
+                            }
+                            let meta = node.stores[gidx].table.get_at_meta(si, bi, slot)
+                            if meta.expire_at_ms > NO_EXPIRE && meta.expire_at_ms <= cur.started_ms {
+                                continue
+                            }
+                            if node.stores[gidx].table.get_at_val(si, bi, slot) is .Some(val_view) {
+                                val_scratch.clear()
+                                encode_compact_val(val_view, mut val_scratch)
+                                cur.writer.write_entry(meta.expire_at_ms, meta.slot, key_view, val_scratch.view_of())?
+                            }
+                        }
+                    }
+                    node.stores[gidx].table.mark_bucket_snapshotted(si, bi, cur.snap_ver)
+                }
+            }
+            cur.seg_idx = end_seg
+            if cur.seg_idx >= num_segs {
+                cur.phase = 1u8
+            }
+        } else if cur.phase == 1u8 {
+            let num_ov = node.stores[gidx].table.overflow_buckets.len()
+            let end_ov = if cur.ov_idx + RX_SNAP_OV_PER_TICK < num_ov {
+                cur.ov_idx + RX_SNAP_OV_PER_TICK
+            } else {
+                num_ov
+            }
+            for obi in cur.ov_idx..end_ov {
+                if !node.stores[gidx].table.bucket_needs_snapshot(DASH_OVERFLOW_SEG, obi, cur.snap_ver) {
+                    continue
+                }
+                let occ = node.stores[gidx].table.overflow_buckets[obi].occupied
+                if occ != 0u16 {
+                    let m: u32 = occ.to_u32()
+                    while m != 0u32 {
+                        let slot = std.u32.trailing_zeros(m).to_u64()
+                        m = m & (m - 1u32)
+                        if slot >= DASH_SLOTS {
+                            continue
+                        }
+                        let key_view = node.stores[gidx].table.overflow_buckets[obi].keys[slot].view_of()
+                        if node.stores[gidx].table.cow_has_key(key_view) {
+                            continue
+                        }
+                        let meta = node.stores[gidx].table.get_at_meta(DASH_OVERFLOW_SEG, obi, slot)
+                        if meta.expire_at_ms > NO_EXPIRE && meta.expire_at_ms <= cur.started_ms {
+                            continue
+                        }
+                        if node.stores[gidx].table.get_at_val(DASH_OVERFLOW_SEG, obi, slot) is .Some(val_view) {
+                            val_scratch.clear()
+                            encode_compact_val(val_view, mut val_scratch)
+                            cur.writer.write_entry(meta.expire_at_ms, meta.slot, key_view, val_scratch.view_of())?
+                        }
+                    }
+                }
+                node.stores[gidx].table.mark_bucket_snapshotted(DASH_OVERFLOW_SEG, obi, cur.snap_ver)
+            }
+            cur.ov_idx = end_ov
+            if cur.ov_idx >= num_ov {
+                cur.phase = 2u8
+            }
+        } else {
+            let num_cow = node.stores[gidx].table.cow_shadow.len()
+            let end_cow = if cur.cow_idx + RX_SNAP_COW_PER_TICK < num_cow {
+                cur.cow_idx + RX_SNAP_COW_PER_TICK
+            } else {
+                num_cow
+            }
+            for ci in cur.cow_idx..end_cow {
+                if node.stores[gidx].table.cow_shadow[ci].1 is .Some(entry) {
+                    let meta = entry.0
+                    if meta.expire_at_ms > NO_EXPIRE && meta.expire_at_ms <= cur.started_ms {
+                        continue
+                    }
+                    val_scratch.clear()
+                    encode_compact_val(entry.1, mut val_scratch)
+                    cur.writer.write_entry(
+                        meta.expire_at_ms,
+                        meta.slot,
+                        node.stores[gidx].table.cow_shadow[ci].0.view_of(),
+                        val_scratch.view_of(),
+                    )?
+                }
+            }
+            cur.cow_idx = end_cow
+            if cur.cow_idx >= num_cow {
+                cur.phase = 3u8
+            }
+        }
+        .None
+    } catch {
+        err => .Some(err),
+    }
+
+    if stream_err is .Some(err) {
+        cur.writer.abort()
+        node.stores[gidx].table.end_snapshot()
+        let msg = "incremental v3 snapshot stream failed for group ${cur.group_id}: $err"
+        std.sys.Stdio.eprintln("solen: $msg")
+        wc.io_failed = true
+        wc.last_io_err = .Some(move msg)
+        return
+    }
+
+    if cur.phase < 3u8 {
+        mgr.active = .Some(move cur)
+        return
+    }
+
+    // All entries staged to `<snap>.tmp` — end CoW snapshot and hand fsync/rename/meta/GC off-thread.
+    let stage_res = try cur.writer.finish_stage_only()
+    node.stores[gidx].table.end_snapshot()
+    match stage_res {
+        .Ok((tmp_path, final_path, parent_dir)) => {
+            let clear_rec = cur.clear_recovery_flag
+                || !(node.vsr_node.groups[gidx].status is .Recovering)
+            let meta_snap: Option<WalMetaSnapshot> = .Some(wal_capture_meta_snapshot(node))
+            let gc_bounds = wal_capture_gc_bounds(node)
+            mgr.disk_in_flight_group = .Some((cur.group_id, cur.snap_gen))
+            pending_jobs.push(RxDiskJob.CommitSnap {
+                group_id: cur.group_id,
+                snap_gen: cur.snap_gen,
+                tmp_path,
+                final_path,
+                parent_dir,
+                cp_op: cur.cp_op,
+                cp_view: cur.cp_view,
+                cp_ck: cur.cp_ck,
+                clear_recovery_flag: clear_rec,
+                meta_snap: move meta_snap,
+                gc_bounds: move gc_bounds,
+                is_periodic: cur.is_periodic,
+            })
+        },
+        .Err(err) => {
+            let msg = "incremental v3 snapshot finish_stage_only failed: $err"
+            std.sys.Stdio.eprintln("solen: $msg")
+            wc.io_failed = true
+            wc.last_io_err = .Some(move msg)
+        },
+    }
+}
+
+// ===========================================================================
+// 4. Non-Blocking Async Channel Flush & Clean Shutdown
+// ===========================================================================
+
+/// Flushes queued background disk jobs and DNS lookups onto their worker channels strictly
+/// non-blockingly (`try_send`, P0-9) so the reactor and disk worker can never deadlock even if
+/// `disk_job_ch` and `disk_done_ch` both approach capacity.
+priv fn rx_flush_async_io_channels(
+    mut pending_disk_jobs: Vec<RxDiskJob>,
+    mut wc: RxWalClient,
+    disk_job_ch: std.sync.Channel<RxDiskJob>,
+    mut pending_dns_reqs: Vec<RxDnsReq>,
+    dns_req_ch: std.sync.Channel<RxDnsReq>,
+) {
+    rx_flush_disk_jobs_only(mut pending_disk_jobs, mut wc, disk_job_ch)
+    for req in move std.mem.take(mut pending_dns_reqs) {
+        let _ = std.sync.Channel.try_send(dns_req_ch, move req)
+    }
+}
+
+/// Cleanly flushes any remaining staged WAL writes (even if a prior flush was in flight when a
+/// drain deadline fired, P2-2) and delivers `RxDiskJob.Shutdown` without blocking on `disk_job_ch`
+/// while draining `disk_done_ch` in lockstep.
+priv fn rx_disk_shutdown_drain_and_send(
+    mut wc: RxWalClient,
+    mut snap_mgr: RxSnapMgr,
+    node: SolenNode,
+    mut pending_disk_jobs: Vec<RxDiskJob>,
+    disk_job_ch: std.sync.Channel<RxDiskJob>,
+    disk_done_ch: std.sync.Channel<RxDiskDone>,
+    shut_ms: u64,
+) needs { std.tasks.Tasks } {
+    loop {
+        match std.sync.Channel.try_recv(disk_done_ch) {
+            .Ok(done) => match done {
+                RxDiskDone.WalFlush { .. } => { wc.flush_in_flight = false },
+                RxDiskDone.SnapCommitted { .. } => { snap_mgr.disk_in_flight_group = .None },
+                _ => {},
+            },
+            .Err(_) => break,
+        }
+    }
+    if !wc.enabled {
+        return
+    }
+    if !wc.io_failed && !wc.disk_stalled {
+        // Force final staged batch onto disk regardless of `flush_in_flight` because the worker
+        // processes `disk_job_ch` strictly FIFO before `RxDiskJob.Shutdown`.
+        wc.flush_in_flight = false
+        let _ = rx_wal_client_maybe_queue_flush(mut wc, node, mut pending_disk_jobs, shut_ms, true)
+    }
+    let shut_meta = wal_capture_meta_snapshot(node)
+    pending_disk_jobs.push(RxDiskJob.Shutdown { meta_snap: move shut_meta })
+    for _ in 0u64..10_000u64 {
+        loop {
+            if std.sync.Channel.try_recv(disk_done_ch) is .Err(_) {
+                break
+            }
+        }
+        rx_flush_disk_jobs_only(mut pending_disk_jobs, mut wc, disk_job_ch)
+        if pending_disk_jobs.is_empty() {
+            break
+        }
+        let ok_sleep = try {
+            std.tasks.sleep(std.time.millis(1i64))?
+            true
+        } catch {
+            std.tasks.Cancelled {} => false,
+        }
+        if !ok_sleep {
+            break
+        }
+    }
+}
+
+/// Encodes `BGSAVE RDB` parts into a complete RDB v11 byte vector on the reactor (zero fsync),
+/// ready to send to `rx_disk_worker_loop` via `RxDiskJob.RdbWrite`.
+priv fn rx_build_rdb_bytes_from_parts(
+    total_entries: u64,
+    parts: [Option<Vec<u8>>],
+) -> Vec<u8> {
+    let body_bytes: u64 = 0u64
+    for i in 0u64..parts.len() {
+        if parts[i] is .Some(pb) {
+            body_bytes += pb.len()
+        }
+    }
+    let rdb_buf = std.bytes.Bytes.with_capacity(64u64 + body_bytes)
+    rdb_encode_db_header(mut rdb_buf, 0u64, total_entries, 0u64)
+    for i in 0u64..parts.len() {
+        if parts[i] is .Some(pb) {
+            rdb_buf.push_bytes(pb.view_of())
+        }
+    }
+    rdb_encode_eof(mut rdb_buf)
+    std.bytes.Bytes.into_vec(move rdb_buf)
+}
+
+priv fn rx_is_bgsave_rdb_cmd(cmd: RespCommand) -> bool {
+    cmd.args.len() == 3u64
+        && cmd_eq_ascii(cmd.args[0u64].view_of(), "BGSAVE")
+        && cmd_eq_ascii(cmd.args[1u64].view_of(), "RDB")
+}
+
+priv fn rx_is_sync_save_cmd(cmd: RespCommand) -> bool {
+    cmd.args.len() == 1u64 && cmd_eq_ascii(cmd.args[0u64].view_of(), "SAVE")
+}
+
+/// Starts an off-thread `BGSAVE RDB <path>` write on `rx_disk_worker_loop`, parking `waiter`
+/// in `st.rdb_waiters` (zero reactor fsync!). Limits concurrency to 1 in-flight RDB write (P0-9).
+priv fn rx_cluster_start_bgsave_rdb_for_waiter(
+    mut st: RxClusterState,
+    cmd: RespCommand,
+    waiter: RxS3ExplicitWaiter,
+    now_ms: u64,
+) -> Option<Vec<u8>> {
+    if !st.rdb_waiters.is_empty() || st.rdb_gather_conn_id.is_some() {
+        return .Some(rx_vec_copy(b"-ERR Background RDB saving already in progress\r\n"))
+    }
+    let rdb_path = try {
+        std.text.from_utf8_slice(cmd.args[2u64].view_of())?
+    } catch {
+        std.Malformed { .. } => return .Some(rx_vec_copy(b"-ERR invalid UTF-8 in RDB path\r\n")),
+    }
+    let (emitted, raw_entries) = rx_encode_node_rdb_entries(st.node, now_ms)
+    let parts: Vec<Option<Vec<u8>>> = [.Some(move raw_entries)]
+    let bytes = rx_build_rdb_bytes_from_parts(emitted, parts.view_of())
+    let req_id = st.next_disk_req_id
+    st.next_disk_req_id += 1u64
+    st.rdb_waiters.insert(req_id, waiter)
+    st.pending_disk_jobs.push(RxDiskJob.RdbWrite {
+        req_id,
+        rdb_path,
+        bytes: move bytes,
+    })
+    .None
+}
+
+/// Starts a synchronous `SAVE` across all locally owned non-retired groups, parking `waiter` in
+/// `st.save_waiters` until every queued `snap-g<g>.bin` has durably committed on disk (P2-1).
+priv fn rx_cluster_start_save_for_waiter(
+    mut st: RxClusterState,
+    waiter: RxS3ExplicitWaiter,
+    now_ms: u64,
+) -> Option<Vec<u8>> needs { std.sys.Fs, std.sys.Stdio } {
+    if !st.wal_client.enabled {
+        if st.node.config.role == NodeRole.Cluster {
+            return .Some(rx_vec_copy(b"-ERR persistence disabled (enable storage/WAL for BGSAVE)\r\n"))
+        }
+        st.node.record_last_save(now_ms)
+        return .Some(rx_vec_copy(b"+OK\r\n"))
+    }
+    if st.wal_client.io_failed || st.wal_client.disk_stalled {
+        return .Some(rx_vec_copy(b"-MISCONF Solen is configured to persist WAL but disk writes failed\r\n"))
+    }
+    for g in 0u64..st.node.vsr_node.groups.len() {
+        if st.node.owns_group(g) && !st.node.vsr_node.groups[g].retired {
+            rx_snap_mgr_enqueue(mut st.snap_mgr, g.to_u16(), false, false)
+        }
+    }
+    if rx_snap_mgr_is_idle(st.snap_mgr) {
+        st.node.record_last_save(now_ms)
+        return .Some(rx_vec_copy(b"+OK\r\n"))
+    }
+    rx_snap_mgr_tick(mut st.snap_mgr, mut st.wal_client, mut st.node, mut st.pending_disk_jobs, now_ms)
+    if st.wal_client.io_failed {
+        return .Some(rx_vec_copy(b"-ERR SAVE failed\r\n"))
+    }
+    st.save_waiters.push(waiter)
+    .None
+}
+
+priv fn rx_cluster_finish_save_waiters(
+    mut st: RxClusterState,
+    ok: bool,
+    now_ms: u64,
+    mut dirty_clients: Vec<u64>,
+) {
+    if st.save_waiters.is_empty() {
+        return
+    }
+    if ok {
+        st.node.record_last_save(now_ms)
+    }
+    let waiters = std.mem.take(mut st.save_waiters)
+    for w in move waiters {
+        let rep_wire = if ok {
+            rx_vec_copy(b"+OK\r\n")
+        } else {
+            rx_vec_copy(b"-ERR SAVE failed\r\n")
+        }
+        if w.is_proxy_req {
+            rx_enqueue_inbound_frame(
+                mut st,
+                w.inbound_id_or_reply_core,
+                BusFrame.ProxyResp {
+                    req_id: w.req_id_or_conn_id,
+                    raw_reply: move rep_wire,
+                },
+            )
+        } else {
+            rx_cluster_deliver_waiter_reply(
+                mut st,
+                w.inbound_id_or_reply_core,
+                w.req_id_or_conn_id,
+                w.seq,
+                w.part_idx,
+                move rep_wire,
+                mut dirty_clients,
+            )
+        }
+    }
+}
+
+/// Finishes DISK-BEFORE-VSR checkpoint installation strictly AFTER `RxDiskDone.ReceivedSnapPersisted`
+/// confirms the snapshot and superblock are durably synced on disk.
+priv fn rx_cluster_complete_received_snap(
+    mut st: RxClusterState,
+    mut poll: std.sys.Poller,
+    opt_tune_ring: Option<std.sys.Uring>,
+    client_listen_raw: i32,
+    ok: bool,
+    group_id: u16,
+    cp_op: u64,
+    cp_view: u64,
+    cp_ck: u64,
+    is_learner: bool,
+    holds_rx_slot: bool,
+    inbound_id_opt: Option<u64>,
+    move data_vec: Vec<u8>,
+    synced_views_epochs: [(u16, u64, u64)],
+    io_failed: bool,
+    move err: Option<str>,
+    now_ms: u64,
+    mut vsr_effects: Vec<vsr.Effect>,
+    mut completed: Vec<CompletedReply>,
+) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Stdio, OpenSslTls } {
+    rx_vec_u16_remove(mut st.received_snap_in_flight, group_id)
+    if holds_rx_slot {
+        rx_cp_tx_release_raw(st.pod_cp_rx_active, st.limits.cgroup_memory_limit_bytes)
+        if st.limits.cgroup_memory_limit_bytes > 0u64 {
+            st.trim_requested = true
+        }
+    }
+    let gidx = group_id.to_u64()
+    if !ok || io_failed {
+        if move err is .Some(msg) {
+            std.sys.Stdio.eprintln("solen: received snapshot disk persist failed (aborting VSR install): $msg")
+            st.wal_client.last_io_err = .Some(move msg)
+        }
+        st.wal_client.io_failed = true
+        st.wal_io_failed = true
+        rx_cluster_sync_wal_io_failed(mut st, mut poll, opt_tune_ring, client_listen_raw, now_ms, mut vsr_effects)
+        return
+    }
+    rx_wal_client_record_synced_meta(mut st.wal_client, synced_views_epochs)
+    if gidx >= st.node.vsr_node.groups.len() {
+        return
+    }
+    if gidx < st.last_snap_op.len() {
+        st.last_snap_op[gidx] = cp_op
+    }
+    rx_vec_u16_remove(mut st.wal_client.corrupted_groups, group_id)
+    rx_snap_mgr_abort_group(mut st.snap_mgr, mut st.node, group_id)
+    let data = data_vec.view_of()
+
+    if is_learner && st.node.vsr_node.groups[gidx].retired {
+        let old_cp_op = st.node.vsr_node.groups[gidx].checkpoint_op
+        if old_cp_op > 0u64 && cp_op < old_cp_op {
+            // Never overwrite a newer already-installed learner snapshot with a stale/reordered one.
+            return
+        }
+        let installed = st.node.install_disk_snapshot(group_id, data, now_ms)
+        if installed {
+            let old_cp_view = st.node.vsr_node.groups[gidx].checkpoint_view
+            let old_cp_ck = st.node.vsr_node.groups[gidx].checkpoint_checksum
+            if cp_op == 0u64
+                || (cp_op <= old_cp_op
+                    && (cp_op != old_cp_op || cp_view != old_cp_view || cp_ck != old_cp_ck))
+            {
+                st.node.vsr_node.groups[gidx].checkpoint_op = 0u64
+                st.node.vsr_node.groups[gidx].checkpoint_view = 0u64
+                st.node.vsr_node.groups[gidx].checkpoint_checksum = 0u64
+                st.node.vsr_node.groups[gidx].commit_op = 0u64
+                st.node.vsr_node.groups[gidx].op = 0u64
+                st.node.vsr_node.groups[gidx].max_buffered_op = 0u64
+                st.node.vsr_node.groups[gidx].last_prepared_checksum = 0u64
+                st.node.vsr_node.groups[gidx].last_committed_checksum = 0u64
+                st.node.vsr_node.groups[gidx].ring.clear_all()
+            }
+            if cp_op > 0u64 {
+                let raw_fx: Vec<vsr.Effect> = []
+                st.node.vsr_node.groups[gidx].install_checkpoint(cp_op, cp_view, cp_ck, now_ms, mut raw_fx)
+            }
+            let _ = st.node.evict_over_budget_tick(now_ms, mut vsr_effects)
+            if st.limits.cgroup_memory_limit_bytes > 0u64 {
+                st.trim_requested = true
+            }
+            if st.wal_client.enabled {
+                st.pending_disk_jobs.push(RxDiskJob.PersistMeta {
+                    meta_snap: wal_capture_meta_snapshot(st.node),
+                    gc_bounds: wal_capture_gc_bounds(st.node),
+                })
+            }
+            let ready_frame = BusFrame.LearnerReady {
+                group_id,
+                node_id: st.self_node_id,
+                op: cp_op,
+            }
+            if inbound_id_opt is .Some(inb_id) {
+                rx_enqueue_inbound_frame(mut st, inb_id, ready_frame)
+            }
+            let all_pids = st.peers.keys()
+            for pi in 0u64..all_pids.len() {
+                let _ = rx_enqueue_peer_vsr_frame(
+                    mut st,
+                    mut poll,
+                    opt_tune_ring,
+                    all_pids[pi],
+                    ready_frame,
+                    now_ms,
+                )
+            }
+        }
+        return
+    }
+
+    // P2-1: If a non-learner received checkpoint finished writing AFTER this group retired, drop
+    // it so it never repopulates an already-cleared retired store!
+    if !is_learner && st.node.vsr_node.groups[gidx].retired {
+        return
+    }
+    // Active voter (or a Learner that was promoted to active voter via GroupConfig while
+    // `WriteReceivedSnap` was fsyncing to disk): install via monotonic `install_group_checkpoint`.
+    let installed = st.node.install_group_checkpoint(
+        group_id,
+        data,
+        cp_op,
+        cp_view,
+        cp_ck,
+        now_ms,
+        mut vsr_effects,
+    )
+    if installed {
+        let _ = st.pending_cp.remove(group_id)
+        if rx_vec_u16_contains(st.wal_client.recovery_snap_pending_groups.view_of(), group_id) {
+            rx_vec_u16_remove(mut st.wal_client.recovery_snap_pending_groups, group_id)
+            rx_wal_client_complete_and_restage_after_snap(
+                mut st.wal_client,
+                mut st.node,
+                group_id,
+                cp_op,
+                now_ms,
+                mut vsr_effects,
+                mut completed,
+            )
+            rx_wal_client_release_unblocked_held(mut st.wal_client, st.node, mut st.released_vsr)
+            let _ = rx_wal_client_maybe_queue_flush(mut st.wal_client, st.node, mut st.pending_disk_jobs, now_ms, false)
+        }
+        let _ = st.node.evict_over_budget_tick(now_ms, mut vsr_effects)
+        if st.limits.cgroup_memory_limit_bytes > 0u64 {
+            st.trim_requested = true
+        }
+        if st.wal_client.enabled {
+            st.pending_disk_jobs.push(RxDiskJob.PersistMeta {
+                meta_snap: wal_capture_meta_snapshot(st.node),
+                gc_bounds: wal_capture_gc_bounds(st.node),
+            })
+        }
+    }
+}
+
+/// Drains all completed background disk jobs on the cluster reactor thread (zero blocking).
+/// Returns `true` if any completion produced VSR effects, client replies, or new flush triggers.
+priv fn rx_cluster_drain_disk_done(
+    mut st: RxClusterState,
+    mut poll: std.sys.Poller,
+    opt_tune_ring: Option<std.sys.Uring>,
+    client_listen_raw: i32,
+    disk_done_ch: std.sync.Channel<RxDiskDone>,
+    now_ms: u64,
+    mut vsr_effects: Vec<vsr.Effect>,
+    mut completed: Vec<CompletedReply>,
+) -> bool needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Stdio, OpenSslTls } {
+    let any_work: bool = false
+    let dirty_clients: Vec<u64> = []
+    loop {
+        let .Ok(done) = std.sync.Channel.try_recv(disk_done_ch) else { break }
+        any_work = true
+        match move done {
+            RxDiskDone.WalFlush { seq, ok, ops, view_bumps, epoch_bumps, synced_views_epochs, io_failed, err } => {
+                rx_wal_client_on_flush_done(
+                    mut st.wal_client,
+                    mut st.node,
+                    seq,
+                    ok,
+                    move ops,
+                    view_bumps.view_of(),
+                    epoch_bumps.view_of(),
+                    synced_views_epochs.view_of(),
+                    io_failed,
+                    move err,
+                    now_ms,
+                    mut st.released_vsr,
+                    mut vsr_effects,
+                    mut completed,
+                )
+                if !ok || io_failed {
+                    rx_cluster_sync_wal_io_failed(mut st, mut poll, opt_tune_ring, client_listen_raw, now_ms, mut vsr_effects)
+                } else {
+                    let _ = rx_wal_client_maybe_queue_flush(mut st.wal_client, st.node, mut st.pending_disk_jobs, now_ms, false)
+                }
+            },
+            RxDiskDone.SnapCommitted { group_id, snap_gen, ok, cp_op, cp_view, cp_ck, clear_recovery_flag, synced_views_epochs, io_failed, err, .. } => {
+                st.snap_mgr.disk_in_flight_group = .None
+                if !ok || io_failed {
+                    if move err is .Some(msg) {
+                        std.sys.Stdio.eprintln("solen: $msg")
+                        st.wal_client.last_io_err = .Some(move msg)
+                    }
+                    st.wal_client.io_failed = true
+                    if st.wal_client.durability == DurabilityMode.QuorumRamWalAsync { st.wal_client.needs_full_resync_on_recover = true }
+                    rx_cluster_finish_save_waiters(mut st, false, now_ms, mut dirty_clients)
+                    rx_cluster_sync_wal_io_failed(mut st, mut poll, opt_tune_ring, client_listen_raw, now_ms, mut vsr_effects)
+                } else {
+                    rx_wal_client_record_synced_meta(mut st.wal_client, synced_views_epochs.view_of())
+                    let gidx = group_id.to_u64()
+                    wal_advance_ram_checkpoint_after_snap(mut st.node, gidx, cp_op, cp_view, cp_ck)
+                    if gidx < st.last_snap_op.len() && cp_op > st.last_snap_op[gidx] {
+                        st.last_snap_op[gidx] = cp_op
+                    }
+                    if clear_recovery_flag {
+                        rx_vec_u16_remove(mut st.wal_client.corrupted_groups, group_id)
+                    }
+                    st.node.record_last_save(now_ms)
+                    let min_gen = if gidx < st.wal_client.recovery_snap_min_gen.len() {
+                        st.wal_client.recovery_snap_min_gen[gidx]
+                    } else {
+                        0u64
+                    }
+                    if snap_gen >= min_gen
+                        && rx_vec_u16_contains(st.wal_client.recovery_snap_pending_groups.view_of(), group_id)
+                    {
+                        rx_vec_u16_remove(mut st.wal_client.recovery_snap_pending_groups, group_id)
+                        rx_wal_client_complete_and_restage_after_snap(
+                            mut st.wal_client,
+                            mut st.node,
+                            group_id,
+                            cp_op,
+                            now_ms,
+                            mut vsr_effects,
+                            mut completed,
+                        )
+                        rx_wal_client_release_unblocked_held(mut st.wal_client, st.node, mut st.released_vsr)
+                        let _ = rx_wal_client_maybe_queue_flush(mut st.wal_client, st.node, mut st.pending_disk_jobs, now_ms, false)
+                    }
+                    if !st.snap_mgr.queue.is_empty() && st.snap_mgr.active.is_none() {
+                        rx_snap_mgr_tick(mut st.snap_mgr, mut st.wal_client, mut st.node, mut st.pending_disk_jobs, now_ms)
+                        if st.wal_client.io_failed {
+                            rx_cluster_finish_save_waiters(mut st, false, now_ms, mut dirty_clients)
+                            rx_cluster_sync_wal_io_failed(mut st, mut poll, opt_tune_ring, client_listen_raw, now_ms, mut vsr_effects)
+                        }
+                    }
+                    if !st.save_waiters.is_empty() && rx_snap_mgr_is_idle(st.snap_mgr) {
+                        rx_cluster_finish_save_waiters(mut st, true, now_ms, mut dirty_clients)
+                    }
+                }
+            },
+            RxDiskDone.ReceivedSnapPersisted {
+                ok,
+                group_id,
+                cp_op,
+                cp_view,
+                cp_ck,
+                is_learner,
+                holds_rx_slot,
+                inbound_id_opt,
+                data,
+                synced_views_epochs,
+                io_failed,
+                err,
+            } => {
+                rx_cluster_complete_received_snap(
+                    mut st,
+                    mut poll,
+                    opt_tune_ring,
+                    client_listen_raw,
+                    ok,
+                    group_id,
+                    cp_op,
+                    cp_view,
+                    cp_ck,
+                    is_learner,
+                    holds_rx_slot,
+                    inbound_id_opt,
+                    move data,
+                    synced_views_epochs.view_of(),
+                    io_failed,
+                    move err,
+                    now_ms,
+                    mut vsr_effects,
+                    mut completed,
+                )
+            },
+            RxDiskDone.MetaPersisted { ok, synced_views_epochs, io_failed, err } => {
+                if !ok || io_failed {
+                    if move err is .Some(msg) {
+                        std.sys.Stdio.eprintln("solen: $msg")
+                        st.wal_client.last_io_err = .Some(move msg)
+                    }
+                    st.wal_client.io_failed = true
+                    if st.wal_client.durability == DurabilityMode.QuorumRamWalAsync { st.wal_client.needs_full_resync_on_recover = true }
+                    rx_cluster_sync_wal_io_failed(mut st, mut poll, opt_tune_ring, client_listen_raw, now_ms, mut vsr_effects)
+                } else {
+                    rx_wal_client_record_synced_meta(mut st.wal_client, synced_views_epochs.view_of())
+                }
+            },
+            RxDiskDone.RdbWrite { req_id, ok } => {
+                st.rdb_gather_conn_id = .None
+                let rep_wire = if ok {
+                    st.node.record_last_save(now_ms)
+                    rx_vec_copy(b"+Background RDB saving completed\r\n")
+                } else {
+                    rx_vec_copy(b"-ERR failed writing RDB file\r\n")
+                }
+                if st.rdb_waiters.remove(req_id) is .Some(waiter) {
+                    if waiter.is_proxy_req {
+                        rx_enqueue_inbound_frame(
+                            mut st,
+                            waiter.inbound_id_or_reply_core,
+                            BusFrame.ProxyResp {
+                                req_id: waiter.req_id_or_conn_id,
+                                raw_reply: move rep_wire,
+                            },
+                        )
+                    } else {
+                        rx_cluster_deliver_waiter_reply(
+                            mut st,
+                            waiter.inbound_id_or_reply_core,
+                            waiter.req_id_or_conn_id,
+                            waiter.seq,
+                            waiter.part_idx,
+                            move rep_wire,
+                            mut dirty_clients,
+                        )
+                    }
+                }
+            },
+            RxDiskDone.AdminStateWrite { ok, ack_inbound_id, ack_peer_node, admin_epoch, .. } => {
+                if ok && st.node.admin_epoch >= admin_epoch {
+                    let ack_f = BusFrame.AdminSyncAck { admin_epoch: st.node.admin_epoch }
+                    if ack_inbound_id is .Some(inb_id) {
+                        rx_enqueue_inbound_frame(mut st, inb_id, ack_f)
+                    } else if ack_peer_node is .Some(pnid) {
+                        let _ = rx_enqueue_peer_vsr_frame(mut st, mut poll, opt_tune_ring, pnid, ack_f, now_ms)
+                    }
+                }
+            },
+            RxDiskDone.AutoRecover { recovered, flushed_ops, flushed_max_seq, synced_views_epochs, captured_view_cfg_epoch } => {
+                st.wal_client.auto_recover_in_flight = false
+                if recovered {
+                    rx_wal_client_record_synced_meta(mut st.wal_client, synced_views_epochs.view_of())
+                    rx_wal_apply_flushed_ops_gated(
+                        st.wal_client,
+                        mut st.node,
+                        flushed_max_seq,
+                        true,
+                        move flushed_ops,
+                        now_ms,
+                        mut vsr_effects,
+                        mut completed,
+                    )
+                    if rx_wal_client_finish_auto_recover(
+                        mut st.wal_client,
+                        mut st.snap_mgr,
+                        mut st.node,
+                        mut st.pending_disk_jobs,
+                        mut st.released_vsr,
+                        st.limits.wal_ballast_bytes,
+                        captured_view_cfg_epoch,
+                        now_ms,
+                    ) {
+                        st.wal_io_failed = false
+                    }
+                }
+            },
+        }
+    }
+    if !dirty_clients.is_empty() {
+        rx_cluster_flush_dirty_clients(
+            mut st,
+            mut poll,
+            opt_tune_ring,
+            client_listen_raw,
+            dirty_clients,
+            now_ms,
+            mut vsr_effects,
+        )
+    }
+    any_work
+}
+

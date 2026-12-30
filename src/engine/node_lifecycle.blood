@@ -104,6 +104,7 @@ pub fn SolenNode.new(cfg: ServerConfig) -> SolenNode fails { PlacementError } {
     let pending_write_resv: Vec<std.VecDeque<(u64, u64)>> = Vec.with_capacity<std.VecDeque<(u64, u64)>>(g_count.to_u64())
     let pending_evict_resv: Vec<std.VecDeque<(u64, u64)>> = Vec.with_capacity<std.VecDeque<(u64, u64)>>(g_count.to_u64())
     let group_ring_op_bytes: Vec<std.VecDeque<(u64, u64)>> = Vec.with_capacity<std.VecDeque<(u64, u64)>>(g_count.to_u64())
+    let group_retired_cleared: Vec<bool> = Vec.with_capacity<bool>(g_count.to_u64())
     for g in 0u16..g_count {
         stores.push(GroupStore {
             group_id: g,
@@ -113,6 +114,9 @@ pub fn SolenNode.new(cfg: ServerConfig) -> SolenNode fails { PlacementError } {
         pending_write_resv.push(std.VecDeque.new<(u64, u64)>())
         pending_evict_resv.push(std.VecDeque.new<(u64, u64)>())
         group_ring_op_bytes.push(std.VecDeque.new<(u64, u64)>())
+        let gidx = g.to_u64()
+        let is_ret = gidx < vsr_node.groups.len() && vsr_node.groups[gidx].retired
+        group_retired_cleared.push(is_ret)
     }
 
     let req_seed: u64 = ((cfg.node_id.to_u64() & 0xffffu64) << 48u64) | 1u64
@@ -162,6 +166,8 @@ pub fn SolenNode.new(cfg: ServerConfig) -> SolenNode fails { PlacementError } {
         shard_cores: 1u64,
         disk_stalled: false,
         epoch0_mismatch: false,
+        unverified_suffix_since_ms: Vec.filled<u64>(g_count.to_u64(), 0u64),
+        group_retired_cleared,
         reactor_tick_lag_ms: 0u64,
         shed_streak: 0u64,
         shed_ticks_total: 0u64,
@@ -1344,6 +1350,123 @@ pub fn SolenNode.exec_slice(
     node.exec_command(conn_id, resp3, owned, now_ms, mut reply_buf, mut vsr_effects)
 }
 
+priv fn eng_vsr_msg_group_id(msg: vsr.Message) -> u16 {
+    match msg {
+        vsr.Message.Prepare { group_id, .. } => group_id,
+        vsr.Message.PrepareOk { group_id, .. } => group_id,
+        vsr.Message.Commit { group_id, .. } => group_id,
+        vsr.Message.HeartbeatOk { group_id, .. } => group_id,
+        vsr.Message.RequestPrepare { group_id, .. } => group_id,
+        vsr.Message.StartViewChange { group_id, .. } => group_id,
+        vsr.Message.DoViewChange { group_id, .. } => group_id,
+        vsr.Message.StartView { group_id, .. } => group_id,
+        vsr.Message.GetState { group_id, .. } => group_id,
+        vsr.Message.NewState { group_id, .. } => group_id,
+        vsr.Message.Recovery { group_id, .. } => group_id,
+        vsr.Message.RecoveryResponse { group_id, .. } => group_id,
+    }
+}
+
+/// Clears `node.unverified_suffix_since_ms[gidx]` once the group's log has been verified via
+/// `NewState`/`StartView`/`Checkpoint`/quorum view-change (`Normal`), retired, or has no
+/// uncommitted or out-of-order buffered suffix above `commit_op`.
+priv fn eng_maybe_clear_unverified_suffix(mut node: SolenNode, gidx: u64) {
+    if gidx < node.unverified_suffix_since_ms.len()
+        && node.unverified_suffix_since_ms[gidx] > 0u64
+        && gidx < node.vsr_node.groups.len()
+    {
+        let grp = node.vsr_node.groups[gidx]
+        let grp_tip = if grp.max_buffered_op > grp.op { grp.max_buffered_op } else { grp.op }
+        if (grp.status is .Normal) || grp.retired || grp_tip <= grp.commit_op {
+            node.unverified_suffix_since_ms[gidx] = 0u64
+        }
+    }
+}
+
+/// Guards an unverified uncommitted suffix inherited across a higher-epoch `GroupConfig` jump
+/// (P0-A + P1-1 + Vanlightly Defects #1/#2):
+/// - Never truncates prepared entries on `GroupConfig` (preserves quorum intersection if the
+///   entries were committed right before the reconfig!).
+/// - Refuses `GetState` whenever this replica is parked or `Normal` with `log_view < view` so a
+///   lagging/newly-promoted learner never serves a truncated log to a parked peer (P0-A).
+/// - While parked (`unverified_suffix_since_ms[gidx] > 0`), accepts `NewState` ONLY from
+///   `primary_for_view(msg.view)` and never when `msg.view` maps to self (P0-A).
+/// - Intercepts `Commit`/`Prepare` from a valid higher-or-equal view so `advance_backup_commits`
+///   cannot commit a diverged suffix and `maybe_rejoin_live_view` cannot truncate a committed one;
+///   instead requests `GetState(from_op = commit_op)` so `NewState` verifies the hash chain.
+priv fn eng_intercept_unverified_suffix_msg(
+    mut node: SolenNode,
+    gidx: u64,
+    msg: vsr.Message,
+    mut vsr_effects: Vec<vsr.Effect>,
+) -> bool {
+    if gidx >= node.vsr_node.groups.len() {
+        return false
+    }
+    let parked = gidx < node.unverified_suffix_since_ms.len()
+        && node.unverified_suffix_since_ms[gidx] > 0u64
+    // P0-A: Never answer `GetState` while parked OR while `Normal` with `log_view < view`
+    // (e.g., a newly promoted learner whose snapshot predates the new view).
+    if msg is vsr.Message.GetState { .. } {
+        let g = node.vsr_node.groups[gidx]
+        if parked || ((g.status is .Normal) && g.log_view < g.view) {
+            return true
+        }
+        return false
+    }
+    if !parked {
+        return false
+    }
+    let grp_cur = node.vsr_node.groups[gidx]
+    let cur_tip = if grp_cur.max_buffered_op > grp_cur.op { grp_cur.max_buffered_op } else { grp_cur.op }
+    if grp_cur.retired || cur_tip <= grp_cur.commit_op {
+        node.unverified_suffix_since_ms[gidx] = 0u64
+        return false
+    }
+    // P0-A: While parked, accept `NewState` ONLY from `primary_for_view(msg.view)` and NEVER
+    // when `msg.view` maps to self (prevents truncation by a lagging learner or unelected primary wake).
+    if msg is vsr.Message.NewState { group_id, view, from, .. } {
+        let p = vsr.primary_for_view(group_id, view, grp_cur.config.cluster_size)
+        if from != p || p == grp_cur.config.replica_id {
+            return true
+        }
+        return false
+    }
+    let (group_id, msg_view, from_rep): (u16, u64, u8) = match msg {
+        vsr.Message.Commit { group_id, view, from, .. } => (group_id, view, from),
+        vsr.Message.Prepare { group_id, view, from, .. } => (group_id, view, from),
+        _ => return false,
+    }
+    let grp = node.vsr_node.groups[gidx]
+    if from_rep >= grp.config.cluster_size {
+        return true
+    }
+    if msg_view < grp.disk_view || msg_view < grp.checkpoint_view {
+        // Group promised a higher view on disk (Defect #5): let VSR's `Commit` handler
+        // nudge the primary onto `>= max(disk_view, checkpoint_view)` via `DoViewChange`.
+        return false
+    }
+    if vsr.primary_for_view(group_id, msg_view, grp.config.cluster_size) != from_rep {
+        return true
+    }
+    // If PreVote spun `grp.view` past `msg_view` without persisting `disk_view`, align
+    // `grp.view = msg_view` (staying in `ViewChange` with ring intact) so the `NewState(msg_view)`
+    // response to our `GetState` is accepted immediately instead of rejected on `view < r.view`.
+    if msg_view < node.vsr_node.groups[gidx].view {
+        node.vsr_node.groups[gidx].view = msg_view
+    }
+    vsr_effects.push(vsr.Effect.Send {
+        to: from_rep,
+        msg: vsr.Message.GetState {
+            group_id,
+            view: msg_view,
+            from: node.vsr_node.groups[gidx].config.replica_id,
+            from_op: node.vsr_node.groups[gidx].commit_op,
+        },
+    })
+    true
+}
+
 /// Processes one inbound Multi-VSR+ cluster bus message, committing any newly quorum-acked ops
 /// to the deterministic state machine and resolving pending client replies into `completed`.
 pub fn SolenNode.on_vsr_message(
@@ -1353,8 +1476,13 @@ pub fn SolenNode.on_vsr_message(
     mut vsr_effects: Vec<vsr.Effect>,
     mut completed: Vec<CompletedReply>,
 ) {
+    let gidx = eng_vsr_msg_group_id(msg).to_u64()
+    if eng_intercept_unverified_suffix_msg(mut node, gidx, msg, mut vsr_effects) {
+        return
+    }
     let raw_effects: Vec<vsr.Effect> = []
     node.vsr_node.on_message(move msg, now_ms, mut raw_effects)
+    eng_maybe_clear_unverified_suffix(mut node, gidx)
     eng_process_effects(mut node, move raw_effects, mut vsr_effects, mut completed)
 }
 
@@ -1367,8 +1495,15 @@ pub fn SolenNode.on_vsr_envelope(
     mut vsr_effects: Vec<vsr.Effect>,
     mut completed: Vec<CompletedReply>,
 ) {
+    let gidx = eng_vsr_msg_group_id(env.msg).to_u64()
+    if gidx < node.vsr_node.groups.len() && env.config_epoch == node.vsr_node.groups[gidx].config_epoch {
+        if eng_intercept_unverified_suffix_msg(mut node, gidx, env.msg, mut vsr_effects) {
+            return
+        }
+    }
     let raw_effects: Vec<vsr.Effect> = []
     node.vsr_node.on_envelope(move env, now_ms, mut raw_effects)
+    eng_maybe_clear_unverified_suffix(mut node, gidx)
     eng_process_effects(mut node, move raw_effects, mut vsr_effects, mut completed)
 }
 
@@ -1408,14 +1543,26 @@ pub fn SolenNode.on_tick_opts(
     mut completed: Vec<CompletedReply>,
 ) {
     let raw_effects: Vec<vsr.Effect> = []
-    if node.shard_cores <= 1u64 {
-        node.vsr_node.on_tick(now_ms, mut raw_effects)
-    } else {
-        for g in 0u64..node.vsr_node.groups.len() {
-            if node.owns_group(g) {
-                node.vsr_node.groups[g].on_tick(now_ms, mut raw_effects)
+    for g in 0u64..node.vsr_node.groups.len() {
+        if node.shard_cores > 1u64 && !node.owns_group(g) {
+            continue
+        }
+        // While a group is briefly parked waiting for `NewState` after a higher-epoch `GroupConfig`
+        // (preserving its uncommitted ring suffix), suppress premature `ViewChange` timer churn for
+        // one `election_timeout_ms`; if the primary truly died, normal VC fires once timeout elapses.
+        let parked_since = if g < node.unverified_suffix_since_ms.len() {
+            node.unverified_suffix_since_ms[g]
+        } else {
+            0u64
+        }
+        if parked_since > 0u64 {
+            let eto = node.vsr_node.groups[g].config.election_timeout_ms
+            if now_ms < parked_since + eto {
+                continue
             }
         }
+        node.vsr_node.groups[g].on_tick(now_ms, mut raw_effects)
+        eng_maybe_clear_unverified_suffix(mut node, g)
     }
     eng_process_effects(mut node, move raw_effects, mut vsr_effects, mut completed)
 

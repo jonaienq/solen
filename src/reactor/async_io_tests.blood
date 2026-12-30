@@ -1,0 +1,1789 @@
+namespace solen
+
+// ===========================================================================
+// Round-3 Adversarial Critic Closure & Mutation-Gate Regression Tests
+// (P0-1, P0-2, P0-3, P1-1, P1-2, P1-4, N1 sender, N8 real filter, P2-1, P2-2)
+// ===========================================================================
+
+test "async_io_p0_1_large_raw_batch_splits_across_64mib_segments_and_replays" {
+    provide { std.sys.Host, OpenSslTls } {
+        let tmp = std.r#test.TempDir.with_prefix("solen-p01-split-")?
+        let dir = tmp.path()
+        defer std.r#test.TempDir.close(move tmp) ?? ()
+
+        let wal = WalStore.open(dir, 0u16, DurabilityMode.QuorumDurable, 1u16)?
+        let sw = wal_sync_watch_new()
+        defer wal_sync_watch_release(move sw)
+
+        // Pre-fill active segment with ~52 MiB, then flush ONE ~36 MiB batch (total 88 MiB > 64 MiB
+        // WAL_SEGMENT_MAX_BYTES) -> P0-1 MUST split on WAL frame boundaries across multiple <= 64 MiB
+        // segments so recovery reads every segment cleanly without hitting WAL_MAX_READ_SEGMENT!
+        let payload_1m = Vec.filled<u8>(1_048_576u64, 0x5au8)
+        let prev_ck: u64 = 0u64
+        let b1 = WalStagedBatch.new()
+        for op in 1u64..=52u64 {
+            let ck = vsr.compute_entry_checksum(0u16, op, 0u64, prev_ck, 1_000u64, 1u64, op, payload_1m.view_of())
+            assert b1.record_entry_checked(0u16, vsr.LogEntry {
+                op,
+                view: 0u64,
+                parent_checksum: prev_ck,
+                checksum: ck,
+                leader_ts_ms: 1_000u64,
+                client_id: 1u64,
+                client_req_id: op,
+                payload: payload_1m.clone(),
+            }).is_ok()
+            prev_ck = ck
+        }
+        let raw1 = std.bytes.Bytes.into_vec(move b1.buf)
+        wal.flush_raw_batch_tracked(raw1.view_of(), b1.max_op, b1.max_by_group.view_of(), b1.record_count, true, sw)?
+
+        let b2 = WalStagedBatch.new()
+        for op in 53u64..=88u64 {
+            let ck = vsr.compute_entry_checksum(0u16, op, 0u64, prev_ck, 1_010u64, 1u64, op, payload_1m.view_of())
+            assert b2.record_entry_checked(0u16, vsr.LogEntry {
+                op,
+                view: 0u64,
+                parent_checksum: prev_ck,
+                checksum: ck,
+                leader_ts_ms: 1_010u64,
+                client_id: 1u64,
+                client_req_id: op,
+                payload: payload_1m.clone(),
+            }).is_ok()
+            prev_ck = ck
+        }
+        let raw2 = std.bytes.Bytes.into_vec(move b2.buf)
+        wal.flush_raw_batch_tracked(raw2.view_of(), b2.max_op, b2.max_by_group.view_of(), b2.record_count, true, sw)?
+        let wal_dir = wal.wal_dir.clone()
+        assert wal.active_seg >= 2u64
+        wal.close()
+
+        // Verify EVERY segment file on disk is strictly <= WAL_SEGMENT_MAX_BYTES (64 MiB)!
+        let entries = std.sys.Fs.list(wal_dir)?
+        let seg_count: u64 = 0u64
+        for i in 0u64..entries.len() {
+            let name = entries[i].name
+            if name.starts_with("wal-") && name.ends_with(".log") {
+                seg_count += 1u64
+                let data = std.sys.Fs.read_regular_bounded("$wal_dir/$name", WAL_MAX_READ_SEGMENT)?
+                assert data.len() <= WAL_SEGMENT_MAX_BYTES
+            }
+        }
+        assert seg_count >= 2u64
+
+        // Replay ALL split segments through `WalStore.open` + `recover_into_node_detailed`:
+        // proves every split segment decodes cleanly across rotation boundaries!
+        let node_r = SolenNode.new(ServerConfig {
+            num_groups: 1u16,
+            durability: DurabilityMode.QuorumDurable,
+            data_dir: dir.clone(),
+        })?
+        let wal_r = WalStore.open(dir, 0u16, DurabilityMode.QuorumDurable, 1u16)?
+        let rec = wal_r.recover_into_node_detailed(mut node_r, 2_000u64)?
+        assert rec.corrupted_groups.is_empty()
+        assert node_r.vsr_node.groups[0u64].op == 88u64
+        wal_r.close()
+    }
+}
+
+test "async_io_p0_2_viewchange_snapshot_labels_commit_op_no_double_incr_on_restart" {
+    provide { std.sys.Host, OpenSslTls } {
+        let tmp = std.r#test.TempDir.with_prefix("solen-p02-vc-snap-")?
+        let dir = tmp.path()
+        defer std.r#test.TempDir.close(move tmp) ?? ()
+
+        let cfg = ServerConfig {
+            num_groups: 1u16,
+            durability: DurabilityMode.QuorumRamWalAsync,
+            data_dir: dir.clone(),
+        }
+        let node = SolenNode.new(cfg)?
+        let wal = WalStore.open(dir, 0u16, DurabilityMode.QuorumRamWalAsync, 1u16)?
+        let wc = rx_wal_client_from_store(wal, node, 1_000u64)
+        let mgr = rx_snap_mgr_new()
+        let sw = wal_sync_watch_new()
+        defer wal_sync_watch_release(move sw)
+
+        // Commit 5 delta ops (INCRBY ctr 10 -> 50, RPUSH lst a..e) and flush them to WAL!
+        let fx_all: Vec<vsr.Effect> = []
+        for i in 0u64..5u64 {
+            let ob = std.bytes.Bytes.new()
+            let _ = node.exec_command(1u64, false, RespCommand { args: [std.bytes.of_str("INCRBY"), std.bytes.of_str("ctr"), std.bytes.of_str("10")] }, 1_000u64 + i, mut ob, mut fx_all)
+            ob.clear()
+            let _ = node.exec_command(1u64, false, RespCommand { args: [std.bytes.of_str("RPUSH"), std.bytes.of_str("lst"), std.bytes.of_str("item$i")] }, 1_000u64 + i, mut ob, mut fx_all)
+        }
+        let ig: Vec<vsr.Effect> = []
+        rx_wal_client_stage_effects(mut wc, node, move fx_all, mut ig)
+        let wjobs: Vec<RxDiskJob> = []
+        assert rx_wal_client_maybe_queue_flush(mut wc, node, mut wjobs, 1_100u64, true)
+        match wjobs.pop()? {
+            RxDiskJob.WalFlush { seq, bytes, ops, max_op, max_by_group, record_count, do_sync, .. } => {
+                wal.flush_raw_batch_tracked(bytes.view_of(), max_op, max_by_group.view_of(), record_count, do_sync, sw)?
+                let rel: Vec<vsr.Effect> = []
+                let nvsr: Vec<vsr.Effect> = []
+                let comp: Vec<CompletedReply> = []
+                rx_wal_client_on_flush_done(mut wc, mut node, seq, true, move ops, [], [], [], false, .None, 1_110u64, mut rel, mut nvsr, mut comp)
+            },
+            _ => assert false,
+        }
+        assert node.vsr_node.groups[0u64].commit_op == 10u64
+        assert node.vsr_node.groups[0u64].checkpoint_op == 0u64
+
+        // Put group 0 into ViewChange (simulating 2-of-3 pods down, where `take_checkpoint` returns false!)
+        // and run `rx_snap_mgr_tick` (SAVE / recovery snapshot) while in ViewChange!
+        node.vsr_node.groups[0u64].status = vsr.ReplicaStatus.ViewChange
+        node.vsr_node.groups[0u64].view = 7u64
+        node.vsr_node.groups[0u64].disk_view = 7u64
+        assert node.vsr_node.groups[0u64].log_view == 0u64
+
+        rx_snap_mgr_enqueue(mut mgr, 0u16, false, false)
+        let sjobs: Vec<RxDiskJob> = []
+        let t: u64 = 0u64
+        while sjobs.is_empty() && t < 128u64 {
+            rx_snap_mgr_tick(mut mgr, mut wc, mut node, mut sjobs, 2_000u64 + t)
+            t += 1u64
+        }
+        assert sjobs.len() == 1u64
+        match sjobs.pop()? {
+            RxDiskJob.CommitSnap {
+                group_id, tmp_path, final_path, parent_dir, cp_op, cp_view, cp_ck,
+                clear_recovery_flag, meta_snap, gc_bounds, ..
+            } => {
+                // P0-2: Snapshot MUST be labelled with commit_op=10 and established log_view=0 (NOT 0 / NOT 7)!
+                assert cp_op == 10u64
+                assert cp_view == 0u64
+                assert wal.commit_staged_snapshot_tracked(
+                    tmp_path, final_path, parent_dir, group_id, cp_op, cp_view, cp_ck,
+                    clear_recovery_flag, meta_snap, gc_bounds.view_of(), sw,
+                )?
+            },
+            _ => assert false,
+        }
+        wal.close()
+
+        // Cold restart from snapshot + WAL: ctr MUST be 50 (NOT 100!) and LLEN lst MUST be 5 (NOT 10!)!
+        let node2 = SolenNode.new(cfg)?
+        let wal2 = WalStore.open(dir, 0u16, DurabilityMode.QuorumRamWalAsync, 1u16)?
+        let _ = wal2.recover_into_node_detailed(mut node2, 3_000u64)?
+        let g_ctr = std.bytes.Bytes.new()
+        let g_len = std.bytes.Bytes.new()
+        let gfx: Vec<vsr.Effect> = []
+        let _ = node2.exec_command(1u64, false, RespCommand { args: [std.bytes.of_str("GET"), std.bytes.of_str("ctr")] }, 3_100u64, mut g_ctr, mut gfx)
+        let _ = node2.exec_command(1u64, false, RespCommand { args: [std.bytes.of_str("LLEN"), std.bytes.of_str("lst")] }, 3_100u64, mut g_len, mut gfx)
+        assert g_ctr.view_of() == b"$2\r\n50\r\n"
+        assert g_len.view_of() == b":5\r\n"
+
+        // P0-2 `.Recovering` guard: `rx_snap_mgr_tick` MUST skip `.Recovering` groups!
+        let wc2 = rx_wal_client_from_store(wal2, node2, 3_200u64)
+        let mgr2 = rx_snap_mgr_new()
+        node2.vsr_node.groups[0u64].status = vsr.ReplicaStatus.Recovering
+        rx_snap_mgr_enqueue(mut mgr2, 0u16, false, false)
+        let rec_jobs: Vec<RxDiskJob> = []
+        rx_snap_mgr_tick(mut mgr2, mut wc2, mut node2, mut rec_jobs, 3_210u64)
+        assert rec_jobs.is_empty()
+        assert !node2.stores[0u64].table.snapshot_active
+        wal2.close()
+    }
+}
+
+test "async_io_p0_3_inflight_flush_after_snap_commit_cannot_ack_above_wal_gap" {
+    provide { std.sys.Host, OpenSslTls } {
+        let tmp = std.r#test.TempDir.with_prefix("solen-p03-gap-")?
+        let dir = tmp.path()
+        defer std.r#test.TempDir.close(move tmp) ?? ()
+
+        let peers: Vec<PeerSpec> = [
+            PeerSpec { node_id: 0u16, host: "127.0.0.1", client_port: 6379u16, cluster_port: 16379u16 },
+            PeerSpec { node_id: 1u16, host: "127.0.0.1", client_port: 6380u16, cluster_port: 16380u16 },
+            PeerSpec { node_id: 2u16, host: "127.0.0.1", client_port: 6381u16, cluster_port: 16381u16 },
+        ]
+        let backup = SolenNode.new(rx_test_rf3_durable_cfg(1u16, peers.view_of()))?
+        let wal = WalStore.open(dir, 1u16, DurabilityMode.QuorumDurable, 1u16)?
+        let wc = rx_wal_client_from_store(wal, backup, 1_000u64)
+        let mgr = rx_snap_mgr_new()
+
+        // Put two uncommitted entries (op 1 = missing gap op, op 2 = later op) on backup ring.
+        backup.vsr_node.groups[0u64].ring.put_prepared(vsr.LogEntry {
+            op: 1u64, view: 0u64, parent_checksum: 0u64, checksum: 0xaaa1u64,
+            leader_ts_ms: 1_000u64, client_id: 1u64, client_req_id: 1u64, payload: [],
+        }, 0u64, false)
+        backup.vsr_node.groups[0u64].ring.put_prepared(vsr.LogEntry {
+            op: 2u64, view: 0u64, parent_checksum: 0xaaa1u64, checksum: 0xbbb2u64,
+            leader_ts_ms: 1_000u64, client_id: 1u64, client_req_id: 2u64, payload: [],
+        }, 0u64, false)
+        backup.vsr_node.groups[0u64].op = 2u64
+
+        // Suppose Flush #1 (seq=1) was queued earlier carrying ONLY op 2 (above missing op 1),
+        // then `SnapCommitted(cp_op=0)` ran `rx_wal_client_complete_and_restage_after_snap`
+        // (stamping `min_durable_flush_seq[0] = wc.next_seq = 2`) and restaged ops 1..=2 for seq=2!
+        wc.next_seq = 2u64
+        rx_wal_client_mark_recovery_snap_pending(mut wc, mut mgr, mut backup, 0u16)
+        rx_vec_u16_remove(mut wc.recovery_snap_pending_groups, 0u16)
+        let sub_fx: Vec<vsr.Effect> = []
+        let sub_comp: Vec<CompletedReply> = []
+        rx_wal_client_complete_and_restage_after_snap(mut wc, mut backup, 0u16, 0u64, 1_100u64, mut sub_fx, mut sub_comp)
+        assert wc.min_durable_flush_seq[0u64] == 2u64
+
+        // Now older in-flight Flush #1 (seq=1 < min_durable_flush_seq=2) arrives with op 2:
+        // P0-3 MUST ignore op 2 (NO PrepareOk emitted, durable_local stays false)!
+        let rel1: Vec<vsr.Effect> = []
+        let new1: Vec<vsr.Effect> = []
+        let comp1: Vec<CompletedReply> = []
+        rx_wal_client_on_flush_done(mut wc, mut backup, 1u64, true, [(0u16, 2u64, 0xbbb2u64)], [], [], [], false, .None, 1_110u64, mut rel1, mut new1, mut comp1)
+        assert new1.is_empty()
+        if backup.vsr_node.groups[0u64].ring.get_view(2u64) is .Some(slot_pre) {
+            assert !slot_pre.durable_local
+        } else {
+            assert false
+        }
+
+        // Also test the shared AutoRecover gate (`rx_wal_apply_flushed_ops_gated`, `gate_resync=true`)
+        // used by BOTH cluster (`async_io.blood`) and standalone (`wal_rdb_s3.blood`) AutoRecover handlers:
+        // 1. Blocked when `needs_full_resync_on_recover == true` even with `seq=5 >= min_seq=2`:
+        wc.needs_full_resync_on_recover = true
+        let ar_fx1: Vec<vsr.Effect> = []
+        let ar_comp1: Vec<CompletedReply> = []
+        rx_wal_apply_flushed_ops_gated(wc, mut backup, 5u64, true, [(0u16, 2u64, 0xbbb2u64)], 1_112u64, mut ar_fx1, mut ar_comp1)
+        assert ar_fx1.is_empty()
+        wc.needs_full_resync_on_recover = false
+        // 2. Blocked when `flushed_max_seq=1 < min_seq=2`:
+        let ar_fx2: Vec<vsr.Effect> = []
+        rx_wal_apply_flushed_ops_gated(wc, mut backup, 1u64, true, [(0u16, 2u64, 0xbbb2u64)], 1_114u64, mut ar_fx2, mut ar_comp1)
+        assert ar_fx2.is_empty()
+        // 3. Blocked when `recovery_snap_pending_groups` contains gid 0 even with `seq=5 >= 2`:
+        wc.recovery_snap_pending_groups.push(0u16)
+        let ar_fx3: Vec<vsr.Effect> = []
+        rx_wal_apply_flushed_ops_gated(wc, mut backup, 5u64, true, [(0u16, 2u64, 0xbbb2u64)], 1_116u64, mut ar_fx3, mut ar_comp1)
+        assert ar_fx3.is_empty()
+        wc.recovery_snap_pending_groups.clear()
+
+        // Now Flush #2 (seq=2 >= min_durable_flush_seq=2) completes with contiguous ops 1 & 2:
+        // NOW both ops mark durable_local and emit PrepareOk!
+        let rel2: Vec<vsr.Effect> = []
+        let new2: Vec<vsr.Effect> = []
+        let comp2: Vec<CompletedReply> = []
+        rx_wal_client_on_flush_done(mut wc, mut backup, 2u64, true, [(0u16, 1u64, 0xaaa1u64), (0u16, 2u64, 0xbbb2u64)], [], [], [], false, .None, 1_120u64, mut rel2, mut new2, mut comp2)
+        assert !new2.is_empty()
+        if backup.vsr_node.groups[0u64].ring.get_view(2u64) is .Some(slot_post) {
+            assert slot_post.durable_local
+        } else {
+            assert false
+        }
+
+        rx_snap_mgr_abort_all(mut mgr, mut backup)
+        wal.close()
+    }
+}
+
+test "async_io_p1_1_and_n1_sender_truncates_conflicting_suffix_and_never_sends_disk_view" {
+    provide { std.sys.Host } {
+        let peers: Vec<PeerSpec> = [
+            PeerSpec { node_id: 0u16, host: "127.0.0.1", client_port: 6379u16, cluster_port: 16379u16 },
+            PeerSpec { node_id: 1u16, host: "127.0.0.1", client_port: 6380u16, cluster_port: 16380u16 },
+            PeerSpec { node_id: 2u16, host: "127.0.0.1", client_port: 6381u16, cluster_port: 16381u16 },
+        ]
+        // 1. N1 sender helper: in ViewChange with promised disk_view=9 and established log_view=2,
+        //    MUST advertise log_view=2 (NOT 9); in Normal with view=4, advertises view=4!
+        let sender = SolenNode.new(rx_test_rf3_durable_cfg(0u16, peers.view_of()))?
+        sender.vsr_node.groups[0u64].status = vsr.ReplicaStatus.ViewChange
+        sender.vsr_node.groups[0u64].view = 9u64
+        sender.vsr_node.groups[0u64].disk_view = 9u64
+        sender.vsr_node.groups[0u64].log_view = 2u64
+        assert rx_group_config_advertised_view(sender.vsr_node.groups[0u64]) == 2u64
+        sender.vsr_node.groups[0u64].status = vsr.ReplicaStatus.Normal
+        sender.vsr_node.groups[0u64].view = 4u64
+        assert rx_group_config_advertised_view(sender.vsr_node.groups[0u64]) == 4u64
+
+        // 2. Scenario A (Normal reconfig backup — live WAL-storm/data-loss regression):
+        //    Backup node 1 holds prepared op 1 (`SET k1 v1`, already PrepareOk'd and committed on
+        //    primary before Reconfig bumped epoch 0->1 & view 0->v_reconf). Receiving GroupConfig
+        //    MUST keep op 1 intact in `ring` (never truncate!), park in `ViewChange` with
+        //    `unverified_suffix[0] == true`, emit `GetState(from_op = 0)`, refuse bare `Commit`
+        //    without verification, and then commit `k1 = v1` cleanly on `NewState`!
+        let p_norm = SolenNode.new(rx_test_rf3_durable_cfg(0u16, peers.view_of()))?
+        let b_norm = SolenNode.new(rx_test_rf3_durable_cfg(2u16, peers.view_of()))?
+        let p_ob = std.bytes.Bytes.new()
+        let p_fx: Vec<vsr.Effect> = []
+        let _ = p_norm.exec_command(1u64, false, RespCommand { args: [std.bytes.of_str("SET"), std.bytes.of_str("k1"), std.bytes.of_str("v1")] }, 1_000u64, mut p_ob, mut p_fx)
+        let .Some(canon_op1) = p_norm.vsr_node.groups[0u64].ring.clone_entry(1u64) else {
+            assert false
+            return
+        }
+        let b_fx: Vec<vsr.Effect> = []
+        let b_comp: Vec<CompletedReply> = []
+        b_norm.on_vsr_envelope(
+            vsr.Envelope {
+                config_epoch: 0u64,
+                msg: vsr.Message.Prepare {
+                    group_id: 0u16,
+                    view: 0u64,
+                    from: 0u8,
+                    commit_op: 0u64,
+                    entry: canon_op1.clone(),
+                },
+            },
+            1_010u64,
+            mut b_fx,
+            mut b_comp,
+        )
+        assert b_norm.vsr_node.groups[0u64].op == 1u64
+        assert b_norm.vsr_node.groups[0u64].commit_op == 0u64
+
+        let v_non_prim: u64 = 1u64
+        while vsr.primary_for_view(0u16, v_non_prim, 3u8) == 0u8 {
+            v_non_prim += 1u64
+        }
+        let new_p = vsr.primary_for_view(0u16, v_non_prim, 3u8)
+
+        let raw_norm_fx: Vec<vsr.Effect> = []
+        rx_cluster_apply_higher_epoch_membership(
+            mut b_norm,
+            0u64,
+            1u64,
+            [0u16, 1u16, 2u16],
+            v_non_prim,
+            1_020u64,
+            mut raw_norm_fx,
+        )
+        // Ring MUST NOT be truncated (preserves op 1 for quorum intersection if primary crashes!).
+        assert b_norm.vsr_node.groups[0u64].op == 1u64
+        assert b_norm.vsr_node.groups[0u64].ring.clone_entry(1u64).is_some()
+        assert b_norm.unverified_suffix_since_ms[0u64] > 0u64
+        assert b_norm.vsr_node.groups[0u64].status is .ViewChange
+        let saw_norm_gs = false
+        for eff in move raw_norm_fx {
+            if eff is vsr.Effect.Send { msg: vsr.Message.GetState { from_op, .. }, .. } {
+                if from_op == 0u64 {
+                    saw_norm_gs = true
+                }
+            }
+        }
+        assert saw_norm_gs
+
+        // P0-A (non-primary NewState truncation guard): deliver `NewState` from a NON-primary peer
+        // (`from != new_p`) with `op=0, entries=[]` while `b_norm` is parked -> MUST BE REJECTED!
+        // Op 1 MUST remain in `ring`, `unverified_suffix_since_ms[0]` MUST stay > 0, status ViewChange!
+        let non_p = (new_p + 1u8) % 3u8
+        let bad_ns_fx: Vec<vsr.Effect> = []
+        let bad_ns_comp: Vec<CompletedReply> = []
+        b_norm.on_vsr_envelope(
+            vsr.Envelope {
+                config_epoch: 1u64,
+                msg: vsr.Message.NewState {
+                    group_id: 0u16,
+                    view: v_non_prim,
+                    from: non_p,
+                    op: 0u64,
+                    commit_op: 0u64,
+                    checkpoint_op: 0u64,
+                    checkpoint_view: 0u64,
+                    checkpoint_checksum: 0u64,
+                    entries: [],
+                },
+            },
+            1_025u64,
+            mut bad_ns_fx,
+            mut bad_ns_comp,
+        )
+        assert b_norm.vsr_node.groups[0u64].op == 1u64
+        assert b_norm.vsr_node.groups[0u64].ring.clone_entry(1u64).is_some()
+        assert b_norm.unverified_suffix_since_ms[0u64] > 0u64
+        assert b_norm.vsr_node.groups[0u64].status is .ViewChange
+
+        // P0-A (`GetState` refusal): parked `b_norm` MUST refuse `GetState` (0 NewState emitted)!
+        let gs_ref_fx: Vec<vsr.Effect> = []
+        let gs_ref_comp: Vec<CompletedReply> = []
+        b_norm.on_vsr_envelope(
+            vsr.Envelope {
+                config_epoch: 1u64,
+                msg: vsr.Message.GetState { group_id: 0u16, view: 0u64, from: 0u8, from_op: 0u64 },
+            },
+            1_026u64,
+            mut gs_ref_fx,
+            mut gs_ref_comp,
+        )
+        assert gs_ref_fx.is_empty()
+
+        // P0-A (`GetState` refusal for Normal replica with `log_view < view`, e.g. newly promoted learner):
+        let learner_n = SolenNode.new(rx_test_rf3_durable_cfg(2u16, peers.view_of()))?
+        learner_n.vsr_node.groups[0u64].status = vsr.ReplicaStatus.Normal
+        learner_n.vsr_node.groups[0u64].view = 4u64
+        learner_n.vsr_node.groups[0u64].log_view = 1u64
+        let lgs_fx: Vec<vsr.Effect> = []
+        let lgs_comp: Vec<CompletedReply> = []
+        learner_n.on_vsr_envelope(
+            vsr.Envelope {
+                config_epoch: 0u64,
+                msg: vsr.Message.GetState { group_id: 0u16, view: 4u64, from: 0u8, from_op: 0u64 },
+            },
+            1_027u64,
+            mut lgs_fx,
+            mut lgs_comp,
+        )
+        assert lgs_fx.is_empty()
+
+        // NewState from new primary verifies the hash chain, commits op 1, and clears the flag.
+        let ns_norm_fx: Vec<vsr.Effect> = []
+        let ns_norm_comp: Vec<CompletedReply> = []
+        b_norm.on_vsr_envelope(
+            vsr.Envelope {
+                config_epoch: 1u64,
+                msg: vsr.Message.NewState {
+                    group_id: 0u16,
+                    view: v_non_prim,
+                    from: new_p,
+                    op: 1u64,
+                    commit_op: 1u64,
+                    checkpoint_op: 0u64,
+                    checkpoint_view: 0u64,
+                    checkpoint_checksum: 0u64,
+                    entries: [canon_op1.clone()],
+                },
+            },
+            1_030u64,
+            mut ns_norm_fx,
+            mut ns_norm_comp,
+        )
+        assert b_norm.unverified_suffix_since_ms[0u64] == 0u64
+        assert b_norm.vsr_node.groups[0u64].status is .Normal
+        assert b_norm.vsr_node.groups[0u64].commit_op == 1u64
+        assert b_norm.stores[0u64].table.locate(b"k1", eng_table_hash(b_norm.stores[0u64], b"k1")).is_some()
+
+        // 3. Scenario B (P1-1 diverged uncommitted op, prev_view < view):
+        //    Lagging old primary (node 0) holds diverged op 1 (`SET lost_key bad`), receives
+        //    GroupConfig(epoch=1, view=v_non_prim), then receives Commit(view=v_non_prim, commit_op=1)
+        //    -> MUST NOT commit `bad`, MUST request `GetState(from_op = 0)`, and on `NewState` with
+        //    canonical op 1 (`k1 = v1`) MUST replace `bad` with canonical state!
+        let old_prim = SolenNode.new(rx_test_rf3_durable_cfg(0u16, peers.view_of()))?
+        let ob = std.bytes.Bytes.new()
+        let pfx: Vec<vsr.Effect> = []
+        let _ = old_prim.exec_command(1u64, false, RespCommand { args: [std.bytes.of_str("SET"), std.bytes.of_str("lost_key"), std.bytes.of_str("bad")] }, 1_000u64, mut ob, mut pfx)
+        assert old_prim.vsr_node.groups[0u64].op == 1u64
+        assert old_prim.vsr_node.groups[0u64].commit_op == 0u64
+
+        let raw_fx: Vec<vsr.Effect> = []
+        rx_cluster_apply_higher_epoch_membership(
+            mut old_prim,
+            0u64,
+            1u64,
+            [0u16, 1u16, 2u16],
+            v_non_prim,
+            1_050u64,
+            mut raw_fx,
+        )
+        assert old_prim.unverified_suffix_since_ms[0u64] > 0u64
+        assert old_prim.vsr_node.groups[0u64].commit_op == 0u64
+
+        let hb_fx: Vec<vsr.Effect> = []
+        let hb_comp: Vec<CompletedReply> = []
+        old_prim.on_vsr_envelope(
+            vsr.Envelope {
+                config_epoch: 1u64,
+                msg: vsr.Message.Commit {
+                    group_id: 0u16,
+                    view: v_non_prim,
+                    commit_op: 1u64,
+                    from: new_p,
+                    sent_at_ms: 1_060u64,
+                    alive_mask: 7u64,
+                },
+            },
+            1_060u64,
+            mut hb_fx,
+            mut hb_comp,
+        )
+        assert old_prim.vsr_node.groups[0u64].commit_op == 0u64
+        let saw_hb_gs = false
+        for eff in move hb_fx {
+            if eff is vsr.Effect.Send { msg: vsr.Message.GetState { from_op, .. }, .. } {
+                if from_op == 0u64 {
+                    saw_hb_gs = true
+                }
+            }
+        }
+        assert saw_hb_gs
+
+        // Deliver canonical NewState -> replaces diverged `lost_key=bad` with `k1=v1`.
+        let ns_fx: Vec<vsr.Effect> = []
+        let ns_comp: Vec<CompletedReply> = []
+        old_prim.on_vsr_envelope(
+            vsr.Envelope {
+                config_epoch: 1u64,
+                msg: vsr.Message.NewState {
+                    group_id: 0u16,
+                    view: v_non_prim,
+                    from: new_p,
+                    op: 1u64,
+                    commit_op: 1u64,
+                    checkpoint_op: 0u64,
+                    checkpoint_view: 0u64,
+                    checkpoint_checksum: 0u64,
+                    entries: [canon_op1.clone()],
+                },
+            },
+            1_070u64,
+            mut ns_fx,
+            mut ns_comp,
+        )
+        assert old_prim.unverified_suffix_since_ms[0u64] == 0u64
+        assert old_prim.vsr_node.groups[0u64].status is .Normal
+        assert old_prim.vsr_node.groups[0u64].commit_op == 1u64
+        assert old_prim.stores[0u64].table.locate(b"lost_key", eng_table_hash(old_prim.stores[0u64], b"lost_key")).is_none()
+        assert old_prim.stores[0u64].table.locate(b"k1", eng_table_hash(old_prim.stores[0u64], b"k1")).is_some()
+
+        // 4. Scenario C (Way 1C: `prev_disk_view == view` with 2 diverged ops, new primary has op=1 < 2):
+        let old_prim2 = SolenNode.new(rx_test_rf3_durable_cfg(0u16, peers.view_of()))?
+        let ob2 = std.bytes.Bytes.new()
+        let pfx2: Vec<vsr.Effect> = []
+        let _ = old_prim2.exec_command(1u64, false, RespCommand { args: [std.bytes.of_str("SET"), std.bytes.of_str("lost1"), std.bytes.of_str("b1")] }, 1_000u64, mut ob2, mut pfx2)
+        let _ = old_prim2.exec_command(2u64, false, RespCommand { args: [std.bytes.of_str("SET"), std.bytes.of_str("lost2"), std.bytes.of_str("b2")] }, 1_001u64, mut ob2, mut pfx2)
+        old_prim2.vsr_node.groups[0u64].disk_view = v_non_prim
+        old_prim2.vsr_node.groups[0u64].view = v_non_prim
+        assert old_prim2.vsr_node.groups[0u64].op == 2u64
+        let raw_fx2: Vec<vsr.Effect> = []
+        rx_cluster_apply_higher_epoch_membership(mut old_prim2, 0u64, 1u64, [0u16, 1u16, 2u16], v_non_prim, 1_080u64, mut raw_fx2)
+        assert old_prim2.unverified_suffix_since_ms[0u64] > 0u64
+        let hb_fx2: Vec<vsr.Effect> = []
+        let hb_comp2: Vec<CompletedReply> = []
+        old_prim2.on_vsr_envelope(
+            vsr.Envelope {
+                config_epoch: 1u64,
+                msg: vsr.Message.Commit { group_id: 0u16, view: v_non_prim, commit_op: 1u64, from: new_p, sent_at_ms: 1_085u64, alive_mask: 7u64 },
+            },
+            1_085u64,
+            mut hb_fx2,
+            mut hb_comp2,
+        )
+        assert old_prim2.vsr_node.groups[0u64].commit_op == 0u64
+        // NewState with op=1 < old_prim2.op=2 MUST NOT be dropped (because status is ViewChange!).
+        let ns_fx2: Vec<vsr.Effect> = []
+        let ns_comp2: Vec<CompletedReply> = []
+        old_prim2.on_vsr_envelope(
+            vsr.Envelope {
+                config_epoch: 1u64,
+                msg: vsr.Message.NewState {
+                    group_id: 0u16,
+                    view: v_non_prim,
+                    from: new_p,
+                    op: 1u64,
+                    commit_op: 1u64,
+                    checkpoint_op: 0u64,
+                    checkpoint_view: 0u64,
+                    checkpoint_checksum: 0u64,
+                    entries: [canon_op1],
+                },
+            },
+            1_090u64,
+            mut ns_fx2,
+            mut ns_comp2,
+        )
+        assert old_prim2.unverified_suffix_since_ms[0u64] == 0u64
+        assert old_prim2.vsr_node.groups[0u64].status is .Normal
+        assert old_prim2.vsr_node.groups[0u64].op == 1u64
+        assert old_prim2.vsr_node.groups[0u64].commit_op == 1u64
+
+        // 5. P0-A (self-primary view in GroupConfig): when GroupConfig.view maps to self, MUST NOT
+        //    emit `GetState` to `(my_rep + 1)` and MUST reject `NewState` from `(my_rep + 1)` so self
+        //    cannot wake up as an unelected `Normal` primary!
+        let self_v: u64 = 1u64
+        while vsr.primary_for_view(0u16, self_v, 3u8) != 0u8 {
+            self_v += 1u64
+        }
+        let self_p = SolenNode.new(rx_test_rf3_durable_cfg(0u16, peers.view_of()))?
+        let sp_ob = std.bytes.Bytes.new()
+        let sp_pfx: Vec<vsr.Effect> = []
+        let _ = self_p.exec_command(1u64, false, RespCommand { args: [std.bytes.of_str("SET"), std.bytes.of_str("sp_k"), std.bytes.of_str("v")] }, 1_000u64, mut sp_ob, mut sp_pfx)
+        let sp_raw: Vec<vsr.Effect> = []
+        rx_cluster_apply_higher_epoch_membership(mut self_p, 0u64, 1u64, [0u16, 1u16, 2u16], self_v, 1_100u64, mut sp_raw)
+        assert self_p.unverified_suffix_since_ms[0u64] > 0u64
+        assert self_p.vsr_node.groups[0u64].status is .ViewChange
+        for eff in move sp_raw {
+            if eff is vsr.Effect.Send { msg: vsr.Message.GetState { .. }, .. } {
+                assert false
+            }
+        }
+        let sp_ns_fx: Vec<vsr.Effect> = []
+        let sp_ns_comp: Vec<CompletedReply> = []
+        self_p.on_vsr_envelope(
+            vsr.Envelope {
+                config_epoch: 1u64,
+                msg: vsr.Message.NewState {
+                    group_id: 0u16,
+                    view: self_v,
+                    from: 1u8,
+                    op: 0u64,
+                    commit_op: 0u64,
+                    checkpoint_op: 0u64,
+                    checkpoint_view: 0u64,
+                    checkpoint_checksum: 0u64,
+                    entries: [],
+                },
+            },
+            1_110u64,
+            mut sp_ns_fx,
+            mut sp_ns_comp,
+        )
+        assert self_p.vsr_node.groups[0u64].status is .ViewChange
+        assert self_p.unverified_suffix_since_ms[0u64] > 0u64
+
+        // 6. PreVote-spun suffix (`grp.view > msg_view`, `disk_view == 0`): Commit(msg_view) MUST
+        //    align `grp.view` down to `msg_view` and emit `GetState(view=msg_view)` so `NewState` lands!
+        let pv_node = SolenNode.new(rx_test_rf3_durable_cfg(0u16, peers.view_of()))?
+        let pv_ob = std.bytes.Bytes.new()
+        let pv_pfx: Vec<vsr.Effect> = []
+        let _ = pv_node.exec_command(1u64, false, RespCommand { args: [std.bytes.of_str("SET"), std.bytes.of_str("pv_bad"), std.bytes.of_str("x")] }, 1_000u64, mut pv_ob, mut pv_pfx)
+        let pv_raw: Vec<vsr.Effect> = []
+        rx_cluster_apply_higher_epoch_membership(mut pv_node, 0u64, 1u64, [0u16, 1u16, 2u16], v_non_prim, 1_120u64, mut pv_raw)
+        pv_node.vsr_node.groups[0u64].view = v_non_prim + 3u64
+        assert pv_node.vsr_node.groups[0u64].disk_view == 0u64
+        let pv_c_fx: Vec<vsr.Effect> = []
+        let pv_c_comp: Vec<CompletedReply> = []
+        pv_node.on_vsr_envelope(
+            vsr.Envelope {
+                config_epoch: 1u64,
+                msg: vsr.Message.Commit { group_id: 0u16, view: v_non_prim, commit_op: 1u64, from: new_p, sent_at_ms: 1_125u64, alive_mask: 7u64 },
+            },
+            1_125u64,
+            mut pv_c_fx,
+            mut pv_c_comp,
+        )
+        assert pv_node.vsr_node.groups[0u64].view == v_non_prim
+        assert pv_node.vsr_node.groups[0u64].commit_op == 0u64
+        let pv_gs = false
+        for eff in move pv_c_fx {
+            if eff is vsr.Effect.Send { msg: vsr.Message.GetState { view: gv, .. }, .. } {
+                if gv == v_non_prim {
+                    pv_gs = true
+                }
+            }
+        }
+        assert pv_gs
+
+        // 7. P2-2 buffered out-of-order entry (`max_buffered_op > op == commit_op`):
+        //    GroupConfig MUST still flag `unverified_suffix_since_ms[0] > 0` and park in ViewChange,
+        //    and a subsequent `Commit` MUST keep it parked and emit `GetState(from_op=0)`!
+        let buf_node = SolenNode.new(rx_test_rf3_durable_cfg(2u16, peers.view_of()))?
+        buf_node.vsr_node.groups[0u64].ring.put_prepared(
+            vsr.LogEntry {
+                op: 2u64,
+                view: 0u64,
+                parent_checksum: 0x1111u64,
+                checksum: 0x2222u64,
+                leader_ts_ms: 1_000u64,
+                client_id: 1u64,
+                client_req_id: 2u64,
+                payload: [],
+            },
+            0u64,
+            false,
+        )
+        buf_node.vsr_node.groups[0u64].max_buffered_op = 2u64
+        assert buf_node.vsr_node.groups[0u64].op == 0u64
+        assert buf_node.vsr_node.groups[0u64].commit_op == 0u64
+        let buf_raw: Vec<vsr.Effect> = []
+        rx_cluster_apply_higher_epoch_membership(mut buf_node, 0u64, 1u64, [0u16, 1u16, 2u16], v_non_prim, 1_130u64, mut buf_raw)
+        assert buf_node.unverified_suffix_since_ms[0u64] > 0u64
+        assert buf_node.vsr_node.groups[0u64].status is .ViewChange
+        // P2-2 second guard (`grp_tip` in `on_tick`): ticking while `max_buffered_op > op == commit_op`
+        // MUST keep `unverified_suffix_since_ms[0] > 0` (must NOT clear park state!).
+        let buf_t_fx: Vec<vsr.Effect> = []
+        let buf_t_comp: Vec<CompletedReply> = []
+        buf_node.on_tick(1_132u64, mut buf_t_fx, mut buf_t_comp)
+        assert buf_node.unverified_suffix_since_ms[0u64] > 0u64
+        let buf_c_fx: Vec<vsr.Effect> = []
+        let buf_c_comp: Vec<CompletedReply> = []
+        buf_node.on_vsr_envelope(
+            vsr.Envelope {
+                config_epoch: 1u64,
+                msg: vsr.Message.Commit { group_id: 0u16, view: v_non_prim, commit_op: 1u64, from: new_p, sent_at_ms: 1_135u64, alive_mask: 7u64 },
+            },
+            1_135u64,
+            mut buf_c_fx,
+            mut buf_c_comp,
+        )
+        assert buf_node.unverified_suffix_since_ms[0u64] > 0u64
+        assert buf_node.vsr_node.groups[0u64].commit_op == 0u64
+        let buf_gs = false
+        for eff in move buf_c_fx {
+            if eff is vsr.Effect.Send { msg: vsr.Message.GetState { from_op: 0u64, .. }, .. } {
+                buf_gs = true
+            }
+        }
+        assert buf_gs
+    }
+}
+
+test "async_io_p1_2_n8_p1_4_p2_2_real_rdbload_filter_write_gate_and_held_release" {
+    provide { std.sys.Host, OpenSslTls } {
+        let tmp = std.r#test.TempDir.with_prefix("solen-p12-n8-")?
+        let dir = tmp.path()
+        defer std.r#test.TempDir.close(move tmp) ?? ()
+
+        // 1. P1-4: RDBLOAD MUST be classified as a write command for MISCONF and backlog gates!
+        assert eng_is_write_command(RespCommand { args: [std.bytes.of_str("RDBLOAD"), std.bytes.of_str("/tmp/x.rdb")] })
+
+        let node = SolenNode.new(ServerConfig {
+            num_groups: 2u16,
+            durability: DurabilityMode.QuorumDurable,
+        })?
+        let wal = WalStore.open(dir, 0u16, DurabilityMode.QuorumDurable, 2u16)?
+        let wc = rx_wal_client_from_store(wal, node, 1_000u64)
+
+        // 2. Real N8 + P1-2 waiter filter (`rx_filter_ready_rdbload_waiters`):
+        //    - Waiters for seq=1 and seq=2 parked; flush seq=1 MUST release ONLY seq=1!
+        let waiters: Vec<(u64, u64, Vec<u8>)> = [
+            (1u64, 10u64, rx_vec_copy(b":10\r\n")),
+            (2u64, 20u64, rx_vec_copy(b":20\r\n")),
+        ]
+        // While recovery_snap_pending_groups is non-empty (P1-2), EVEN seq=1 MUST NOT be released!
+        wc.recovery_snap_pending_groups.push(1u16)
+        assert rx_filter_ready_rdbload_waiters(wc, mut waiters, 2u64, false, true).is_empty()
+        assert waiters.len() == 2u64
+
+        // While needs_full_resync_on_recover is true (P1-2), MUST NOT release!
+        wc.recovery_snap_pending_groups.clear()
+        wc.needs_full_resync_on_recover = true
+        assert rx_filter_ready_rdbload_waiters(wc, mut waiters, 2u64, false, true).is_empty()
+        wc.needs_full_resync_on_recover = false
+
+        // While unstaged vsr_effects exist (P1-3), MUST NOT release!
+        assert rx_filter_ready_rdbload_waiters(wc, mut waiters, 2u64, false, false).is_empty()
+
+        // Clean seq=1 confirmation releases ONLY waiter 10 (N8), keeping waiter 20 (tseq=2) parked!
+        let ready1 = rx_filter_ready_rdbload_waiters(wc, mut waiters, 1u64, false, true)
+        assert ready1.len() == 1u64
+        assert ready1[0u64].0 == 10u64
+        assert waiters.len() == 1u64
+        assert waiters[0u64].1 == 20u64
+
+        // Seq=2 confirmation now releases waiter 20!
+        let ready2 = rx_filter_ready_rdbload_waiters(wc, mut waiters, 2u64, false, true)
+        assert ready2.len() == 1u64
+        assert ready2[0u64].0 == 20u64
+        assert waiters.is_empty()
+
+        // 3. P2-2: `rx_wal_client_on_flush_done` releases newly unblocked `staged_held_vsr`!
+        wc.staged_held_vsr.push(vsr.Effect.LeaderChanged { group_id: 0u16, view: 1u64, primary: 0u8 })
+        let rel: Vec<vsr.Effect> = []
+        let nvsr: Vec<vsr.Effect> = []
+        let comp: Vec<CompletedReply> = []
+        rx_wal_client_on_flush_done(mut wc, mut node, 3u64, true, [], [], [], [], false, .None, 1_050u64, mut rel, mut nvsr, mut comp)
+        assert rel.len() == 1u64
+        assert wc.staged_held_vsr.is_empty()
+
+        wal.close()
+    }
+}
+
+test "async_io_learner_snap_survives_retired_group_config_and_promotion_race" {
+    provide { std.sys.Host, OpenSslTls } {
+        let peers: Vec<PeerSpec> = [
+            PeerSpec { node_id: 0u16, host: "127.0.0.1", client_port: 17100u16, cluster_port: 18100u16 },
+            PeerSpec { node_id: 1u16, host: "127.0.0.1", client_port: 17101u16, cluster_port: 18101u16 },
+            PeerSpec { node_id: 2u16, host: "127.0.0.1", client_port: 17102u16, cluster_port: 18102u16 },
+        ]
+        // Build a donor snapshot with 2 keys (`lk1`, `lk2`) from an active RF1 node.
+        let donor = SolenNode.new(ServerConfig { num_groups: 1u16, durability: DurabilityMode.QuorumRam })?
+        let dob = std.bytes.Bytes.new()
+        let dfx: Vec<vsr.Effect> = []
+        let _ = donor.exec_command(1u64, false, RespCommand { args: [std.bytes.of_str("SET"), std.bytes.of_str("lk1"), std.bytes.of_str("v1")] }, 1_000u64, mut dob, mut dfx)
+        let _ = donor.exec_command(1u64, false, RespCommand { args: [std.bytes.of_str("SET"), std.bytes.of_str("lk2"), std.bytes.of_str("v2")] }, 1_001u64, mut dob, mut dfx)
+        let snap10 = donor.encode_group_checkpoint(0u16, 1_002u64)
+
+        // 1. Active voter retires (`active -> retired`): MUST clear `stores[0]` AND zero
+        //    `commit_op`/`op`/`checkpoint_op` so a retired cleared store NEVER masquerades as
+        //    holding committed state at `commit_op > 0`!
+        let node1 = SolenNode.new(rx_test_rf3_durable_cfg(1u16, peers.view_of()))?
+        assert node1.install_disk_snapshot(0u16, snap10.view_of(), 1_010u64)
+        node1.vsr_node.groups[0u64].commit_op = 10u64
+        node1.vsr_node.groups[0u64].op = 10u64
+        node1.vsr_node.groups[0u64].checkpoint_op = 10u64
+        assert node1.stores[0u64].table.len() == 2u64
+
+        let ret_fx: Vec<vsr.Effect> = []
+        let ret_out: Vec<vsr.Effect> = []
+        let ret_comp: Vec<CompletedReply> = []
+        rx_cluster_apply_higher_epoch_membership(mut node1, 0u64, 4u64, [0u16, 2u16, 3u16], 5u64, 1_020u64, mut ret_fx)
+        eng_process_effects(mut node1, move ret_fx, mut ret_out, mut ret_comp)
+        assert node1.vsr_node.groups[0u64].retired
+        assert node1.group_retired_cleared[0u64]
+        assert node1.stores[0u64].table.len() == 0u64
+        assert node1.vsr_node.groups[0u64].commit_op == 0u64
+        assert node1.vsr_node.groups[0u64].op == 0u64
+        assert node1.vsr_node.groups[0u64].checkpoint_op == 0u64
+
+        // 2. While retired, node1 receives a Learner snapshot (`lk1`, `lk2`, op=10), THEN receives
+        //    an intermediate retired `GroupConfig(ep=5, [2, 3, 4])` BEFORE promotion:
+        //    MUST NOT wipe `stores[0]` or zero `commit_op`!
+        assert node1.install_disk_snapshot(0u16, snap10.view_of(), 1_030u64)
+        let cp_fx: Vec<vsr.Effect> = []
+        node1.vsr_node.groups[0u64].install_checkpoint(10u64, 5u64, 12345u64, 1_030u64, mut cp_fx)
+        assert node1.stores[0u64].table.len() == 2u64
+        assert node1.vsr_node.groups[0u64].commit_op == 10u64
+
+        let mid_fx: Vec<vsr.Effect> = []
+        let mid_out: Vec<vsr.Effect> = []
+        let mid_comp: Vec<CompletedReply> = []
+        rx_cluster_apply_higher_epoch_membership(mut node1, 0u64, 5u64, [2u16, 3u16, 4u16], 6u64, 1_040u64, mut mid_fx)
+        eng_process_effects(mut node1, move mid_fx, mut mid_out, mut mid_comp)
+        assert node1.vsr_node.groups[0u64].retired
+        assert node1.stores[0u64].table.len() == 2u64
+        assert node1.vsr_node.groups[0u64].commit_op == 10u64
+        assert node1.stores[0u64].table.locate(b"lk1", eng_table_hash(node1.stores[0u64], b"lk1")).is_some()
+        assert node1.stores[0u64].table.locate(b"lk2", eng_table_hash(node1.stores[0u64], b"lk2")).is_some()
+
+        // 3. Promotion (`ep=6, [2, 3, 4, 1]`) un-retires node1 while keeping both Learner keys intact!
+        let prom_fx: Vec<vsr.Effect> = []
+        let prom_out: Vec<vsr.Effect> = []
+        let prom_comp: Vec<CompletedReply> = []
+        rx_cluster_apply_higher_epoch_membership(mut node1, 0u64, 6u64, [2u16, 3u16, 4u16, 1u16], 7u64, 1_050u64, mut prom_fx)
+        eng_process_effects(mut node1, move prom_fx, mut prom_out, mut prom_comp)
+        assert !node1.vsr_node.groups[0u64].retired
+        assert !node1.group_retired_cleared[0u64]
+        assert node1.stores[0u64].table.len() == 2u64
+        assert node1.vsr_node.groups[0u64].commit_op == 10u64
+
+        // 4. Real `rx_cluster_install_received_checkpoint` + `rx_cluster_complete_received_snap`
+        //    exercising: (a) stale learner pre-disk guard, (b) `is_learner && !retired` fall-through,
+        //    and (c) P2-1 `!is_learner && retired` drop!
+        let _ = donor.exec_command(1u64, false, RespCommand { args: [std.bytes.of_str("SET"), std.bytes.of_str("lk3"), std.bytes.of_str("v3")] }, 1_060u64, mut dob, mut dfx)
+        let snap15 = donor.encode_group_checkpoint(0u16, 1_061u64)
+
+        let tmp = std.r#test.TempDir.with_prefix("solen-learner-real-")?
+        let dir = tmp.path()
+        defer std.r#test.TempDir.close(move tmp) ?? ()
+        let wal = WalStore.open(dir, 1u16, DurabilityMode.QuorumDurable, 1u16)?
+        let wc = rx_wal_client_from_store(wal, node1, 1_065u64)
+        let poll = std.sys.Poll.open()?
+        let opt_tune_ring: Option<std.sys.Uring> = .None
+        defer rx_close_opt_uring(move opt_tune_ring)
+        let st = RxClusterState {
+            self_node_id: 1u16,
+            core_id: 0u64,
+            num_cores: 1u64,
+            boot_ms: 1_000u64,
+            booted_blank: false,
+            reached_quorum_once: true,
+            metrics_listen_raw: -1i32,
+            limits: ReactorLimits.default(),
+            reads_paused: false,
+            closed_clients: 0u64,
+            bus_auth_boot_salt: 1u64,
+            bus_auth_nonce_seq: 0u64,
+            seen_bus_auth_nonces: Map.new<u16, Vec<u64>>(),
+            peer_max_admin_epoch: 0u64,
+            s3_periodic_in_flight: false,
+            next_s3_job_id: 1u64,
+            s3_pending_explicit: Map.new<u64, RxS3ExplicitWaiter>(),
+            s3_queued_jobs: [],
+            vsr_msgs_rx: 0u64,
+            peer_known_commit: [0u64],
+            group_peer_seen: [true],
+            last_snap_op: [0u64],
+            last_s3_snap_op: [0u64],
+            s3_last_backup_ts: 0u64,
+            s3_backup_errors: 0u64,
+            last_periodic_snap_ms: 1_000u64,
+            last_s3_backup_ms: 1_000u64,
+            last_wal_recovery_ms: 1_000u64,
+            node: move node1,
+            wal_client: move wc,
+            snap_mgr: rx_snap_mgr_new(),
+            dns: rx_dns_client_new(),
+            pending_disk_jobs: [],
+            pending_dns_reqs: [],
+            disk_free_bytes: Shared.new_atomic(0u64),
+            next_disk_req_id: 1u64,
+            rdb_waiters: Map.new(),
+            save_waiters: [],
+            released_vsr: [],
+            received_snap_in_flight: [],
+            write_batcher: GroupWriteBatcher.new(1u16),
+            clients: Map.new(),
+            metrics_conns: Map.new(),
+            peers: Map.new(),
+            inbound_peers: Map.new(),
+            pending_cp: Map.new(),
+            cp_reassembly: Map.new(),
+            outbound_cp_transfers: Map.new(),
+            pod_cp_tx_active: Shared.new_atomic(0u64),
+            pod_cp_rx_active: Shared.new_atomic(0u64),
+            group_swaps: Map.new(),
+            core_reconfiguring_counts: [0u64],
+            last_local_reconf_count: 0u64,
+            rebalance_target_nodes: [],
+            local_vsr_waiters: Map.new(),
+            local_proxy_waiters: Map.new(),
+            remote_proxy_waiters: Map.new(),
+            cross_fanouts: Map.new(),
+            out_reqs: [],
+            out_resps: [],
+            extra_core_msgs: [],
+            pending_unwatches: [],
+            sync_lua_ready_replies: [],
+            pending_multislot_lua: [],
+            next_conn_id: 1u64,
+            next_metrics_id: 1u64,
+            next_wait_id: 1u64,
+            next_inbound_id: 1u64,
+            next_proxy_req_id: 1u64,
+            next_proxy_conn_seq: 1u64,
+            next_cross_fanout_id: 1u64,
+            draining: false,
+            drain_start_ms: 0u64,
+            drain_deadline_ms: 0u64,
+            client_tls_cfg: .None,
+            client_tls_ctx: .None,
+            cluster_tls_srv_cfg: .None,
+            cluster_tls_srv_ctx: .None,
+            cluster_tls_cli_cfg: .None,
+            cluster_tls_cli_ctx: .None,
+            acl_file_fp: [0u8; 32],
+            requirepass_file_fp: [0u8; 32],
+            tls_reload_ticks: 0u64,
+            wal_io_failed: false,
+            last_drain_reconcile_ms: 0u64,
+            last_leader_rebalance_ms: 0u64,
+            last_gossip_ms: 0u64,
+        }
+
+        // 4a. `is_learner = true` completes AFTER promotion (`retired == false`): MUST NOT drop!
+        //     Falls through to `install_group_checkpoint`, installs `lk3`, advances `commit_op = 15`.
+        let c_fx: Vec<vsr.Effect> = []
+        let c_comp: Vec<CompletedReply> = []
+        assert !st.node.vsr_node.groups[0u64].retired
+        rx_cluster_complete_received_snap(
+            mut st,
+            mut poll,
+            opt_tune_ring,
+            -1i32,
+            true,
+            0u16,
+            15u64,
+            7u64,
+            0x5555u64,
+            true,
+            false,
+            .None,
+            snap15.clone(),
+            [],
+            false,
+            .None,
+            1_070u64,
+            mut c_fx,
+            mut c_comp,
+        )
+        assert st.node.vsr_node.groups[0u64].commit_op == 15u64
+        assert st.node.stores[0u64].table.len() == 3u64
+        assert st.node.stores[0u64].table.locate(b"lk3", eng_table_hash(st.node.stores[0u64], b"lk3")).is_some()
+
+        // 4b. Retire group 0 (`active -> retired` clears store + zeroes commit_op/checkpoint_op),
+        //     then deliver a late non-learner `rx_cluster_complete_received_snap(is_learner = false)`
+        //     -> P2-1 MUST drop it so the retired cleared store stays empty (`len == 0`)!
+        let r2_fx: Vec<vsr.Effect> = []
+        let r2_out: Vec<vsr.Effect> = []
+        let r2_comp: Vec<CompletedReply> = []
+        rx_cluster_apply_higher_epoch_membership(mut st.node, 0u64, 7u64, [2u16, 3u16, 4u16], 8u64, 1_080u64, mut r2_fx)
+        eng_process_effects(mut st.node, move r2_fx, mut r2_out, mut r2_comp)
+        assert st.node.vsr_node.groups[0u64].retired
+        assert st.node.stores[0u64].table.len() == 0u64
+        rx_cluster_complete_received_snap(
+            mut st,
+            mut poll,
+            opt_tune_ring,
+            -1i32,
+            true,
+            0u16,
+            20u64,
+            8u64,
+            0x6666u64,
+            false,
+            false,
+            .None,
+            snap15.clone(),
+            [],
+            false,
+            .None,
+            1_085u64,
+            mut c_fx,
+            mut c_comp,
+        )
+        assert st.node.stores[0u64].table.len() == 0u64
+        assert st.node.vsr_node.groups[0u64].commit_op == 0u64
+
+        // 4c. Pre-disk stale-learner guard in `rx_cluster_install_received_checkpoint`:
+        //     With `retired == true` and `checkpoint_op == 10`, an older `cp_op == 5` MUST be
+        //     rejected BEFORE enqueueing `WriteReceivedSnap` onto `pending_disk_jobs`!
+        st.node.vsr_node.groups[0u64].checkpoint_op = 10u64
+        st.pending_disk_jobs.clear()
+        let enq_stale = rx_cluster_install_received_checkpoint(
+            mut st,
+            mut poll,
+            opt_tune_ring,
+            -1i32,
+            .None,
+            0u16,
+            5u64,
+            7u64,
+            0x1111u64,
+            false,
+            snap10.view_of(),
+            1_090u64,
+            mut c_fx,
+        )
+        assert !enq_stale
+        assert st.pending_disk_jobs.is_empty()
+        Shared.release_atomic(move st.pod_cp_tx_active)
+        Shared.release_atomic(move st.pod_cp_rx_active)
+        Shared.release_atomic(move st.disk_free_bytes)
+        std.sys.Poll.close(mut poll) ?? ()
+        wal.close()
+    }
+}
+
+test "async_io_p1_a_cluster_rdbload_demotion_and_byte_cap" {
+    provide { std.sys.Host, OpenSslTls } {
+        let peers: Vec<PeerSpec> = [
+            PeerSpec { node_id: 0u16, host: "127.0.0.1", client_port: 17200u16, cluster_port: 18200u16 },
+            PeerSpec { node_id: 1u16, host: "127.0.0.1", client_port: 17201u16, cluster_port: 18201u16 },
+            PeerSpec { node_id: 2u16, host: "127.0.0.1", client_port: 17202u16, cluster_port: 18202u16 },
+        ]
+        // 1. P1-A: Primary A (node 0) proposes op 1 (RDBLOAD batch), parks waiter `(gid=0, op=1, view=0, ck_a)`.
+        //    Cluster elects higher view and delivers `NewState` replacing op 1 with a DIFFERENT entry
+        //    and advancing `commit_op = 1 >= tgt_op = 1` -> `rx_eval_cluster_rdbload_targets` MUST
+        //    return `2u8` (FAIL -> `-TRYAGAIN`), NEVER `1u8` (`:N`)!
+        let node_a = SolenNode.new(rx_test_rf3_durable_cfg(0u16, peers.view_of()))?
+        let ob_a = std.bytes.Bytes.new()
+        let fx_a: Vec<vsr.Effect> = []
+        let _ = node_a.exec_command(1u64, false, RespCommand { args: [std.bytes.of_str("SET"), std.bytes.of_str("rdb_lost"), std.bytes.of_str("old")] }, 1_000u64, mut ob_a, mut fx_a)
+        let .Some(slot_a) = node_a.vsr_node.groups[0u64].ring.get_view(1u64) else {
+            assert false
+            return
+        }
+        let targets_a: Vec<(u16, u64, u64, u64)> = [(0u16, 1u64, 0u64, slot_a.checksum)]
+        assert rx_eval_cluster_rdbload_targets(node_a, targets_a.view_of()) == 0u8
+
+        // Build a different canonical op 1 from node 1 in a higher view.
+        let donor_p = SolenNode.new(rx_test_rf3_durable_cfg(0u16, peers.view_of()))?
+        let ob_d = std.bytes.Bytes.new()
+        let fx_d: Vec<vsr.Effect> = []
+        let _ = donor_p.exec_command(2u64, false, RespCommand { args: [std.bytes.of_str("SET"), std.bytes.of_str("other_k"), std.bytes.of_str("new")] }, 1_010u64, mut ob_d, mut fx_d)
+        let .Some(other_op1) = donor_p.vsr_node.groups[0u64].ring.clone_entry(1u64) else {
+            assert false
+            return
+        }
+        let v_hi: u64 = 1u64
+        while vsr.primary_for_view(0u16, v_hi, 3u8) == 0u8 {
+            v_hi += 1u64
+        }
+        let p_hi = vsr.primary_for_view(0u16, v_hi, 3u8)
+        let ns_fx: Vec<vsr.Effect> = []
+        let ns_comp: Vec<CompletedReply> = []
+        node_a.on_vsr_envelope(
+            vsr.Envelope {
+                config_epoch: 0u64,
+                msg: vsr.Message.NewState {
+                    group_id: 0u16,
+                    view: v_hi,
+                    from: p_hi,
+                    op: 1u64,
+                    commit_op: 1u64,
+                    checkpoint_op: 0u64,
+                    checkpoint_view: 0u64,
+                    checkpoint_checksum: 0u64,
+                    entries: [other_op1.clone()],
+                },
+            },
+            1_020u64,
+            mut ns_fx,
+            mut ns_comp,
+        )
+        assert node_a.vsr_node.groups[0u64].commit_op == 1u64
+        assert rx_eval_cluster_rdbload_targets(node_a, targets_a.view_of()) == 2u8
+        // Matching checksum returns `1u8` (success):
+        let targets_ok: Vec<(u16, u64, u64, u64)> = [(0u16, 1u64, v_hi, other_op1.checksum)]
+        assert rx_eval_cluster_rdbload_targets(node_a, targets_ok.view_of()) == 1u8
+
+        // 2. `propose_rdb_entries` byte-cap check: 3 × 140 KiB entries (> CLUSTER_MAX_BATCH_BYTES = 256 KiB)
+        //    MUST split across >= 2 VSR ops so no single VSR batch exceeds CLUSTER_MAX_BATCH_BYTES!
+        let node_b = SolenNode.new(rx_test_rf3_durable_cfg(0u16, peers.view_of()))?
+        let big_v = Vec.filled<u8>(140_000u64, 0x41u8)
+        let rdb_entries: Vec<(Vec<u8>, CompactVal, u64)> = [
+            (rx_vec_copy(b"rk1"), CompactVal.from_string_bytes(big_v.clone()), 0u64),
+            (rx_vec_copy(b"rk2"), CompactVal.from_string_bytes(big_v.clone()), 0u64),
+            (rx_vec_copy(b"rk3"), CompactVal.from_string_bytes(move big_v), 0u64),
+        ]
+        let rdb_fx: Vec<vsr.Effect> = []
+        match node_b.propose_rdb_entries(rdb_entries, 1_000u64, mut rdb_fx) {
+            .Ok(loaded) => assert loaded == 3u64,
+            .Err(_) => assert false,
+        }
+        assert node_b.vsr_node.groups[0u64].op >= 2u64
+
+        // 3. Real wire-reply path: drive `rx_cluster_start_rdbload_for_waiter` + higher-view
+        //    replacement + `rx_cluster_poll_rdbload_waiters` and assert `-TRYAGAIN` wire delivery!
+        let rdb_tmp = std.r#test.TempDir.with_prefix("solen-rdbload-wire-")?
+        let rdb_dir = rdb_tmp.path()
+        defer std.r#test.TempDir.close(move rdb_tmp) ?? ()
+        let rdb_file = "$rdb_dir/one.rdb"
+        let seed_node = SolenNode.new(ServerConfig { num_groups: 1u16, durability: DurabilityMode.QuorumRam })?
+        let sob = std.bytes.Bytes.new()
+        let sfx: Vec<vsr.Effect> = []
+        let _ = seed_node.exec_command(1u64, false, RespCommand { args: [std.bytes.of_str("SET"), std.bytes.of_str("rw_k"), std.bytes.of_str("v")] }, 1_000u64, mut sob, mut sfx)
+        let (semit, sraw) = rx_encode_node_rdb_entries(seed_node, 1_000u64)
+        let sparts: Vec<Option<Vec<u8>>> = [.Some(move sraw)]
+        let rdb_bytes = rx_build_rdb_bytes_from_parts(semit, sparts.view_of())
+        std.sys.Fs.write_durable(rdb_file, rdb_bytes.view_of(), std.os.SyncMode.Ordered)?
+
+        let wnode = SolenNode.new(rx_test_rf3_durable_cfg(0u16, peers.view_of()))?
+        let wal_w = WalStore.open(rdb_dir, 0u16, DurabilityMode.QuorumDurable, 1u16)?
+        let wc_w = rx_wal_client_from_store(wal_w, wnode, 1_000u64)
+        let st_w = RxClusterState {
+            self_node_id: 0u16,
+            core_id: 0u64,
+            num_cores: 2u64,
+            boot_ms: 1_000u64,
+            booted_blank: false,
+            reached_quorum_once: true,
+            metrics_listen_raw: -1i32,
+            limits: ReactorLimits.default(),
+            reads_paused: false,
+            closed_clients: 0u64,
+            bus_auth_boot_salt: 1u64,
+            bus_auth_nonce_seq: 0u64,
+            seen_bus_auth_nonces: Map.new<u16, Vec<u64>>(),
+            peer_max_admin_epoch: 0u64,
+            s3_periodic_in_flight: false,
+            next_s3_job_id: 1u64,
+            s3_pending_explicit: Map.new<u64, RxS3ExplicitWaiter>(),
+            s3_queued_jobs: [],
+            vsr_msgs_rx: 0u64,
+            peer_known_commit: [0u64],
+            group_peer_seen: [true],
+            last_snap_op: [0u64],
+            last_s3_snap_op: [0u64],
+            s3_last_backup_ts: 0u64,
+            s3_backup_errors: 0u64,
+            last_periodic_snap_ms: 1_000u64,
+            last_s3_backup_ms: 1_000u64,
+            last_wal_recovery_ms: 1_000u64,
+            node: move wnode,
+            wal_client: move wc_w,
+            snap_mgr: rx_snap_mgr_new(),
+            dns: rx_dns_client_new(),
+            pending_disk_jobs: [],
+            pending_dns_reqs: [],
+            disk_free_bytes: Shared.new_atomic(0u64),
+            next_disk_req_id: 1u64,
+            rdb_waiters: Map.new(),
+            save_waiters: [],
+            released_vsr: [],
+            received_snap_in_flight: [],
+            write_batcher: GroupWriteBatcher.new(1u16),
+            clients: Map.new(),
+            metrics_conns: Map.new(),
+            peers: Map.new(),
+            inbound_peers: Map.new(),
+            pending_cp: Map.new(),
+            cp_reassembly: Map.new(),
+            outbound_cp_transfers: Map.new(),
+            pod_cp_tx_active: Shared.new_atomic(0u64),
+            pod_cp_rx_active: Shared.new_atomic(0u64),
+            group_swaps: Map.new(),
+            core_reconfiguring_counts: [0u64, 0u64],
+            last_local_reconf_count: 0u64,
+            rebalance_target_nodes: [],
+            local_vsr_waiters: Map.new(),
+            local_proxy_waiters: Map.new(),
+            remote_proxy_waiters: Map.new(),
+            cross_fanouts: Map.new(),
+            out_reqs: [[], []],
+            out_resps: [[], []],
+            extra_core_msgs: [],
+            pending_unwatches: [],
+            sync_lua_ready_replies: [],
+            pending_multislot_lua: [],
+            next_conn_id: 1u64,
+            next_metrics_id: 1u64,
+            next_wait_id: 1u64,
+            next_inbound_id: 1u64,
+            next_proxy_req_id: 1u64,
+            next_proxy_conn_seq: 1u64,
+            next_cross_fanout_id: 1u64,
+            draining: false,
+            drain_start_ms: 0u64,
+            drain_deadline_ms: 0u64,
+            client_tls_cfg: .None,
+            client_tls_ctx: .None,
+            cluster_tls_srv_cfg: .None,
+            cluster_tls_srv_ctx: .None,
+            cluster_tls_cli_cfg: .None,
+            cluster_tls_cli_ctx: .None,
+            acl_file_fp: [0u8; 32],
+            requirepass_file_fp: [0u8; 32],
+            tls_reload_ticks: 0u64,
+            wal_io_failed: false,
+            last_drain_reconcile_ms: 0u64,
+            last_leader_rebalance_ms: 0u64,
+            last_gossip_ms: 0u64,
+        }
+        let rl_fx: Vec<vsr.Effect> = []
+        let rl_imm = rx_cluster_start_rdbload_for_waiter(
+            mut st_w,
+            RespCommand { args: [std.bytes.of_str("RDBLOAD"), std.bytes.of_str(rdb_file)] },
+            RxS3ExplicitWaiter {
+                is_proxy_req: false,
+                inbound_id_or_reply_core: 1u64,
+                req_id_or_conn_id: 42u64,
+                seq: 1u64,
+                part_idx: 0u64,
+            },
+            1_010u64,
+            mut rl_fx,
+        )
+        assert rl_imm.is_none()
+        assert st_w.rdbload_waiters.len() == 1u64
+        // Replace op 1 with `other_op1` in higher view and advance commit_op = 1:
+        let rl_ns_fx: Vec<vsr.Effect> = []
+        let rl_ns_comp: Vec<CompletedReply> = []
+        st_w.node.on_vsr_envelope(
+            vsr.Envelope {
+                config_epoch: 0u64,
+                msg: vsr.Message.NewState {
+                    group_id: 0u16,
+                    view: v_hi,
+                    from: p_hi,
+                    op: 1u64,
+                    commit_op: 1u64,
+                    checkpoint_op: 0u64,
+                    checkpoint_view: 0u64,
+                    checkpoint_checksum: 0u64,
+                    entries: [other_op1],
+                },
+            },
+            1_020u64,
+            mut rl_ns_fx,
+            mut rl_ns_comp,
+        )
+        let dirty_w: Vec<u64> = []
+        rx_cluster_poll_rdbload_waiters(mut st_w, mut dirty_w)
+        assert st_w.rdbload_waiters.is_empty()
+        assert st_w.out_resps[1u64].len() == 1u64
+        let wire = st_w.out_resps[1u64][0u64].bytes.view_of()
+        assert wire.len() >= 9u64
+        assert wire[0u64] == '-' && wire[1u64] == 'T' && wire[2u64] == 'R' && wire[3u64] == 'Y'
+            && wire[4u64] == 'A' && wire[5u64] == 'G' && wire[6u64] == 'A' && wire[7u64] == 'I' && wire[8u64] == 'N'
+        Shared.release_atomic(move st_w.pod_cp_tx_active)
+        Shared.release_atomic(move st_w.pod_cp_rx_active)
+        Shared.release_atomic(move st_w.disk_free_bytes)
+        wal_w.close()
+    }
+}
+
+test "async_io_p1_b_superblock_caps_commit_op_at_durable_entries" {
+    provide { std.sys.Host, OpenSslTls } {
+        let tmp = std.r#test.TempDir.with_prefix("solen-p1b-meta-")?
+        let dir = tmp.path()
+        defer std.r#test.TempDir.close(move tmp) ?? ()
+
+        let peers: Vec<PeerSpec> = [
+            PeerSpec { node_id: 0u16, host: "127.0.0.1", client_port: 17300u16, cluster_port: 18300u16 },
+            PeerSpec { node_id: 1u16, host: "127.0.0.1", client_port: 17301u16, cluster_port: 18301u16 },
+            PeerSpec { node_id: 2u16, host: "127.0.0.1", client_port: 17302u16, cluster_port: 18302u16 },
+        ]
+        let cfg = ServerConfig {
+            data_dir: dir.clone(),
+            ..rx_test_rf3_durable_cfg(0u16, peers.view_of())
+        }
+        let node = SolenNode.new(cfg)?
+        let wal = WalStore.open(dir, 0u16, DurabilityMode.QuorumDurable, 1u16)?
+        let wc = rx_wal_client_from_store(wal, node, 1_000u64)
+        let sw = wal_sync_watch_new()
+        defer wal_sync_watch_release(move sw)
+
+        // 1. Old primary proposes diverged op 1 (`SET p1b_k bad`) and flushes it to WAL (uncommitted!).
+        let ob = std.bytes.Bytes.new()
+        let pfx: Vec<vsr.Effect> = []
+        let _ = node.exec_command(1u64, false, RespCommand { args: [std.bytes.of_str("SET"), std.bytes.of_str("p1b_k"), std.bytes.of_str("bad")] }, 1_000u64, mut ob, mut pfx)
+        let ig: Vec<vsr.Effect> = []
+        rx_wal_client_stage_effects(mut wc, node, move pfx, mut ig)
+        let j1: Vec<RxDiskJob> = []
+        assert rx_wal_client_maybe_queue_flush(mut wc, node, mut j1, 1_010u64, true)
+        match j1.pop()? {
+            RxDiskJob.WalFlush { seq, bytes, ops, max_op, max_by_group, record_count, do_sync, .. } => {
+                wal.flush_raw_batch_tracked(bytes.view_of(), max_op, max_by_group.view_of(), record_count, do_sync, sw)?
+                let r1: Vec<vsr.Effect> = []
+                let n1: Vec<vsr.Effect> = []
+                let c1: Vec<CompletedReply> = []
+                rx_wal_client_on_flush_done(mut wc, mut node, seq, true, move ops, [], [], [], false, .None, 1_015u64, mut r1, mut n1, mut c1)
+            },
+            _ => assert false,
+        }
+        assert node.vsr_node.groups[0u64].commit_op == 0u64
+
+        // 2. New primary sends `NewState` replacing op 1 with `SET p1b_k good` and committing in RAM!
+        //    The replacement op 1' has NOT flushed to disk yet (`slot[1].durable_local == false`).
+        let donor = SolenNode.new(rx_test_rf3_durable_cfg(0u16, peers.view_of()))?
+        let dob = std.bytes.Bytes.new()
+        let dfx: Vec<vsr.Effect> = []
+        let _ = donor.exec_command(2u64, false, RespCommand { args: [std.bytes.of_str("SET"), std.bytes.of_str("p1b_k"), std.bytes.of_str("good")] }, 1_020u64, mut dob, mut dfx)
+        let .Some(good_op1) = donor.vsr_node.groups[0u64].ring.clone_entry(1u64) else {
+            assert false
+            return
+        }
+        let v_hi: u64 = 1u64
+        while vsr.primary_for_view(0u16, v_hi, 3u8) == 0u8 {
+            v_hi += 1u64
+        }
+        let p_hi = vsr.primary_for_view(0u16, v_hi, 3u8)
+        let ns_fx: Vec<vsr.Effect> = []
+        let ns_comp: Vec<CompletedReply> = []
+        node.on_vsr_envelope(
+            vsr.Envelope {
+                config_epoch: 0u64,
+                msg: vsr.Message.NewState {
+                    group_id: 0u16,
+                    view: v_hi,
+                    from: p_hi,
+                    op: 1u64,
+                    commit_op: 1u64,
+                    checkpoint_op: 0u64,
+                    checkpoint_view: 0u64,
+                    checkpoint_checksum: 0u64,
+                    entries: [good_op1.clone()],
+                },
+            },
+            1_030u64,
+            mut ns_fx,
+            mut ns_comp,
+        )
+        assert node.vsr_node.groups[0u64].commit_op == 1u64
+        if node.vsr_node.groups[0u64].ring.get_view(1u64) is .Some(sl) {
+            assert !sl.durable_local
+        } else {
+            assert false
+        }
+
+        // 3. Before op 1' flushes:
+        //    (a) Finding 2: `BGSAVE` (`eng_save_snapshots_to_disk`) AND starting a CoW snapshot
+        //        (`rx_snap_mgr_tick`) in WAL mode MUST NOT eagerly advance RAM `checkpoint_op`
+        //        ahead of disk, so `wal_capture_meta_snapshot` STILL caps `commit_op == 0`!
+        let _ = eng_save_snapshots_to_disk(mut node, 1_031u64)
+        assert node.vsr_node.groups[0u64].checkpoint_op == 0u64
+        let smgr = rx_snap_mgr_new()
+        rx_snap_mgr_enqueue(mut smgr, 0u16, false, false)
+        let j_snap: Vec<RxDiskJob> = []
+        rx_snap_mgr_tick(mut smgr, mut wc, mut node, mut j_snap, 1_032u64)
+        assert node.vsr_node.groups[0u64].checkpoint_op == 0u64
+        rx_snap_mgr_abort_all(mut smgr, mut node)
+
+        //    (b) `WAL_TAG_COMMIT` piggyback cap + `scan_floor` check: queueing a non-empty WAL
+        //        batch without op 1' MUST NOT advance `last_piggybacked_commit[0]` to 1, whereas
+        //        passing `scan_floor = 1` skips slot 1 and returns 1!
+        let empty_ops: [(u16, u64, u64); 0] = []
+        assert wal_durable_commit_op_for_group(node, 0u64, 0u64, empty_ops) == 0u64
+        assert wal_durable_commit_op_for_group(node, 0u64, 1u64, empty_ops) == 1u64
+        let _ = wc.staged.record_view(0u16, v_hi)
+        let j_pb: Vec<RxDiskJob> = []
+        assert rx_wal_client_maybe_queue_flush(mut wc, node, mut j_pb, 1_033u64, false)
+        assert wc.last_piggybacked_commit[0u64] == 0u64
+        wc.flush_in_flight = false
+
+        //    (c) `wal_capture_meta_snapshot` (e.g. from another group's CommitSnap) MUST cap
+        //        `commit_op` at 0 (NOT 1!) so crashing now NEVER replays diverged `bad` as committed!
+        let msnap = wal_capture_meta_snapshot(node)
+        assert msnap.groups[0u64].commit_op == 0u64
+        wal.persist_meta_from_snapshot(msnap)?
+        wal.close()
+
+        // Cold restart: `node2` MUST NOT replay diverged `p1b_k = bad` as committed!
+        let node2 = SolenNode.new(cfg)?
+        let wal2 = WalStore.open(dir, 0u16, DurabilityMode.QuorumDurable, 1u16)?
+        let _ = wal2.recover_into_node_detailed(mut node2, 1_100u64)?
+        assert node2.vsr_node.groups[0u64].commit_op == 0u64
+        assert node2.stores[0u64].table.locate(b"p1b_k", eng_table_hash(node2.stores[0u64], b"p1b_k")).is_none()
+        wal2.close()
+
+        // 4. Once replacement op 1' IS flushed (`durable_local == true`), meta snapshot AND
+        //    `WAL_TAG_COMMIT` piggybacking advance to 1, `wal_advance_ram_checkpoint_after_snap`
+        //    advances RAM `checkpoint_op` to 1, and retiring the group resets `last_piggybacked_commit`!
+        let r2: Vec<vsr.Effect> = []
+        let n2: Vec<vsr.Effect> = []
+        let c2: Vec<CompletedReply> = []
+        rx_wal_client_on_flush_done(mut wc, mut node, 2u64, true, [(0u16, 1u64, good_op1.checksum)], [], [], [], false, .None, 1_040u64, mut r2, mut n2, mut c2)
+        let msnap2 = wal_capture_meta_snapshot(node)
+        assert msnap2.groups[0u64].commit_op == 1u64
+        let _ = wc.staged.record_view(0u16, v_hi)
+        let j_pb2: Vec<RxDiskJob> = []
+        assert rx_wal_client_maybe_queue_flush(mut wc, node, mut j_pb2, 1_045u64, false)
+        assert wc.last_piggybacked_commit[0u64] == 1u64
+        wal_advance_ram_checkpoint_after_snap(mut node, 0u64, 1u64, v_hi, good_op1.checksum)
+        assert node.vsr_node.groups[0u64].checkpoint_op == 1u64
+        // Retiring group 0 resets `last_piggybacked_commit[0]` back to 0 on next flush:
+        wc.flush_in_flight = false
+        node.vsr_node.groups[0u64].retired = true
+        let _ = wc.staged.record_view(0u16, v_hi)
+        let j_pb3: Vec<RxDiskJob> = []
+        assert rx_wal_client_maybe_queue_flush(mut wc, node, mut j_pb3, 1_050u64, false)
+        assert wc.last_piggybacked_commit[0u64] == 0u64
+    }
+}
+
+test "async_io_r5_p1_quorum_ram_wal_persist_meta_syncs_active_wal" {
+    provide { std.sys.Host, OpenSslTls } {
+        let tmp = std.r#test.TempDir.with_prefix("solen-r5-p1-ramwal-")?
+        let dir = tmp.path()
+        defer std.r#test.TempDir.close(move tmp) ?? ()
+
+        let peers: Vec<PeerSpec> = [
+            PeerSpec { node_id: 0u16, host: "127.0.0.1", client_port: 17400u16, cluster_port: 18400u16 },
+            PeerSpec { node_id: 1u16, host: "127.0.0.1", client_port: 17401u16, cluster_port: 18401u16 },
+            PeerSpec { node_id: 2u16, host: "127.0.0.1", client_port: 17402u16, cluster_port: 18402u16 },
+        ]
+        let cfg = ServerConfig {
+            data_dir: dir.clone(),
+            durability: DurabilityMode.QuorumRamWalAsync,
+            ..rx_test_rf3_durable_cfg(0u16, peers.view_of())
+        }
+        let node = SolenNode.new(cfg)?
+        let wal = WalStore.open(dir, 0u16, DurabilityMode.QuorumRamWalAsync, 1u16)?
+        let wc = rx_wal_client_from_store(wal, node, 1_000u64)
+        let sw = wal_sync_watch_new()
+        defer wal_sync_watch_release(move sw)
+
+        // 1. Sync diverged op 1 (`SET r5_k bad`) durably to WAL (uncommitted), and persist vote for `v_hi`.
+        let v_hi: u64 = 1u64
+        while vsr.primary_for_view(0u16, v_hi, 3u8) == 0u8 {
+            v_hi += 1u64
+        }
+        let p_hi = vsr.primary_for_view(0u16, v_hi, 3u8)
+        let ob = std.bytes.Bytes.new()
+        let pfx: Vec<vsr.Effect> = []
+        let _ = node.exec_command(1u64, false, RespCommand { args: [std.bytes.of_str("SET"), std.bytes.of_str("r5_k"), std.bytes.of_str("bad")] }, 1_000u64, mut ob, mut pfx)
+        let ig1: Vec<vsr.Effect> = []
+        rx_wal_client_stage_effects(mut wc, node, move pfx, mut ig1)
+        let j1: Vec<RxDiskJob> = []
+        assert rx_wal_client_maybe_queue_flush(mut wc, node, mut j1, 1_010u64, true)
+        match j1.pop()? {
+            RxDiskJob.WalFlush { seq, bytes, ops, max_op, max_by_group, record_count, do_sync, .. } => {
+                assert do_sync
+                wal.flush_raw_batch_tracked(bytes.view_of(), max_op, max_by_group.view_of(), record_count, do_sync, sw)?
+                assert !wal.unsynced_writes
+                let r1: Vec<vsr.Effect> = []
+                let n1: Vec<vsr.Effect> = []
+                let c1: Vec<CompletedReply> = []
+                rx_wal_client_on_flush_done(mut wc, mut node, seq, true, move ops, [], [], [], false, .None, 1_015u64, mut r1, mut n1, mut c1)
+            },
+            _ => assert false,
+        }
+        // Simulate already having voted for `v_hi` so `NewState(v_hi)` emits no `PersistView`.
+        node.vsr_node.groups[0u64].disk_view = v_hi
+        wc.synced_view[0u64] = v_hi
+
+        // 2. Receive `NewState(v_hi)` replacing op 1 with `SET r5_k good` and committing in RAM.
+        let donor = SolenNode.new(rx_test_rf3_durable_cfg(0u16, peers.view_of()))?
+        let dob = std.bytes.Bytes.new()
+        let dfx: Vec<vsr.Effect> = []
+        let _ = donor.exec_command(2u64, false, RespCommand { args: [std.bytes.of_str("SET"), std.bytes.of_str("r5_k"), std.bytes.of_str("good")] }, 1_020u64, mut dob, mut dfx)
+        let .Some(good_op1) = donor.vsr_node.groups[0u64].ring.clone_entry(1u64) else {
+            assert false
+            return
+        }
+        let ns_fx: Vec<vsr.Effect> = []
+        let ns_comp: Vec<CompletedReply> = []
+        node.on_vsr_envelope(
+            vsr.Envelope {
+                config_epoch: 0u64,
+                msg: vsr.Message.NewState {
+                    group_id: 0u16,
+                    view: v_hi,
+                    from: p_hi,
+                    op: 1u64,
+                    commit_op: 1u64,
+                    checkpoint_op: 0u64,
+                    checkpoint_view: 0u64,
+                    checkpoint_checksum: 0u64,
+                    entries: [good_op1.clone()],
+                },
+            },
+            1_030u64,
+            mut ns_fx,
+            mut ns_comp,
+        )
+        let ig2: Vec<vsr.Effect> = []
+        rx_wal_client_stage_effects(mut wc, node, move ns_fx, mut ig2)
+
+        // 3. Flush replacement op 1' with `do_sync = false` (within the 1 s async sync window).
+        let j2: Vec<RxDiskJob> = []
+        assert rx_wal_client_maybe_queue_flush(mut wc, node, mut j2, 1_050u64, false)
+        match j2.pop()? {
+            RxDiskJob.WalFlush { seq, bytes, ops, max_op, max_by_group, record_count, do_sync, .. } => {
+                assert !do_sync
+                wal.flush_raw_batch_tracked(bytes.view_of(), max_op, max_by_group.view_of(), record_count, do_sync, sw)?
+                assert wal.unsynced_writes
+                let r2: Vec<vsr.Effect> = []
+                let n2: Vec<vsr.Effect> = []
+                let c2: Vec<CompletedReply> = []
+                rx_wal_client_on_flush_done(mut wc, mut node, seq, true, move ops, [], [], [], false, .None, 1_055u64, mut r2, mut n2, mut c2)
+            },
+            _ => assert false,
+        }
+        assert wal.unsynced_writes
+
+        // 4. Persisting the superblock (`commit_op = 1`) MUST actually call `Fs.sync` on the active
+        //    WAL fd BEFORE writing `meta-a/b.bin`! Fault-inject `EBADF` via invalid `fd_raw`:
+        //    `persist_meta_from_snapshot` MUST fail, latch `io_failed`, keep `meta_gen == 0`
+        //    (superblock NOT written!), and keep `unsynced_writes == true`.
+        let msnap = wal_capture_meta_snapshot(node)
+        assert msnap.groups[0u64].commit_op == 1u64
+        let saved_fd = wal.fd_raw
+        wal.fd_raw = 999_999i32
+        let fault_res = try wal.persist_meta_from_snapshot(msnap)
+        assert fault_res.is_err()
+        assert wal.io_failed
+        assert wal.meta_gen == 0u64
+        assert wal.unsynced_writes
+        wal.fd_raw = saved_fd
+        wal.clear_io_failed()
+        // Now with the real fd restored, `persist_meta_from_snapshot` syncs WAL, clears
+        // `unsynced_writes`, and writes `meta-a.bin` (`meta_gen == 1`).
+        let msnap_ok = wal_capture_meta_snapshot(node)
+        wal.persist_meta_from_snapshot(msnap_ok)?
+        assert !wal.unsynced_writes
+        assert wal.meta_gen == 1u64
+
+        // 5. Also verify `force_rotate` syncs pending `unsynced_writes` on the outgoing segment
+        //    before rotating so `unsynced_writes` never orphans an un-fsynced rotated file!
+        let b_extra = WalStagedBatch.new()
+        let _ = b_extra.record_view(0u16, v_hi)
+        let extra_bytes = std.bytes.Bytes.into_vec(move b_extra.buf)
+        wal.flush_raw_batch_tracked(extra_bytes.view_of(), 0u64, [], 1u64, false, sw)?
+        assert wal.unsynced_writes
+        wal.force_rotate()?
+        assert !wal.unsynced_writes
+        wal.close()
+
+        // 6. Cold restart MUST recover `r5_k = good` (NEVER diverged `bad`)!
+        let node2 = SolenNode.new(cfg)?
+        let wal2 = WalStore.open(dir, 0u16, DurabilityMode.QuorumRamWalAsync, 1u16)?
+        let _ = wal2.recover_into_node_detailed(mut node2, 1_200u64)?
+        assert node2.vsr_node.groups[0u64].commit_op == 1u64
+        let gb = std.bytes.Bytes.new()
+        let _ = eng_exec_read_on_store(mut node2.stores[0u64], RespCommand { args: [std.bytes.of_str("GET"), std.bytes.of_str("r5_k")] }, 1_210u64, false, mut gb)
+        assert gb.view_of() == b"$4\r\ngood\r\n"
+        wal2.close()
+    }
+}
+
+test "async_io_r6_p1_wal_gc_and_ram_checkpoint_after_1024_op_wrap" {
+    provide { std.sys.Host, OpenSslTls } {
+        let tmp = std.r#test.TempDir.with_prefix("solen-r6-p1-gc-")?
+        let dir = tmp.path()
+        defer std.r#test.TempDir.close(move tmp) ?? ()
+
+        let cfg = ServerConfig {
+            num_groups: 2u16,
+            data_dir: dir.clone(),
+            durability: DurabilityMode.QuorumRamWalAsync,
+        }
+        let node = SolenNode.new(cfg)?
+        let wal = WalStore.open(dir, 0u16, DurabilityMode.QuorumRamWalAsync, 2u16)?
+        let wc = rx_wal_client_from_store(wal, node, 1_000u64)
+        let sw = wal_sync_watch_new()
+        defer wal_sync_watch_release(move sw)
+
+        // Find one key for group 0 (A) and one key for group 1 (B).
+        let key_a: str = ""
+        let key_b: str = ""
+        for i in 0u64..1000u64 {
+            let cand = "gkey_$i"
+            let g = node.placement.group_for_slot(vsr.redis_hash_slot(std.bytes.of_str(cand).view_of())).to_u64()
+            if g == 0u64 && key_a.is_empty() {
+                key_a = cand
+            } else if g == 1u64 && key_b.is_empty() {
+                key_b = cand
+            }
+            if !key_a.is_empty() && !key_b.is_empty() {
+                break
+            }
+        }
+        assert !key_a.is_empty() && !key_b.is_empty()
+
+        // 1. Write 1 op to group 0 (A) and 1 op to group 1 (B) and flush both into segment 1.
+        let ob = std.bytes.Bytes.new()
+        let fx1: Vec<vsr.Effect> = []
+        let _ = node.exec_command(1u64, false, RespCommand { args: [std.bytes.of_str("SET"), std.bytes.of_str(key_a), std.bytes.of_str("va1")] }, 1_000u64, mut ob, mut fx1)
+        let _ = node.exec_command(1u64, false, RespCommand { args: [std.bytes.of_str("SET"), std.bytes.of_str(key_b), std.bytes.of_str("vb1")] }, 1_001u64, mut ob, mut fx1)
+        let ig1: Vec<vsr.Effect> = []
+        rx_wal_client_stage_effects(mut wc, node, move fx1, mut ig1)
+        let j1: Vec<RxDiskJob> = []
+        assert rx_wal_client_maybe_queue_flush(mut wc, node, mut j1, 1_005u64, true)
+        match j1.pop()? {
+            RxDiskJob.WalFlush { seq, bytes, ops, max_op, max_by_group, record_count, do_sync, .. } => {
+                wal.flush_raw_batch_tracked(bytes.view_of(), max_op, max_by_group.view_of(), record_count, do_sync, sw)?
+                let r1: Vec<vsr.Effect> = []
+                let n1: Vec<vsr.Effect> = []
+                let c1: Vec<CompletedReply> = []
+                rx_wal_client_on_flush_done(mut wc, mut node, seq, true, move ops, [], [], [], false, .None, 1_006u64, mut r1, mut n1, mut c1)
+            },
+            _ => assert false,
+        }
+        assert node.vsr_node.groups[0u64].commit_op == 1u64
+        assert node.vsr_node.groups[1u64].commit_op == 1u64
+
+        // Capture B's snapshot anchor at op=1 BEFORE 1,100 more ops wrap B's 1,024-slot ring!
+        let (b_cp_op, b_cp_view, b_cp_ck) = wal_effective_snap_anchor(node.vsr_node.groups[1u64])
+        assert b_cp_op == 1u64
+
+        // 2. Commit 1,100 more ops on group 1 (wrapping its 1,024-slot ring past op=1!) WITHOUT
+        //    flushing them to WAL yet: slot 1 is evicted from ring and oldest resident slot is undurable.
+        for i in 0u64..1_100u64 {
+            let fx_w: Vec<vsr.Effect> = []
+            ob.clear()
+            let _ = node.exec_command(1u64, false, RespCommand { args: [std.bytes.of_str("SET"), std.bytes.of_str(key_b), std.bytes.of_str("v$i")] }, 1_010u64 + i, mut ob, mut fx_w)
+        }
+        assert node.vsr_node.groups[1u64].commit_op == 1_101u64
+        assert node.vsr_node.groups[1u64].ring.get_view(1u64).is_none()
+        // Round-6 P2 #5: oldest resident slot is undurable and ring wrapped past floor+1 -> MUST return 0 (NOT oldest-1)!
+        let empty_ops: [(u16, u64, u64); 0] = []
+        assert wal_durable_commit_op_for_group(node, 1u64, 0u64, empty_ops) == 0u64
+
+        // 3. Simulate B's snapshot at op=1 and A's snapshot at op=1 committing on disk, rotate
+        //    segment 1 -> segment 2, and run WAL GC via `wal_capture_gc_bounds(node)` while B's
+        //    RAM `checkpoint_op` is STILL 0 -> Round-6 P1 MUST delete rotated segment 1!
+        wal.disk_cp_op[0u64] = 1u64
+        wal.disk_cp_op[1u64] = 1u64
+        wal.force_rotate()?
+        assert node.vsr_node.groups[1u64].checkpoint_op == 0u64
+        let gc_bounds = wal_capture_gc_bounds(node)
+        let deleted = wal.gc_segments_with_bounds(gc_bounds.view_of())?
+        assert deleted >= 1u64
+
+        // 4. Drive REAL `rx_cluster_drain_disk_done` with `RxDiskDone.SnapCommitted(g=1, cp_op=1,
+        //    cp_view=b_cp_view, cp_ck=b_cp_ck)`: even though `take_checkpoint(1)` returns false after
+        //    the 1,100-op wrap, `SnapCommitted` wiring MUST advance RAM `checkpoint_op` to 1!
+        let poll = std.sys.Poll.open()?
+        let opt_tune_ring: Option<std.sys.Uring> = .None
+        defer rx_close_opt_uring(move opt_tune_ring)
+        let st = RxClusterState {
+            self_node_id: 0u16,
+            core_id: 0u64,
+            num_cores: 1u64,
+            boot_ms: 1_000u64,
+            booted_blank: false,
+            reached_quorum_once: true,
+            metrics_listen_raw: -1i32,
+            limits: ReactorLimits.default(),
+            reads_paused: false,
+            closed_clients: 0u64,
+            bus_auth_boot_salt: 1u64,
+            bus_auth_nonce_seq: 0u64,
+            seen_bus_auth_nonces: Map.new<u16, Vec<u64>>(),
+            peer_max_admin_epoch: 0u64,
+            s3_periodic_in_flight: false,
+            next_s3_job_id: 1u64,
+            s3_pending_explicit: Map.new<u64, RxS3ExplicitWaiter>(),
+            s3_queued_jobs: [],
+            vsr_msgs_rx: 0u64,
+            peer_known_commit: [0u64, 0u64],
+            group_peer_seen: [true, true],
+            last_snap_op: [0u64, 0u64],
+            last_s3_snap_op: [0u64, 0u64],
+            s3_last_backup_ts: 0u64,
+            s3_backup_errors: 0u64,
+            last_periodic_snap_ms: 1_000u64,
+            last_s3_backup_ms: 1_000u64,
+            last_wal_recovery_ms: 1_000u64,
+            node: move node,
+            wal_client: move wc,
+            snap_mgr: rx_snap_mgr_new(),
+            dns: rx_dns_client_new(),
+            pending_disk_jobs: [],
+            pending_dns_reqs: [],
+            disk_free_bytes: Shared.new_atomic(0u64),
+            next_disk_req_id: 1u64,
+            rdb_waiters: Map.new(),
+            save_waiters: [],
+            released_vsr: [],
+            received_snap_in_flight: [],
+            write_batcher: GroupWriteBatcher.new(2u16),
+            clients: Map.new(),
+            metrics_conns: Map.new(),
+            peers: Map.new(),
+            inbound_peers: Map.new(),
+            pending_cp: Map.new(),
+            cp_reassembly: Map.new(),
+            outbound_cp_transfers: Map.new(),
+            pod_cp_tx_active: Shared.new_atomic(0u64),
+            pod_cp_rx_active: Shared.new_atomic(0u64),
+            group_swaps: Map.new(),
+            core_reconfiguring_counts: [0u64],
+            last_local_reconf_count: 0u64,
+            rebalance_target_nodes: [],
+            local_vsr_waiters: Map.new(),
+            local_proxy_waiters: Map.new(),
+            remote_proxy_waiters: Map.new(),
+            cross_fanouts: Map.new(),
+            out_reqs: [],
+            out_resps: [],
+            extra_core_msgs: [],
+            pending_unwatches: [],
+            sync_lua_ready_replies: [],
+            pending_multislot_lua: [],
+            next_conn_id: 1u64,
+            next_metrics_id: 1u64,
+            next_wait_id: 1u64,
+            next_inbound_id: 1u64,
+            next_proxy_req_id: 1u64,
+            next_proxy_conn_seq: 1u64,
+            next_cross_fanout_id: 1u64,
+            draining: false,
+            drain_start_ms: 0u64,
+            drain_deadline_ms: 0u64,
+            client_tls_cfg: .None,
+            client_tls_ctx: .None,
+            cluster_tls_srv_cfg: .None,
+            cluster_tls_srv_ctx: .None,
+            cluster_tls_cli_cfg: .None,
+            cluster_tls_cli_ctx: .None,
+            acl_file_fp: [0u8; 32],
+            requirepass_file_fp: [0u8; 32],
+            tls_reload_ticks: 0u64,
+            wal_io_failed: false,
+            last_drain_reconcile_ms: 0u64,
+            last_leader_rebalance_ms: 0u64,
+            last_gossip_ms: 0u64,
+        }
+        let done_ch = std.sync.Channel.new<RxDiskDone>(4u64)
+        defer std.sync.Channel.release(move done_ch)
+        let _ = std.sync.Channel.try_send(
+            done_ch,
+            RxDiskDone.SnapCommitted {
+                group_id: 1u16,
+                snap_gen: 1u64,
+                ok: true,
+                cp_op: b_cp_op,
+                cp_view: b_cp_view,
+                cp_ck: b_cp_ck,
+                clear_recovery_flag: false,
+                is_periodic: false,
+                synced_views_epochs: [],
+                io_failed: false,
+                err: .None,
+            },
+        )
+        let d_fx: Vec<vsr.Effect> = []
+        let d_comp: Vec<CompletedReply> = []
+        assert rx_cluster_drain_disk_done(mut st, mut poll, opt_tune_ring, -1i32, done_ch, 2_500u64, mut d_fx, mut d_comp)
+        assert st.node.vsr_node.groups[1u64].checkpoint_op == b_cp_op
+        assert st.node.vsr_node.groups[1u64].checkpoint_checksum == b_cp_ck
+        Shared.release_atomic(move st.pod_cp_tx_active)
+        Shared.release_atomic(move st.pod_cp_rx_active)
+        Shared.release_atomic(move st.disk_free_bytes)
+        std.sys.Poll.close(mut poll) ?? ()
+        wal.close()
+    }
+}
+
+

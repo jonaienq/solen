@@ -156,6 +156,157 @@ priv fn rx_cluster_plan_and_dispatch_swaps(
 /// `SWAP`, `REMOVEVOTER`), `ACL LOAD`, and cluster `SAVE`/`BGSAVE` persistence-mode gating across
 /// both direct client sockets and inter-pod `ProxyReq` frames.
 /// Returns `.Some(resp_bytes)` if handled, or `.None` to continue normal execution.
+/// Parked cluster `RDBLOAD` waiter held until every group with proposed entries reaches
+/// `commit_op >= target_op` with matching proposal view/checksum (P1-5 + P1-A).
+priv struct RxClusterRdbloadWaiter {
+    waiter: RxS3ExplicitWaiter
+    reply: Vec<u8>
+    /// `(group_id, target_op, proposed_view, proposed_checksum)` per affected group.
+    targets: Vec<(u16, u64, u64, u64)>
+}
+
+priv fn rx_is_rdbload_cmd(cmd: RespCommand) -> bool {
+    cmd.args.len() == 2u64 && cmd_eq_ascii(cmd.args[0u64].view_of(), "RDBLOAD")
+}
+
+/// Evaluates parked cluster `RDBLOAD` targets against `node` (P1-5 + P1-A):
+/// - Returns `1u8` when every target op is committed with a matching checksum (or compacted in the
+///   same primary view), `2u8` if any group lost leadership / changed view / replaced the target
+///   checksum (even if `commit_op >= tgt_op`!), or `0u8` while still awaiting commit.
+priv fn rx_eval_cluster_rdbload_targets(
+    node: SolenNode,
+    targets: [(u16, u64, u64, u64)],
+) -> u8 {
+    let all_done = true
+    for ti in 0u64..targets.len() {
+        let gidx = targets[ti].0.to_u64()
+        let tgt_op = targets[ti].1
+        let prop_view = targets[ti].2
+        let prop_ck = targets[ti].3
+        if gidx >= node.vsr_node.groups.len() {
+            return 2u8
+        }
+        let grp = node.vsr_node.groups[gidx]
+        let slot_match: u8 = match grp.ring.get_view(tgt_op) {
+            .Some(slot) => {
+                if !(slot.state is .Empty) && !(slot.state is .Corrupted) && slot.checksum == prop_ck {
+                    1u8
+                } else {
+                    2u8
+                }
+            },
+            .None => 0u8,
+        }
+        if slot_match == 2u8 {
+            return 2u8
+        }
+        if grp.commit_op >= tgt_op {
+            if slot_match == 0u8 {
+                // Slot already compacted past `tgt_op`: trust only if still primary in `prop_view`.
+                if grp.retired || !grp.is_primary() || grp.view != prop_view {
+                    return 2u8
+                }
+            }
+        } else {
+            all_done = false
+            if grp.retired || !grp.is_primary() || !(grp.status is .Normal) || grp.view != prop_view {
+                return 2u8
+            }
+        }
+    }
+    if all_done { 1u8 } else { 0u8 }
+}
+
+/// Executes `RDBLOAD` on a cluster node and parks `waiter` in `st.rdbload_waiters` until every
+/// affected local primary group has durably committed its highest proposed op (P1-4 + P1-5 + P1-A).
+priv fn rx_cluster_start_rdbload_for_waiter(
+    mut st: RxClusterState,
+    cmd: RespCommand,
+    waiter: RxS3ExplicitWaiter,
+    now_ms: u64,
+    mut vsr_effects: Vec<vsr.Effect>,
+) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    if st.wal_client.enabled && (st.wal_io_failed || st.wal_client.io_failed || st.wal_client.disk_stalled) {
+        return .Some(rx_vec_copy(b"-MISCONF Solen is configured to persist WAL but disk writes failed\r\n"))
+    }
+    if st.wal_client.enabled && rx_wal_client_is_backlog_full(st.wal_client) {
+        return .Some(rx_vec_copy(b"-ERR BUSY WAL flush backlog full, retry\r\n"))
+    }
+    let ng = st.node.vsr_node.groups.len()
+    let pre_ops: Vec<u64> = Vec.with_capacity<u64>(ng)
+    for g in 0u64..ng {
+        pre_ops.push(st.node.vsr_node.groups[g].op)
+    }
+    let rep = rx_exec_rdbload(cmd, mut st.node, now_ms, mut vsr_effects)
+    if rep.is_empty() || rep[0u64] != ':' {
+        return .Some(move rep)
+    }
+    let targets: Vec<(u16, u64, u64, u64)> = []
+    for g in 0u64..ng {
+        let post_op = st.node.vsr_node.groups[g].op
+        if post_op > pre_ops[g] && st.node.vsr_node.groups[g].commit_op < post_op {
+            let ck = match st.node.vsr_node.groups[g].ring.get_view(post_op) {
+                .Some(slot) => slot.checksum,
+                .None => st.node.vsr_node.groups[g].last_prepared_checksum,
+            }
+            targets.push((g.to_u16(), post_op, st.node.vsr_node.groups[g].view, ck))
+        }
+    }
+    if targets.is_empty() {
+        return .Some(move rep)
+    }
+    st.rdbload_waiters.push(RxClusterRdbloadWaiter {
+        waiter,
+        reply: move rep,
+        targets: move targets,
+    })
+    .None
+}
+
+/// Completes any parked cluster `RDBLOAD` waiters whose target ops are all committed, or fails
+/// them with `-TRYAGAIN` if an owning group demoted/retired/replaced them before commit (P1-5 + P1-A).
+priv fn rx_cluster_poll_rdbload_waiters(
+    mut st: RxClusterState,
+    mut dirty_clients: Vec<u64>,
+) {
+    if st.rdbload_waiters.is_empty() {
+        return
+    }
+    let prev = std.mem.take(mut st.rdbload_waiters)
+    for item in move prev {
+        let verdict = rx_eval_cluster_rdbload_targets(st.node, item.targets.view_of())
+        if verdict != 0u8 {
+            let rep_wire = if verdict == 2u8 {
+                rx_vec_copy(b"-TRYAGAIN RDBLOAD group demoted before commit\r\n")
+            } else {
+                move item.reply
+            }
+            if item.waiter.is_proxy_req {
+                rx_enqueue_inbound_frame(
+                    mut st,
+                    item.waiter.inbound_id_or_reply_core,
+                    BusFrame.ProxyResp {
+                        req_id: item.waiter.req_id_or_conn_id,
+                        raw_reply: move rep_wire,
+                    },
+                )
+            } else {
+                rx_cluster_deliver_waiter_reply(
+                    mut st,
+                    item.waiter.inbound_id_or_reply_core,
+                    item.waiter.req_id_or_conn_id,
+                    item.waiter.seq,
+                    item.waiter.part_idx,
+                    move rep_wire,
+                    mut dirty_clients,
+                )
+            }
+        } else {
+            st.rdbload_waiters.push(move item)
+        }
+    }
+}
+
 priv fn rx_cluster_try_handle_admin(
     mut st: RxClusterState,
     mut poll: std.sys.Poller,
@@ -163,7 +314,7 @@ priv fn rx_cluster_try_handle_admin(
     cmd: RespCommand,
     now_ms: u64,
     mut vsr_effects: Vec<vsr.Effect>,
-) -> Option<Vec<u8>> needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Stdio, OpenSslTls } {
+) -> Option<Vec<u8>> needs { std.sys.Poll, std.sys.Net, std.sys.Dns, std.sys.Fs, OpenSslTls } {
     if cmd.args.is_empty() {
         return .None
     }
@@ -180,31 +331,9 @@ priv fn rx_cluster_try_handle_admin(
         }
         return .Some(move rep)
     }
-    if (cmd_eq_ascii(op0, "BGSAVE")
-        && cmd.args.len() >= 2u64
-        && (cmd_eq_ascii(cmd.args[1u64].view_of(), "S3") || cmd_eq_ascii(cmd.args[1u64].view_of(), "RDB")))
-        || (cmd_eq_ascii(op0, "RDBLOAD") && cmd.args.len() == 2u64)
-    {
-        if rx_try_handle_bgsave_s3(
-            cmd,
-            mut st.wal,
-            mut st.node,
-            st.limits.s3,
-            st.limits.cluster_id,
-            mut st.last_snap_op,
-            mut st.last_s3_snap_op,
-            mut st.s3_last_backup_ts,
-            mut st.s3_backup_errors,
-            mut st.wal_io_failed,
-            now_ms,
-            mut vsr_effects,
-        ) is .Some(s3_rep) {
-            return .Some(move s3_rep)
-        }
-    }
     if (cmd_eq_ascii(op0, "SAVE") || cmd_eq_ascii(op0, "BGSAVE"))
         && st.node.config.role == NodeRole.Cluster
-        && !st.wal.enabled
+        && !st.wal_client.enabled
     {
         return .Some(rx_vec_copy(b"-ERR persistence disabled (enable storage/WAL for BGSAVE)\r\n"))
     }
@@ -727,6 +856,7 @@ priv fn rx_cluster_reconcile_draining(
                 if st.peers.remove(dnid) is .Some(p_dead) {
                     let p_close = move p_dead
                     let _ = rx_peer_disconnect(mut poll, mut p_close, now_ms)
+                    rx_dns_invalidate_host(mut st.dns, p_close.spec.host)
                 }
                 pruned_any = true
                 continue

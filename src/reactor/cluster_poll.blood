@@ -253,6 +253,11 @@ priv fn rx_run_cluster_poll(
     }
     let s3_job_ch = std.sync.Channel.new<RxS3UploadJob>(64u64)
     let s3_result_ch = std.sync.Channel.new<RxS3UploadResult>(64u64)
+    let disk_job_ch = std.sync.Channel.new<RxDiskJob>(128u64)
+    let disk_done_ch = std.sync.Channel.new<RxDiskDone>(256u64)
+    let dns_req_ch = std.sync.Channel.new<RxDnsReq>(64u64)
+    let dns_res_ch = std.sync.Channel.new<RxDnsRes>(64u64)
+    let disk_free_bytes = Shared.new_atomic(0u64)
     let sig_watcher = rx_open_signals()
     defer rx_close_signal_opt(move sig_watcher)
     rx_register_signal_fd(mut poll, sig_watcher)
@@ -261,6 +266,11 @@ priv fn rx_run_cluster_poll(
         && rx_watch_fd(mut poll, cluster_listen_raw, RX_TOK_CLUSTER_LISTEN, std.sys.Interest.of(.Readable))
     if !reg_ok {
         std.sys.Stdio.eprintln("solen: failed to register cluster listeners")
+        Shared.release_atomic(move disk_free_bytes)
+        std.sync.Channel.release(move dns_res_ch)
+        std.sync.Channel.release(move dns_req_ch)
+        std.sync.Channel.release(move disk_done_ch)
+        std.sync.Channel.release(move disk_job_ch)
         std.sync.Channel.release(move s3_job_ch)
         std.sync.Channel.release(move s3_result_ch)
         std.sys.Waker.release(move s3_waker)
@@ -303,6 +313,7 @@ priv fn rx_run_cluster_poll(
         init_s3_snap_ops.push(cop)
     }
 
+    let wal_client = rx_wal_client_from_store(wal, node, init_ms)
     let init_booted_blank = rx_node_booted_blank(node)
     let st = RxClusterState {
         self_node_id: cfg.node_id,
@@ -334,7 +345,17 @@ priv fn rx_run_cluster_poll(
         last_s3_backup_ms: init_ms,
         last_wal_recovery_ms: init_ms,
         node: move node,
-        wal: move wal,
+        wal_client: move wal_client,
+        snap_mgr: rx_snap_mgr_new(),
+        dns: rx_dns_client_new(),
+        pending_disk_jobs: [],
+        pending_dns_reqs: [],
+        disk_free_bytes: disk_free_bytes.share(),
+        next_disk_req_id: 1u64,
+        rdb_waiters: Map.new(),
+        save_waiters: [],
+        released_vsr: [],
+        received_snap_in_flight: [],
         write_batcher: GroupWriteBatcher.new(cfg.num_groups),
         clients: Map.new(),
         metrics_conns: Map.new(),
@@ -396,6 +417,8 @@ priv fn rx_run_cluster_poll(
                 mut poll,
                 opt_tune_ring,
                 st.cluster_tls_cli_ctx,
+                mut st.dns,
+                mut st.pending_dns_reqs,
                 mut p,
                 0u16,
                 init_ms,
@@ -423,6 +446,9 @@ priv fn rx_run_cluster_poll(
     let span_args: Vec<RespSpan> = Vec.with_capacity<RespSpan>(256u64)
     let vsr_effects: Vec<vsr.Effect> = []
     let completed: Vec<CompletedReply> = []
+    if st.wal_client.enabled && cfg.peers.len() > 1u64 {
+        rx_cluster_enforce_restart_view_change(mut st.node, init_ms, mut boot_fx)
+    }
     if !boot_fx.is_empty() {
         eng_process_effects(mut st.node, move boot_fx, mut vsr_effects, mut completed)
         rx_cluster_drain_outputs(mut st, mut poll, opt_tune_ring, client_listen_raw, init_ms, mut vsr_effects, mut completed, sync_watch)
@@ -432,11 +458,19 @@ priv fn rx_run_cluster_poll(
     let trim_done = Shared.new_atomic(0u64)
     let trim_stop = Shared.new_atomic(0u32)
 
+    let wal_init_ch = std.sync.Channel.new<WalStore>(1u64)
+    let _ = std.sync.Channel.send(wal_init_ch, move wal)
     scope {
         let s3_task = fork {
             rx_s3_worker_loop(s3_job_ch, s3_result_ch, s3_waker)
         }
-        let wd_task: Option<std.tasks.Task<(), std.tasks.NoError>> = if st.wal.enabled {
+        let disk_task = fork {
+            rx_disk_worker_loop(wal_init_ch, disk_job_ch, disk_done_ch, s3_waker, sync_watch, stall_state, disk_free_bytes)
+        }
+        let dns_task = fork {
+            rx_dns_worker_loop(dns_req_ch, dns_res_ch, s3_waker)
+        }
+        let wd_task: Option<std.tasks.Task<(), std.tasks.NoError>> = if st.wal_client.enabled {
             let warn_ms = cfg.disk_stall_warn_ms
             let fatal_ms = cfg.disk_stall_fatal_ms
             .Some(fork {
@@ -452,9 +486,25 @@ priv fn rx_run_cluster_poll(
         } else {
             .None
         }
+        rx_flush_async_io_channels(
+            mut st.pending_disk_jobs,
+            mut st.wal_client,
+            disk_job_ch,
+            mut st.pending_dns_reqs,
+            dns_req_ch,
+        )
         loop {
         ready.clear()
-        let wait_res = try std.sys.Poll.wait(mut poll, mut ready, .Some(RX_TICK_NS))
+        let wait_ns = if st.snap_mgr.active.is_some()
+            || !st.pending_disk_jobs.is_empty()
+            || !st.wal_client.recovery_snap_pending_groups.is_empty()
+            || st.wal_client.needs_full_resync_on_recover
+        {
+            1_000_000u64
+        } else {
+            RX_TICK_NS
+        }
+        let wait_res = try std.sys.Poll.wait(mut poll, mut ready, .Some(wait_ns))
         match wait_res {
             .Err(err) => {
                 if !err.is_interrupted() {
@@ -467,6 +517,26 @@ priv fn rx_run_cluster_poll(
         }
 
         let now_ms = rx_clock_now_ms(clk)
+        if rx_cluster_drain_disk_done(
+            mut st,
+            mut poll,
+            opt_tune_ring,
+            client_listen_raw,
+            disk_done_ch,
+            now_ms,
+            mut vsr_effects,
+            mut completed,
+        ) {
+            rx_cluster_drain_outputs(mut st, mut poll, opt_tune_ring, client_listen_raw, now_ms, mut vsr_effects, mut completed, sync_watch)
+            rx_flush_async_io_channels(
+                mut st.pending_disk_jobs,
+                mut st.wal_client,
+                disk_job_ch,
+                mut st.pending_dns_reqs,
+                dns_req_ch,
+            )
+        }
+        rx_cluster_drain_dns_done(mut st, mut poll, opt_tune_ring, dns_res_ch, now_ms)
         for ei in 0u64..ready.len() {
             let ev = ready[ei]
             let tok = ev.token.raw
@@ -496,7 +566,7 @@ priv fn rx_run_cluster_poll(
                         st.boot_ms,
                         st.clients.len(),
                         st.wal_io_failed,
-                        st.wal.probe_free_bytes(),
+                        rx_u64_atomic_load(st.disk_free_bytes),
                         st.s3_last_backup_ts,
                         st.s3_backup_errors,
                         RxCoreMetrics {},
@@ -516,7 +586,7 @@ priv fn rx_run_cluster_poll(
                     st.boot_ms,
                     st.clients.len(),
                     st.wal_io_failed,
-                    st.wal.probe_free_bytes(),
+                    rx_u64_atomic_load(st.disk_free_bytes),
                     st.s3_last_backup_ts,
                     st.s3_backup_errors,
                     RxCoreMetrics {},
@@ -658,7 +728,6 @@ priv fn rx_run_cluster_poll(
                 }
 
                 rx_cluster_finish_client(mut st, mut poll, move c, alive, now_ms)
-                rx_cluster_drain_outputs(mut st, mut poll, opt_tune_ring, client_listen_raw, now_ms, mut vsr_effects, mut completed, sync_watch)
             } else if (tok & RX_TOK_MASK) == RX_TOK_PEER_OUT {
                 let pid = (tok & RX_TOK_ID_MASK).to_u16()
                 let .Some(p) = st.peers.remove(pid) else { continue }
@@ -828,6 +897,9 @@ priv fn rx_run_cluster_poll(
                     }
                 }
 
+                if disconnected {
+                    rx_dns_invalidate_host(mut st.dns, p.spec.host)
+                }
                 st.peers.insert(pid, move p)
                 if became_connected {
                     rx_cluster_gossip_mesh_to_peer(mut st, mut poll, opt_tune_ring, pid, now_ms)
@@ -840,7 +912,6 @@ priv fn rx_run_cluster_poll(
                         let _ = st.node.placement.on_pod_crash(pid)
                     }
                     rx_cluster_fail_peer_proxies(mut st, mut poll, opt_tune_ring, client_listen_raw, pid, now_ms, mut vsr_effects)
-                    rx_cluster_drain_outputs(mut st, mut poll, opt_tune_ring, client_listen_raw, now_ms, mut vsr_effects, mut completed, sync_watch)
                 }
                 if !decoded_frames.is_empty() {
                     rx_cluster_handle_bus_frames(
@@ -973,6 +1044,14 @@ priv fn rx_run_cluster_poll(
             }
         }
 
+        rx_cluster_drain_outputs(mut st, mut poll, opt_tune_ring, client_listen_raw, now_ms, mut vsr_effects, mut completed, sync_watch)
+        rx_flush_async_io_channels(
+            mut st.pending_disk_jobs,
+            mut st.wal_client,
+            disk_job_ch,
+            mut st.pending_dns_reqs,
+            dns_req_ch,
+        )
         rx_cluster_spawn_queued_s3_jobs(mut st, s3_job_ch, s3_result_ch)
         rx_cluster_drain_s3_results(
             mut st,
@@ -993,7 +1072,7 @@ priv fn rx_run_cluster_poll(
             st.node.reactor_tick_lag_ms = tick_lag_ms
             let shed_elastic: bool = cfg.tick_lag_shed_ms > 0u64 && tick_lag_ms >= cfg.tick_lag_shed_ms
             last_tick_ms = now_ms
-            rx_sync_disk_stall_latch(mut st.wal, mut st.node, stall_state, sync_watch)
+            rx_sync_disk_stall_latch_client(mut st.wal_client, mut st.node, stall_state, sync_watch)
             rx_metrics_poll_sweep(mut poll, mut st.metrics_conns, now_ms)
             if st.limits.cgroup_memory_limit_bytes > 0u64
                 && (st.trim_requested || now_ms >= last_cgroup_ms + RX_TELEMETRY_INTERVAL_MS)
@@ -1021,41 +1100,33 @@ priv fn rx_run_cluster_poll(
             rx_cluster_gossip_tick(mut st, mut poll, opt_tune_ring, now_ms)
             rx_cluster_drain_outputs(mut st, mut poll, opt_tune_ring, client_listen_raw, now_ms, mut vsr_effects, mut completed, sync_watch)
 
-            if st.wal.enabled && st.wal.durability == DurabilityMode.QuorumRamWalAsync && st.wal.has_pending() {
-                match try st.wal.flush_sync_tracked(sync_watch) {
-                    .Ok(_) => {},
-                    .Err(e) => std.sys.Stdio.eprintln("solen: async cluster WAL tick sync failed: $e"),
-                }
+            let _ = rx_wal_client_maybe_queue_flush(mut st.wal_client, st.node, mut st.pending_disk_jobs, now_ms, false)
+            if st.wal_client.enabled && now_ms >= st.wal_client.last_free_probe_ms + RX_FREE_PROBE_INTERVAL_MS {
+                st.wal_client.last_free_probe_ms = now_ms
+                st.pending_disk_jobs.push(RxDiskJob.ProbeFreeBytes)
             }
             rx_cluster_sweep_cp_reassembly(mut st, now_ms)
             rx_cluster_tick_outbound_cp_transfers(mut st, mut poll, opt_tune_ring, now_ms)
             rx_cluster_sync_wal_io_failed(mut st, mut poll, opt_tune_ring, client_listen_raw, now_ms, mut vsr_effects)
-            if (st.wal_io_failed || st.wal.is_disk_stalled()) && now_ms >= st.last_wal_recovery_ms + RX_WAL_RECOVERY_INTERVAL_MS {
+            if st.wal_client.enabled
+                && (st.wal_io_failed || st.wal_client.disk_stalled)
+                && !st.wal_client.auto_recover_in_flight
+                && now_ms >= st.last_wal_recovery_ms + RX_WAL_RECOVERY_INTERVAL_MS
+            {
                 st.last_wal_recovery_ms = now_ms
-                vsr_effects.clear()
-                completed.clear()
-                let _ = rx_wal_try_auto_recover(
-                    mut st.wal,
-                    mut st.node,
-                    mut st.wal_io_failed,
-                    st.limits.wal_ballast_bytes,
-                    sync_watch,
-                    stall_state,
-                    now_ms,
-                    mut vsr_effects,
-                    mut completed,
-                )
-                if !vsr_effects.is_empty() || !completed.is_empty() {
-                    rx_cluster_drain_outputs(mut st, mut poll, opt_tune_ring, client_listen_raw, now_ms, mut vsr_effects, mut completed, sync_watch)
-                    rx_cluster_flush_all_peers(mut st, mut poll, opt_tune_ring, client_listen_raw, now_ms, mut vsr_effects)
-                }
+                st.wal_client.auto_recover_in_flight = true
+                let meta_snap = wal_capture_meta_snapshot(st.node)
+                st.pending_disk_jobs.push(RxDiskJob.AutoRecover {
+                    ballast_bytes: st.limits.wal_ballast_bytes,
+                    meta_snap: move meta_snap,
+                    captured_view_cfg_epoch: st.wal_client.view_cfg_epoch,
+                })
             }
-            if st.wal.enabled
+            if st.wal_client.enabled
                 && !st.wal_io_failed
                 && rx_periodic_due(now_ms, st.last_periodic_snap_ms, st.limits.snapshot_interval_secs, shed_elastic)
             {
                 st.last_periodic_snap_ms = now_ms
-                let any_psnap: bool = false
                 for g in 0u64..st.node.vsr_node.groups.len() {
                     if !st.node.owns_group(g) || st.node.vsr_node.groups[g].retired {
                         continue
@@ -1063,32 +1134,57 @@ priv fn rx_run_cluster_poll(
                     let cop = st.node.vsr_node.groups[g].commit_op
                     let prev = if g < st.last_snap_op.len() { st.last_snap_op[g] } else { 0u64 }
                     if cop > prev {
-                        match try rx_wal_persist_group_snapshot_v3_no_meta(mut st.wal, mut st.node, g.to_u16(), now_ms) {
-                            .Ok(_) => {
-                                if g < st.last_snap_op.len() {
-                                    st.last_snap_op[g] = cop
-                                }
-                                any_psnap = true
-                            },
-                            .Err(e) => {
-                                std.sys.Stdio.eprintln("solen: periodic cluster v3 snapshot failed for group $g: $e")
-                                rx_cluster_sync_wal_io_failed(mut st, mut poll, opt_tune_ring, client_listen_raw, now_ms, mut vsr_effects)
-                                break
-                            },
-                        }
+                        rx_snap_mgr_enqueue(mut st.snap_mgr, g.to_u16(), true, false)
                     }
                 }
-                if any_psnap {
-                    match try st.wal.persist_meta(st.node) {
-                        .Ok(_) => {
-                            rx_wal_gc_for_node(mut st.wal, st.node)
-                            st.node.record_last_save(now_ms)
-                        },
-                        .Err(e) => {
-                            std.sys.Stdio.eprintln("solen: periodic cluster v3 superblock persist failed: $e")
-                            rx_cluster_sync_wal_io_failed(mut st, mut poll, opt_tune_ring, client_listen_raw, now_ms, mut vsr_effects)
-                        },
+            }
+            if st.wal_client.enabled && !st.wal_io_failed {
+                let _ = rx_wal_client_handle_pending_resync(
+                    mut st.wal_client,
+                    mut st.snap_mgr,
+                    mut st.node,
+                    mut st.pending_disk_jobs,
+                    now_ms,
+                )
+                rx_wal_client_ensure_recovery_snaps_queued(
+                    mut st.wal_client,
+                    mut st.snap_mgr,
+                    st.node,
+                    mut st.released_vsr,
+                )
+            }
+            if !shed_elastic
+                || st.snap_mgr.active.is_some()
+                || !st.wal_client.recovery_snap_pending_groups.is_empty()
+            {
+                rx_snap_mgr_tick(
+                    mut st.snap_mgr,
+                    mut st.wal_client,
+                    mut st.node,
+                    mut st.pending_disk_jobs,
+                    now_ms,
+                )
+                if st.wal_client.io_failed {
+                    let dirty_save: Vec<u64> = []
+                    rx_cluster_finish_save_waiters(mut st, false, now_ms, mut dirty_save)
+                    if !dirty_save.is_empty() {
+                        rx_cluster_flush_dirty_clients(mut st, mut poll, opt_tune_ring, client_listen_raw, dirty_save, now_ms, mut vsr_effects)
                     }
+                    rx_cluster_sync_wal_io_failed(mut st, mut poll, opt_tune_ring, client_listen_raw, now_ms, mut vsr_effects)
+                }
+            }
+            if !st.rdbload_waiters.is_empty() {
+                let dirty_rl: Vec<u64> = []
+                rx_cluster_poll_rdbload_waiters(mut st, mut dirty_rl)
+                if !dirty_rl.is_empty() {
+                    rx_cluster_flush_dirty_clients(mut st, mut poll, opt_tune_ring, client_listen_raw, dirty_rl, now_ms, mut vsr_effects)
+                }
+            }
+            if !st.save_waiters.is_empty() && rx_snap_mgr_is_idle(st.snap_mgr) {
+                let dirty_save: Vec<u64> = []
+                rx_cluster_finish_save_waiters(mut st, !st.wal_client.io_failed, now_ms, mut dirty_save)
+                if !dirty_save.is_empty() {
+                    rx_cluster_flush_dirty_clients(mut st, mut poll, opt_tune_ring, client_listen_raw, dirty_save, now_ms, mut vsr_effects)
                 }
             }
             if st.limits.s3.enabled
@@ -1155,13 +1251,14 @@ priv fn rx_run_cluster_poll(
                     {
                         continue
                     }
-                    let actively_receiving = match st.cp_reassembly.get_view(gid) {
-                        .Some(r) => {
-                            let grace = if r.contiguous_idx > 0u32 { 2_000u64 } else { 500u64 }
-                            now_ms < r.updated_ms + grace
-                        },
-                        .None => false,
-                    }
+                    let actively_receiving = rx_vec_u16_contains(st.received_snap_in_flight.view_of(), gid)
+                        || match st.cp_reassembly.get_view(gid) {
+                            .Some(r) => {
+                                let grace = if r.contiguous_idx > 0u32 { 2_000u64 } else { 500u64 }
+                                now_ms < r.updated_ms + grace
+                            },
+                            .None => false,
+                        }
                     let updated = pcp
                     if !actively_receiving && now_ms >= updated.last_req_ms + RX_CP_RETRY_MS {
                         updated.last_req_ms = now_ms
@@ -1209,6 +1306,13 @@ priv fn rx_run_cluster_poll(
                 )
                 rx_cluster_drain_outputs(mut st, mut poll, opt_tune_ring, client_listen_raw, now_ms, mut vsr_effects, mut completed, sync_watch)
             }
+            rx_flush_async_io_channels(
+                mut st.pending_disk_jobs,
+                mut st.wal_client,
+                disk_job_ch,
+                mut st.pending_dns_reqs,
+                dns_req_ch,
+            )
         }
 
         if st.draining {
@@ -1216,6 +1320,9 @@ priv fn rx_run_cluster_poll(
                 + st.local_proxy_waiters.len()
                 + st.remote_proxy_waiters.len()
                 + st.s3_pending_explicit.len()
+                + st.rdb_waiters.len()
+                + st.save_waiters.len()
+                + st.rdbload_waiters.len()
             let cids = st.clients.keys()
             for ci in 0u64..cids.len() {
                 if st.clients.get_view(cids[ci]) is .Some(cv) {
@@ -1240,31 +1347,41 @@ priv fn rx_run_cluster_poll(
                 }
             }
             let still_primary = rx_cluster_has_transferable_primary(st)
-            if !still_primary && pending_work == 0u64 && st.wal.enabled && st.wal.has_pending() {
-                match try st.wal.flush_sync_tracked(sync_watch) {
-                    .Ok(_) => {},
-                    .Err(e) => std.sys.Stdio.eprintln("solen: cluster drain WAL flush failed: $e"),
+            if !still_primary && pending_work == 0u64 && st.wal_client.enabled {
+                if rx_wal_client_maybe_queue_flush(mut st.wal_client, st.node, mut st.pending_disk_jobs, now_ms, true) {
+                    rx_flush_async_io_channels(
+                        mut st.pending_disk_jobs,
+                        mut st.wal_client,
+                        disk_job_ch,
+                        mut st.pending_dns_reqs,
+                        dns_req_ch,
+                    )
                 }
             }
+            let wal_pending = rx_wal_client_has_pending_work(st.wal_client) || rx_snap_mgr_disk_in_flight(st.snap_mgr)
             if now_ms >= st.drain_deadline_ms
-                || (!still_primary && pending_work == 0u64 && (!st.wal.enabled || !st.wal.has_pending()))
+                || (!still_primary && pending_work == 0u64 && !wal_pending)
             {
                 break
             }
         }
         }
+        rx_snap_mgr_abort_all(mut st.snap_mgr, mut st.node)
+        let shut_ms = rx_clock_now_ms(clk)
+        rx_disk_shutdown_drain_and_send(
+            mut st.wal_client,
+            mut st.snap_mgr,
+            st.node,
+            mut st.pending_disk_jobs,
+            disk_job_ch,
+            disk_done_ch,
+            shut_ms,
+        )
+        std.sync.Channel.close(disk_job_ch)
+        std.sync.Channel.close(dns_req_ch)
         std.sync.Channel.close(s3_job_ch)
-        if st.wal.enabled {
-            match try st.wal.flush_sync_tracked(sync_watch) {
-                .Ok(_) => {},
-                .Err(_) => {},
-            }
-            match try st.wal.persist_meta(st.node) {
-                .Ok(_) => {},
-                .Err(_) => {},
-            }
-            st.wal.close()
-        }
+        std.tasks.Task.join_ok(move disk_task)
+        std.tasks.Task.join_ok(move dns_task)
         rx_flag_set(wd_stop_flag)
         if move wd_task is .Some(wt) {
             std.tasks.Task.join_ok(move wt)
@@ -1317,6 +1434,13 @@ priv fn rx_run_cluster_poll(
     }
     Shared.release_atomic(move st.pod_cp_tx_active)
     Shared.release_atomic(move st.pod_cp_rx_active)
+    Shared.release_atomic(move st.disk_free_bytes)
+    Shared.release_atomic(move disk_free_bytes)
+    std.sync.Channel.release(move dns_res_ch)
+    std.sync.Channel.release(move dns_req_ch)
+    std.sync.Channel.release(move disk_done_ch)
+    std.sync.Channel.release(move disk_job_ch)
+    std.sync.Channel.release(move wal_init_ch)
     std.sync.Channel.release(move s3_job_ch)
     std.sync.Channel.release(move s3_result_ch)
     std.sys.Waker.release(move s3_waker)
@@ -1486,12 +1610,17 @@ priv fn rx_cluster_drain_inbox(
             },
             .AdminSyncBlob { payload } => {
                 if st.node.apply_admin_state(payload.view_of()) {
-                    if st.wal.enabled {
-                        if wal_persist_admin_state(st.wal.wal_dir, payload.view_of()) is .Err(err) {
-                            std.sys.Stdio.eprintln(
-                                "solen[core ${st.core_id}]: WARNING failed to persist synced admin state to disk: $err",
-                            )
-                        }
+                    if st.wal_client.enabled {
+                        let req_id = st.next_disk_req_id
+                        st.next_disk_req_id += 1u64
+                        st.pending_disk_jobs.push(RxDiskJob.AdminStateWrite {
+                            req_id,
+                            ack_inbound_id: .None,
+                            ack_peer_node: .None,
+                            admin_epoch: st.node.admin_epoch,
+                            wal_dir: st.wal_client.wal_dir.clone(),
+                            bytes: move payload,
+                        })
                     }
                 }
             },
@@ -1508,32 +1637,33 @@ priv fn rx_cluster_drain_inbox(
             .RdbDumpResp { conn_id, seq, part_idx, entry_count, raw_entries } => {
                 if st.clients.remove(conn_id) is .Some(c_raw) {
                     let c = move c_raw
-                    let wb_before = c.write_buf.len()
-                    rx_apply_rdb_dump_resp(
+                    if rx_apply_rdb_dump_resp_collect(
                         mut c.pending_slots,
-                        mut c.pending_raw,
-                        mut c.write_buf,
                         seq,
                         part_idx,
                         entry_count,
                         move raw_entries,
-                    )
-                    let rdb_ok: bool = if c.write_buf.len() > wb_before && c.write_buf.view_of()[wb_before] == '+' {
-                        true
-                    } else if rx_find_reply_slot_idx(c.pending_slots.view_of(), seq) is .Some(sidx) {
-                        if c.pending_slots[sidx] is .Ready { bytes: ref_b, .. } {
-                            !ref_b.is_empty() && ref_b[0u64] == '+'
-                        } else {
-                            false
-                        }
-                    } else {
-                        false
-                    }
-                    if rdb_ok {
-                        st.node.record_last_save(now_ms)
+                    ) is .Some((done_path, done_bytes)) {
+                        let req_id = st.next_disk_req_id
+                        st.next_disk_req_id += 1u64
+                        st.rdb_waiters.insert(req_id, RxS3ExplicitWaiter {
+                            is_proxy_req: false,
+                            inbound_id_or_reply_core: st.core_id,
+                            req_id_or_conn_id: conn_id,
+                            seq,
+                            part_idx: 0u64,
+                        })
+                        st.pending_disk_jobs.push(RxDiskJob.RdbWrite {
+                            req_id,
+                            rdb_path: move done_path,
+                            bytes: move done_bytes,
+                        })
                     }
                     st.clients.insert(conn_id, move c)
-                    dirty_clients.push(conn_id)
+                } else if st.rdb_gather_conn_id is .Some(gcid) {
+                    if gcid == conn_id {
+                        st.rdb_gather_conn_id = .None
+                    }
                 }
             },
             .StatsCollectReq { from_core, conn_id, seq, part_idx, kind, limit } => {
@@ -1582,7 +1712,7 @@ priv fn rx_cluster_drain_inbox(
                     )
                     continue
                 }
-                if rx_wal_check_io_err(mut st.wal, mut st.wal_io_failed) {
+                if rx_wal_client_check_io_err(mut st.wal_client, mut st.wal_io_failed) {
                     rx_cluster_sync_wal_io_failed(mut st, mut poll, opt_tune_ring, client_listen_raw, now_ms, mut vsr_effects)
                     if st.node.is_write_command(cmd) {
                         st.sync_lua_ready_replies.push(rx_vec_copy(b"-MISCONF Solen is configured to persist WAL but disk writes failed\r\n"))

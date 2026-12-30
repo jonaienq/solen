@@ -1,5 +1,50 @@
 namespace solen
 
+/// Filters `bg.rdbload_waiters` for replies whose data is now durably on disk (N8 + P1-2 + P1-3).
+/// Refuses to release ANY waiter while `io_failed`/`disk_stalled`, while any resync or recovery
+/// snapshot is pending, or while unstaged `vsr_effects` remain.
+priv fn rx_filter_ready_rdbload_waiters(
+    wc: RxWalClient,
+    mut waiters: Vec<(u64, u64, Vec<u8>)>,
+    confirmed_seq: u64,
+    allow_resync_done: bool,
+    vsr_effects_empty: bool,
+) -> Vec<(u64, Vec<u8>)> {
+    if waiters.is_empty()
+        || wc.io_failed
+        || wc.disk_stalled
+        || wc.needs_full_resync_on_recover
+        || !wc.recovery_snap_pending_groups.is_empty()
+        || !vsr_effects_empty
+    {
+        return []
+    }
+    let ready: Vec<(u64, Vec<u8>)> = []
+    if allow_resync_done {
+        if !wc.flush_in_flight && wc.staged.is_empty() {
+            let all = std.mem.take(mut waiters)
+            for item in move all {
+                let (_, tcid, trep) = move item
+                ready.push((tcid, move trep))
+            }
+        }
+        return ready
+    }
+    if confirmed_seq == 0u64 {
+        return ready
+    }
+    let prev = std.mem.take(mut waiters)
+    for item in move prev {
+        let (tseq, tcid, trep) = move item
+        if tseq <= confirmed_seq {
+            ready.push((tcid, move trep))
+        } else {
+            waiters.push((tseq, tcid, move trep))
+        }
+    }
+    ready
+}
+
 priv fn rx_run_standalone_poll(
     cfg: ServerConfig,
     limits: ReactorLimits,
@@ -55,7 +100,6 @@ priv fn rx_run_standalone_poll(
     let clk = rx_clock_new()
     let init_ms = rx_clock_now_ms(clk)
     let idle_timeout_ms: u64 = limits.idle_timeout_sec * 1_000u64
-    let wal_io_failed: bool = false
     let tls_reload_ticks: u64 = 0u64
     let acl_file_fp = rx_file_sha256_or_zero(limits.acl_file)
     let requirepass_file_fp = rx_file_sha256_or_zero(limits.requirepass_file)
@@ -130,8 +174,32 @@ priv fn rx_run_standalone_poll(
     defer rx_close_signal_opt(move sig_watcher)
     rx_register_signal_fd(mut poll, sig_watcher)
 
+    let disk_waker = try {
+        std.sys.Poller.waker(mut poll, std.sys.WAKE_TOKEN)?
+    } catch {
+        err => {
+            std.sys.Stdio.eprintln("solen: failed to create standalone waker: $err")
+            std.sys.Poll.close(mut poll) ?? ()
+            wal.close()
+            rx_tls_server_ctx_close_opt(mut client_tls_ctx)
+            rx_close_fd(listen_raw)
+            return 1u8
+        },
+    }
+    let s3_job_ch = std.sync.Channel.new<RxS3UploadJob>(64u64)
+    let s3_result_ch = std.sync.Channel.new<RxS3UploadResult>(64u64)
+    let disk_job_ch = std.sync.Channel.new<RxDiskJob>(128u64)
+    let disk_done_ch = std.sync.Channel.new<RxDiskDone>(256u64)
+    let disk_free_bytes = Shared.new_atomic(0u64)
+
     if !rx_watch_fd(mut poll, listen_raw, RX_TOK_CLIENT_LISTEN, std.sys.Interest.of(.Readable)) {
         std.sys.Stdio.eprintln("solen: failed to register listener")
+        Shared.release_atomic(move disk_free_bytes)
+        std.sync.Channel.release(move disk_done_ch)
+        std.sync.Channel.release(move disk_job_ch)
+        std.sync.Channel.release(move s3_result_ch)
+        std.sync.Channel.release(move s3_job_ch)
+        std.sys.Waker.release(move disk_waker)
         std.sys.Poll.close(mut poll) ?? ()
         wal.close()
         rx_tls_server_ctx_close_opt(mut client_tls_ctx)
@@ -158,8 +226,24 @@ priv fn rx_run_standalone_poll(
         last_snap_op.push(cop)
         last_s3_snap_op.push(cop)
     }
-    let s3_last_backup_ts: u64 = 0u64
-    let s3_backup_errors: u64 = 0u64
+    let bg = RxStandaloneBg {
+        limits: limits.clone(),
+        wal_client: rx_wal_client_from_store(wal, node, init_ms),
+        snap_mgr: rx_snap_mgr_new(),
+        last_snap_op: move last_snap_op,
+        last_s3_snap_op: move last_s3_snap_op,
+        wal_io_failed: false,
+        pending_disk_jobs: [],
+        next_disk_req_id: 1u64,
+        rdb_waiters: Map.new(),
+        rdbload_waiters: [],
+        save_waiters: [],
+        next_s3_job_id: 1u64,
+        s3_explicit_waiters: Map.new(),
+        s3_last_backup_ts: 0u64,
+        s3_backup_errors: 0u64,
+        s3_periodic_in_flight: false,
+    }
     let last_periodic_snap_ms: u64 = init_ms
     let last_s3_backup_ms: u64 = init_ms
     let last_wal_recovery_ms: u64 = init_ms
@@ -173,10 +257,10 @@ priv fn rx_run_standalone_poll(
     let span_args: Vec<RespSpan> = Vec.with_capacity<RespSpan>(256u64)
     let vsr_effects: Vec<vsr.Effect> = []
     let completed: Vec<CompletedReply> = []
-    let other_replies: Vec<CompletedReply> = []
     let ps_deliveries: Vec<PubSubDelivery> = []
     let async_reps: Vec<CompletedReply> = []
     let tmp_auth = std.bytes.Bytes.with_capacity(64u64)
+    let tmp_rep = std.bytes.Bytes.with_capacity(128u64)
 
     let draining: bool = false
     let drain_start_ms: u64 = 0u64
@@ -188,9 +272,17 @@ priv fn rx_run_standalone_poll(
     let trim_ch = std.sync.Channel.new<u64>(2u64)
     let trim_done = Shared.new_atomic(0u64)
     let trim_stop = Shared.new_atomic(0u32)
+    let wal_init_ch = std.sync.Channel.new<WalStore>(1u64)
+    let _ = std.sync.Channel.send(wal_init_ch, move wal)
 
     scope {
-        let wd_task: Option<std.tasks.Task<(), std.tasks.NoError>> = if wal.enabled {
+        let s3_task = fork {
+            rx_s3_worker_loop(s3_job_ch, s3_result_ch, disk_waker)
+        }
+        let disk_task = fork {
+            rx_disk_worker_loop(wal_init_ch, disk_job_ch, disk_done_ch, disk_waker, sync_watch, stall_state, disk_free_bytes)
+        }
+        let wd_task: Option<std.tasks.Task<(), std.tasks.NoError>> = if bg.wal_client.enabled {
             let warn_ms = cfg.disk_stall_warn_ms
             let fatal_ms = cfg.disk_stall_fatal_ms
             .Some(fork {
@@ -208,7 +300,16 @@ priv fn rx_run_standalone_poll(
         }
         loop {
         ready.clear()
-        let wait_res = try std.sys.Poll.wait(mut poll, mut ready, .Some(RX_TICK_NS))
+        let wait_ns = if bg.snap_mgr.active.is_some()
+            || !bg.pending_disk_jobs.is_empty()
+            || !bg.wal_client.recovery_snap_pending_groups.is_empty()
+            || bg.wal_client.needs_full_resync_on_recover
+        {
+            1_000_000u64
+        } else {
+            RX_TICK_NS
+        }
+        let wait_res = try std.sys.Poll.wait(mut poll, mut ready, .Some(wait_ns))
         match wait_res {
             .Err(err) => {
                 if !err.is_interrupted() {
@@ -221,6 +322,67 @@ priv fn rx_run_standalone_poll(
         }
 
         let now_ms = rx_clock_now_ms(clk)
+        if rx_standalone_drain_disk_done(
+            mut poll,
+            mut node,
+            mut clients,
+            mut bg,
+            s3_job_ch,
+            disk_done_ch,
+            mut vsr_effects,
+            mut completed,
+            mut tmp_auth,
+            mut draining,
+            mut drain_start_ms,
+            mut drain_deadline_ms,
+            listen_raw,
+            metrics_listen_raw,
+            now_ms,
+        ) {
+            rx_standalone_poll_drain_push_and_async(
+                mut poll,
+                mut node,
+                mut clients,
+                mut ps_deliveries,
+                mut async_reps,
+                mut bg,
+                s3_job_ch,
+                mut vsr_effects,
+                mut tmp_auth,
+                mut draining,
+                mut drain_start_ms,
+                mut drain_deadline_ms,
+                listen_raw,
+                metrics_listen_raw,
+                now_ms,
+            )
+            rx_standalone_enqueue_save_snaps(mut bg.snap_mgr, mut node, bg.wal_client)
+            rx_standalone_stage_and_flush_wal(
+                mut bg.wal_client,
+                node,
+                mut bg.pending_disk_jobs,
+                mut vsr_effects,
+                disk_job_ch,
+                now_ms,
+                false,
+            )
+        }
+        rx_standalone_drain_s3_results(
+            mut poll,
+            mut node,
+            mut clients,
+            mut bg,
+            s3_job_ch,
+            s3_result_ch,
+            mut vsr_effects,
+            mut tmp_auth,
+            mut draining,
+            mut drain_start_ms,
+            mut drain_deadline_ms,
+            listen_raw,
+            metrics_listen_raw,
+            now_ms,
+        )
         for ei in 0u64..ready.len() {
             let ev = ready[ei]
             let tok = ev.token.raw
@@ -246,10 +408,10 @@ priv fn rx_run_standalone_poll(
                     node,
                     init_ms,
                     clients.len(),
-                    wal_io_failed,
-                    wal.probe_free_bytes(),
-                    s3_last_backup_ts,
-                    s3_backup_errors,
+                    bg.wal_io_failed,
+                    rx_u64_atomic_load(disk_free_bytes),
+                    bg.s3_last_backup_ts,
+                    bg.s3_backup_errors,
                     RxCoreMetrics {},
                     cg_tracker.working_set,
                     limits.cgroup_memory_limit_bytes,
@@ -265,10 +427,10 @@ priv fn rx_run_standalone_poll(
                     node,
                     init_ms,
                     clients.len(),
-                    wal_io_failed,
-                    wal.probe_free_bytes(),
-                    s3_last_backup_ts,
-                    s3_backup_errors,
+                    bg.wal_io_failed,
+                    rx_u64_atomic_load(disk_free_bytes),
+                    bg.s3_last_backup_ts,
+                    bg.s3_backup_errors,
                     RxCoreMetrics {},
                     cg_tracker.working_set,
                     limits.cgroup_memory_limit_bytes,
@@ -339,11 +501,11 @@ priv fn rx_run_standalone_poll(
                     }
                 }
 
-                if alive && (ev.readable || c.tls_want_write) && !c.closing {
+                if alive && (ev.readable || c.tls_want_write) && !c.closing && c.closing_err_tail.is_empty() {
                     c.tls_want_write = false
                     let read_cap_pre = rx_effective_read_cap(node.acl_is_auth_required(), c.authed)
                     let iters: u64 = 0u64
-                    while iters < RX_MAX_READ_ITERS && alive && !c.closing {
+                    while iters < RX_MAX_READ_ITERS && alive && !c.closing && c.closing_err_tail.is_empty() {
                         iters += 1u64
                         if c.read_buf.len() >= read_cap_pre {
                             break
@@ -379,7 +541,6 @@ priv fn rx_run_standalone_poll(
                                 let (consumed, needs_fallback) = pair
                                 let rview = rbuf.view_of()
                                 let sview = span_args.view_of()
-                                let pending_wal_writes: u64 = 0u64
                                 let n_spans = span_cmds.len()
                                 let time_per_cmd = n_spans == 1u64 || node.metrics.slowlog_threshold_us == 0u64
                                 let batch_t0 = if n_spans > 1u64 && !time_per_cmd { std.sys.Clock.now() } else { 0u64 }
@@ -388,10 +549,11 @@ priv fn rx_run_standalone_poll(
                                     && c.authed_user == "default"
                                 for ci in 0u64..n_spans {
                                     let sc = span_cmds[ci]
-                                    if c.is_blocked {
-                                        if c.queued_cmds.len() < RX_CLUSTER_MAX_PENDING_CMDS {
-                                            c.queued_cmds.push_back(resp_span_cmd_materialize(rview, sview, sc))
-                                        }
+                                    // P1-5: NEVER drop already-parsed commands from `rbuf`! TCP read
+                                    // backpressure (`can_r`) already pauses socket reads once
+                                    // `queued_cmds.len() >= RX_CLUSTER_MAX_PENDING_CMDS`.
+                                    if c.is_blocked || c.pending_bg_ops > 0u64 || !c.deferred_reply_tail.is_empty() || !c.queued_cmds.is_empty() {
+                                        c.queued_cmds.push_back(resp_span_cmd_materialize(rview, sview, sc))
                                         continue
                                     }
                                     let op_slice = if sc.arg_count >= 1u64 {
@@ -400,6 +562,10 @@ priv fn rx_run_standalone_poll(
                                         b""
                                     }
                                     let op_len = op_slice.len()
+                                    if c.pending_wal_writes > 0u64 && !rx_is_batchable_write_op(op_slice) {
+                                        c.queued_cmds.push_back(resp_span_cmd_materialize(rview, sview, sc))
+                                        continue
+                                    }
                                     let needs_auth_check = !fast_conn_ok
                                         || (op_len == 4u64 && (op_slice[0u64] | 32u8) == 'a' && cmd_eq_ascii(op_slice, "AUTH"))
                                         || (op_len == 5u64
@@ -412,12 +578,11 @@ priv fn rx_run_standalone_poll(
                                             && node.acl_epoch() <= 1u64
                                             && c.authed_user == "default"
                                         if auth_act == RxAuthAction.Handled {
-                                            if pending_wal_writes > 0u64 {
-                                                rx_standalone_flush_wal(mut wal, mut node, mut c, mut vsr_effects, mut completed, mut other_replies, now_ms, sync_watch)
-                                                let _ = rx_wal_check_io_err(mut wal, mut wal_io_failed)
-                                                pending_wal_writes = 0u64
+                                            if c.pending_wal_writes > 0u64 {
+                                                c.deferred_reply_tail.push_bytes(tmp_auth.view_of())
+                                            } else {
+                                                c.write_buf.push_bytes(tmp_auth.view_of())
                                             }
-                                            c.write_buf.push_bytes(tmp_auth.view_of())
                                             if rx_client_pending_write(c) > MAX_CONN_WRITE_BUF {
                                                 alive = false
                                                 break
@@ -425,81 +590,45 @@ priv fn rx_run_standalone_poll(
                                             continue
                                         }
                                     }
-                                    if wal.enabled && rx_wal_check_io_err(mut wal, mut wal_io_failed) {
+                                    if bg.wal_client.enabled && rx_wal_client_check_io_err(mut bg.wal_client, mut bg.wal_io_failed) {
                                         let mat_check = resp_span_cmd_materialize(rview, sview, sc)
                                         if node.is_write_command(mat_check) {
-                                            c.write_buf.push_str(RX_MISCONF_WIRE)
-                                            continue
-                                        }
-                                    }
-                                    if wal_io_failed && sc.arg_count >= 2u64 && op_slice.len() == 7u64 && cmd_eq_ascii(op_slice, "CLUSTER") {
-                                        let s1 = sview[sc.arg_offset + 1u64]
-                                        if cmd_eq_ascii(rview[s1.start..s1.end], "READY") {
-                                            resp_write_error(mut c.write_buf, "ERR NOTREADY")
-                                            continue
-                                        }
-                                    }
-                                    let is_bgsave_ext = (sc.arg_count >= 2u64
-                                        && op_slice.len() == 6u64
-                                        && cmd_eq_ascii(op_slice, "BGSAVE")
-                                        && {
-                                            let s1 = sview[sc.arg_offset + 1u64]
-                                            let sub1 = rview[s1.start..s1.end]
-                                            cmd_eq_ascii(sub1, "S3") || cmd_eq_ascii(sub1, "RDB")
-                                        })
-                                        || (sc.arg_count == 2u64 && op_slice.len() == 7u64 && cmd_eq_ascii(op_slice, "RDBLOAD"))
-                                    if is_bgsave_ext {
-                                        if pending_wal_writes > 0u64 {
-                                            rx_standalone_flush_wal(mut wal, mut node, mut c, mut vsr_effects, mut completed, mut other_replies, now_ms, sync_watch)
-                                            let _ = rx_wal_check_io_err(mut wal, mut wal_io_failed)
-                                            pending_wal_writes = 0u64
-                                        }
-                                        let bcmd = resp_span_cmd_materialize(rview, sview, sc)
-                                        if rx_try_handle_bgsave_s3(
-                                            bcmd,
-                                            mut wal,
-                                            mut node,
-                                            limits.s3,
-                                            limits.cluster_id,
-                                            mut last_snap_op,
-                                            mut last_s3_snap_op,
-                                            mut s3_last_backup_ts,
-                                            mut s3_backup_errors,
-                                            mut wal_io_failed,
-                                            now_ms,
-                                            mut vsr_effects,
-                                        ) is .Some(rep) {
-                                            if wal.enabled && !vsr_effects.is_empty() {
-                                                rx_standalone_flush_wal(mut wal, mut node, mut c, mut vsr_effects, mut completed, mut other_replies, now_ms, sync_watch)
-                                                let _ = rx_wal_check_io_err(mut wal, mut wal_io_failed)
+                                            if c.pending_wal_writes > 0u64 {
+                                                c.deferred_reply_tail.push_str(RX_MISCONF_WIRE)
+                                            } else {
+                                                c.write_buf.push_str(RX_MISCONF_WIRE)
                                             }
-                                            c.write_buf.push_bytes(rep.view_of())
+                                            continue
+                                        }
+                                    }
+                                    if bg.wal_client.enabled && rx_wal_client_is_backlog_full(bg.wal_client) {
+                                        let mat_check = resp_span_cmd_materialize(rview, sview, sc)
+                                        if node.is_write_command(mat_check) {
+                                            if c.pending_wal_writes > 0u64 {
+                                                c.deferred_reply_tail.push_str("-ERR BUSY WAL flush backlog full, retry\r\n")
+                                            } else {
+                                                c.write_buf.push_str("-ERR BUSY WAL flush backlog full, retry\r\n")
+                                            }
+                                            continue
+                                        }
+                                    }
+                                    let is_special_op = (op_len == 7u64 && (cmd_eq_ascii(op_slice, "CLUSTER") || cmd_eq_ascii(op_slice, "RDBLOAD")))
+                                        || (op_len == 4u64 && sc.arg_count == 1u64 && cmd_eq_ascii(op_slice, "SAVE"))
+                                        || (op_len == 6u64 && sc.arg_count >= 2u64 && cmd_eq_ascii(op_slice, "BGSAVE"))
+                                        || (op_len == 11u64 && cmd_eq_ascii(op_slice, "CLUSTERSCAN"))
+                                        || (op_len == 3u64 && sc.arg_count >= 2u64 && cmd_eq_ascii(op_slice, "ACL"))
+                                    if is_special_op && c.pending_wal_writes == 0u64 {
+                                        let scmd = resp_span_cmd_materialize(rview, sview, sc)
+                                        if rx_standalone_try_special_cmd(mut bg, mut node, mut c, cid, scmd, s3_job_ch, mut vsr_effects, now_ms) {
+                                            fast_conn_ok = (!node.acl_is_auth_required() || c.authed)
+                                                && node.acl_epoch() <= 1u64
+                                                && c.authed_user == "default"
                                             if rx_client_pending_write(c) > MAX_CONN_WRITE_BUF {
                                                 alive = false
                                                 break
                                             }
                                             continue
                                         }
-                                    }
-                                    if sc.arg_count >= 1u64 && op_slice.len() == 11u64 && cmd_eq_ascii(op_slice, "CLUSTERSCAN") {
-                                        if pending_wal_writes > 0u64 {
-                                            rx_standalone_flush_wal(mut wal, mut node, mut c, mut vsr_effects, mut completed, mut other_replies, now_ms, sync_watch)
-                                            let _ = rx_wal_check_io_err(mut wal, mut wal_io_failed)
-                                            pending_wal_writes = 0u64
-                                        }
-                                        let scmd = resp_span_cmd_materialize(rview, sview, sc)
-                                        match rx_parse_clusterscan_opts(scmd) {
-                                            .Ok(opts) => {
-                                                let rep = rx_exec_clusterscan_local_group(node, scmd, opts, now_ms, false)
-                                                c.write_buf.push_bytes(rep.view_of())
-                                            },
-                                            .Err(msg) => resp_write_error(mut c.write_buf, msg),
-                                        }
-                                        if rx_client_pending_write(c) > MAX_CONN_WRITE_BUF {
-                                            alive = false
-                                            break
-                                        }
-                                        continue
                                     }
                                     if sc.arg_count == 1u64 && op_slice.len() == 5u64 && cmd_eq_ascii(op_slice, "RESET") {
                                         node.on_client_disconnect_state(cid)
@@ -515,7 +644,7 @@ priv fn rx_run_standalone_poll(
                                             continue
                                         }
                                         if sc.arg_count == 1u64
-                                            && pending_wal_writes == 0u64
+                                            && c.pending_wal_writes == 0u64
                                             && node.metrics.slowlog_threshold_us > 0u64
                                             && node.multi_queues.is_empty()
                                         {
@@ -532,41 +661,36 @@ priv fn rx_run_standalone_poll(
                                             continue
                                         }
                                     }
-                                    if pending_wal_writes > 0u64 && !rx_is_batchable_write_op(op_slice) {
-                                        rx_standalone_flush_wal(mut wal, mut node, mut c, mut vsr_effects, mut completed, mut other_replies, now_ms, sync_watch)
-                                        pending_wal_writes = 0u64
-                                    }
-                                    if sc.arg_count >= 2u64 && op_slice.len() == 3u64 && cmd_eq_ascii(op_slice, "ACL") {
-                                        let s1 = sview[sc.arg_offset + 1u64]
-                                        if cmd_eq_ascii(rview[s1.start..s1.end], "LOAD") {
-                                            let rep = rx_exec_acl_load(mut node, sc.arg_count)
-                                            fast_conn_ok = (!node.acl_is_auth_required() || c.authed)
-                                                && node.acl_epoch() <= 1u64
-                                                && c.authed_user == "default"
-                                            c.write_buf.push_bytes(rep.view_of())
-                                            if rx_client_pending_write(c) > MAX_CONN_WRITE_BUF {
-                                                alive = false
-                                                break
-                                            }
-                                            continue
-                                        }
-                                    }
                                     let is_quit = sc.arg_count >= 1u64 && cmd_eq_ascii(op_slice, "QUIT")
                                     let r3 = c.resp3
-                                    if !wal.enabled && !vsr_effects.is_empty() {
+                                    if !bg.wal_client.enabled && !vsr_effects.is_empty() {
                                         vsr_effects.clear()
                                     }
                                     let t0 = if time_per_cmd { std.sys.Clock.now() } else { 0u64 }
-                                    let outc = node.exec_slice(
-                                        cid,
-                                        r3,
-                                        rview,
-                                        sview,
-                                        sc,
-                                        now_ms,
-                                        mut c.write_buf,
-                                        mut vsr_effects,
-                                    )
+                                    let outc = if c.pending_wal_writes > 0u64 {
+                                        tmp_rep.clear()
+                                        node.exec_slice(
+                                            cid,
+                                            r3,
+                                            rview,
+                                            sview,
+                                            sc,
+                                            now_ms,
+                                            mut tmp_rep,
+                                            mut vsr_effects,
+                                        )
+                                    } else {
+                                        node.exec_slice(
+                                            cid,
+                                            r3,
+                                            rview,
+                                            sview,
+                                            sc,
+                                            now_ms,
+                                            mut c.write_buf,
+                                            mut vsr_effects,
+                                        )
+                                    }
                                     if fast_conn_ok && node.acl_epoch() > 1u64 {
                                         fast_conn_ok = false
                                     }
@@ -577,10 +701,8 @@ priv fn rx_run_standalone_poll(
                                     }
                                     match outc {
                                         .Replied => {
-                                            if pending_wal_writes > 0u64 {
-                                                // A write errored synchronously after prior pending writes — flush in order.
-                                                rx_standalone_flush_wal(mut wal, mut node, mut c, mut vsr_effects, mut completed, mut other_replies, now_ms, sync_watch)
-                                                pending_wal_writes = 0u64
+                                            if c.pending_wal_writes > 0u64 && !tmp_rep.is_empty() {
+                                                c.deferred_reply_tail.push_bytes(tmp_rep.view_of())
                                             }
                                         },
                                         .SwitchProtocol { resp3 } => {
@@ -599,13 +721,9 @@ priv fn rx_run_standalone_poll(
                                             }
                                         },
                                         .PendingReplication { .. } => {
-                                            pending_wal_writes += 1u64
+                                            c.pending_wal_writes += 1u64
                                         },
                                         .Blocked => {
-                                            if pending_wal_writes > 0u64 {
-                                                rx_standalone_flush_wal(mut wal, mut node, mut c, mut vsr_effects, mut completed, mut other_replies, now_ms, sync_watch)
-                                                pending_wal_writes = 0u64
-                                            }
                                             c.is_blocked = true
                                         },
                                         .ProxyTo { .. } => {},
@@ -630,18 +748,13 @@ priv fn rx_run_standalone_poll(
                                         }
                                     }
                                 }
-                                if wal.enabled && (!vsr_effects.is_empty() || pending_wal_writes > 0u64) {
-                                    rx_standalone_flush_wal(mut wal, mut node, mut c, mut vsr_effects, mut completed, mut other_replies, now_ms, sync_watch)
-                                    let _ = rx_wal_check_io_err(mut wal, mut wal_io_failed)
-                                    pending_wal_writes = 0u64
-                                }
-                                rx_wal_flush_save_and_gc(mut wal, mut node, now_ms)
+                                rx_standalone_enqueue_save_snaps(mut bg.snap_mgr, mut node, bg.wal_client)
                                 if consumed >= rbuf.len() {
                                     rbuf.clear()
                                 } else if consumed > 0u64 {
                                     rbuf.consume(consumed)
                                 }
-                                if alive && !c.closing && needs_fallback && !rbuf.is_empty() {
+                                if alive && !c.closing && c.closing_err_tail.is_empty() && needs_fallback && !rbuf.is_empty() {
                                     cmd_batch.clear()
                                     let fb = try parse_commands_detailed(rbuf.view_of(), mut cmd_batch)
                                     match fb {
@@ -652,10 +765,8 @@ priv fn rx_run_standalone_poll(
                                                 rbuf.consume(fb_consumed)
                                             }
                                             for ci in 0u64..cmd_batch.len() {
-                                                if c.is_blocked {
-                                                    if c.queued_cmds.len() < RX_CLUSTER_MAX_PENDING_CMDS {
-                                                        c.queued_cmds.push_back(cmd_batch[ci].clone())
-                                                    }
+                                                if c.is_blocked || c.pending_bg_ops > 0u64 || !c.deferred_reply_tail.is_empty() || !c.queued_cmds.is_empty() {
+                                                    c.queued_cmds.push_back(cmd_batch[ci].clone())
                                                     continue
                                                 }
                                                 let op_slice = if !cmd_batch[ci].args.is_empty() {
@@ -663,82 +774,42 @@ priv fn rx_run_standalone_poll(
                                                 } else {
                                                     b""
                                                 }
+                                                if c.pending_wal_writes > 0u64 && !rx_is_batchable_write_op(op_slice) {
+                                                    c.queued_cmds.push_back(cmd_batch[ci].clone())
+                                                    continue
+                                                }
                                                 tmp_auth.clear()
                                                 if rx_check_auth_cmd(mut node, mut c.authed, mut c.authed_user, mut c.acl_epoch, mut c.resp3, cmd_batch[ci], mut tmp_auth) == RxAuthAction.Handled {
-                                                    if pending_wal_writes > 0u64 {
-                                                        rx_standalone_flush_wal(mut wal, mut node, mut c, mut vsr_effects, mut completed, mut other_replies, now_ms, sync_watch)
-                                                        let _ = rx_wal_check_io_err(mut wal, mut wal_io_failed)
-                                                        pending_wal_writes = 0u64
+                                                    if c.pending_wal_writes > 0u64 {
+                                                        c.deferred_reply_tail.push_bytes(tmp_auth.view_of())
+                                                    } else {
+                                                        c.write_buf.push_bytes(tmp_auth.view_of())
                                                     }
-                                                    c.write_buf.push_bytes(tmp_auth.view_of())
                                                     if rx_client_pending_write(c) > MAX_CONN_WRITE_BUF {
                                                         alive = false
                                                         break
                                                     }
                                                     continue
                                                 }
-                                                if rx_wal_check_io_err(mut wal, mut wal_io_failed) && node.is_write_command(cmd_batch[ci]) {
-                                                    c.write_buf.push_str(RX_MISCONF_WIRE)
+                                                if rx_wal_client_check_io_err(mut bg.wal_client, mut bg.wal_io_failed) && node.is_write_command(cmd_batch[ci]) {
+                                                    if c.pending_wal_writes > 0u64 {
+                                                        c.deferred_reply_tail.push_str(RX_MISCONF_WIRE)
+                                                    } else {
+                                                        c.write_buf.push_str(RX_MISCONF_WIRE)
+                                                    }
                                                     continue
                                                 }
-                                                if wal_io_failed
-                                                    && cmd_batch[ci].args.len() >= 2u64
-                                                    && cmd_eq_ascii(op_slice, "CLUSTER")
-                                                    && cmd_eq_ascii(cmd_batch[ci].args[1u64].view_of(), "READY")
-                                                {
-                                                    resp_write_error(mut c.write_buf, "ERR NOTREADY")
+                                                if bg.wal_client.enabled && rx_wal_client_is_backlog_full(bg.wal_client) && node.is_write_command(cmd_batch[ci]) {
+                                                    if c.pending_wal_writes > 0u64 {
+                                                        c.deferred_reply_tail.push_str("-ERR BUSY WAL flush backlog full, retry\r\n")
+                                                    } else {
+                                                        c.write_buf.push_str("-ERR BUSY WAL flush backlog full, retry\r\n")
+                                                    }
                                                     continue
                                                 }
-                                                if (cmd_batch[ci].args.len() >= 2u64
-                                                    && cmd_eq_ascii(op_slice, "BGSAVE")
-                                                    && (cmd_eq_ascii(cmd_batch[ci].args[1u64].view_of(), "S3")
-                                                        || cmd_eq_ascii(cmd_batch[ci].args[1u64].view_of(), "RDB")))
-                                                    || (cmd_batch[ci].args.len() == 2u64 && cmd_eq_ascii(op_slice, "RDBLOAD"))
+                                                if c.pending_wal_writes == 0u64
+                                                    && rx_standalone_try_special_cmd(mut bg, mut node, mut c, cid, cmd_batch[ci], s3_job_ch, mut vsr_effects, now_ms)
                                                 {
-                                                    if pending_wal_writes > 0u64 {
-                                                        rx_standalone_flush_wal(mut wal, mut node, mut c, mut vsr_effects, mut completed, mut other_replies, now_ms, sync_watch)
-                                                        let _ = rx_wal_check_io_err(mut wal, mut wal_io_failed)
-                                                        pending_wal_writes = 0u64
-                                                    }
-                                                    if rx_try_handle_bgsave_s3(
-                                                        cmd_batch[ci],
-                                                        mut wal,
-                                                        mut node,
-                                                        limits.s3,
-                                                        limits.cluster_id,
-                                                        mut last_snap_op,
-                                                        mut last_s3_snap_op,
-                                                        mut s3_last_backup_ts,
-                                                        mut s3_backup_errors,
-                                                        mut wal_io_failed,
-                                                        now_ms,
-                                                        mut vsr_effects,
-                                                    ) is .Some(rep) {
-                                                        if wal.enabled && !vsr_effects.is_empty() {
-                                                            rx_standalone_flush_wal(mut wal, mut node, mut c, mut vsr_effects, mut completed, mut other_replies, now_ms, sync_watch)
-                                                            let _ = rx_wal_check_io_err(mut wal, mut wal_io_failed)
-                                                        }
-                                                        c.write_buf.push_bytes(rep.view_of())
-                                                        if rx_client_pending_write(c) > MAX_CONN_WRITE_BUF {
-                                                            alive = false
-                                                            break
-                                                        }
-                                                        continue
-                                                    }
-                                                }
-                                                if !op_slice.is_empty() && cmd_eq_ascii(op_slice, "CLUSTERSCAN") {
-                                                    if pending_wal_writes > 0u64 {
-                                                        rx_standalone_flush_wal(mut wal, mut node, mut c, mut vsr_effects, mut completed, mut other_replies, now_ms, sync_watch)
-                                                        let _ = rx_wal_check_io_err(mut wal, mut wal_io_failed)
-                                                        pending_wal_writes = 0u64
-                                                    }
-                                                    match rx_parse_clusterscan_opts(cmd_batch[ci]) {
-                                                        .Ok(opts) => {
-                                                            let rep = rx_exec_clusterscan_local_group(node, cmd_batch[ci], opts, now_ms, false)
-                                                            c.write_buf.push_bytes(rep.view_of())
-                                                        },
-                                                        .Err(msg) => resp_write_error(mut c.write_buf, msg),
-                                                    }
                                                     if rx_client_pending_write(c) > MAX_CONN_WRITE_BUF {
                                                         alive = false
                                                         break
@@ -758,38 +829,41 @@ priv fn rx_run_standalone_poll(
                                                         continue
                                                     }
                                                 }
-                                                if pending_wal_writes > 0u64 && !rx_is_batchable_write_op(op_slice) {
-                                                    rx_standalone_flush_wal(mut wal, mut node, mut c, mut vsr_effects, mut completed, mut other_replies, now_ms, sync_watch)
-                                                    pending_wal_writes = 0u64
-                                                }
-                                                if rx_is_acl_load_cmd(cmd_batch[ci]) {
-                                                    let rep = rx_exec_acl_load(mut node, cmd_batch[ci].args.len())
-                                                    c.write_buf.push_bytes(rep.view_of())
-                                                    if rx_client_pending_write(c) > MAX_CONN_WRITE_BUF {
-                                                        alive = false
-                                                        break
-                                                    }
-                                                    continue
-                                                }
                                                 let is_quit = rx_is_quit_cmd(cmd_batch[ci])
                                                 let r3 = c.resp3
-                                                if !wal.enabled {
+                                                if !bg.wal_client.enabled {
                                                     vsr_effects.clear()
                                                 }
                                                 let t0 = std.sys.Clock.now()
-                                                let outc = node.exec_command(
-                                                    cid,
-                                                    r3,
-                                                    cmd_batch[ci],
-                                                    now_ms,
-                                                    mut c.write_buf,
-                                                    mut vsr_effects,
-                                                )
+                                                let outc = if c.pending_wal_writes > 0u64 {
+                                                    tmp_rep.clear()
+                                                    node.exec_command(
+                                                        cid,
+                                                        r3,
+                                                        cmd_batch[ci],
+                                                        now_ms,
+                                                        mut tmp_rep,
+                                                        mut vsr_effects,
+                                                    )
+                                                } else {
+                                                    node.exec_command(
+                                                        cid,
+                                                        r3,
+                                                        cmd_batch[ci],
+                                                        now_ms,
+                                                        mut c.write_buf,
+                                                        mut vsr_effects,
+                                                    )
+                                                }
                                                 let t1 = std.sys.Clock.now()
                                                 let dur_us: u64 = if t1 > t0 { (t1 - t0) / 1_000u64 } else { 0u64 }
                                                 node.metrics.record_duration_us(op_slice, dur_us, now_ms, cmd_batch[ci].args.view_of())
                                                 match outc {
-                                                    .Replied => {},
+                                                    .Replied => {
+                                                        if c.pending_wal_writes > 0u64 && !tmp_rep.is_empty() {
+                                                            c.deferred_reply_tail.push_bytes(tmp_rep.view_of())
+                                                        }
+                                                    },
                                                     .SwitchProtocol { resp3 } => {
                                                         c.resp3 = resp3
                                                     },
@@ -806,13 +880,9 @@ priv fn rx_run_standalone_poll(
                                                         }
                                                     },
                                                     .PendingReplication { .. } => {
-                                                        pending_wal_writes += 1u64
+                                                        c.pending_wal_writes += 1u64
                                                     },
                                                     .Blocked => {
-                                                        if pending_wal_writes > 0u64 {
-                                                            rx_standalone_flush_wal(mut wal, mut node, mut c, mut vsr_effects, mut completed, mut other_replies, now_ms, sync_watch)
-                                                            pending_wal_writes = 0u64
-                                                        }
                                                         c.is_blocked = true
                                                     },
                                                     .ProxyTo { .. } => {},
@@ -826,32 +896,46 @@ priv fn rx_run_standalone_poll(
                                                     break
                                                 }
                                             }
-                                            if wal.enabled && (!vsr_effects.is_empty() || pending_wal_writes > 0u64) {
-                                                rx_standalone_flush_wal(mut wal, mut node, mut c, mut vsr_effects, mut completed, mut other_replies, now_ms, sync_watch)
-                                                let _ = rx_wal_check_io_err(mut wal, mut wal_io_failed)
-                                            }
-                                            rx_wal_flush_save_and_gc(mut wal, mut node, now_ms)
+                                            rx_standalone_enqueue_save_snaps(mut bg.snap_mgr, mut node, bg.wal_client)
                                             cmd_batch.clear()
                                         },
                                         .Err(perr) => {
-                                            resp_write_parse_error(perr, mut c.write_buf)
-                                            c.closing = true
+                                            if c.pending_wal_writes > 0u64 || c.pending_bg_ops > 0u64 || !c.queued_cmds.is_empty() {
+                                                resp_write_parse_error(perr, mut c.closing_err_tail)
+                                                rbuf.clear()
+                                            } else {
+                                                resp_write_parse_error(perr, mut c.write_buf)
+                                                rbuf.clear()
+                                                c.closing = true
+                                            }
                                         },
                                     }
                                 }
                                 let read_cap_post = rx_effective_read_cap(node.acl_is_auth_required(), c.authed)
-                                if alive && !c.closing && rbuf.len() >= read_cap_post {
-                                    if rx_client_pending_write(c) < MAX_CONN_WRITE_BUF {
-                                        resp_write_error(mut c.write_buf, "ERR max query buffer exceeded")
+                                if alive && !c.closing && c.closing_err_tail.is_empty() && rbuf.len() >= read_cap_post {
+                                    if c.pending_wal_writes > 0u64 || c.pending_bg_ops > 0u64 || !c.queued_cmds.is_empty() {
+                                        if rx_client_pending_write(c) < MAX_CONN_WRITE_BUF {
+                                            resp_write_error(mut c.closing_err_tail, "ERR max query buffer exceeded")
+                                        }
+                                        rbuf.clear()
+                                    } else {
+                                        if rx_client_pending_write(c) < MAX_CONN_WRITE_BUF {
+                                            resp_write_error(mut c.write_buf, "ERR max query buffer exceeded")
+                                        }
+                                        rbuf.clear()
+                                        c.closing = true
                                     }
-                                    rbuf.clear()
-                                    c.closing = true
                                 }
                             },
                             .Err(perr) => {
-                                resp_write_parse_error(perr, mut c.write_buf)
-                                rbuf.clear()
-                                c.closing = true
+                                if c.pending_wal_writes > 0u64 || c.pending_bg_ops > 0u64 || !c.queued_cmds.is_empty() {
+                                    resp_write_parse_error(perr, mut c.closing_err_tail)
+                                    rbuf.clear()
+                                } else {
+                                    resp_write_parse_error(perr, mut c.write_buf)
+                                    rbuf.clear()
+                                    c.closing = true
+                                }
                             },
                         }
                         c.read_buf = move rbuf
@@ -871,14 +955,14 @@ priv fn rx_run_standalone_poll(
                 if alive && rx_client_pending_write(c) > MAX_CONN_WRITE_BUF {
                     alive = false
                 }
-                if alive && c.closing && rx_client_pending_write(c) == 0u64 {
+                if alive && c.closing && rx_client_pending_write(c) == 0u64 && c.pending_wal_writes == 0u64 && c.pending_bg_ops == 0u64 {
                     alive = false
                 }
 
                 if alive {
                     let has_w = rx_client_pending_write(c) > 0u64 || c.tls_want_write
                     let read_cap = rx_effective_read_cap(node.acl_is_auth_required(), c.authed)
-                    let can_r = (!c.closing && c.read_buf.len() < read_cap && c.queued_cmds.len() < RX_CLUSTER_MAX_PENDING_CMDS) || c.tls_want_read
+                    let can_r = (!c.closing && c.closing_err_tail.is_empty() && c.read_buf.len() < read_cap && c.queued_cmds.len() < RX_CLUSTER_MAX_PENDING_CMDS) || c.tls_want_read
                     let cur_wm = c.watched_mask
                     let (ok, wm) = rx_sync_poll_watch(mut poll, cfd, RX_TOK_CLIENT | cid, cur_wm, can_r, has_w)
                     if ok {
@@ -899,43 +983,15 @@ priv fn rx_run_standalone_poll(
                     node.on_client_disconnect_state(cid)
                 }
 
-                if !other_replies.is_empty() {
-                    let extras = std.mem.take(mut other_replies)
-                    for rep in move extras {
-                        rx_standalone_poll_deliver_bytes(
-                            mut poll,
-                            mut node,
-                            mut clients,
-                            rep.conn_id,
-                            rep.bytes.view_of(),
-                            false,
-                            mut wal,
-                            mut wal_io_failed,
-                            mut vsr_effects,
-                            mut completed,
-                            mut other_replies,
-                            mut tmp_auth,
-                            mut draining,
-                            mut drain_start_ms,
-                            mut drain_deadline_ms,
-                            listen_raw,
-                            metrics_listen_raw,
-                            now_ms,
-                            sync_watch,
-                        )
-                    }
-                }
                 rx_standalone_poll_drain_push_and_async(
                     mut poll,
                     mut node,
                     mut clients,
                     mut ps_deliveries,
                     mut async_reps,
-                    mut wal,
-                    mut wal_io_failed,
+                    mut bg,
+                    s3_job_ch,
                     mut vsr_effects,
-                    mut completed,
-                    mut other_replies,
                     mut tmp_auth,
                     mut draining,
                     mut drain_start_ms,
@@ -943,8 +999,30 @@ priv fn rx_run_standalone_poll(
                     listen_raw,
                     metrics_listen_raw,
                     now_ms,
-                    sync_watch,
                 )
+            }
+        }
+
+        // Cross-socket per-tick group commit: stage & flush all pending WAL ops and RDB jobs ONCE per poll batch.
+        rx_standalone_enqueue_save_snaps(mut bg.snap_mgr, mut node, bg.wal_client)
+        rx_standalone_stage_and_flush_wal(
+            mut bg.wal_client,
+            node,
+            mut bg.pending_disk_jobs,
+            mut vsr_effects,
+            disk_job_ch,
+            now_ms,
+            false,
+        )
+        if bg.wal_client.needs_full_resync_on_recover && !bg.wal_io_failed {
+            if rx_wal_client_handle_pending_resync(
+                mut bg.wal_client,
+                mut bg.snap_mgr,
+                mut node,
+                mut bg.pending_disk_jobs,
+                now_ms,
+            ) {
+                rx_flush_disk_jobs_only(mut bg.pending_disk_jobs, mut bg.wal_client, disk_job_ch)
             }
         }
 
@@ -957,7 +1035,7 @@ priv fn rx_run_standalone_poll(
             node.reactor_tick_lag_ms = tick_lag_ms
             let shed_elastic: bool = cfg.tick_lag_shed_ms > 0u64 && tick_lag_ms >= cfg.tick_lag_shed_ms
             last_tick_ms = now_ms
-            rx_sync_disk_stall_latch(mut wal, mut node, stall_state, sync_watch)
+            rx_sync_disk_stall_latch_client(mut bg.wal_client, mut node, stall_state, sync_watch)
             vsr_effects.clear()
             completed.clear()
             if shed_elastic {
@@ -975,11 +1053,11 @@ priv fn rx_run_standalone_poll(
                         rep.conn_id,
                         rep.bytes.view_of(),
                         true,
-                        mut wal,
-                        mut wal_io_failed,
+                        false,
+                        false,
+                        mut bg,
+                        s3_job_ch,
                         mut vsr_effects,
-                        mut completed,
-                        mut other_replies,
                         mut tmp_auth,
                         mut draining,
                         mut drain_start_ms,
@@ -987,7 +1065,6 @@ priv fn rx_run_standalone_poll(
                         listen_raw,
                         metrics_listen_raw,
                         now_ms,
-                        sync_watch,
                     )
                 }
             }
@@ -997,11 +1074,9 @@ priv fn rx_run_standalone_poll(
                 mut clients,
                 mut ps_deliveries,
                 mut async_reps,
-                mut wal,
-                mut wal_io_failed,
+                mut bg,
+                s3_job_ch,
                 mut vsr_effects,
-                mut completed,
-                mut other_replies,
                 mut tmp_auth,
                 mut draining,
                 mut drain_start_ms,
@@ -1009,7 +1084,6 @@ priv fn rx_run_standalone_poll(
                 listen_raw,
                 metrics_listen_raw,
                 now_ms,
-                sync_watch,
             )
             rx_metrics_poll_sweep(mut poll, mut metrics_conns, now_ms)
             if limits.cgroup_memory_limit_bytes > 0u64 && now_ms >= last_cgroup_ms + RX_TELEMETRY_INTERVAL_MS {
@@ -1031,6 +1105,8 @@ priv fn rx_run_standalone_poll(
                     let timed_out = match clients.get_view(cid) {
                         .Some(cv) => {
                             !cv.is_blocked
+                                && cv.pending_wal_writes == 0u64
+                                && cv.pending_bg_ops == 0u64
                                 && !node.pubsub.is_subscribed(cid)
                                 && now_ms >= cv.last_active_ms + idle_timeout_ms
                         },
@@ -1048,70 +1124,92 @@ priv fn rx_run_standalone_poll(
                     }
                 }
             }
-            rx_wal_flush_save_and_gc(mut wal, mut node, now_ms)
-            if wal.enabled && wal.durability == DurabilityMode.QuorumRamWalAsync && wal.has_pending() {
-                match try wal.flush_sync_tracked(sync_watch) {
-                    .Ok(_) => {},
-                    .Err(e) => std.sys.Stdio.eprintln("solen: async WAL tick sync failed: $e"),
-                }
-            }
-            if wal.enabled {
+            rx_standalone_enqueue_save_snaps(mut bg.snap_mgr, mut node, bg.wal_client)
+            if bg.wal_client.enabled {
                 if node.take_admin_sync_payload() is .Some(apair) {
-                    let _ = wal_persist_admin_state(wal.wal_dir, apair.1.view_of())
+                    let req_id = bg.next_disk_req_id
+                    bg.next_disk_req_id += 1u64
+                    bg.pending_disk_jobs.push(RxDiskJob.AdminStateWrite {
+                        req_id,
+                        ack_inbound_id: .None,
+                        ack_peer_node: .None,
+                        admin_epoch: node.admin_epoch,
+                        wal_dir: bg.wal_client.wal_dir.clone(),
+                        bytes: move apair.1,
+                    })
+                }
+                if now_ms >= bg.wal_client.last_free_probe_ms + RX_FREE_PROBE_INTERVAL_MS {
+                    bg.wal_client.last_free_probe_ms = now_ms
+                    bg.pending_disk_jobs.push(RxDiskJob.ProbeFreeBytes)
                 }
             }
-            let _ = rx_wal_check_io_err(mut wal, mut wal_io_failed)
-            if (wal_io_failed || wal.is_disk_stalled()) && now_ms >= last_wal_recovery_ms + RX_WAL_RECOVERY_INTERVAL_MS {
+            let _ = rx_wal_client_check_io_err(mut bg.wal_client, mut bg.wal_io_failed)
+            if bg.wal_client.enabled
+                && (bg.wal_io_failed || bg.wal_client.disk_stalled)
+                && !bg.wal_client.auto_recover_in_flight
+                && now_ms >= last_wal_recovery_ms + RX_WAL_RECOVERY_INTERVAL_MS
+            {
                 last_wal_recovery_ms = now_ms
-                vsr_effects.clear()
-                completed.clear()
-                let _ = rx_wal_try_auto_recover(
-                    mut wal,
-                    mut node,
-                    mut wal_io_failed,
-                    limits.wal_ballast_bytes,
-                    sync_watch,
-                    stall_state,
-                    now_ms,
-                    mut vsr_effects,
-                    mut completed,
-                )
-                if !completed.is_empty() {
-                    let rec_reps = std.mem.take(mut completed)
-                    for rep in move rec_reps {
-                        rx_standalone_poll_deliver_bytes(
-                            mut poll,
-                            mut node,
-                            mut clients,
-                            rep.conn_id,
-                            rep.bytes.view_of(),
-                            true,
-                            mut wal,
-                            mut wal_io_failed,
-                            mut vsr_effects,
-                            mut completed,
-                            mut other_replies,
-                            mut tmp_auth,
-                            mut draining,
-                            mut drain_start_ms,
-                            mut drain_deadline_ms,
-                            listen_raw,
-                            metrics_listen_raw,
-                            now_ms,
-                            sync_watch,
-                        )
+                bg.wal_client.auto_recover_in_flight = true
+                let meta_snap = wal_capture_meta_snapshot(node)
+                bg.pending_disk_jobs.push(RxDiskJob.AutoRecover {
+                    ballast_bytes: limits.wal_ballast_bytes,
+                    meta_snap: move meta_snap,
+                    captured_view_cfg_epoch: bg.wal_client.view_cfg_epoch,
+                })
+            }
+            if bg.wal_client.enabled
+                && !bg.wal_io_failed
+                && rx_periodic_due(now_ms, last_periodic_snap_ms, limits.snapshot_interval_secs, shed_elastic)
+            {
+                last_periodic_snap_ms = now_ms
+                for g in 0u64..node.vsr_node.groups.len() {
+                    if !node.owns_group(g) || node.vsr_node.groups[g].retired {
+                        continue
                     }
-                    rx_standalone_poll_drain_push_and_async(
+                    let cop = node.vsr_node.groups[g].commit_op
+                    let prev = if g < bg.last_snap_op.len() { bg.last_snap_op[g] } else { 0u64 }
+                    if cop > prev {
+                        rx_snap_mgr_enqueue(mut bg.snap_mgr, g.to_u16(), true, false)
+                    }
+                }
+            }
+            if bg.wal_client.enabled && !bg.wal_io_failed {
+                let _ = rx_wal_client_handle_pending_resync(
+                    mut bg.wal_client,
+                    mut bg.snap_mgr,
+                    mut node,
+                    mut bg.pending_disk_jobs,
+                    now_ms,
+                )
+                let ignored_rel: Vec<vsr.Effect> = []
+                rx_wal_client_ensure_recovery_snaps_queued(
+                    mut bg.wal_client,
+                    mut bg.snap_mgr,
+                    node,
+                    mut ignored_rel,
+                )
+            }
+            if !shed_elastic
+                || bg.snap_mgr.active.is_some()
+                || !bg.wal_client.recovery_snap_pending_groups.is_empty()
+            {
+                rx_snap_mgr_tick(
+                    mut bg.snap_mgr,
+                    mut bg.wal_client,
+                    mut node,
+                    mut bg.pending_disk_jobs,
+                    now_ms,
+                )
+                if rx_wal_client_check_io_err(mut bg.wal_client, mut bg.wal_io_failed) {
+                    rx_standalone_finish_save_waiters(
                         mut poll,
                         mut node,
                         mut clients,
-                        mut ps_deliveries,
-                        mut async_reps,
-                        mut wal,
-                        mut wal_io_failed,
+                        mut bg,
+                        s3_job_ch,
+                        false,
                         mut vsr_effects,
-                        mut completed,
-                        mut other_replies,
                         mut tmp_auth,
                         mut draining,
                         mut drain_start_ms,
@@ -1119,67 +1217,59 @@ priv fn rx_run_standalone_poll(
                         listen_raw,
                         metrics_listen_raw,
                         now_ms,
-                        sync_watch,
                     )
                 }
             }
-            if wal.enabled
-                && !wal_io_failed
-                && rx_periodic_due(now_ms, last_periodic_snap_ms, limits.snapshot_interval_secs, shed_elastic)
-            {
-                last_periodic_snap_ms = now_ms
-                let any_snapped: bool = false
-                for g in 0u64..node.vsr_node.groups.len() {
-                    if !node.owns_group(g) || node.vsr_node.groups[g].retired {
-                        continue
-                    }
-                    let cop = node.vsr_node.groups[g].commit_op
-                    let prev = if g < last_snap_op.len() { last_snap_op[g] } else { 0u64 }
-                    if cop > prev {
-                        match try rx_wal_persist_group_snapshot_v3_no_meta(mut wal, mut node, g.to_u16(), now_ms) {
-                            .Ok(_) => {
-                                if g < last_snap_op.len() {
-                                    last_snap_op[g] = cop
-                                }
-                                any_snapped = true
-                            },
-                            .Err(e) => {
-                                std.sys.Stdio.eprintln("solen: periodic v3 snapshot failed for group $g: $e")
-                                let _ = rx_wal_check_io_err(mut wal, mut wal_io_failed)
-                                break
-                            },
-                        }
-                    }
-                }
-                if any_snapped {
-                    match try wal.persist_meta(node) {
-                        .Ok(_) => rx_wal_gc_for_node(mut wal, node),
-                        .Err(e) => {
-                            std.sys.Stdio.eprintln("solen: periodic v3 superblock persist failed: $e")
-                            let _ = rx_wal_check_io_err(mut wal, mut wal_io_failed)
-                        },
-                    }
-                }
+            if !bg.save_waiters.is_empty() && rx_snap_mgr_is_idle(bg.snap_mgr) {
+                rx_standalone_finish_save_waiters(
+                    mut poll,
+                    mut node,
+                    mut clients,
+                    mut bg,
+                    s3_job_ch,
+                    !bg.wal_client.io_failed,
+                    mut vsr_effects,
+                    mut tmp_auth,
+                    mut draining,
+                    mut drain_start_ms,
+                    mut drain_deadline_ms,
+                    listen_raw,
+                    metrics_listen_raw,
+                    now_ms,
+                )
             }
+            rx_standalone_stage_and_flush_wal(
+                mut bg.wal_client,
+                node,
+                mut bg.pending_disk_jobs,
+                mut vsr_effects,
+                disk_job_ch,
+                now_ms,
+                false,
+            )
             if limits.s3.enabled
-                && !wal_io_failed
+                && !bg.wal_io_failed
+                && !bg.s3_periodic_in_flight
                 && rx_periodic_due(now_ms, last_s3_backup_ms, limits.s3.interval_secs, shed_elastic)
             {
                 last_s3_backup_ms = now_ms
-                let _ = rx_s3_backup_owned_groups(
-                    mut wal,
+                if rx_standalone_prepare_s3_job(
+                    bg.wal_client,
                     mut node,
                     limits.s3,
                     limits.cluster_id,
-                    mut last_snap_op,
-                    mut last_s3_snap_op,
-                    mut s3_last_backup_ts,
-                    mut s3_backup_errors,
-                    mut wal_io_failed,
+                    mut bg.next_s3_job_id,
+                    bg.last_s3_snap_op.view_of(),
+                    mut bg.s3_backup_errors,
                     false,
                     true,
+                    true,
                     now_ms,
-                )
+                ) is .Ok(.Some(job)) {
+                    if std.sync.Channel.try_send(s3_job_ch, move job) is .Ok(_) {
+                        bg.s3_periodic_in_flight = true
+                    }
+                }
             }
             if client_tls_ctx.is_some() || !limits.acl_file.is_empty() || !limits.requirepass_file.is_empty() {
                 tls_reload_ticks += 1u64
@@ -1203,38 +1293,48 @@ priv fn rx_run_standalone_poll(
 
         if draining {
             let _ = drain_start_ms
-            let pending_writes: u64 = 0u64
+            let pending_writes: u64 = bg.rdb_waiters.len() + bg.rdbload_waiters.len() + bg.s3_explicit_waiters.len() + bg.save_waiters.len()
             let cids = clients.keys()
             for ci in 0u64..cids.len() {
                 if clients.get_view(cids[ci]) is .Some(cv) {
-                    pending_writes += rx_client_pending_write(cv)
+                    pending_writes += rx_client_pending_write(cv) + cv.pending_wal_writes + cv.pending_bg_ops
                 }
             }
-            if pending_writes == 0u64 && wal.enabled && wal.has_pending() {
-                match try wal.flush_sync_tracked(sync_watch) {
-                    .Ok(_) => {},
-                    .Err(e) => std.sys.Stdio.eprintln("solen: drain WAL flush failed: $e"),
-                }
+            if pending_writes == 0u64 && bg.wal_client.enabled {
+                rx_standalone_stage_and_flush_wal(
+                    mut bg.wal_client,
+                    node,
+                    mut bg.pending_disk_jobs,
+                    mut vsr_effects,
+                    disk_job_ch,
+                    now_ms,
+                    true,
+                )
             }
+            let wal_pending = rx_wal_client_has_pending_work(bg.wal_client) || rx_snap_mgr_disk_in_flight(bg.snap_mgr)
             if now_ms >= drain_deadline_ms
-                || (pending_writes == 0u64 && (!wal.enabled || !wal.has_pending()))
+                || (pending_writes == 0u64 && !wal_pending)
             {
                 break
             }
         }
         }
 
-        if wal.enabled {
-            match try wal.flush_sync_tracked(sync_watch) {
-                .Ok(_) => {},
-                .Err(_) => {},
-            }
-            match try wal.persist_meta(node) {
-                .Ok(_) => {},
-                .Err(_) => {},
-            }
-            wal.close()
-        }
+        rx_snap_mgr_abort_all(mut bg.snap_mgr, mut node)
+        let shut_ms = rx_clock_now_ms(clk)
+        rx_disk_shutdown_drain_and_send(
+            mut bg.wal_client,
+            mut bg.snap_mgr,
+            node,
+            mut bg.pending_disk_jobs,
+            disk_job_ch,
+            disk_done_ch,
+            shut_ms,
+        )
+        std.sync.Channel.close(disk_job_ch)
+        std.sync.Channel.close(s3_job_ch)
+        std.tasks.Task.join_ok(move disk_task)
+        std.tasks.Task.join_ok(move s3_task)
         rx_flag_set(wd_stop_flag)
         if move wd_task is .Some(wt) {
             std.tasks.Task.join_ok(move wt)
@@ -1251,6 +1351,13 @@ priv fn rx_run_standalone_poll(
     Shared.release_atomic(move wd_stop_flag)
     Shared.release_atomic(move stall_state)
     wal_sync_watch_release(move sync_watch)
+    Shared.release_atomic(move disk_free_bytes)
+    std.sync.Channel.release(move disk_done_ch)
+    std.sync.Channel.release(move disk_job_ch)
+    std.sync.Channel.release(move wal_init_ch)
+    std.sync.Channel.release(move s3_result_ch)
+    std.sync.Channel.release(move s3_job_ch)
+    std.sys.Waker.release(move disk_waker)
     for (_, mc) in move metrics_conns.into_entries() {
         std.sys.Poll.deregister(mut poll, mc.fd) ?? ()
         rx_close_fd(mc.fd)

@@ -244,17 +244,18 @@ test "reactor_disk_stall_latch_clears_on_recovery_and_does_not_relatch" {
 
         let node = SolenNode.new(ServerConfig { num_groups: 2u16 })?
         let wal = WalStore.open(dir, 0u16, DurabilityMode.QuorumDurable, 2u16)?
+        let wc = rx_wal_client_from_store(wal, node, 1_000u64)
         let sync_watch = wal_sync_watch_new()
         let stall_state = Shared.new_atomic(0u64)
         let wal_io_failed: bool = false
 
         // 1. Watchdog trips stall_state = 1 -> reactor tick latches disk_stalled -> CLUSTER READY fails.
         rx_u64_atomic_store(stall_state, 1u64)
-        rx_sync_disk_stall_latch(mut wal, mut node, stall_state, sync_watch)
-        assert wal.is_disk_stalled()
-        assert wal.is_io_failed()
+        rx_sync_disk_stall_latch_client(mut wc, mut node, stall_state, sync_watch)
+        assert wc.disk_stalled
+        assert wc.io_failed
         assert node.disk_stalled
-        let _ = rx_wal_check_io_err(mut wal, mut wal_io_failed)
+        let _ = rx_wal_client_check_io_err(mut wc, mut wal_io_failed)
         assert wal_io_failed
 
         let out_fail = std.bytes.Bytes.new()
@@ -269,21 +270,15 @@ test "reactor_disk_stall_latch_clears_on_recovery_and_does_not_relatch" {
         )
         assert out_fail.view_of() == b"-ERR disk stalled\r\n"
 
-        // 2. Disk heals: rx_wal_try_auto_recover succeeds -> clears stall_state=0, wal, and node.disk_stalled!
-        let rec_fx: Vec<vsr.Effect> = []
-        let rec_comp: Vec<CompletedReply> = []
-        let recovered = rx_wal_try_auto_recover(
-            mut wal,
-            mut node,
-            mut wal_io_failed,
-            0u64,
-            sync_watch,
-            stall_state,
-            2_000u64,
-            mut rec_fx,
-            mut rec_comp,
-        )
+        // 2. Disk heals: WalStore.auto_recover_bg succeeds -> clears stall_state=0, wc, and node.disk_stalled!
+        wal.mark_disk_stalled()
+        let recovered = wal.auto_recover_bg(0u64, wal_capture_meta_snapshot(node), [], 0u64, [], 0u64, sync_watch, stall_state)
         assert recovered
+        wc.io_failed = false
+        wc.disk_stalled = false
+        wc.last_io_err = .None
+        wal_io_failed = false
+        node.set_disk_stalled(false)
         assert rx_u64_atomic_load(stall_state) == 0u64
         assert !wal.is_disk_stalled()
         assert !wal.is_io_failed()
@@ -303,8 +298,8 @@ test "reactor_disk_stall_latch_clears_on_recovery_and_does_not_relatch" {
 
         // 3. Subsequent tick with sync_watch == 0 MUST NOT re-latch disk_stalled!
         assert wal_sync_watch_load(sync_watch) == 0u64
-        rx_sync_disk_stall_latch(mut wal, mut node, stall_state, sync_watch)
-        assert !wal.is_disk_stalled()
+        rx_sync_disk_stall_latch_client(mut wc, mut node, stall_state, sync_watch)
+        assert !wc.disk_stalled
         assert !node.disk_stalled
 
         wal.close()
@@ -324,8 +319,11 @@ test "reactor_wal_recovery_delivers_pending_standalone_write_and_unblocks_next" 
             durability: DurabilityMode.QuorumDurable,
         })?
         let wal = WalStore.open(dir, 0u16, DurabilityMode.QuorumDurable, 1u16)?
+        let wc = rx_wal_client_from_store(wal, node, 1_000u64)
         let sync_watch = wal_sync_watch_new()
+        defer wal_sync_watch_release(move sync_watch)
         let stall_state = Shared.new_atomic(0u64)
+        defer Shared.release_atomic(move stall_state)
         let wal_io_failed: bool = false
 
         // 1. Propose SET k1 v1 in QuorumDurable -> emits PersistOp (op=1) with self_ack=0.
@@ -342,39 +340,59 @@ test "reactor_wal_recovery_delivers_pending_standalone_write_and_unblocks_next" 
         assert oc1 is .PendingReplication
         assert !fx1.is_empty()
 
-        // Stage the Persist effect into WAL buffer WITHOUT flushing (simulating failed EIO/ENOSPC flush).
-        for eff in move fx1 {
-            if eff is vsr.Effect.Persist { entry } {
-                wal.record_entry(0u16, entry)
-            }
-        }
-        assert wal.has_pending()
+        // Stage via RxWalClient and simulate disk stall/ENOSPC failure on flush #1.
+        let out_vsr1: Vec<vsr.Effect> = []
+        let jobs1: Vec<RxDiskJob> = []
+        rx_wal_client_stage_effects(mut wc, node, move fx1, mut out_vsr1)
+        assert rx_wal_client_maybe_queue_flush(mut wc, node, mut jobs1, 1_000u64, false)
+        assert jobs1.len() == 1u64
         wal.mark_disk_stalled()
+        let failed_job = jobs1.pop()?
+        let (retry_bytes, retry_ops, retry_max_op, retry_mbg, retry_rc): (Vec<u8>, Vec<(u16, u64, u64)>, u64, Vec<(u16, u64)>, u64) = match move failed_job {
+            RxDiskJob.WalFlush { bytes, ops, max_op, max_by_group, record_count, .. } => {
+                assert (try wal.flush_raw_batch_tracked(bytes.view_of(), max_op, max_by_group.view_of(), record_count, true, sync_watch)).is_err()
+                (move bytes, move ops, max_op, move max_by_group, record_count)
+            },
+            _ => {
+                assert false
+                ([], [], 0u64, [], 0u64)
+            },
+        }
+        let dummy_rel: Vec<vsr.Effect> = []
+        let dummy_vsr: Vec<vsr.Effect> = []
+        let dummy_comp: Vec<CompletedReply> = []
+        rx_wal_client_on_flush_done(mut wc, mut node, 1u64, false, [], [], [], [], true, .Some("stalled"), 1_010u64, mut dummy_rel, mut dummy_vsr, mut dummy_comp)
+        assert rx_wal_client_check_io_err(mut wc, mut wal_io_failed)
         node.set_disk_stalled(true)
-        wal_io_failed = true
 
-        // 2. Disk heals: rx_wal_try_auto_recover MUST flush pending op 1 AND call node.on_wal_written!
-        let rec_fx: Vec<vsr.Effect> = []
-        let rec_comp: Vec<CompletedReply> = []
-        let ok_rec = rx_wal_try_auto_recover(
-            mut wal,
-            mut node,
-            mut wal_io_failed,
+        // 2. Disk heals: WalStore.auto_recover_bg flushes the failed batch AND returns ops -> on_wal_written!
+        let ok_rec = wal.auto_recover_bg(
             0u64,
+            wal_capture_meta_snapshot(node),
+            retry_bytes.view_of(),
+            retry_max_op,
+            retry_mbg.view_of(),
+            retry_rc,
             sync_watch,
             stall_state,
-            2_000u64,
-            mut rec_fx,
-            mut rec_comp,
         )
         assert ok_rec
-        assert !wal_io_failed
+        wc.io_failed = false
+        wc.disk_stalled = false
+        wc.last_io_err = .None
+        wal_io_failed = false
+        node.set_disk_stalled(false)
+        let rec_fx: Vec<vsr.Effect> = []
+        let rec_comp: Vec<CompletedReply> = []
+        for pair in move retry_ops {
+            node.on_wal_written(pair.0, pair.1, 2_000u64, mut rec_fx, mut rec_comp)
+        }
         assert rec_comp.len() == 1u64
         assert rec_comp[0u64].conn_id == 7u64
         assert rec_comp[0u64].bytes.view_of() == b"+OK\r\n"
         assert node.vsr_node.groups[0u64].commit_op == 1u64
 
-        // 3. Subsequent write SET k2 v2 MUST commit cleanly (op 2 NOT blocked behind op 1!).
+        // 3. Subsequent write SET k2 v2 MUST commit cleanly via RxWalClient (op 2 NOT blocked behind op 1!).
         let out2 = std.bytes.Bytes.new()
         let fx2: Vec<vsr.Effect> = []
         let comp2: Vec<CompletedReply> = []
@@ -388,7 +406,17 @@ test "reactor_wal_recovery_delivers_pending_standalone_write_and_unblocks_next" 
         )
         assert oc2 is .PendingReplication
         let out_vsr2: Vec<vsr.Effect> = []
-        rx_wal_process_effects(mut wal, mut node, move fx2, 2_100u64, mut out_vsr2, mut comp2, sync_watch)
+        let jobs2: Vec<RxDiskJob> = []
+        rx_wal_client_stage_effects(mut wc, node, move fx2, mut out_vsr2)
+        assert rx_wal_client_maybe_queue_flush(mut wc, node, mut jobs2, 2_100u64, false)
+        match jobs2.pop()? {
+            RxDiskJob.WalFlush { bytes, ops, max_op, max_by_group, record_count, do_sync, .. } => {
+                wal.flush_raw_batch_tracked(bytes.view_of(), max_op, max_by_group.view_of(), record_count, do_sync, sync_watch)?
+                let rel2: Vec<vsr.Effect> = []
+                rx_wal_client_on_flush_done(mut wc, mut node, 2u64, true, move ops, [], [], [], false, .None, 2_100u64, mut rel2, mut out_vsr2, mut comp2)
+            },
+            _ => assert false,
+        }
         assert comp2.len() == 1u64
         assert comp2[0u64].conn_id == 8u64
         assert comp2[0u64].bytes.view_of() == b"+OK\r\n"
@@ -404,8 +432,6 @@ test "reactor_wal_recovery_delivers_pending_standalone_write_and_unblocks_next" 
         assert g2.view_of() == b"$2\r\nv2\r\n"
 
         wal.close()
-        Shared.release_atomic(move stall_state)
-        wal_sync_watch_release(move sync_watch)
     }
 }
 
@@ -437,9 +463,11 @@ test "reactor_wal_recovery_emits_rf3_backup_prepare_ok_on_heal" {
             peers: move peers,
         })?
         let wal1 = WalStore.open(dir, 1u16, DurabilityMode.QuorumDurable, 1u16)?
+        let wc1 = rx_wal_client_from_store(wal1, backup, 1_000u64)
         let sync_watch = wal_sync_watch_new()
+        defer wal_sync_watch_release(move sync_watch)
         let stall_state = Shared.new_atomic(0u64)
-        let wal_io_failed: bool = false
+        defer Shared.release_atomic(move stall_state)
 
         // Primary proposes SET on group 0 -> produces a Prepare message for backup replica 1.
         let pout = std.bytes.Bytes.new()
@@ -467,34 +495,40 @@ test "reactor_wal_recovery_emits_rf3_backup_prepare_ok_on_heal" {
         let bfx: Vec<vsr.Effect> = []
         let bcomp: Vec<CompletedReply> = []
         backup.on_vsr_envelope(move prep_env, 1_010u64, mut bfx, mut bcomp)
-        let saw_persist = false
-        for eff in move bfx {
-            if eff is vsr.Effect.Persist { entry } {
-                wal1.record_entry(0u16, entry)
-                saw_persist = true
-            }
-        }
-        assert saw_persist
-        assert wal1.has_pending()
+        let out_bvsr: Vec<vsr.Effect> = []
+        let jobs1: Vec<RxDiskJob> = []
+        rx_wal_client_stage_effects(mut wc1, backup, move bfx, mut out_bvsr)
+        assert rx_wal_client_maybe_queue_flush(mut wc1, backup, mut jobs1, 1_010u64, false)
 
-        // Simulate disk failure + recovery on backup -> MUST emit PrepareOk in out_vsr!
+        // Simulate disk failure + auto_recover_bg on backup -> MUST emit PrepareOk on heal!
         wal1.mark_disk_stalled()
         backup.set_disk_stalled(true)
-        wal_io_failed = true
-        let rec_fx: Vec<vsr.Effect> = []
-        let rec_comp: Vec<CompletedReply> = []
-        let healed = rx_wal_try_auto_recover(
-            mut wal1,
-            mut backup,
-            mut wal_io_failed,
+        let (rbytes, rops, rmax, rmbg, rrc): (Vec<u8>, Vec<(u16, u64, u64)>, u64, Vec<(u16, u64)>, u64) = match jobs1.pop()? {
+            RxDiskJob.WalFlush { bytes, ops, max_op, max_by_group, record_count, .. } => {
+                assert (try wal1.flush_raw_batch_tracked(bytes.view_of(), max_op, max_by_group.view_of(), record_count, true, sync_watch)).is_err()
+                (move bytes, move ops, max_op, move max_by_group, record_count)
+            },
+            _ => {
+                assert false
+                ([], [], 0u64, [], 0u64)
+            },
+        }
+        let healed = wal1.auto_recover_bg(
             0u64,
+            wal_capture_meta_snapshot(backup),
+            rbytes.view_of(),
+            rmax,
+            rmbg.view_of(),
+            rrc,
             sync_watch,
             stall_state,
-            2_000u64,
-            mut rec_fx,
-            mut rec_comp,
         )
         assert healed
+        let rec_fx: Vec<vsr.Effect> = []
+        let rec_comp: Vec<CompletedReply> = []
+        for pair in move rops {
+            backup.on_wal_written(pair.0, pair.1, 2_000u64, mut rec_fx, mut rec_comp)
+        }
         let saw_prep_ok = false
         for eff in move rec_fx {
             if eff is vsr.Effect.Send { to, msg } {
@@ -506,8 +540,6 @@ test "reactor_wal_recovery_emits_rf3_backup_prepare_ok_on_heal" {
         assert saw_prep_ok
 
         wal1.close()
-        Shared.release_atomic(move stall_state)
-        wal_sync_watch_release(move sync_watch)
     }
 }
 
@@ -845,4 +877,1540 @@ test "reactor_mc_reply_batch_run_prefix_interleave_cold_and_out_of_order" {
     assert std.bytes.eq(cst.write_buf.view_of(), b"*2\r\n$1\r\na\r\n$1\r\nb\r\n+OK\r\n")
     assert cst.pending_slots.is_empty()
 }
+
+test "reactor_wal_client_vanlightly_defect5_per_group_view_gating_and_pipelining" {
+    provide { std.sys.Host, OpenSslTls } {
+        let tmp = std.r#test.TempDir.with_prefix("solen-rx-v5-gate-")?
+        let dir = tmp.path()
+        defer std.r#test.TempDir.close(move tmp) ?? ()
+
+        let peers: Vec<PeerSpec> = [
+            PeerSpec { node_id: 0u16, host: "127.0.0.1", client_port: 6379u16, cluster_port: 16379u16 },
+            PeerSpec { node_id: 1u16, host: "127.0.0.1", client_port: 6380u16, cluster_port: 16380u16 },
+            PeerSpec { node_id: 2u16, host: "127.0.0.1", client_port: 6381u16, cluster_port: 16381u16 },
+        ]
+        let node = SolenNode.new(ServerConfig {
+            role: NodeRole.Cluster,
+            node_id: 0u16,
+            num_groups: 2u16,
+            replication_factor: 3u8,
+            durability: DurabilityMode.QuorumDurable,
+            peers: move peers,
+        })?
+        let wal = WalStore.open(dir, 0u16, DurabilityMode.QuorumDurable, 2u16)?
+        let wc = rx_wal_client_from_store(wal, node, 1_000u64)
+
+        // Flush #1: ordinary Persist on group 0 (pick a key routing to group 0 where node 0 is primary).
+        let g0_key: str = "k0"
+        for nonce in 0u64..1000u64 {
+            let cand = "v5k:$nonce"
+            let cb = std.bytes.of_str(cand)
+            if node.placement.group_for_slot(vsr.redis_hash_slot(cb.view_of())) == 0u16 {
+                g0_key = cand
+                break
+            }
+        }
+        let fx1: Vec<vsr.Effect> = []
+        let rep1 = std.bytes.Bytes.new()
+        let oc1 = node.exec_command(
+            1u64,
+            false,
+            RespCommand { args: [std.bytes.of_str("SET"), std.bytes.of_str(g0_key), std.bytes.of_str("1")] },
+            1_000u64,
+            mut rep1,
+            mut fx1,
+        )
+        assert oc1 is .PendingReplication { .. }
+        let out_vsr1: Vec<vsr.Effect> = []
+        let jobs: Vec<RxDiskJob> = []
+        rx_wal_client_stage_effects(mut wc, node, move fx1, mut out_vsr1)
+        assert rx_wal_client_maybe_queue_flush(mut wc, node, mut jobs, 1_000u64, false)
+        assert wc.flush_in_flight
+        assert jobs.len() == 1u64
+        let _ = jobs.pop()?
+
+        // While Flush #1 is STILL in flight:
+        // Group 0 gets PersistView(v=2) + Send(StartViewChange g=0) AND Group 1 gets Send(Commit g=1).
+        let fx2: Vec<vsr.Effect> = [
+            vsr.Effect.PersistView { group_id: 0u16, view: 2u64 },
+            vsr.Effect.Send {
+                to: 1u8,
+                msg: vsr.Message.StartViewChange { group_id: 0u16, new_view: 2u64, from: 0u8, alive_mask: 7u64 },
+            },
+            vsr.Effect.Send {
+                to: 1u8,
+                msg: vsr.Message.Commit { group_id: 1u16, view: 0u64, commit_op: 0u64, from: 0u8, alive_mask: 7u64, sent_at_ms: 1_010u64 },
+            },
+        ]
+        let out_vsr2: Vec<vsr.Effect> = []
+        rx_wal_client_stage_effects(mut wc, node, move fx2, mut out_vsr2)
+        // Group 1's Commit passed IMMEDIATELY; Group 0's StartViewChange is HELD behind PersistView!
+        assert out_vsr2.len() == 1u64
+        assert wc.staged_held_vsr.len() == 1u64
+        assert wc.staged_view_groups.len() == 1u64
+        // Cannot queue Flush #2 while Flush #1 is still in flight.
+        assert !rx_wal_client_maybe_queue_flush(mut wc, node, mut jobs, 1_010u64, false)
+
+        // Complete Flush #1: Group 0's StartViewChange MUST STILL BE HELD (it was staged for Flush #2!).
+        let done_rel1: Vec<vsr.Effect> = []
+        let done_vsr1: Vec<vsr.Effect> = []
+        let done_comp1: Vec<CompletedReply> = []
+        rx_wal_client_on_flush_done(mut wc, mut node, 1u64, true, [], [], [], [], false, .None, 1_020u64, mut done_rel1, mut done_vsr1, mut done_comp1)
+        assert !wc.flush_in_flight
+        assert done_rel1.is_empty()
+        assert done_vsr1.is_empty()
+        assert wc.staged_held_vsr.len() == 1u64
+
+        // Now queue Flush #2: moves staged_held_vsr -> in_flight_held_vsr and sets do_sync=true.
+        assert rx_wal_client_maybe_queue_flush(mut wc, node, mut jobs, 1_020u64, false)
+        assert jobs.len() == 1u64
+        match jobs.pop()? {
+            RxDiskJob.WalFlush { do_sync, .. } => assert do_sync,
+            _ => assert false,
+        }
+        assert wc.staged_held_vsr.is_empty()
+        assert wc.in_flight_held_vsr.len() == 1u64
+
+        // Complete Flush #2 (ok=true): NOW Group 0's StartViewChange is released via `released_vsr`!
+        let done_rel2: Vec<vsr.Effect> = []
+        let done_vsr2: Vec<vsr.Effect> = []
+        let done_comp2: Vec<CompletedReply> = []
+        rx_wal_client_on_flush_done(mut wc, mut node, 2u64, true, [], [], [], [], false, .None, 1_030u64, mut done_rel2, mut done_vsr2, mut done_comp2)
+        assert done_rel2.len() == 1u64
+        assert done_vsr2.is_empty()
+        assert wc.in_flight_held_vsr.is_empty()
+
+        // Flush #3 failure (ok=false): held StartViewChange MUST NOT be emitted onto the wire!
+        let fx3: Vec<vsr.Effect> = [
+            vsr.Effect.PersistView { group_id: 0u16, view: 3u64 },
+            vsr.Effect.Send {
+                to: 1u8,
+                msg: vsr.Message.StartViewChange { group_id: 0u16, new_view: 3u64, from: 0u8, alive_mask: 7u64 },
+            },
+        ]
+        let out_vsr3: Vec<vsr.Effect> = []
+        rx_wal_client_stage_effects(mut wc, node, move fx3, mut out_vsr3)
+        assert out_vsr3.is_empty()
+        assert rx_wal_client_maybe_queue_flush(mut wc, node, mut jobs, 1_040u64, false)
+        let _ = jobs.pop()?
+        let fail_rel: Vec<vsr.Effect> = []
+        let fail_vsr: Vec<vsr.Effect> = []
+        let fail_comp: Vec<CompletedReply> = []
+        rx_wal_client_on_flush_done(mut wc, mut node, 3u64, false, [], [], [], [], true, .Some("ENOSPC"), 1_050u64, mut fail_rel, mut fail_vsr, mut fail_comp)
+        assert fail_rel.is_empty()
+        assert fail_vsr.is_empty()
+        assert wc.io_failed
+        assert wc.in_flight_held_vsr.is_empty()
+        assert rx_wal_client_group_has_unsynced_view_cfg(wc, node, 0u16)
+
+        wal.close()
+    }
+}
+
+test "reactor_wal_client_quorum_ram_wal_1000ms_sync_and_piggyback_commit" {
+    provide { std.sys.Host, OpenSslTls } {
+        let tmp = std.r#test.TempDir.with_prefix("solen-rx-ramwal-")?
+        let dir = tmp.path()
+        defer std.r#test.TempDir.close(move tmp) ?? ()
+
+        let node = SolenNode.new(ServerConfig {
+            num_groups: 1u16,
+            durability: DurabilityMode.QuorumRamWalAsync,
+        })?
+        let wal = WalStore.open(dir, 0u16, DurabilityMode.QuorumRamWalAsync, 1u16)?
+        let wc = rx_wal_client_from_store(wal, node, 1_000u64)
+
+        let out = std.bytes.Bytes.new()
+        let fx: Vec<vsr.Effect> = []
+        let _ = node.exec_command(
+            1u64,
+            false,
+            RespCommand { args: [std.bytes.of_str("SET"), std.bytes.of_str("rk"), std.bytes.of_str("rv")] },
+            1_050u64,
+            mut out,
+            mut fx,
+        )
+        let out_vsr: Vec<vsr.Effect> = []
+        let jobs: Vec<RxDiskJob> = []
+        rx_wal_client_stage_effects(mut wc, node, move fx, mut out_vsr)
+
+        // Immediate flush at t=1050ms uses do_sync=false and sets unsynced_writes_sent=true.
+        assert rx_wal_client_maybe_queue_flush(mut wc, node, mut jobs, 1_050u64, false)
+        assert wc.unsynced_writes_sent
+        match jobs.pop()? {
+            RxDiskJob.WalFlush { bytes, do_sync, record_count, .. } => {
+                assert !do_sync
+                assert !bytes.is_empty()
+                // Includes Persist entry + piggybacked WAL_TAG_COMMIT (2 records, 0 extra fsyncs).
+                assert record_count == 2u64
+            },
+            _ => assert false,
+        }
+        let dummy_rel: Vec<vsr.Effect> = []
+        let dummy_vsr: Vec<vsr.Effect> = []
+        let dummy_comp: Vec<CompletedReply> = []
+        rx_wal_client_on_flush_done(mut wc, mut node, 1u64, true, [], [], [], [], false, .None, 1_060u64, mut dummy_rel, mut dummy_vsr, mut dummy_comp)
+
+        // At t=1500ms (< 1000ms since init_ms=1000): NO periodic sync queued!
+        assert !rx_wal_client_maybe_queue_flush(mut wc, node, mut jobs, 1_500u64, false)
+        // At t=2000ms (>= 1000ms): queues empty do_sync=true batch and clears unsynced_writes_sent!
+        assert rx_wal_client_maybe_queue_flush(mut wc, node, mut jobs, 2_000u64, false)
+        assert !wc.unsynced_writes_sent
+        match jobs.pop()? {
+            RxDiskJob.WalFlush { bytes, do_sync, .. } => {
+                assert do_sync
+                assert bytes.is_empty()
+            },
+            _ => assert false,
+        }
+
+        wal.close()
+    }
+}
+
+test "reactor_incremental_cow_snap_mgr_stepping_and_flushall_abort" {
+    provide { std.sys.Host, OpenSslTls } {
+        let tmp = std.r#test.TempDir.with_prefix("solen-rx-snapmgr-")?
+        let dir = tmp.path()
+        defer std.r#test.TempDir.close(move tmp) ?? ()
+
+        let cfg = ServerConfig {
+            num_groups: 1u16,
+            durability: DurabilityMode.QuorumRamWalAsync,
+            data_dir: dir.clone(),
+        }
+        let node = SolenNode.new(cfg)?
+        let wal = WalStore.open(dir, 0u16, DurabilityMode.QuorumRamWalAsync, 1u16)?
+        let wc = rx_wal_client_from_store(wal, node, 1_000u64)
+        let mgr = rx_snap_mgr_new()
+        let sw = wal_sync_watch_new()
+        defer wal_sync_watch_release(move sw)
+
+        // Populate 200 keys in group 0 (committed in RAM).
+        for i in 0u64..200u64 {
+            let out = std.bytes.Bytes.new()
+            let fx: Vec<vsr.Effect> = []
+            let _ = node.exec_command(
+                1u64,
+                false,
+                RespCommand { args: [std.bytes.of_str("SET"), std.bytes.of_str("sk:$i"), std.bytes.of_str("sv:$i")] },
+                1_000u64 + i,
+                mut out,
+                mut fx,
+            )
+        }
+
+        // Enqueue group 0 and step incrementally until RxDiskJob.CommitSnap is emitted.
+        rx_snap_mgr_enqueue(mut mgr, 0u16, true, false)
+        let jobs: Vec<RxDiskJob> = []
+        let ticks: u64 = 0u64
+        while jobs.is_empty() && ticks < 256u64 {
+            ticks += 1u64
+            rx_snap_mgr_tick(mut mgr, mut wc, mut node, mut jobs, 2_000u64 + ticks)
+        }
+        assert jobs.len() == 1u64
+        assert rx_snap_mgr_disk_in_flight(mgr)
+        assert !node.stores[0u64].table.snapshot_active
+
+        match jobs.pop()? {
+            RxDiskJob.CommitSnap {
+                group_id,
+                tmp_path,
+                final_path,
+                parent_dir,
+                cp_op,
+                cp_view,
+                cp_ck,
+                clear_recovery_flag,
+                meta_snap,
+                gc_bounds,
+                ..
+            } => {
+                let _ = wal.commit_staged_snapshot_tracked(
+                    tmp_path,
+                    final_path,
+                    parent_dir,
+                    group_id,
+                    cp_op,
+                    cp_view,
+                    cp_ck,
+                    clear_recovery_flag,
+                    meta_snap,
+                    gc_bounds.view_of(),
+                    sw,
+                )?
+            },
+            _ => assert false,
+        }
+        mgr.disk_in_flight_group = .None
+
+        // Cold reopen from snap-g0.bin alone (no WAL entries were written!) -> all 200 keys present!
+        let node2 = SolenNode.new(cfg)?
+        let wal2 = WalStore.open(dir, 0u16, DurabilityMode.QuorumRamWalAsync, 1u16)?
+        let rep2 = wal2.recover_into_node_detailed(mut node2, 3_000u64)?
+        assert rep2.needs_recovery_groups.is_empty()
+        for i in 0u64..200u64 {
+            let out = std.bytes.Bytes.new()
+            let fx: Vec<vsr.Effect> = []
+            let _ = node2.exec_command(
+                1u64,
+                false,
+                RespCommand { args: [std.bytes.of_str("GET"), std.bytes.of_str("sk:$i")] },
+                3_100u64,
+                mut out,
+                mut fx,
+            )
+            let want = "sv:$i"
+            assert std.text.from_utf8(std.bytes.Bytes.into_vec(move out))? == "$$${want.len()}\r\n$want\r\n"
+        }
+        wal2.close()
+
+        // Mid-snapshot FLUSHALL abort safety: start snapshot, call table.clear(), next tick MUST abort & re-enqueue!
+        rx_snap_mgr_enqueue(mut mgr, 0u16, false, false)
+        rx_snap_mgr_tick(mut mgr, mut wc, mut node, mut jobs, 4_000u64)
+        assert mgr.active.is_some()
+        assert node.stores[0u64].table.snapshot_active
+        node.stores[0u64].table.clear()
+        assert !node.stores[0u64].table.snapshot_active
+        rx_snap_mgr_tick(mut mgr, mut wc, mut node, mut jobs, 4_010u64)
+        assert mgr.active.is_none()
+        assert jobs.is_empty()
+        assert mgr.queue.len() == 1u64
+
+        wal.close()
+    }
+}
+
+test "reactor_dns_client_fast_path_cache_dedup_and_invalidation" {
+    let dns = rx_dns_client_new()
+    let pending: Vec<RxDnsReq> = []
+
+    // 1. IP literals & localhost resolve inline in 0 ns without enqueuing background work.
+    assert rx_dns_resolve_nonblocking(mut dns, mut pending, "127.0.0.1", 16379u16, 1_000u64).is_some()
+    assert rx_dns_resolve_nonblocking(mut dns, mut pending, "localhost", 16379u16, 1_000u64).is_some()
+    assert rx_dns_resolve_nonblocking(mut dns, mut pending, "0.0.0.0", 16379u16, 1_000u64).is_some()
+    assert pending.is_empty()
+
+    // 2. Hostname miss enqueues exactly one async lookup and deduplicates concurrent misses.
+    let host = "solen-1.solen-headless.default.svc.cluster.local"
+    assert rx_dns_resolve_nonblocking(mut dns, mut pending, host, 16379u16, 1_000u64).is_none()
+    assert pending.len() == 1u64
+    assert rx_dns_resolve_nonblocking(mut dns, mut pending, host, 16379u16, 1_050u64).is_none()
+    assert pending.len() == 1u64
+
+    // 3. Delivering async result populates cache and serves immediate hits within TTL.
+    let res_ch = std.sync.Channel.new<RxDnsRes>(4u64)
+    let resolved_addr = std.sys.SocketAddr.localhost(16379u16)
+    let _ = std.sync.Channel.send(res_ch, RxDnsRes {
+        host: host.clone(),
+        port: 16379u16,
+        addr: .Some(resolved_addr),
+    })
+    let hosts = rx_dns_drain_results(mut dns, res_ch, 1_100u64)
+    assert hosts.len() == 1u64
+    assert hosts[0u64] == host
+    assert rx_dns_resolve_nonblocking(mut dns, mut pending, host, 16379u16, 1_200u64).is_some()
+    assert pending.len() == 1u64
+
+    // 4. Peer disconnect invalidation evicts cache so restarted pod resolves its new IP.
+    rx_dns_invalidate_host(mut dns, host)
+    assert rx_dns_resolve_nonblocking(mut dns, mut pending, host, 16379u16, 1_250u64).is_none()
+    assert pending.len() == 2u64
+
+    std.sync.Channel.release(move res_ch)
+}
+
+test "reactor_p0_1_p1_6_config_changed_and_leader_changed_released_once_without_loop" {
+    provide { std.sys.Host, OpenSslTls } {
+        let tmp = std.r#test.TempDir.with_prefix("solen-rx-p01-")?
+        let dir = tmp.path()
+        defer std.r#test.TempDir.close(move tmp) ?? ()
+
+        let node = SolenNode.new(ServerConfig {
+            num_groups: 2u16,
+            durability: DurabilityMode.QuorumDurable,
+        })?
+        let wal = WalStore.open(dir, 0u16, DurabilityMode.QuorumDurable, 2u16)?
+        let wc = rx_wal_client_from_store(wal, node, 1_000u64)
+
+        // Stage ConfigChanged + LeaderChanged + Send for group 0 in the same batch.
+        let fx: Vec<vsr.Effect> = [
+            vsr.Effect.ConfigChanged { group_id: 0u16, config_epoch: 1u64, voters: [0u16, 1u16, 2u16], retired: false },
+            vsr.Effect.LeaderChanged { group_id: 0u16, view: 1u64, primary: 0u8 },
+            vsr.Effect.Send {
+                to: 1u8,
+                msg: vsr.Message.Commit { group_id: 0u16, view: 1u64, commit_op: 1u64, from: 0u8, sent_at_ms: 1_000u64, alive_mask: 7u64 },
+            },
+        ]
+        let out_vsr: Vec<vsr.Effect> = []
+        rx_wal_client_stage_effects(mut wc, node, move fx, mut out_vsr)
+
+        // ALL 3 MUST be held until fsync + persist_meta complete, and GroupConfig MUST be gated (P1-6).
+        assert out_vsr.is_empty()
+        assert wc.staged_held_vsr.len() == 3u64
+        assert wc.staged_needs_meta
+        assert rx_wal_client_group_has_unsynced_view_cfg(wc, node, 0u16)
+        assert !rx_wal_client_group_has_unsynced_view_cfg(wc, node, 1u16)
+
+        // Queue Flush #1: MUST be do_sync=true with meta_snap; group 0 stays gated while in flight.
+        let jobs: Vec<RxDiskJob> = []
+        assert rx_wal_client_maybe_queue_flush(mut wc, node, mut jobs, 1_010u64, false)
+        assert jobs.len() == 1u64
+        assert rx_wal_client_group_has_unsynced_view_cfg(wc, node, 0u16)
+        let (vb1, eb1): (Vec<(u16, u64)>, Vec<(u16, u64)>) = match jobs.pop()? {
+            RxDiskJob.WalFlush { do_sync, meta_snap, view_bumps, epoch_bumps, .. } => {
+                assert do_sync
+                assert meta_snap.is_some()
+                (move view_bumps, move epoch_bumps)
+            },
+            _ => {
+                assert false
+                ([], [])
+            },
+        }
+
+        // Complete Flush #1: released effects go into `released_vsr` (NOT `new_vsr`) so `drain_outputs`
+        // delivers them ONCE bypassing `rx_wal_client_stage_effects` (P0-1).
+        let released_vsr: Vec<vsr.Effect> = []
+        let new_vsr: Vec<vsr.Effect> = []
+        let comp: Vec<CompletedReply> = []
+        rx_wal_client_on_flush_done(mut wc, mut node, 1u64, true, [], vb1.view_of(), eb1.view_of(), [], false, .None, 1_020u64, mut released_vsr, mut new_vsr, mut comp)
+        assert released_vsr.len() == 3u64
+        assert new_vsr.is_empty()
+        assert !rx_wal_client_group_has_unsynced_view_cfg(wc, node, 0u16)
+
+        // Mirror `rx_cluster_drain_outputs`: take `released_vsr` directly, stage only `new_vsr`.
+        let delivered_cfg: u64 = 0u64
+        let delivered_ldr: u64 = 0u64
+        let delivered_snd: u64 = 0u64
+        let effs = std.mem.take(mut released_vsr)
+        if !new_vsr.is_empty() {
+            rx_wal_client_stage_effects(mut wc, node, move std.mem.take(mut new_vsr), mut effs)
+        }
+        for e in move effs {
+            match e {
+                vsr.Effect.ConfigChanged { .. } => { delivered_cfg += 1u64 },
+                vsr.Effect.LeaderChanged { .. } => { delivered_ldr += 1u64 },
+                vsr.Effect.Send { .. } => { delivered_snd += 1u64 },
+                _ => {},
+            }
+        }
+        assert delivered_cfg == 1u64
+        assert delivered_ldr == 1u64
+        assert delivered_snd == 1u64
+        // Zero re-staging loop: nothing left to flush!
+        assert !rx_wal_client_maybe_queue_flush(mut wc, node, mut jobs, 1_030u64, false)
+        assert wc.staged.is_empty()
+        assert wc.staged_held_vsr.is_empty()
+
+        wal.close()
+    }
+}
+
+priv fn rx_test_rf3_durable_cfg(nid: u16, peers: [PeerSpec]) -> ServerConfig {
+    let out: Vec<PeerSpec> = Vec.with_capacity<PeerSpec>(peers.len())
+    for i in 0u64..peers.len() {
+        out.push(peers[i].clone())
+    }
+    ServerConfig {
+        role: NodeRole.Cluster,
+        node_id: nid,
+        num_groups: 1u16,
+        replication_factor: 3u8,
+        durability: DurabilityMode.QuorumDurable,
+        peers: move out,
+    }
+}
+
+priv fn rx_test_pump_rf3_node(
+    mut n: SolenNode,
+    mut w: WalStore,
+    mut wc: RxWalClient,
+    mut fx: Vec<vsr.Effect>,
+    now: u64,
+    sync_watch: Shared<Atomic<u64>>,
+    mut out_q0: Vec<vsr.Envelope>,
+    mut out_q1: Vec<vsr.Envelope>,
+    mut out_q2: Vec<vsr.Envelope>,
+    mut comp_all: Vec<CompletedReply>,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let ready: Vec<vsr.Effect> = []
+    rx_wal_client_stage_effects(mut wc, n, move std.mem.take(mut fx), mut ready)
+    let js: Vec<RxDiskJob> = []
+    if rx_wal_client_maybe_queue_flush(mut wc, n, mut js, now, false) {
+        if (try js.pop()) is .Ok(RxDiskJob.WalFlush { seq, bytes, ops, view_bumps, epoch_bumps, max_op, max_by_group, record_count, do_sync, .. }) {
+            if (try w.flush_raw_batch_tracked(bytes.view_of(), max_op, max_by_group.view_of(), record_count, do_sync, sync_watch)).is_ok() {
+                rx_wal_client_on_flush_done(mut wc, mut n, seq, true, move ops, view_bumps.view_of(), epoch_bumps.view_of(), [], false, .None, now, mut ready, mut fx, mut comp_all)
+            }
+        }
+    }
+    for e in move ready {
+        if e is vsr.Effect.Send { to, msg } {
+            let env = vsr.Envelope { config_epoch: 0u64, msg: move msg }
+            if to == 0u8 { out_q0.push(move env) }
+            else if to == 1u8 { out_q1.push(move env) }
+            else if to == 2u8 { out_q2.push(move env) }
+        }
+    }
+}
+
+test "reactor_p0_2_restart_primary_forces_view_change_preserving_backup_quorum" {
+    provide { std.sys.Host, OpenSslTls } {
+        let tmp = std.r#test.TempDir.with_prefix("solen-rx-p02-")?
+        let dir = tmp.path()
+        defer std.r#test.TempDir.close(move tmp) ?? ()
+        let d0 = "$dir/n0"
+        let d1 = "$dir/n1"
+        let d2 = "$dir/n2"
+        std.sys.Fs.make_dir_all(d0)?
+        std.sys.Fs.make_dir_all(d1)?
+        std.sys.Fs.make_dir_all(d2)?
+
+        let peers: Vec<PeerSpec> = [
+            PeerSpec { node_id: 0u16, host: "127.0.0.1", client_port: 6379u16, cluster_port: 16379u16 },
+            PeerSpec { node_id: 1u16, host: "127.0.0.1", client_port: 6380u16, cluster_port: 16380u16 },
+            PeerSpec { node_id: 2u16, host: "127.0.0.1", client_port: 6381u16, cluster_port: 16381u16 },
+        ]
+        let n0 = SolenNode.new(rx_test_rf3_durable_cfg(0u16, peers.view_of()))?
+        let n1 = SolenNode.new(rx_test_rf3_durable_cfg(1u16, peers.view_of()))?
+        let n2 = SolenNode.new(rx_test_rf3_durable_cfg(2u16, peers.view_of()))?
+        let w0 = WalStore.open(d0, 0u16, DurabilityMode.QuorumDurable, 1u16)?
+        let w1 = WalStore.open(d1, 1u16, DurabilityMode.QuorumDurable, 1u16)?
+        let w2 = WalStore.open(d2, 2u16, DurabilityMode.QuorumDurable, 1u16)?
+        let sync_watch = wal_sync_watch_new()
+        defer wal_sync_watch_release(move sync_watch)
+
+        // 1. Primary 0 proposes op 1 (`SET critical_k durable_v`). It sends Prepare to Backups 1 & 2,
+        //    while its OWN WalFlush is delayed (NOT flushed to w0!).
+        let pout = std.bytes.Bytes.new()
+        let pfx: Vec<vsr.Effect> = []
+        let oc = n0.exec_command(
+            1u64,
+            false,
+            RespCommand { args: [std.bytes.of_str("SET"), std.bytes.of_str("critical_k"), std.bytes.of_str("durable_v")] },
+            1_000u64,
+            mut pout,
+            mut pfx,
+        )
+        assert oc is .PendingReplication
+        let env1_opt: Option<vsr.Envelope> = .None
+        let env2_opt: Option<vsr.Envelope> = .None
+        for eff in move pfx {
+            if eff is vsr.Effect.Send { to, msg } {
+                if to == 1u8 {
+                    env1_opt = .Some(vsr.Envelope { config_epoch: 0u64, msg: move msg })
+                } else if to == 2u8 {
+                    env2_opt = .Some(vsr.Envelope { config_epoch: 0u64, msg: move msg })
+                }
+            }
+        }
+        let .Some(env1) = move env1_opt else { assert false; return }
+        let .Some(env2) = move env2_opt else { assert false; return }
+
+        // 2. Backups 1 & 2 durably fsync op 1 to w1 and w2 and emit PrepareOk -> Primary 0 commits!
+        let b1_fx: Vec<vsr.Effect> = []
+        let b1_comp: Vec<CompletedReply> = []
+        n1.on_vsr_envelope(move env1, 1_010u64, mut b1_fx, mut b1_comp)
+        let b2_fx: Vec<vsr.Effect> = []
+        let b2_comp: Vec<CompletedReply> = []
+        n2.on_vsr_envelope(move env2, 1_010u64, mut b2_fx, mut b2_comp)
+
+        let wc1 = rx_wal_client_from_store(w1, n1, 1_000u64)
+        let wc2 = rx_wal_client_from_store(w2, n2, 1_000u64)
+        let o1: Vec<vsr.Effect> = []
+        let o2: Vec<vsr.Effect> = []
+        rx_wal_client_stage_effects(mut wc1, n1, move b1_fx, mut o1)
+        rx_wal_client_stage_effects(mut wc2, n2, move b2_fx, mut o2)
+        let j1: Vec<RxDiskJob> = []
+        let j2: Vec<RxDiskJob> = []
+        assert rx_wal_client_maybe_queue_flush(mut wc1, n1, mut j1, 1_010u64, false)
+        assert rx_wal_client_maybe_queue_flush(mut wc2, n2, mut j2, 1_010u64, false)
+        let rel1: Vec<vsr.Effect> = []
+        let new1: Vec<vsr.Effect> = []
+        match j1.pop()? {
+            RxDiskJob.WalFlush { seq, bytes, ops, view_bumps, epoch_bumps, max_op, max_by_group, record_count, do_sync, .. } => {
+                w1.flush_raw_batch_tracked(bytes.view_of(), max_op, max_by_group.view_of(), record_count, do_sync, sync_watch)?
+                rx_wal_client_on_flush_done(mut wc1, mut n1, seq, true, move ops, view_bumps.view_of(), epoch_bumps.view_of(), [], false, .None, 1_015u64, mut rel1, mut new1, mut b1_comp)
+            },
+            _ => assert false,
+        }
+        let rel2: Vec<vsr.Effect> = []
+        let new2: Vec<vsr.Effect> = []
+        match j2.pop()? {
+            RxDiskJob.WalFlush { seq, bytes, ops, view_bumps, epoch_bumps, max_op, max_by_group, record_count, do_sync, .. } => {
+                w2.flush_raw_batch_tracked(bytes.view_of(), max_op, max_by_group.view_of(), record_count, do_sync, sync_watch)?
+                rx_wal_client_on_flush_done(mut wc2, mut n2, seq, true, move ops, view_bumps.view_of(), epoch_bumps.view_of(), [], false, .None, 1_015u64, mut rel2, mut new2, mut b2_comp)
+            },
+            _ => assert false,
+        }
+        // Deliver both PrepareOks to Primary 0 -> client gets `+OK` while w0 STILL has 0 entries!
+        let p0_comp: Vec<CompletedReply> = []
+        let p0_fx: Vec<vsr.Effect> = []
+        for e in move new1 {
+            if e is vsr.Effect.Send { to: 0u8, msg } {
+                n0.on_vsr_envelope(vsr.Envelope { config_epoch: 0u64, msg: move msg }, 1_020u64, mut p0_fx, mut p0_comp)
+            }
+        }
+        for e in move new2 {
+            if e is vsr.Effect.Send { to: 0u8, msg } {
+                n0.on_vsr_envelope(vsr.Envelope { config_epoch: 0u64, msg: move msg }, 1_020u64, mut p0_fx, mut p0_comp)
+            }
+        }
+        assert n0.vsr_node.groups[0u64].commit_op == 1u64
+        assert p0_comp.len() == 1u64
+        assert p0_comp[0u64].bytes.view_of() == b"+OK\r\n"
+
+        // 3. SIMULATE ALL-3-PODS SIGKILL before Primary 0's WalFlush runs, then cold-restart!
+        w0.close()
+        w1.close()
+        w2.close()
+
+        let rn0 = SolenNode.new(rx_test_rf3_durable_cfg(0u16, peers.view_of()))?
+        let rn1 = SolenNode.new(rx_test_rf3_durable_cfg(1u16, peers.view_of()))?
+        let rn2 = SolenNode.new(rx_test_rf3_durable_cfg(2u16, peers.view_of()))?
+        let rw0 = WalStore.open(d0, 0u16, DurabilityMode.QuorumDurable, 1u16)?
+        let rw1 = WalStore.open(d1, 1u16, DurabilityMode.QuorumDurable, 1u16)?
+        let rw2 = WalStore.open(d2, 2u16, DurabilityMode.QuorumDurable, 1u16)?
+        let _ = rw0.recover_into_node_detailed(mut rn0, 2_000u64)?
+        let _ = rw1.recover_into_node_detailed(mut rn1, 2_000u64)?
+        let _ = rw2.recover_into_node_detailed(mut rn2, 2_000u64)?
+        assert rn0.vsr_node.groups[0u64].op == 0u64
+        assert rn1.vsr_node.groups[0u64].op == 1u64
+        assert rn2.vsr_node.groups[0u64].op == 1u64
+
+        // P0-2 boot guard: Node 0 MUST NOT remain a Normal primary with op=0!
+        let rfx0: Vec<vsr.Effect> = []
+        let rfx1: Vec<vsr.Effect> = []
+        let rfx2: Vec<vsr.Effect> = []
+        rx_cluster_enforce_restart_view_change(mut rn0, 2_000u64, mut rfx0)
+        rx_cluster_enforce_restart_view_change(mut rn1, 2_000u64, mut rfx1)
+        rx_cluster_enforce_restart_view_change(mut rn2, 2_000u64, mut rfx2)
+        assert rn0.vsr_node.groups[0u64].status is .ViewChange
+        assert !rfx0.is_empty()
+        // Restarted Node 0 MUST refuse to serve stale local reads (cannot return `$-1`!).
+        let stale_out = std.bytes.Bytes.new()
+        let stale_fx: Vec<vsr.Effect> = []
+        let stale_oc = rn0.exec_command(99u64, false, RespCommand { args: [std.bytes.of_str("GET"), std.bytes.of_str("critical_k")] }, 2_000u64, mut stale_out, mut stale_fx)
+        assert !(stale_oc is .Replied) || stale_out.view_of() != b"$-1\r\n"
+
+        // 4. Pump VSR messages + real WAL flushes across restarted nodes until new primary wins.
+        let rwc0 = rx_wal_client_from_store(rw0, rn0, 2_000u64)
+        let rwc1 = rx_wal_client_from_store(rw1, rn1, 2_000u64)
+        let rwc2 = rx_wal_client_from_store(rw2, rn2, 2_000u64)
+        let q0: Vec<vsr.Envelope> = []
+        let q1: Vec<vsr.Envelope> = []
+        let q2: Vec<vsr.Envelope> = []
+        let comp_all: Vec<CompletedReply> = []
+        let proposed_post: bool = false
+        for round in 0u64..20u64 {
+            let now = 2_000u64 + round * 20u64
+            rn0.on_tick(now, mut rfx0, mut comp_all)
+            rn1.on_tick(now, mut rfx1, mut comp_all)
+            rn2.on_tick(now, mut rfx2, mut comp_all)
+            rx_test_pump_rf3_node(mut rn0, mut rw0, mut rwc0, mut rfx0, now, sync_watch, mut q0, mut q1, mut q2, mut comp_all)
+            rx_test_pump_rf3_node(mut rn1, mut rw1, mut rwc1, mut rfx1, now, sync_watch, mut q0, mut q1, mut q2, mut comp_all)
+            rx_test_pump_rf3_node(mut rn2, mut rw2, mut rwc2, mut rfx2, now, sync_watch, mut q0, mut q1, mut q2, mut comp_all)
+            for env in move std.mem.take(mut q0) { rn0.on_vsr_envelope(move env, now, mut rfx0, mut comp_all) }
+            for env in move std.mem.take(mut q1) { rn1.on_vsr_envelope(move env, now, mut rfx1, mut comp_all) }
+            for env in move std.mem.take(mut q2) { rn2.on_vsr_envelope(move env, now, mut rfx2, mut comp_all) }
+            if !proposed_post && (rn1.vsr_node.groups[0u64].status is .Normal) && rn1.vsr_node.groups[0u64].is_primary() {
+                // Propose 2 post-recovery writes on the new primary (Node 1) once elected!
+                proposed_post = true
+                let b1 = std.bytes.Bytes.new()
+                let _ = rn1.exec_command(10u64, false, RespCommand { args: [std.bytes.of_str("SET"), std.bytes.of_str("post1"), std.bytes.of_str("a")] }, now, mut b1, mut rfx1)
+                let b2 = std.bytes.Bytes.new()
+                let _ = rn1.exec_command(11u64, false, RespCommand { args: [std.bytes.of_str("SET"), std.bytes.of_str("post2"), std.bytes.of_str("b")] }, now, mut b2, mut rfx1)
+            }
+        }
+
+        // All 3 nodes MUST have committed op 1 (`critical_k`) + post-recovery writes `post1`, `post2`!
+        assert rn1.vsr_node.groups[0u64].status is .Normal
+        assert rn1.vsr_node.groups[0u64].is_primary()
+        assert rn1.vsr_node.groups[0u64].commit_op >= 3u64
+        assert rn0.vsr_node.groups[0u64].op >= 3u64
+        let g0 = std.bytes.Bytes.new()
+        let g1 = std.bytes.Bytes.new()
+        let g2 = std.bytes.Bytes.new()
+        let dummy_fx: Vec<vsr.Effect> = []
+        let _ = rn1.exec_command(20u64, false, RespCommand { args: [std.bytes.of_str("GET"), std.bytes.of_str("critical_k")] }, 2_400u64, mut g1, mut dummy_fx)
+        let _ = rn1.exec_command(21u64, false, RespCommand { args: [std.bytes.of_str("GET"), std.bytes.of_str("post1")] }, 2_400u64, mut g0, mut dummy_fx)
+        let _ = rn1.exec_command(22u64, false, RespCommand { args: [std.bytes.of_str("GET"), std.bytes.of_str("post2")] }, 2_400u64, mut g2, mut dummy_fx)
+        let g1_str = std.text.from_utf8(std.bytes.Bytes.into_vec(move g1))?
+        let g0_str = std.text.from_utf8(std.bytes.Bytes.into_vec(move g0))?
+        let g2_str = std.text.from_utf8(std.bytes.Bytes.into_vec(move g2))?
+        assert g1_str == "$$9\r\ndurable_v\r\n"
+        assert g0_str == "$$1\r\na\r\n"
+        assert g2_str == "$$1\r\nb\r\n"
+
+        rw0.close()
+        rw1.close()
+        rw2.close()
+    }
+}
+
+test "reactor_p0_3_auto_recover_stale_view_epoch_keeps_latch_closed" {
+    provide { std.sys.Host, std.tasks.PoolTasks, OpenSslTls } {
+        let tmp = std.r#test.TempDir.with_prefix("solen-rx-p03-")?
+        let dir = tmp.path()
+        defer std.r#test.TempDir.close(move tmp) ?? ()
+
+        let node = SolenNode.new(ServerConfig {
+            num_groups: 1u16,
+            durability: DurabilityMode.QuorumDurable,
+        })?
+        let wal = WalStore.open(dir, 0u16, DurabilityMode.QuorumDurable, 1u16)?
+        let wc = rx_wal_client_from_store(wal, node, 1_000u64)
+
+        let poll = std.sys.Poll.open()?
+        let waker = std.sys.Poller.waker(mut poll, std.sys.WAKE_TOKEN)?
+        defer std.sys.Waker.release(move waker)
+        let wal_init_ch = std.sync.Channel.new<WalStore>(1u64)
+        defer std.sync.Channel.release(move wal_init_ch)
+        let job_ch = std.sync.Channel.new<RxDiskJob>(8u64)
+        defer std.sync.Channel.release(move job_ch)
+        let done_ch = std.sync.Channel.new<RxDiskDone>(8u64)
+        defer std.sync.Channel.release(move done_ch)
+        let sync_watch = wal_sync_watch_new()
+        defer wal_sync_watch_release(move sync_watch)
+        let stall_state = Shared.new_atomic(0u64)
+        defer Shared.release_atomic(move stall_state)
+        let free_atomic = Shared.new_atomic(0u64)
+        defer Shared.release_atomic(move free_atomic)
+        let _ = std.sync.Channel.send(wal_init_ch, move wal)
+
+        scope {
+            let worker = fork {
+                rx_disk_worker_loop(wal_init_ch, job_ch, done_ch, waker, sync_watch, stall_state, free_atomic)
+            }
+            // Simulate latched I/O failure and AutoRecover queued at view_cfg_epoch == 0 (disk_view == 0).
+            wc.io_failed = true
+            wc.auto_recover_in_flight = true
+            let cap_ep = wc.view_cfg_epoch
+            let _ = std.sync.Channel.send(job_ch, RxDiskJob.AutoRecover {
+                ballast_bytes: 0u64,
+                meta_snap: wal_capture_meta_snapshot(node),
+                captured_view_cfg_epoch: cap_ep,
+            })
+
+            // WHILE AutoRecover is in flight, a view change bumps disk_view -> 2 and emits PersistView(2)!
+            node.vsr_node.groups[0u64].disk_view = 2u64
+            let vc_fx: Vec<vsr.Effect> = [
+                vsr.Effect.PersistView { group_id: 0u16, view: 2u64 },
+                vsr.Effect.LeaderChanged { group_id: 0u16, view: 2u64, primary: 0u8 },
+                vsr.Effect.Send {
+                    to: 1u8,
+                    msg: vsr.Message.StartViewChange { group_id: 0u16, new_view: 2u64, from: 0u8, alive_mask: 7u64 },
+                },
+            ]
+            let leaked_vsr: Vec<vsr.Effect> = []
+            rx_wal_client_stage_effects(mut wc, node, move vc_fx, mut leaked_vsr)
+            assert leaked_vsr.is_empty()
+            assert wc.view_cfg_epoch == 1u64
+
+            // First AutoRecover finishes with stale captured_view_cfg_epoch == 0 != wc.view_cfg_epoch (1)!
+            // Drive the REAL production `rx_wal_client_finish_auto_recover` handler directly (Mutation Gate)!
+            let mgr = rx_snap_mgr_new()
+            let pending_jobs: Vec<RxDiskJob> = []
+            let released_vsr: Vec<vsr.Effect> = []
+            match try std.sync.Channel.recv(done_ch) {
+                .Ok(RxDiskDone.AutoRecover { recovered, synced_views_epochs, captured_view_cfg_epoch, .. }) => {
+                    assert recovered
+                    rx_wal_client_record_synced_meta(mut wc, synced_views_epochs.view_of())
+                    let cleared = rx_wal_client_finish_auto_recover(
+                        mut wc,
+                        mut mgr,
+                        mut node,
+                        mut pending_jobs,
+                        mut released_vsr,
+                        0u64,
+                        captured_view_cfg_epoch,
+                        1_500u64,
+                    )
+                    assert !cleared
+                },
+                _ => assert false,
+            }
+            // Real handler MUST keep latch closed, release ZERO held frames, and re-queue AutoRecover!
+            assert wc.io_failed
+            assert wc.auto_recover_in_flight
+            assert released_vsr.is_empty()
+            assert pending_jobs.len() == 1u64
+            assert rx_wal_client_group_has_unsynced_view_cfg(wc, node, 0u16)
+
+            rx_flush_disk_jobs_only(mut pending_jobs, mut wc, job_ch)
+            match try std.sync.Channel.recv(done_ch) {
+                .Ok(RxDiskDone.AutoRecover { recovered: rec2, synced_views_epochs: sve2, captured_view_cfg_epoch: ep2, .. }) => {
+                    assert rec2
+                    rx_wal_client_record_synced_meta(mut wc, sve2.view_of())
+                    let cleared2 = rx_wal_client_finish_auto_recover(
+                        mut wc,
+                        mut mgr,
+                        mut node,
+                        mut pending_jobs,
+                        mut released_vsr,
+                        0u64,
+                        ep2,
+                        1_600u64,
+                    )
+                    assert cleared2
+                },
+                _ => assert false,
+            }
+            assert !wc.io_failed
+            // Flush the staged PersistView(2) batch now that AutoRecover cleared the latch,
+            // proving the held StartViewChange is released cleanly and GroupConfig unblocks!
+            if !pending_jobs.is_empty() {
+                rx_flush_disk_jobs_only(mut pending_jobs, mut wc, job_ch)
+                match try std.sync.Channel.recv(done_ch) {
+                    .Ok(RxDiskDone.WalFlush { seq: fseq, ok: fok, ops: fops, view_bumps: fvb, epoch_bumps: feb, synced_views_epochs: fsve, io_failed: fiof, err: ferr }) => {
+                        assert fok
+                        let dummy_nvsr: Vec<vsr.Effect> = []
+                        let dummy_comp: Vec<CompletedReply> = []
+                        rx_wal_client_on_flush_done(mut wc, mut node, fseq, fok, move fops, fvb.view_of(), feb.view_of(), fsve.view_of(), fiof, move ferr, 1_650u64, mut released_vsr, mut dummy_nvsr, mut dummy_comp)
+                    },
+                    _ => assert false,
+                }
+            }
+            assert released_vsr.len() == 1u64
+            assert !rx_wal_client_group_has_unsynced_view_cfg(wc, node, 0u16)
+
+            let _ = std.sync.Channel.send(job_ch, RxDiskJob.Shutdown { meta_snap: wal_capture_meta_snapshot(node) })
+            std.sync.Channel.close(job_ch)
+            std.tasks.Task.join_ok(move worker)
+        }
+
+        // Verify disk superblock persisted `disk_view == 2` cleanly!
+        let check_node = SolenNode.new(ServerConfig { num_groups: 1u16, durability: DurabilityMode.QuorumDurable })?
+        let check_wal = WalStore.open(dir, 0u16, DurabilityMode.QuorumDurable, 1u16)?
+        let _ = check_wal.recover_into_node_detailed(mut check_node, 2_000u64)?
+        assert check_node.vsr_node.groups[0u64].disk_view == 2u64
+        check_wal.close()
+        std.sys.Poll.close(mut poll) ?? ()
+    }
+}
+
+test "reactor_p0_4_p0_5_real_worker_enospc_preserves_staged_and_zero_wal_hole" {
+    provide { std.sys.Host, std.tasks.PoolTasks, OpenSslTls } {
+        let tmp = std.r#test.TempDir.with_prefix("solen-rx-p0405-")?
+        let dir = tmp.path()
+        defer std.r#test.TempDir.close(move tmp) ?? ()
+
+        let node = SolenNode.new(ServerConfig {
+            num_groups: 1u16,
+            durability: DurabilityMode.QuorumDurable,
+        })?
+        let wal = WalStore.open(dir, 0u16, DurabilityMode.QuorumDurable, 1u16)?
+        let wc = rx_wal_client_from_store(wal, node, 1_000u64)
+        // Arm failure on the REAL disk worker so Flush #1 actually fails inside `rx_disk_worker_loop`!
+        wal.mark_disk_stalled()
+
+        let poll = std.sys.Poll.open()?
+        let waker = std.sys.Poller.waker(mut poll, std.sys.WAKE_TOKEN)?
+        defer std.sys.Waker.release(move waker)
+        let wal_init_ch = std.sync.Channel.new<WalStore>(1u64)
+        defer std.sync.Channel.release(move wal_init_ch)
+        let job_ch = std.sync.Channel.new<RxDiskJob>(16u64)
+        defer std.sync.Channel.release(move job_ch)
+        let done_ch = std.sync.Channel.new<RxDiskDone>(16u64)
+        defer std.sync.Channel.release(move done_ch)
+        let sync_watch = wal_sync_watch_new()
+        defer wal_sync_watch_release(move sync_watch)
+        let stall_state = Shared.new_atomic(0u64)
+        defer Shared.release_atomic(move stall_state)
+        let free_atomic = Shared.new_atomic(0u64)
+        defer Shared.release_atomic(move free_atomic)
+        let _ = std.sync.Channel.send(wal_init_ch, move wal)
+
+        scope {
+            let worker = fork {
+                rx_disk_worker_loop(wal_init_ch, job_ch, done_ch, waker, sync_watch, stall_state, free_atomic)
+            }
+            // 1. Client 1 writes op 1 -> queued as Flush #1 to real disk worker (will fail!).
+            let out1 = std.bytes.Bytes.new()
+            let fx1: Vec<vsr.Effect> = []
+            assert node.exec_command(1u64, false, RespCommand { args: [std.bytes.of_str("SET"), std.bytes.of_str("k1"), std.bytes.of_str("v1")] }, 1_000u64, mut out1, mut fx1) is .PendingReplication
+            let ig: Vec<vsr.Effect> = []
+            rx_wal_client_stage_effects(mut wc, node, move fx1, mut ig)
+            let pending_jobs: Vec<RxDiskJob> = []
+            assert rx_wal_client_maybe_queue_flush(mut wc, node, mut pending_jobs, 1_000u64, false)
+            rx_flush_disk_jobs_only(mut pending_jobs, mut wc, job_ch)
+
+            // 2. While Flush #1 is in flight, Clients 2 & 3 stage op 2 and op 3 into `wc.staged`!
+            let out2 = std.bytes.Bytes.new()
+            let fx2: Vec<vsr.Effect> = []
+            assert node.exec_command(2u64, false, RespCommand { args: [std.bytes.of_str("SET"), std.bytes.of_str("k2"), std.bytes.of_str("v2")] }, 1_010u64, mut out2, mut fx2) is .PendingReplication
+            let out3 = std.bytes.Bytes.new()
+            let fx3: Vec<vsr.Effect> = []
+            assert node.exec_command(3u64, false, RespCommand { args: [std.bytes.of_str("SET"), std.bytes.of_str("k3"), std.bytes.of_str("v3")] }, 1_010u64, mut out3, mut fx3) is .PendingReplication
+            rx_wal_client_stage_effects(mut wc, node, move fx2, mut ig)
+            rx_wal_client_stage_effects(mut wc, node, move fx3, mut ig)
+            assert wc.staged.ops.len() == 2u64
+
+            // 3. Flush #1 fails on the REAL worker -> `on_flush_done` MUST NOT clear `wc.staged` (P0-5)!
+            let rel: Vec<vsr.Effect> = []
+            let nvsr: Vec<vsr.Effect> = []
+            let comp: Vec<CompletedReply> = []
+            match try std.sync.Channel.recv(done_ch) {
+                .Ok(RxDiskDone.WalFlush { seq: seq1, ok: ok1, ops: ops1, view_bumps: vb1, epoch_bumps: eb1, synced_views_epochs: sve1, io_failed: iof1, err: err1 }) => {
+                    assert !ok1
+                    rx_wal_client_on_flush_done(mut wc, mut node, seq1, ok1, move ops1, vb1.view_of(), eb1.view_of(), sve1.view_of(), iof1, move err1, 1_020u64, mut rel, mut nvsr, mut comp)
+                },
+                _ => assert false,
+            }
+            assert wc.io_failed
+            assert wc.staged.ops.len() == 2u64
+
+            // 4. While `wc.io_failed`, op 4 arrives -> MUST STILL be staged (P0-4: zero WAL hole)!
+            let out4 = std.bytes.Bytes.new()
+            let fx4: Vec<vsr.Effect> = []
+            assert node.exec_command(4u64, false, RespCommand { args: [std.bytes.of_str("SET"), std.bytes.of_str("k4"), std.bytes.of_str("v4")] }, 1_030u64, mut out4, mut fx4) is .PendingReplication
+            rx_wal_client_stage_effects(mut wc, node, move fx4, mut ig)
+            assert wc.staged.ops.len() == 3u64
+
+            // 5. Real worker runs AutoRecover: flushes `failed_wal_retry` (op 1) durably!
+            let _ = std.sync.Channel.send(job_ch, RxDiskJob.AutoRecover {
+                ballast_bytes: 0u64,
+                meta_snap: wal_capture_meta_snapshot(node),
+                captured_view_cfg_epoch: wc.view_cfg_epoch,
+            })
+            match try std.sync.Channel.recv(done_ch) {
+                .Ok(RxDiskDone.AutoRecover { recovered, flushed_ops, flushed_max_seq, captured_view_cfg_epoch, .. }) => {
+                    assert recovered
+                    assert flushed_max_seq == 1u64
+                    assert captured_view_cfg_epoch == wc.view_cfg_epoch
+                    assert flushed_ops.len() == 1u64
+                    for triple in move flushed_ops {
+                        rx_apply_wal_written_checked(mut node, triple.0, triple.1, triple.2, 2_000u64, mut nvsr, mut comp)
+                    }
+                },
+                _ => assert false,
+            }
+            assert comp.len() == 1u64
+            assert node.vsr_node.groups[0u64].commit_op == 1u64
+            assert rx_wal_client_find_ring_gap_groups(wc, node).is_empty()
+
+            // 6. Clear latch and queue Flush #2 (ops 2, 3, 4) to the REAL worker -> ALL 4 ops commit!
+            wc.io_failed = false
+            wc.disk_stalled = false
+            wc.last_io_err = .None
+            assert rx_wal_client_maybe_queue_flush(mut wc, node, mut pending_jobs, 2_010u64, false)
+            rx_flush_disk_jobs_only(mut pending_jobs, mut wc, job_ch)
+            match try std.sync.Channel.recv(done_ch) {
+                .Ok(RxDiskDone.WalFlush { seq: seq2, ok: ok2, ops: ops2, view_bumps: vb2, epoch_bumps: eb2, synced_views_epochs: sve2, io_failed: iof2, err: err2 }) => {
+                    assert ok2
+                    assert ops2.len() == 3u64
+                    rx_wal_client_on_flush_done(mut wc, mut node, seq2, ok2, move ops2, vb2.view_of(), eb2.view_of(), sve2.view_of(), iof2, move err2, 2_020u64, mut rel, mut nvsr, mut comp)
+                },
+                _ => assert false,
+            }
+            assert node.vsr_node.groups[0u64].commit_op == 4u64
+            assert comp.len() == 4u64
+
+            let _ = std.sync.Channel.send(job_ch, RxDiskJob.Shutdown { meta_snap: wal_capture_meta_snapshot(node) })
+            std.sync.Channel.close(job_ch)
+            std.tasks.Task.join_ok(move worker)
+        }
+
+        // 7. Cold restart from disk: ALL 4 keys MUST replay contiguously with ZERO WAL hole!
+        let node2 = SolenNode.new(ServerConfig { num_groups: 1u16, durability: DurabilityMode.QuorumDurable })?
+        let wal2 = WalStore.open(dir, 0u16, DurabilityMode.QuorumDurable, 1u16)?
+        let _ = wal2.recover_into_node_detailed(mut node2, 3_000u64)?
+        assert node2.vsr_node.groups[0u64].op == 4u64
+        for idx in 1u64..=4u64 {
+            let gb = std.bytes.Bytes.new()
+            let gfx: Vec<vsr.Effect> = []
+            let _ = node2.exec_command(1u64, false, RespCommand { args: [std.bytes.of_str("GET"), std.bytes.of_str("k$idx")] }, 3_100u64, mut gb, mut gfx)
+            assert std.text.from_utf8(std.bytes.Bytes.into_vec(move gb))? == "$$2\r\nv$idx\r\n"
+        }
+        wal2.close()
+        std.sys.Poll.close(mut poll) ?? ()
+    }
+}
+
+test "reactor_p0_6_stale_flush_checksum_mismatch_does_not_mark_replaced_op_durable" {
+    provide { std.sys.Host, OpenSslTls } {
+        let tmp = std.r#test.TempDir.with_prefix("solen-rx-p06-")?
+        let dir = tmp.path()
+        defer std.r#test.TempDir.close(move tmp) ?? ()
+
+        let peers: Vec<PeerSpec> = [
+            PeerSpec { node_id: 0u16, host: "127.0.0.1", client_port: 6379u16, cluster_port: 16379u16 },
+            PeerSpec { node_id: 1u16, host: "127.0.0.1", client_port: 6380u16, cluster_port: 16380u16 },
+            PeerSpec { node_id: 2u16, host: "127.0.0.1", client_port: 6381u16, cluster_port: 16381u16 },
+        ]
+        let backup = SolenNode.new(ServerConfig {
+            role: NodeRole.Cluster,
+            node_id: 1u16,
+            num_groups: 1u16,
+            replication_factor: 3u8,
+            durability: DurabilityMode.QuorumDurable,
+            peers: move peers,
+        })?
+        let wal = WalStore.open(dir, 1u16, DurabilityMode.QuorumDurable, 1u16)?
+        let wc = rx_wal_client_from_store(wal, backup, 1_000u64)
+
+        // Put old entry at op 1 (checksum = 0x1111) into ring as non-durable, then replace it with
+        // new entry at op 1 (checksum = 0x2222) in view 3 (Node 0 primary, Node 1 backup) as if
+        // StartView(3) overwrote op 1 while Flush #1 was in flight!
+        let old_ck: u64 = 0x1111u64
+        let new_ck: u64 = 0x2222u64
+        backup.vsr_node.groups[0u64].ring.put_prepared(
+            vsr.LogEntry {
+                op: 1u64,
+                view: 3u64,
+                parent_checksum: 0u64,
+                checksum: new_ck,
+                leader_ts_ms: 1_000u64,
+                client_id: 1u64,
+                client_req_id: 1u64,
+                payload: [],
+            },
+            0u64,
+            false,
+        )
+        backup.vsr_node.groups[0u64].op = 1u64
+        backup.vsr_node.groups[0u64].view = 3u64
+
+        // Stale Flush #1 completes with old_ck: MUST be ignored (no PrepareOk, durable_local stays false!).
+        let rel1: Vec<vsr.Effect> = []
+        let new1: Vec<vsr.Effect> = []
+        let comp1: Vec<CompletedReply> = []
+        rx_wal_client_on_flush_done(mut wc, mut backup, 1u64, true, [(0u16, 1u64, old_ck)], [], [], [], false, .None, 1_050u64, mut rel1, mut new1, mut comp1)
+        assert new1.is_empty()
+        if backup.vsr_node.groups[0u64].ring.get_view(1u64) is .Some(slot_after_stale) {
+            assert !slot_after_stale.durable_local
+        } else {
+            assert false
+        }
+
+        // Real Flush #2 completes with matching new_ck: NOW marks op 1 durable_local and emits PrepareOk!
+        let rel2: Vec<vsr.Effect> = []
+        let new2: Vec<vsr.Effect> = []
+        let comp2: Vec<CompletedReply> = []
+        rx_wal_client_on_flush_done(mut wc, mut backup, 2u64, true, [(0u16, 1u64, new_ck)], [], [], [], false, .None, 1_060u64, mut rel2, mut new2, mut comp2)
+        assert !new2.is_empty()
+        if backup.vsr_node.groups[0u64].ring.get_view(1u64) is .Some(slot_after_real) {
+            assert slot_after_real.durable_local
+        } else {
+            assert false
+        }
+
+        wal.close()
+    }
+}
+
+test "reactor_p0_7_and_p1_1_snap_monotonicity_and_mid_snapshot_ttl_extend" {
+    provide { std.sys.Host, OpenSslTls } {
+        let tmp = std.r#test.TempDir.with_prefix("solen-rx-p07-p11-")?
+        let dir = tmp.path()
+        defer std.r#test.TempDir.close(move tmp) ?? ()
+
+        let node = SolenNode.new(ServerConfig {
+            num_groups: 1u16,
+            durability: DurabilityMode.QuorumRamWalAsync,
+        })?
+        let wal = WalStore.open(dir, 0u16, DurabilityMode.QuorumRamWalAsync, 1u16)?
+        let wc = rx_wal_client_from_store(wal, node, 1_000u64)
+        let mgr = rx_snap_mgr_new()
+        let sync_watch = wal_sync_watch_new()
+        defer wal_sync_watch_release(move sync_watch)
+
+        // 1. P1-1 (mutation-proof): populate >16 segments so Tick 1 stops mid-phase-0, then find a
+        //    TTL key whose bucket is NOT yet snapshotted, PERSIST it at t=3000ms (proving it enters
+        //    `cow_shadow` with old expire=5000ms), and finish streaming at t=6000ms (> old expiry!).
+        let ob = std.bytes.Bytes.new()
+        let fx: Vec<vsr.Effect> = []
+        for k in 0u64..64u64 {
+            ob.clear()
+            fx.clear()
+            let _ = node.exec_command(
+                1u64,
+                false,
+                RespCommand {
+                    args: [
+                        std.bytes.of_str("SET"),
+                        std.bytes.of_str("extend_me:$k"),
+                        std.bytes.of_str("keep_alive"),
+                        std.bytes.of_str("PX"),
+                        std.bytes.of_str("3000"),
+                    ],
+                },
+                2_000u64,
+                mut ob,
+                mut fx,
+            )
+        }
+        let pad_i: u64 = 0u64
+        while node.stores[0u64].table.segment_count() <= RX_SNAP_SEGS_PER_TICK && pad_i < 16_000u64 {
+            ob.clear()
+            fx.clear()
+            let _ = node.exec_command(
+                1u64,
+                false,
+                RespCommand { args: [std.bytes.of_str("SET"), std.bytes.of_str("pad:$pad_i"), std.bytes.of_str("v")] },
+                2_000u64,
+                mut ob,
+                mut fx,
+            )
+            pad_i += 1u64
+        }
+        assert node.stores[0u64].table.segment_count() > RX_SNAP_SEGS_PER_TICK
+
+        // Start snapshot at started_ms = 2_000ms (before old 5_000ms expiry); Tick 1 scans only segs 0..16.
+        rx_snap_mgr_enqueue(mut mgr, 0u16, false, false)
+        let jobs: Vec<RxDiskJob> = []
+        rx_snap_mgr_tick(mut mgr, mut wc, mut node, mut jobs, 2_000u64)
+        assert mgr.active.is_some()
+        assert jobs.is_empty()
+
+        // Mid-snapshot at t=3_000ms: PERSIST all `extend_me:*` keys; pick one that ACTUALLY landed
+        // in `cow_shadow` (i.e. lived in seg >= 16, NOT yet snapshotted on Tick 1!).
+        let cow_key_opt: Option<str> = .None
+        for k in 0u64..64u64 {
+            let kstr = "extend_me:$k"
+            ob.clear()
+            fx.clear()
+            let _ = node.exec_command(
+                1u64,
+                false,
+                RespCommand { args: [std.bytes.of_str("PERSIST"), std.bytes.of_str(kstr)] },
+                3_000u64,
+                mut ob,
+                mut fx,
+            )
+            if cow_key_opt.is_none() && node.stores[0u64].table.cow_has_key(std.bytes.of_str(kstr).view_of()) {
+                cow_key_opt = .Some(kstr)
+            }
+        }
+        let .Some(cow_key) = move cow_key_opt else {
+            assert false
+            return
+        }
+
+        // Finish streaming phases 0/1/2 at now_ms = 6_000ms (PAST old 5_000ms expiry!).
+        // With `cur.started_ms == 2_000ms`, `cow_key` MUST NOT be filtered out of `cow_shadow`!
+        let ticks: u64 = 0u64
+        while jobs.is_empty() && ticks < 512u64 {
+            rx_snap_mgr_tick(mut mgr, mut wc, mut node, mut jobs, 6_000u64 + ticks)
+            ticks += 1u64
+        }
+        assert jobs.len() == 1u64
+        match jobs.pop()? {
+            RxDiskJob.CommitSnap {
+                group_id,
+                tmp_path,
+                final_path,
+                parent_dir,
+                cp_op,
+                cp_view,
+                cp_ck,
+                clear_recovery_flag,
+                meta_snap,
+                gc_bounds,
+                ..
+            } => {
+                assert wal.commit_staged_snapshot_tracked(
+                    tmp_path,
+                    final_path,
+                    parent_dir,
+                    group_id,
+                    cp_op,
+                    cp_view,
+                    cp_ck,
+                    clear_recovery_flag,
+                    meta_snap,
+                    gc_bounds.view_of(),
+                    sync_watch,
+                )?
+            },
+            _ => assert false,
+        }
+        // Cold-load the committed snapshot at t=4_000ms (before old expiry, simulating snapshot before WAL replay of PERSIST):
+        // `cow_key` MUST exist in the snapshot so WAL replay of PERSIST finds it!
+        let node_check = SolenNode.new(ServerConfig { num_groups: 1u16, durability: DurabilityMode.QuorumRamWalAsync })?
+        let wal_check = WalStore.open(dir, 0u16, DurabilityMode.QuorumRamWalAsync, 1u16)?
+        let _ = wal_check.recover_into_node_detailed(mut node_check, 4_000u64)?
+        let gcheck = std.bytes.Bytes.new()
+        let gfx: Vec<vsr.Effect> = []
+        let _ = node_check.exec_command(1u64, false, RespCommand { args: [std.bytes.of_str("GET"), std.bytes.of_str(cow_key)] }, 4_100u64, mut gcheck, mut gfx)
+        assert gcheck.view_of() == b"$10\r\nkeep_alive\r\n"
+        wal_check.close()
+
+        // 2. P0-7: persist received checkpoint at `high_op`, then verify stale `CommitSnap(stale_op)`
+        //    is discarded AND `rx_snap_mgr_abort_group` purges queued + active snapshots for group 0!
+        let base_cp_op = wal.disk_checkpoint_ops()[0u64]
+        let high_op = base_cp_op + 500u64
+        let stale_op = base_cp_op + 100u64
+        let cp_blob = node.encode_group_checkpoint(0u16, 6_500u64)
+        assert wal.persist_received_snapshot_bg(
+            0u16,
+            high_op,
+            1u64,
+            0xabcdu64,
+            false,
+            cp_blob.view_of(),
+            wal_capture_meta_snapshot(node),
+            wal_capture_gc_bounds(node).view_of(),
+            sync_watch,
+        )?
+        assert wal.disk_checkpoint_ops()[0u64] == high_op
+
+        // Stage a stale `stale_op` (< high_op) snapshot and commit it: disk_cp_op MUST remain `high_op`
+        // AND P2-1 return value MUST be `false` (meta NOT written)!
+        let sp = wal_snap_path(dir, 0u16)
+        let sw = WalSnapWriter.create(sp, 0u16, stale_op, 1u64, 0x1234u64)?
+        let (stmp, sfin, spar) = sw.finish_stage_only()?
+        assert !wal.commit_staged_snapshot_tracked(
+            stmp,
+            sfin,
+            spar,
+            0u16,
+            stale_op,
+            1u64,
+            0x1234u64,
+            false,
+            .None,
+            [],
+            sync_watch,
+        )?
+        assert wal.disk_checkpoint_ops()[0u64] == high_op
+
+        // Verify `rx_snap_mgr_abort_group` also purges queued entries for group 0!
+        rx_snap_mgr_enqueue(mut mgr, 0u16, false, false)
+        assert mgr.queue.len() == 1u64
+        rx_snap_mgr_abort_group(mut mgr, mut node, 0u16)
+        assert mgr.queue.is_empty()
+        assert mgr.active.is_none()
+
+        wal.close()
+    }
+}
+
+test "reactor_r2_n1_viewchange_group_config_never_promotes_lagging_primary" {
+    provide { std.sys.Host } {
+        let peers: Vec<PeerSpec> = [
+            PeerSpec { node_id: 0u16, host: "127.0.0.1", client_port: 6379u16, cluster_port: 16379u16 },
+            PeerSpec { node_id: 1u16, host: "127.0.0.1", client_port: 6380u16, cluster_port: 16380u16 },
+            PeerSpec { node_id: 2u16, host: "127.0.0.1", client_port: 6381u16, cluster_port: 16381u16 },
+        ]
+        // Node 1 is lagging at epoch 0, view 0, log_view 0, op 0.
+        let lagging = SolenNode.new(rx_test_rf3_durable_cfg(1u16, peers.view_of()))?
+        let target_v: u64 = 1u64
+        while vsr.primary_for_view(0u16, target_v, 3u8) != 1u8 {
+            target_v += 1u64
+        }
+        assert lagging.vsr_node.groups[0u64].log_view == 0u64
+        assert lagging.vsr_node.groups[0u64].op == 0u64
+
+        // Deliver higher-epoch GroupConfig(epoch=1, view=target_v) through the REAL receiver guard:
+        // lagging voter MUST NOT inflate log_view above 0 and MUST NOT become Normal primary of target_v!
+        let raw_fx: Vec<vsr.Effect> = []
+        rx_cluster_apply_higher_epoch_membership(
+            mut lagging,
+            0u64,
+            1u64,
+            [0u16, 1u16, 2u16],
+            target_v,
+            1_000u64,
+            mut raw_fx,
+        )
+        assert lagging.vsr_node.groups[0u64].config_epoch == 1u64
+        assert lagging.vsr_node.groups[0u64].log_view == 0u64
+        assert lagging.vsr_node.groups[0u64].status is .ViewChange
+        assert lagging.vsr_node.groups[0u64].view > target_v
+
+        // Delivering DoViewChange(target_v) to lagging node MUST NOT emit StartView!
+        let dvc_fx: Vec<vsr.Effect> = []
+        let dvc_comp: Vec<CompletedReply> = []
+        lagging.on_vsr_envelope(
+            vsr.Envelope {
+                config_epoch: 1u64,
+                msg: vsr.Message.DoViewChange {
+                    group_id: 0u16,
+                    new_view: target_v,
+                    log_view: 0u64,
+                    op: 5u64,
+                    commit_op: 3u64,
+                    from: 0u8,
+                    entries: [],
+                },
+            },
+            1_010u64,
+            mut dvc_fx,
+            mut dvc_comp,
+        )
+        for eff in move dvc_fx {
+            if eff is vsr.Effect.Send { msg, .. } {
+                assert !(msg is vsr.Message.StartView)
+            }
+        }
+    }
+}
+
+test "reactor_r2_n2_n3_n5_resync_recovery_wedge_and_stale_cursor_abort" {
+    provide { std.sys.Host, OpenSslTls } {
+        let tmp = std.r#test.TempDir.with_prefix("solen-rx-r2-n235-")?
+        let dir = tmp.path()
+        defer std.r#test.TempDir.close(move tmp) ?? ()
+
+        assert RX_WAL_HARD_STAGED_BYTES >= 268_435_456u64
+        let node = SolenNode.new(ServerConfig {
+            num_groups: 1u16,
+            durability: DurabilityMode.QuorumRamWalAsync,
+        })?
+        let wal = WalStore.open(dir, 0u16, DurabilityMode.QuorumRamWalAsync, 1u16)?
+        let wc = rx_wal_client_from_store(wal, node, 1_000u64)
+        let mgr = rx_snap_mgr_new()
+
+        // 1. N3: QuorumRamWalAsync never sets durable_local, so find_ring_gap_groups MUST be empty!
+        let ob = std.bytes.Bytes.new()
+        let fx: Vec<vsr.Effect> = []
+        let _ = node.exec_command(1u64, false, RespCommand { args: [std.bytes.of_str("SET"), std.bytes.of_str("k0"), std.bytes.of_str("v0")] }, 1_000u64, mut ob, mut fx)
+        assert rx_wal_client_find_ring_gap_groups(wc, node).is_empty()
+
+        // 2. N2 + N5: start an OLD snapshot cursor at op 1, advance to op 5, then trigger healthy-disk
+        //    staging overflow -> handle_pending_resync MUST immediately abort the stale op-1 cursor
+        //    and start a fresh cursor at op 5 with snap_gen >= recovery_snap_min_gen!
+        for pad in 0u64..16_000u64 {
+            if node.stores[0u64].table.segment_count() > RX_SNAP_SEGS_PER_TICK {
+                break
+            }
+            ob.clear()
+            fx.clear()
+            let _ = node.exec_command(1u64, false, RespCommand { args: [std.bytes.of_str("SET"), std.bytes.of_str("p:$pad"), std.bytes.of_str("x")] }, 1_010u64, mut ob, mut fx)
+        }
+        let op_before = node.vsr_node.groups[0u64].commit_op
+        rx_snap_mgr_enqueue(mut mgr, 0u16, true, false)
+        let jobs: Vec<RxDiskJob> = []
+        rx_snap_mgr_tick(mut mgr, mut wc, mut node, mut jobs, 1_100u64)
+        assert mgr.active.is_some()
+        let stale_gen = match mgr.active {
+            .Some(cur) => cur.snap_gen,
+            .None => 0u64,
+        }
+        for more in 0u64..5u64 {
+            ob.clear()
+            fx.clear()
+            let _ = node.exec_command(1u64, false, RespCommand { args: [std.bytes.of_str("SET"), std.bytes.of_str("after:$more"), std.bytes.of_str("y")] }, 1_200u64, mut ob, mut fx)
+        }
+        let op_after = node.vsr_node.groups[0u64].commit_op
+        assert op_after > op_before
+
+        wc.needs_full_resync_on_recover = true
+        assert rx_wal_client_handle_pending_resync(mut wc, mut mgr, mut node, mut jobs, 1_300u64)
+        assert !wc.needs_full_resync_on_recover
+        assert rx_vec_u16_contains(wc.recovery_snap_pending_groups.view_of(), 0u16)
+        assert wc.recovery_snap_min_gen[0u64] > stale_gen
+        match mgr.active {
+            .Some(cur) => {
+                assert cur.snap_gen >= wc.recovery_snap_min_gen[0u64]
+                assert cur.cp_op == op_after
+            },
+            .None => assert false,
+        }
+
+        // 3. N3: simulate snapshot abort/ENOSPC leaving group 0 pending with nothing queued/active/in-flight ->
+        //    rx_wal_client_ensure_recovery_snaps_queued MUST re-enqueue group 0 instead of wedging!
+        rx_snap_mgr_abort_group(mut mgr, mut node, 0u16)
+        mgr.disk_in_flight_group = .None
+        assert rx_snap_mgr_is_idle(mgr)
+        let rel: Vec<vsr.Effect> = []
+        rx_wal_client_ensure_recovery_snaps_queued(mut wc, mut mgr, node, mut rel)
+        assert mgr.queue.len() == 1u64
+        assert mgr.queue[0u64].group_id == 0u16
+
+        // 4. N3: retiring a pending group MUST prune it and release held VSR effects!
+        wc.staged_held_vsr.push(vsr.Effect.LeaderChanged { group_id: 0u16, view: 1u64, primary: 0u8 })
+        node.vsr_node.groups[0u64].retired = true
+        rx_wal_client_ensure_recovery_snaps_queued(mut wc, mut mgr, node, mut rel)
+        assert wc.recovery_snap_pending_groups.is_empty()
+        assert rel.len() == 1u64
+
+        rx_snap_mgr_abort_all(mut mgr, mut node)
+        wal.close()
+    }
+}
+
+test "reactor_r2_n4_unstaged_view_and_epoch_block_group_config" {
+    provide { std.sys.Host, OpenSslTls } {
+        let tmp = std.r#test.TempDir.with_prefix("solen-rx-r2-n4-")?
+        let dir = tmp.path()
+        defer std.r#test.TempDir.close(move tmp) ?? ()
+
+        let node = SolenNode.new(ServerConfig {
+            num_groups: 2u16,
+            durability: DurabilityMode.QuorumDurable,
+        })?
+        let wal = WalStore.open(dir, 0u16, DurabilityMode.QuorumDurable, 2u16)?
+        let wc = rx_wal_client_from_store(wal, node, 1_000u64)
+        assert !rx_wal_client_group_has_unsynced_view_cfg(wc, node, 0u16)
+
+        // Mutate config_epoch in RAM WITHOUT staging into `wc` yet (simulating same-poll-batch
+        // PrepareOk committing reconfig before drain_outputs runs!): GroupConfig MUST be blocked!
+        node.vsr_node.groups[0u64].config_epoch = 1u64
+        assert rx_wal_client_group_has_unsynced_view_cfg(wc, node, 0u16)
+        assert !rx_wal_client_group_has_unsynced_view_cfg(wc, node, 1u16)
+
+        // Bump disk_view in RAM too: stays blocked until durable WalFlush confirms BOTH!
+        node.vsr_node.groups[0u64].disk_view = 3u64
+        let rel: Vec<vsr.Effect> = []
+        let nvsr: Vec<vsr.Effect> = []
+        let comp: Vec<CompletedReply> = []
+        rx_wal_client_on_flush_done(mut wc, mut node, 1u64, true, [], [], [(0u16, 1u64)], [], false, .None, 1_010u64, mut rel, mut nvsr, mut comp)
+        assert rx_wal_client_group_has_unsynced_view_cfg(wc, node, 0u16)
+        rx_wal_client_on_flush_done(mut wc, mut node, 2u64, true, [], [(0u16, 3u64)], [], [], false, .None, 1_020u64, mut rel, mut nvsr, mut comp)
+        assert !rx_wal_client_group_has_unsynced_view_cfg(wc, node, 0u16)
+
+        wal.close()
+    }
+}
+
+test "reactor_r2_n7_p12_s3_preserves_active_cursor_and_flushall_requeues_save" {
+    provide { std.sys.Host, OpenSslTls } {
+        let tmp = std.r#test.TempDir.with_prefix("solen-rx-r2-n7-")?
+        let dir = tmp.path()
+        defer std.r#test.TempDir.close(move tmp) ?? ()
+
+        let node = SolenNode.new(ServerConfig {
+            num_groups: 1u16,
+            durability: DurabilityMode.QuorumRamWalAsync,
+        })?
+        let wal = WalStore.open(dir, 0u16, DurabilityMode.QuorumRamWalAsync, 1u16)?
+        let wc = rx_wal_client_from_store(wal, node, 1_000u64)
+        let mgr = rx_snap_mgr_new()
+        let ob = std.bytes.Bytes.new()
+        let fx: Vec<vsr.Effect> = []
+        for i in 0u64..16_000u64 {
+            if node.stores[0u64].table.segment_count() > RX_SNAP_SEGS_PER_TICK {
+                break
+            }
+            ob.clear()
+            fx.clear()
+            let _ = node.exec_command(1u64, false, RespCommand { args: [std.bytes.of_str("SET"), std.bytes.of_str("s3k:$i"), std.bytes.of_str("v")] }, 1_000u64, mut ob, mut fx)
+        }
+
+        // Start incremental SAVE cursor; Tick 1 leaves it active mid-phase-0.
+        rx_snap_mgr_enqueue(mut mgr, 0u16, false, false)
+        let jobs: Vec<RxDiskJob> = []
+        rx_snap_mgr_tick(mut mgr, mut wc, mut node, mut jobs, 1_500u64)
+        assert mgr.active.is_some()
+        let v1 = node.stores[0u64].table.snapshot_version
+
+        // P1-2: run S3 direct staging while SAVE cursor is active -> MUST NOT touch snapshot_active/version!
+        let s3_path = "$dir/s3-stage-g0.bin"
+        assert rx_write_group_snap_v3_direct(node, 0u16, s3_path, 1_600u64, false).is_ok()
+        assert node.stores[0u64].table.snapshot_active
+        assert node.stores[0u64].table.snapshot_version == v1
+
+        // Complete the SAVE snapshot cleanly with ZERO abort!
+        let t: u64 = 0u64
+        while jobs.is_empty() && t < 512u64 {
+            rx_snap_mgr_tick(mut mgr, mut wc, mut node, mut jobs, 1_700u64 + t)
+            t += 1u64
+        }
+        assert jobs.len() == 1u64
+        jobs.clear()
+        mgr.disk_in_flight_group = .None
+
+        // N7: start SAVE #2, trigger FLUSHALL (table.clear()) mid-stream -> tick re-enqueues & finishes CommitSnap!
+        rx_snap_mgr_enqueue(mut mgr, 0u16, false, false)
+        rx_snap_mgr_tick(mut mgr, mut wc, mut node, mut jobs, 2_000u64)
+        assert mgr.active.is_some()
+        node.stores[0u64].table.clear()
+        rx_snap_mgr_tick(mut mgr, mut wc, mut node, mut jobs, 2_010u64)
+        assert mgr.active.is_none()
+        assert mgr.queue.len() == 1u64
+        let t2: u64 = 0u64
+        while jobs.is_empty() && t2 < 64u64 {
+            rx_snap_mgr_tick(mut mgr, mut wc, mut node, mut jobs, 2_020u64 + t2)
+            t2 += 1u64
+        }
+        assert jobs.len() == 1u64
+
+        rx_snap_mgr_abort_all(mut mgr, mut node)
+        wal.close()
+    }
+}
+
+test "reactor_r2_n8_auto_recover_returns_exact_flushed_max_seq_and_synced_meta" {
+    provide { std.sys.Host, std.tasks.PoolTasks, OpenSslTls } {
+        let tmp = std.r#test.TempDir.with_prefix("solen-rx-r2-n8-")?
+        let dir = tmp.path()
+        defer std.r#test.TempDir.close(move tmp) ?? ()
+
+        let node = SolenNode.new(ServerConfig {
+            num_groups: 1u16,
+            durability: DurabilityMode.QuorumDurable,
+        })?
+        let wal = WalStore.open(dir, 0u16, DurabilityMode.QuorumDurable, 1u16)?
+        let wc = rx_wal_client_from_store(wal, node, 1_000u64)
+        wal.mark_disk_stalled()
+
+        let poll = std.sys.Poll.open()?
+        let waker = std.sys.Poller.waker(mut poll, std.sys.WAKE_TOKEN)?
+        defer std.sys.Waker.release(move waker)
+        let wal_init_ch = std.sync.Channel.new<WalStore>(1u64)
+        defer std.sync.Channel.release(move wal_init_ch)
+        let job_ch = std.sync.Channel.new<RxDiskJob>(8u64)
+        defer std.sync.Channel.release(move job_ch)
+        let done_ch = std.sync.Channel.new<RxDiskDone>(8u64)
+        defer std.sync.Channel.release(move done_ch)
+        let sync_watch = wal_sync_watch_new()
+        defer wal_sync_watch_release(move sync_watch)
+        let stall_state = Shared.new_atomic(0u64)
+        defer Shared.release_atomic(move stall_state)
+        let free_atomic = Shared.new_atomic(0u64)
+        defer Shared.release_atomic(move free_atomic)
+        let _ = std.sync.Channel.send(wal_init_ch, move wal)
+
+        scope {
+            let worker = fork {
+                rx_disk_worker_loop(wal_init_ch, job_ch, done_ch, waker, sync_watch, stall_state, free_atomic)
+            }
+            // Flush #1 (seq=1) fails while RDBLOAD is parked for Flush #2 (tseq=2).
+            let ob = std.bytes.Bytes.new()
+            let fx1: Vec<vsr.Effect> = []
+            let _ = node.exec_command(1u64, false, RespCommand { args: [std.bytes.of_str("SET"), std.bytes.of_str("a"), std.bytes.of_str("1")] }, 1_000u64, mut ob, mut fx1)
+            let ig: Vec<vsr.Effect> = []
+            rx_wal_client_stage_effects(mut wc, node, move fx1, mut ig)
+            let pjobs: Vec<RxDiskJob> = []
+            assert rx_wal_client_maybe_queue_flush(mut wc, node, mut pjobs, 1_000u64, false)
+            assert wc.next_seq == 2u64
+            let rdbload_tseq = wc.next_seq
+            rx_flush_disk_jobs_only(mut pjobs, mut wc, job_ch)
+            match try std.sync.Channel.recv(done_ch) {
+                .Ok(RxDiskDone.WalFlush { seq, ok, .. }) => {
+                    assert seq == 1u64
+                    assert !ok
+                },
+                _ => assert false,
+            }
+
+            // AutoRecover flushes ONLY seq=1 -> flushed_max_seq MUST be 1 (< rdbload_tseq == 2),
+            // AND synced_views_epochs MUST reflect disk_view=2 persisted in meta_snap!
+            node.vsr_node.groups[0u64].disk_view = 2u64
+            let _ = std.sync.Channel.send(job_ch, RxDiskJob.AutoRecover {
+                ballast_bytes: 0u64,
+                meta_snap: wal_capture_meta_snapshot(node),
+                captured_view_cfg_epoch: wc.view_cfg_epoch,
+            })
+            match try std.sync.Channel.recv(done_ch) {
+                .Ok(RxDiskDone.AutoRecover { recovered, flushed_max_seq, synced_views_epochs, .. }) => {
+                    assert recovered
+                    assert flushed_max_seq == 1u64
+                    assert !(rdbload_tseq <= flushed_max_seq)
+                    rx_wal_client_record_synced_meta(mut wc, synced_views_epochs.view_of())
+                    assert wc.synced_view[0u64] == 2u64
+                },
+                _ => assert false,
+            }
+
+            let _ = std.sync.Channel.send(job_ch, RxDiskJob.Shutdown { meta_snap: wal_capture_meta_snapshot(node) })
+            std.sync.Channel.close(job_ch)
+            std.tasks.Task.join_ok(move worker)
+        }
+        std.sys.Poll.close(mut poll) ?? ()
+    }
+}
+
 

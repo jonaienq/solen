@@ -453,7 +453,10 @@ priv fn rx_cluster_send_group_checkpoint(
     now_ms: u64,
 ) -> bool needs { std.sys.Poll, std.sys.Net, std.sys.Dns, OpenSslTls } {
     let gidx = group_id.to_u64()
-    if gidx >= st.node.vsr_node.groups.len() {
+    if gidx >= st.node.vsr_node.groups.len()
+        || st.node.vsr_node.groups[gidx].retired
+        || !(st.node.vsr_node.groups[gidx].status is .Normal)
+    {
         return false
     }
     let cp_op = st.node.vsr_node.groups[gidx].commit_op
@@ -514,6 +517,8 @@ priv fn rx_cluster_send_group_checkpoint(
 /// Validates, durably persists to disk FIRST (when WAL is enabled), and ONLY THEN installs a
 /// received group checkpoint into RAM & VSR. On disk persist failure, latches `st.wal_io_failed`,
 /// abdicates primaries, and NEVER advances VSR `checkpoint_op`.
+/// Returns `true` if `holds_rx_slot` ownership was transferred to the background disk job
+/// (or released inside `rx_cluster_complete_received_snap`), `false` if the caller must release it.
 priv fn rx_cluster_install_received_checkpoint(
     mut st: RxClusterState,
     mut poll: std.sys.Poller,
@@ -524,114 +529,81 @@ priv fn rx_cluster_install_received_checkpoint(
     cp_op: u64,
     cp_view: u64,
     cp_checksum: u64,
+    holds_rx_slot: bool,
     data: [u8],
     now_ms: u64,
     mut vsr_effects: Vec<vsr.Effect>,
-) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Stdio, OpenSslTls } {
+) -> bool needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Stdio, OpenSslTls } {
     if st.node.epoch0_mismatch {
-        return
+        return false
     }
     let gidx = group_id.to_u64()
     if gidx >= st.node.vsr_node.groups.len() || gidx >= st.node.stores.len() || data.len() < 16u64 {
-        return
+        return false
     }
     let body_len = data.len() - 4u64
     let want_crc = std.bytes.load_u32_le(data, body_len)
     if std.hash.crc32c(data[0u64..body_len]) != want_crc {
-        return
+        return false
     }
     let magic = std.bytes.load_u32_le(data, 0u64)
     if magic != ENG_CP_MAGIC || data[4u64] != ENG_CP_VERSION {
-        return
+        return false
     }
 
     if st.node.vsr_node.groups[gidx].retired {
+        // Reject stale/reordered learner snapshots BEFORE touching disk so a newer learner
+        // `snap-g<g>.bin` is never overwritten by an older retry.
+        if st.node.vsr_node.groups[gidx].checkpoint_op > 0u64
+            && cp_op < st.node.vsr_node.groups[gidx].checkpoint_op
+        {
+            return false
+        }
         // Joining non-voting learner installing snapshot ahead of Step 1 (`3 -> 4`).
-        // DISK-BEFORE-VSR: durably persist snapshot BEFORE installing into RAM / advancing VSR!
-        if st.wal.enabled {
-            let persist_ok: bool = match try st.wal.persist_received_snapshot(
-                st.node,
+        // DISK-BEFORE-VSR: offload durable snapshot write to disk worker BEFORE installing into RAM / VSR!
+        if st.wal_client.enabled {
+            if rx_vec_u16_contains(st.received_snap_in_flight.view_of(), group_id) {
+                return false
+            }
+            rx_snap_mgr_abort_group(mut st.snap_mgr, mut st.node, group_id)
+            rx_vec_u16_push_unique(mut st.received_snap_in_flight, group_id)
+            st.pending_disk_jobs.push(RxDiskJob.WriteReceivedSnap {
                 group_id,
                 cp_op,
                 cp_view,
-                cp_checksum,
-                data,
-            ) {
-                .Ok(_) => {
-                    if gidx < st.last_snap_op.len() {
-                        st.last_snap_op[gidx] = cp_op
-                    }
-                    true
-                },
-                .Err(e) => {
-                    std.sys.Stdio.eprintln("solen: learner WAL snapshot persist failed (aborting VSR install): $e")
-                    false
-                },
-            }
-            if !persist_ok {
-                st.wal_io_failed = true
-                rx_cluster_sync_wal_io_failed(mut st, mut poll, opt_tune_ring, client_listen_raw, now_ms, mut vsr_effects)
-                return
-            }
+                cp_ck: cp_checksum,
+                is_learner: true,
+                holds_rx_slot,
+                inbound_id_opt,
+                data: rx_vec_copy(data),
+                meta_snap: wal_capture_meta_snapshot(st.node),
+                gc_bounds: wal_capture_gc_bounds(st.node),
+            })
+            return holds_rx_slot
         }
-        let ok = st.node.install_disk_snapshot(group_id, data, now_ms)
-        if ok {
-            let old_cp_op = st.node.vsr_node.groups[gidx].checkpoint_op
-            let old_cp_view = st.node.vsr_node.groups[gidx].checkpoint_view
-            let old_cp_ck = st.node.vsr_node.groups[gidx].checkpoint_checksum
-            if cp_op == 0u64
-                || (cp_op <= old_cp_op
-                    && (cp_op != old_cp_op || cp_view != old_cp_view || cp_checksum != old_cp_ck))
-            {
-                st.node.vsr_node.groups[gidx].checkpoint_op = 0u64
-                st.node.vsr_node.groups[gidx].checkpoint_view = 0u64
-                st.node.vsr_node.groups[gidx].checkpoint_checksum = 0u64
-                st.node.vsr_node.groups[gidx].commit_op = 0u64
-                st.node.vsr_node.groups[gidx].op = 0u64
-                st.node.vsr_node.groups[gidx].max_buffered_op = 0u64
-                st.node.vsr_node.groups[gidx].last_prepared_checksum = 0u64
-                st.node.vsr_node.groups[gidx].last_committed_checksum = 0u64
-                st.node.vsr_node.groups[gidx].ring.clear_all()
-            }
-            if cp_op > 0u64 {
-                let raw_fx: Vec<vsr.Effect> = []
-                st.node.vsr_node.groups[gidx].install_checkpoint(cp_op, cp_view, cp_checksum, now_ms, mut raw_fx)
-            }
-            let _ = st.node.evict_over_budget_tick(now_ms, mut vsr_effects)
-            if st.limits.cgroup_memory_limit_bytes > 0u64 {
-                st.trim_requested = true
-            }
-            if st.wal.enabled {
-                match try st.wal.persist_meta(st.node) {
-                    .Ok(_) => rx_wal_gc_for_node(mut st.wal, st.node),
-                    .Err(e) => {
-                        std.sys.Stdio.eprintln("solen: learner WAL post-install meta persist failed: $e")
-                        rx_cluster_sync_wal_io_failed(mut st, mut poll, opt_tune_ring, client_listen_raw, now_ms, mut vsr_effects)
-                        return
-                    },
-                }
-            }
-            let ready_frame = BusFrame.LearnerReady {
-                group_id,
-                node_id: st.self_node_id,
-                op: cp_op,
-            }
-            if inbound_id_opt is .Some(inb_id) {
-                rx_enqueue_inbound_frame(mut st, inb_id, ready_frame)
-            }
-            let all_pids = st.peers.keys()
-            for pi in 0u64..all_pids.len() {
-                let _ = rx_enqueue_peer_vsr_frame(
-                    mut st,
-                    mut poll,
-                    opt_tune_ring,
-                    all_pids[pi],
-                    ready_frame,
-                    now_ms,
-                )
-            }
-        }
-        return
+        let dummy_comp: Vec<CompletedReply> = []
+        rx_cluster_complete_received_snap(
+            mut st,
+            mut poll,
+            opt_tune_ring,
+            client_listen_raw,
+            true,
+            group_id,
+            cp_op,
+            cp_view,
+            cp_checksum,
+            true,
+            holds_rx_slot,
+            inbound_id_opt,
+            rx_vec_copy(data),
+            [],
+            false,
+            .None,
+            now_ms,
+            mut vsr_effects,
+            mut dummy_comp,
+        )
+        return holds_rx_slot
     }
 
     let use_op = cp_op
@@ -648,61 +620,53 @@ priv fn rx_cluster_install_received_checkpoint(
         let grp = st.node.vsr_node.groups[gidx]
         let need_cp_recover = (grp.status is .Recovering) && use_op > grp.checkpoint_op
         if use_op == 0u64 || (use_op <= grp.commit_op && !need_cp_recover) {
-            return
+            return false
         }
     }
-    // CRITICAL DISK-BEFORE-VSR ORDERING: durably persist snapshot BEFORE advancing VSR `checkpoint_op`!
-    if st.wal.enabled {
-        let persist_ok: bool = match try st.wal.persist_received_snapshot(
-            st.node,
+    // CRITICAL DISK-BEFORE-VSR ORDERING: offload durable snapshot write to disk worker BEFORE advancing VSR!
+    if st.wal_client.enabled {
+        if rx_vec_u16_contains(st.received_snap_in_flight.view_of(), group_id) {
+            return false
+        }
+        rx_snap_mgr_abort_group(mut st.snap_mgr, mut st.node, group_id)
+        rx_vec_u16_push_unique(mut st.received_snap_in_flight, group_id)
+        st.pending_disk_jobs.push(RxDiskJob.WriteReceivedSnap {
             group_id,
-            use_op,
-            use_view,
-            use_ck,
-            data,
-        ) {
-            .Ok(_) => {
-                if gidx < st.last_snap_op.len() {
-                    st.last_snap_op[gidx] = use_op
-                }
-                true
-            },
-            .Err(e) => {
-                std.sys.Stdio.eprintln("solen: backup WAL snapshot persist failed (aborting VSR install): $e")
-                false
-            },
-        }
-        if !persist_ok {
-            st.wal_io_failed = true
-            rx_cluster_sync_wal_io_failed(mut st, mut poll, opt_tune_ring, client_listen_raw, now_ms, mut vsr_effects)
-            return
-        }
+            cp_op: use_op,
+            cp_view: use_view,
+            cp_ck: use_ck,
+            is_learner: false,
+            holds_rx_slot,
+            inbound_id_opt,
+            data: rx_vec_copy(data),
+            meta_snap: wal_capture_meta_snapshot(st.node),
+            gc_bounds: wal_capture_gc_bounds(st.node),
+        })
+        return holds_rx_slot
     }
-    let installed = st.node.install_group_checkpoint(
+    let dummy_comp2: Vec<CompletedReply> = []
+    rx_cluster_complete_received_snap(
+        mut st,
+        mut poll,
+        opt_tune_ring,
+        client_listen_raw,
+        true,
         group_id,
-        data,
         use_op,
         use_view,
         use_ck,
+        false,
+        holds_rx_slot,
+        inbound_id_opt,
+        rx_vec_copy(data),
+        [],
+        false,
+        .None,
         now_ms,
         mut vsr_effects,
+        mut dummy_comp2,
     )
-    if installed {
-        let _ = st.pending_cp.remove(group_id)
-        let _ = st.node.evict_over_budget_tick(now_ms, mut vsr_effects)
-        if st.limits.cgroup_memory_limit_bytes > 0u64 {
-            st.trim_requested = true
-        }
-        if st.wal.enabled {
-            match try st.wal.persist_meta(st.node) {
-                .Ok(_) => rx_wal_gc_for_node(mut st.wal, st.node),
-                .Err(e) => {
-                    std.sys.Stdio.eprintln("solen: backup WAL post-install meta persist failed: $e")
-                    rx_cluster_sync_wal_io_failed(mut st, mut poll, opt_tune_ring, client_listen_raw, now_ms, mut vsr_effects)
-                },
-            }
-        }
-    }
+    holds_rx_slot
 }
 
 /// Reassembles one inbound `BusFrame.CheckpointChunk` into bounded `st.cp_reassembly[group_id]`,
@@ -732,6 +696,9 @@ priv fn rx_cluster_handle_checkpoint_chunk(
         || total_bytes > RX_CP_REASSEMBLY_MAX_BYTES
         || data.len() > BUS_CHECKPOINT_CHUNK_MAX_BYTES
     {
+        return
+    }
+    if rx_vec_u16_contains(st.received_snap_in_flight.view_of(), group_id) {
         return
     }
     let tc_u64 = total_chunks.to_u64()
@@ -859,8 +826,9 @@ priv fn rx_cluster_handle_checkpoint_chunk(
         // Release raw chunk buffers BEFORE installing the shadow DashTable to avoid 3x peak RAM.
         state.chunks.clear()
         let joined = std.bytes.Bytes.into_vec(move out)
+        let slot_transferred: bool = false
         if joined.len() == state.total_bytes {
-            rx_cluster_install_received_checkpoint(
+            slot_transferred = rx_cluster_install_received_checkpoint(
                 mut st,
                 mut poll,
                 opt_tune_ring,
@@ -870,15 +838,18 @@ priv fn rx_cluster_handle_checkpoint_chunk(
                 cp_op,
                 cp_view,
                 cp_checksum,
+                true,
                 joined.view_of(),
                 now_ms,
                 mut vsr_effects,
             )
         }
         joined.clear()
-        rx_cp_tx_release_raw(st.pod_cp_rx_active, st.limits.cgroup_memory_limit_bytes)
-        if st.limits.cgroup_memory_limit_bytes > 0u64 {
-            st.trim_requested = true
+        if !slot_transferred {
+            rx_cp_tx_release_raw(st.pod_cp_rx_active, st.limits.cgroup_memory_limit_bytes)
+            if st.limits.cgroup_memory_limit_bytes > 0u64 {
+                st.trim_requested = true
+            }
         }
     } else {
         st.cp_reassembly.insert(group_id, move state)
