@@ -1,5 +1,107 @@
 namespace solen
 
+/// Looks up `(key, field_opt)` inside a pre-fetched cross-core `CompactVal` map for `SORT`.
+priv fn rx_mc_sort_lookup_map(
+    val_map: Map<Vec<u8>, CompactVal>,
+    key: [u8],
+    field_opt: Option<[u8]>,
+    now_ms: u64,
+) -> Option<Vec<u8>> {
+    let .Some(idx) = val_map.index_of_slice_opt(key) else { return .None }
+    match field_opt {
+        .Some(field) => match val_map.values_view()[idx] {
+            .Hash { val } => val.get(field, now_ms),
+            _ => .None,
+        },
+        .None => match try val_map.values_view()[idx].as_string_bytes() {
+            .Ok(sb) => .Some(move sb),
+            .Err(_) => .None,
+        },
+    }
+}
+
+/// Finalizes cross-core `SORT`/`SORT_RO` once all needed external keys are present in `val_map`.
+priv fn rx_mc_finalize_sort_results(
+    core_id: u64,
+    num_cores: u64,
+    num_groups: u16,
+    mut node: SolenNode,
+    cid: u64,
+    seq: u64,
+    resp3: bool,
+    move raw_elems: Vec<Vec<u8>>,
+    opts: CompatSortOpts,
+    val_map: Map<Vec<u8>, CompactVal>,
+    now_ms: u64,
+    mut extra_core_msgs: Vec<(u64, RxCoreMsg)>,
+    mut move_st: RxMcMoveState,
+    watch_active: Shared<Atomic<u32>>,
+    watch_vers: Shared<Mutex<RxWatchTable>>,
+) -> RxReplySlot {
+    let sort_res = compat_sort_eval(move raw_elems, opts) { lk, lf =>
+        rx_mc_sort_lookup_map(val_map, lk, lf, now_ms)
+    }
+    let items = match sort_res {
+        .Ok(res) => move res,
+        .Err(msg) => {
+            let out = std.bytes.Bytes.new()
+            resp_write_error(mut out, msg)
+            return RxReplySlot.Ready { seq, bytes: std.bytes.Bytes.into_vec(move out) }
+        },
+    }
+    if opts.store_dst is .Some(dst_v) {
+        let dst_key = dst_v.clone()
+        let cnt = items.len()
+        let rep = std.bytes.Bytes.new()
+        resp_write_int(mut rep, cnt.to_i64())
+        let rep_vec = std.bytes.Bytes.into_vec(move rep)
+        let enc = std.bytes.Bytes.new()
+        if cnt > 0u64 {
+            let lv = ListVal.new()
+            for item_opt in move items {
+                let elem: Vec<u8> = match move item_opt {
+                    .Some(v) => move v,
+                    .None => [],
+                }
+                let _ = lv.rpush(move elem)
+            }
+            encode_compact_val(CompactVal.List { val: move lv }, mut enc)
+        }
+        let enc_vec = std.bytes.Bytes.into_vec(move enc)
+        let dst_core = rx_key_owner(dst_key.view_of(), num_groups, num_cores.to_u16())
+        if dst_core == core_id {
+            let wrote = rx_mc_apply_put_key(mut node, dst_key.clone(), NO_EXPIRE, enc_vec.view_of(), true, cnt == 0u64, now_ms)
+            if wrote {
+                rx_mc_mark_move_overwritten(mut move_st, dst_key.view_of())
+                rx_mc_watch_touch_key(watch_active, watch_vers, dst_key.view_of())
+                return RxReplySlot.Ready { seq, bytes: move rep_vec }
+            }
+            if cnt > 0u64 {
+                let oom_out = std.bytes.Bytes.new()
+                eng_write_kv_err(mut oom_out, KvError.OutOfMemory)
+                return RxReplySlot.Ready { seq, bytes: std.bytes.Bytes.into_vec(move oom_out) }
+            }
+            return RxReplySlot.Ready { seq, bytes: move rep_vec }
+        }
+        extra_core_msgs.push((dst_core, RxCoreMsg.PutKey {
+            from_core: core_id,
+            conn_id: cid,
+            seq,
+            part_idx: 0u64,
+            dst_key: move dst_key,
+            expire_at_ms: NO_EXPIRE,
+            encoded_val: move enc_vec,
+            replace: true,
+            delete_if_empty: cnt == 0u64,
+            reply_bytes: move rep_vec,
+        }))
+        return RxReplySlot.Pending { seq }
+    }
+    let out = std.bytes.Bytes.new()
+    compat_write_sort_reply(items.view_of(), resp3, mut out)
+    RxReplySlot.Ready { seq, bytes: std.bytes.Bytes.into_vec(move out) }
+}
+
 /// Computes phase-2 result once all source keys for a cross-core `FetchGather` op have been fetched.
 /// Either completes immediately with a `.Ready` reply, dispatches a `PutKey` to `dst_core`, or
 /// transitions into a `MSet` `FanOut` for `MSETNX`/`MSETEX`.
@@ -657,6 +759,260 @@ priv fn rx_mc_apply_fetch_resp(
                 }
                 return
             }
+        },
+        .ZRangeStore { dst_key, flags, lim_off, lim_cnt, min_raw, max_raw } => {
+            let empty_z: Option<(bool, u64, Vec<u8>)> = .None
+            let f0: Option<(bool, u64, Vec<u8>)> = if !fetched.is_empty() {
+                std.mem.replace(mut fetched[0u64], move empty_z)
+            } else {
+                .None
+            }
+            let pairs_res: Result<Vec<(Vec<u8>, f64)>, str> = match move f0 {
+                .Some((true, _, src_enc)) => match try decode_compact_val(src_enc.view_of()) {
+                    .Ok((CompactVal.ZSet { val: zv }, _)) => {
+                        compat_zrange_pairs_from_val(
+                            zv,
+                            flags,
+                            lim_off,
+                            lim_cnt,
+                            min_raw.view_of(),
+                            max_raw.view_of(),
+                            now_ms,
+                        )
+                    },
+                    _ => .Err(kv_error_message(KvError.WrongType)),
+                },
+                _ => .Ok([]),
+            }
+            match move pairs_res {
+                .Err(msg) => {
+                    let out = std.bytes.Bytes.new()
+                    resp_write_error(mut out, msg)
+                    RxReplySlot.Ready { seq, bytes: std.bytes.Bytes.into_vec(move out) }
+                },
+                .Ok(pairs) => {
+                    let cnt = pairs.len()
+                    let rep = std.bytes.Bytes.new()
+                    resp_write_int(mut rep, cnt.to_i64())
+                    let rep_vec = std.bytes.Bytes.into_vec(move rep)
+                    let enc = std.bytes.Bytes.new()
+                    if cnt > 0u64 {
+                        let zv = ZSetVal.new()
+                        for p in move pairs {
+                            let _ = zv.add(p.1, move p.0)
+                        }
+                        encode_compact_val(CompactVal.ZSet { val: move zv }, mut enc)
+                    }
+                    let enc_vec = std.bytes.Bytes.into_vec(move enc)
+                    let dst_core = rx_key_owner(dst_key.view_of(), num_groups, num_cores.to_u16())
+                    if dst_core == core_id {
+                        let wrote = rx_mc_apply_put_key(mut node, dst_key.clone(), NO_EXPIRE, enc_vec.view_of(), true, cnt == 0u64, now_ms)
+                        if wrote {
+                            rx_mc_mark_move_overwritten(mut move_st, dst_key.view_of())
+                            rx_mc_watch_touch_key(watch_active, watch_vers, dst_key.view_of())
+                            RxReplySlot.Ready { seq, bytes: move rep_vec }
+                        } else if cnt > 0u64 {
+                            let oom_out = std.bytes.Bytes.new()
+                            eng_write_kv_err(mut oom_out, KvError.OutOfMemory)
+                            RxReplySlot.Ready { seq, bytes: std.bytes.Bytes.into_vec(move oom_out) }
+                        } else {
+                            RxReplySlot.Ready { seq, bytes: move rep_vec }
+                        }
+                    } else {
+                        extra_core_msgs.push((dst_core, RxCoreMsg.PutKey {
+                            from_core: core_id,
+                            conn_id: cid,
+                            seq,
+                            part_idx: 0u64,
+                            dst_key: move dst_key,
+                            expire_at_ms: NO_EXPIRE,
+                            encoded_val: move enc_vec,
+                            replace: true,
+                            delete_if_empty: cnt == 0u64,
+                            reply_bytes: move rep_vec,
+                        }))
+                        RxReplySlot.Pending { seq }
+                    }
+                },
+            }
+        },
+        .SortPhase1 { opts, resp3: sort_r3 } => {
+            let empty_s: Option<(bool, u64, Vec<u8>)> = .None
+            let f0: Option<(bool, u64, Vec<u8>)> = if !fetched.is_empty() {
+                std.mem.replace(mut fetched[0u64], move empty_s)
+            } else {
+                .None
+            }
+            let elems_res: Result<Vec<Vec<u8>>, KvError> = match move f0 {
+                .Some((true, _, src_enc)) => match try decode_compact_val(src_enc.view_of()) {
+                    .Ok((CompactVal.List { val }, _)) => .Ok(compat_list_to_vec(val)),
+                    .Ok((CompactVal.Set { val }, _)) => .Ok(set_val_members_at(val, now_ms)),
+                    .Ok((CompactVal.ZSet { val }, _)) => {
+                        let ps = zset_val_range_at(val, 0i64, -1i64, false, now_ms)
+                        let out: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(ps.len())
+                        for p in move ps {
+                            out.push(move p.0)
+                        }
+                        .Ok(move out)
+                    },
+                    _ => .Err(KvError.WrongType),
+                },
+                _ => .Ok([]),
+            }
+            match move elems_res {
+                .Err(e) => {
+                    let out = std.bytes.Bytes.new()
+                    eng_write_kv_err(mut out, e)
+                    RxReplySlot.Ready { seq, bytes: std.bytes.Bytes.into_vec(move out) }
+                },
+                .Ok(raw_elems_in) => {
+                    let eff_opts = move opts
+                    let raw_elems = move raw_elems_in
+                    let need_by = eff_opts.has_by
+                        && !cmd_eq_ascii(eff_opts.by_pat.view_of(), "NOSORT")
+                        && compat_bytes_has_byte(eff_opts.by_pat.view_of(), '*')
+                    let preslice_err: Option<str> = .None
+                    if !need_by {
+                        match compat_sort_preslice_local(move raw_elems, eff_opts) {
+                            .Ok(sliced) => {
+                                raw_elems = move sliced
+                                eff_opts.has_limit = false
+                                eff_opts.has_by = true
+                                eff_opts.by_pat = std.bytes.of_str("nosort")
+                                eff_opts.desc = false
+                            },
+                            .Err(msg) => {
+                                raw_elems = []
+                                preslice_err = .Some(msg)
+                            },
+                        }
+                    }
+                    if preslice_err is .Some(msg) {
+                        let out = std.bytes.Bytes.new()
+                        resp_write_error(mut out, msg)
+                        RxReplySlot.Ready { seq, bytes: std.bytes.Bytes.into_vec(move out) }
+                    } else {
+                        let ext_set: Set<Vec<u8>> = Set.new<Vec<u8>>()
+                        let ext_keys: Vec<Vec<u8>> = []
+                        let ext_limit_hit = false
+                        for ei in 0u64..raw_elems.len() {
+                            let ev = raw_elems[ei].view_of()
+                            if need_by {
+                                if compat_sort_subst_pattern(eff_opts.by_pat.view_of(), ev) is .Some((lk, _)) {
+                                    if ext_set.insert(lk.clone()) {
+                                        if ext_keys.len() >= COMPAT_SORT_MAX_EXT_KEYS {
+                                            ext_limit_hit = true
+                                            break
+                                        }
+                                        ext_keys.push(move lk)
+                                    }
+                                }
+                            }
+                            for gi in 0u64..eff_opts.get_pats.len() {
+                                let gp = eff_opts.get_pats[gi].view_of()
+                                if !(gp.len() == 1u64 && gp[0u64] == '#') {
+                                    if compat_sort_subst_pattern(gp, ev) is .Some((lk, _)) {
+                                        if ext_set.insert(lk.clone()) {
+                                            if ext_keys.len() >= COMPAT_SORT_MAX_EXT_KEYS {
+                                                ext_limit_hit = true
+                                                break
+                                            }
+                                            ext_keys.push(move lk)
+                                        }
+                                    }
+                                }
+                            }
+                            if ext_limit_hit { break }
+                        }
+                        if ext_limit_hit {
+                            let out = std.bytes.Bytes.new()
+                            resp_write_error(mut out, "ERR SORT external key lookup limit exceeded")
+                            RxReplySlot.Ready { seq, bytes: std.bytes.Bytes.into_vec(move out) }
+                        } else if ext_keys.is_empty() {
+                            let empty_map: Map<Vec<u8>, CompactVal> = Map.new<Vec<u8>, CompactVal>()
+                            rx_mc_finalize_sort_results(
+                                core_id, num_cores, num_groups, mut node, cid, seq, sort_r3,
+                                move raw_elems, eff_opts, empty_map, now_ms,
+                                mut extra_core_msgs, mut move_st, watch_active, watch_vers,
+                            )
+                        } else {
+                            let n_ext = ext_keys.len()
+                            let st2_fetched = Vec.filled<Option<(bool, u64, Vec<u8>)>>(n_ext, .None)
+                            let st2_recv: u64 = 0u64
+                            for ki in 0u64..n_ext {
+                                let kv = ext_keys[ki].view_of()
+                                let owner = rx_key_owner(kv, num_groups, num_cores.to_u16())
+                                if owner == core_id {
+                                    st2_recv += 1u64
+                                    match rx_mc_read_key_encoded(node, kv, now_ms) {
+                                        .Some(pair) => st2_fetched[ki] = .Some((true, pair.0, move pair.1)),
+                                        .None => st2_fetched[ki] = .Some((false, 0u64, [])),
+                                    }
+                                } else {
+                                    extra_core_msgs.push((owner, RxCoreMsg.FetchKey {
+                                        from_core: core_id, conn_id: cid, seq, part_idx: ki, key: ext_keys[ki].clone(),
+                                    }))
+                                }
+                            }
+                            if st2_recv >= n_ext {
+                                let val_map: Map<Vec<u8>, CompactVal> = Map.with_capacity<Vec<u8>, CompactVal>(n_ext)
+                                for ki in 0u64..n_ext {
+                                    if st2_fetched[ki] is .Some((true, _, ref_enc)) {
+                                        if (try decode_compact_val(ref_enc.view_of())) is .Ok((cv, _)) {
+                                            val_map.insert(ext_keys[ki].clone(), move cv)
+                                        }
+                                    }
+                                }
+                                rx_mc_finalize_sort_results(
+                                    core_id, num_cores, num_groups, mut node, cid, seq, sort_r3,
+                                    move raw_elems, eff_opts, val_map, now_ms,
+                                    mut extra_core_msgs, mut move_st, watch_active, watch_vers,
+                                )
+                            } else {
+                                RxReplySlot.FetchGather {
+                                    seq,
+                                    op: RxCrossFetchOp.SortPhase2 {
+                                        raw_elems: move raw_elems,
+                                        opts: move eff_opts,
+                                        ext_keys: move ext_keys,
+                                        resp3: sort_r3,
+                                    },
+                                    expected: n_ext,
+                                    received: st2_recv,
+                                    fetched: move st2_fetched,
+                                }
+                            }
+                        }
+                    }
+                },
+            }
+        },
+        .SortPhase2 { raw_elems, opts, ext_keys, resp3: sort_r3 } => {
+            let val_map: Map<Vec<u8>, CompactVal> = Map.with_capacity<Vec<u8>, CompactVal>(ext_keys.len())
+            for ki in 0u64..ext_keys.len() {
+                if ki < fetched.len() && fetched[ki] is .Some((true, _, ref_enc)) {
+                    if (try decode_compact_val(ref_enc.view_of())) is .Ok((cv, _)) {
+                        val_map.insert(ext_keys[ki].clone(), move cv)
+                    }
+                }
+            }
+            rx_mc_finalize_sort_results(
+                core_id,
+                num_cores,
+                num_groups,
+                mut node,
+                cid,
+                seq,
+                sort_r3,
+                move raw_elems,
+                opts,
+                val_map,
+                now_ms,
+                mut extra_core_msgs,
+                mut move_st,
+                watch_active,
+                watch_vers,
+            )
         },
     }
 
@@ -1788,6 +2144,181 @@ priv fn rx_mc_try_dispatch_cross_multikey(
             mut node,
             mut cst,
             RxCrossFetchOp.MSetEx { pairs: move pairs, mode, ttl_args: move ttl_args },
+            keys.view_of(),
+            now_ms,
+            mut vsr_effects,
+            mut tmp_reply,
+            mut remote_batches,
+            mut extra_core_msgs,
+            mut move_st,
+            watch_active,
+            watch_vers,
+        )
+        return true
+    }
+
+    // ---- Cross-core SMOVE src dst member (atomic 2-phase SetMoveRemove -> SetMoveAdd/SetMoveRestore) ----
+    if cmd_eq_ascii(op, "SMOVE") && argc == 4u64 {
+        let src_c = rx_key_owner(cmd.args[1u64].view_of(), num_groups, nc16)
+        let dst_c = rx_key_owner(cmd.args[2u64].view_of(), num_groups, nc16)
+        if src_c == dst_c {
+            return false
+        }
+        let seq = cst.next_seq
+        cst.next_seq += 1u64
+        cst.pending_slots.push(RxReplySlot.Pending { seq })
+        if src_c == core_id {
+            if !move_st.locked_move_keys.is_empty() && move_st.locked_move_keys.contains(cmd.args[1u64]) {
+                move_st.deferred_set_removes.push(RxDeferredSetRemove {
+                    from_core: core_id,
+                    conn_id: cid,
+                    seq,
+                    part_idx: 0u64,
+                    dst_core: dst_c,
+                    src_key: cmd.args[1u64].clone(),
+                    dst_key: cmd.args[2u64].clone(),
+                    member: cmd.args[3u64].clone(),
+                })
+                return true
+            }
+            let src_k = cmd.args[1u64].view_of()
+            let mem = cmd.args[3u64].view_of()
+            let sidx = node.placement.group_for_slot(vsr.redis_hash_slot(src_k)).to_u64()
+            if sidx >= node.stores.len() {
+                rx_apply_mc_reply(mut cst, seq, 0u64, rx_vec_copy(b":0\r\n"))
+                return true
+            }
+            let .Some(sloc) = eng_store_locate_live_mut(mut node.stores[sidx], src_k, hash_key(src_k), now_ms) else {
+                rx_apply_mc_reply(mut cst, seq, 0u64, rx_vec_copy(b":0\r\n"))
+                return true
+            }
+            if node.stores[sidx].table.get_at_meta(sloc.0, sloc.1, sloc.2).val_type != ValueType.Set {
+                let eb = std.bytes.Bytes.new()
+                eng_write_kv_err(mut eb, KvError.WrongType)
+                rx_apply_mc_reply(mut cst, seq, 0u64, std.bytes.Bytes.into_vec(move eb))
+                return true
+            }
+            let has_member: bool = match node.stores[sidx].table.get_at_val(sloc.0, sloc.1, sloc.2) {
+                .Some(.Set { val }) => set_val_contains_at(val, mem, now_ms),
+                _ => false,
+            }
+            if !has_member {
+                rx_apply_mc_reply(mut cst, seq, 0u64, rx_vec_copy(b":0\r\n"))
+                return true
+            }
+            compat_store_set_remove_member(mut node.stores[sidx], src_k, sloc, mem, now_ms)
+            eng_touch_key_version(mut node, src_k)
+            rx_mc_mark_move_overwritten(mut move_st, src_k)
+            rx_mc_watch_touch_key(watch_active, watch_vers, src_k)
+            extra_core_msgs.push((dst_c, RxCoreMsg.SetMoveAdd {
+                from_core: core_id,
+                conn_id: cid,
+                seq,
+                part_idx: 0u64,
+                src_core: core_id,
+                src_key: cmd.args[1u64].clone(),
+                dst_key: cmd.args[2u64].clone(),
+                member: cmd.args[3u64].clone(),
+            }))
+        } else {
+            extra_core_msgs.push((src_c, RxCoreMsg.SetMoveRemove {
+                from_core: core_id,
+                conn_id: cid,
+                seq,
+                part_idx: 0u64,
+                dst_core: dst_c,
+                src_key: cmd.args[1u64].clone(),
+                dst_key: cmd.args[2u64].clone(),
+                member: cmd.args[3u64].clone(),
+            }))
+        }
+        return true
+    }
+
+    // ---- Cross-core ZRANGESTORE dst src min max [...] ----
+    if cmd_eq_ascii(op, "ZRANGESTORE") && argc >= 5u64 {
+        let dst_c = rx_key_owner(cmd.args[1u64].view_of(), num_groups, nc16)
+        let src_c = rx_key_owner(cmd.args[2u64].view_of(), num_groups, nc16)
+        if dst_c == src_c {
+            return false
+        }
+        let spec = match compat_parse_zrangestore_spec(cmd) {
+            .Ok(s) => s,
+            .Err(msg) => {
+                let eb = std.bytes.Bytes.new()
+                resp_write_error(mut eb, msg)
+                rx_mc_emit_reply(mut cst, eb.view_of())
+                return true
+            },
+        }
+        let keys: Vec<Vec<u8>> = [cmd.args[2u64].clone()]
+        rx_mc_start_fetch_gather(
+            core_id,
+            num_cores,
+            num_groups,
+            mut node,
+            mut cst,
+            RxCrossFetchOp.ZRangeStore {
+                dst_key: cmd.args[1u64].clone(),
+                flags: spec.flags,
+                lim_off: spec.lim_off,
+                lim_cnt: spec.lim_cnt,
+                min_raw: cmd.args[3u64].clone(),
+                max_raw: cmd.args[4u64].clone(),
+            },
+            keys.view_of(),
+            now_ms,
+            mut vsr_effects,
+            mut tmp_reply,
+            mut remote_batches,
+            mut extra_core_msgs,
+            mut move_st,
+            watch_active,
+            watch_vers,
+        )
+        return true
+    }
+
+    // ---- Cross-core SORT / SORT_RO (cross-core STORE or external BY/GET patterns) ----
+    if (cmd_eq_ascii(op, "SORT") || cmd_eq_ascii(op, "SORT_RO")) && argc >= 2u64 && num_cores > 1u64 {
+        let is_ro = cmd_eq_ascii(op, "SORT_RO")
+        let opts = match compat_parse_sort_opts(cmd, is_ro) {
+            .Ok(o) => move o,
+            .Err(msg) => {
+                let eb = std.bytes.Bytes.new()
+                resp_write_error(mut eb, msg)
+                rx_mc_emit_reply(mut cst, eb.view_of())
+                return true
+            },
+        }
+        let src_c = rx_key_owner(cmd.args[1u64].view_of(), num_groups, nc16)
+        let needs_cross = (opts.has_by
+            && !cmd_eq_ascii(opts.by_pat.view_of(), "NOSORT")
+            && compat_bytes_has_byte(opts.by_pat.view_of(), '*'))
+            || (if opts.store_dst is .Some(dv) {
+                rx_key_owner(dv.view_of(), num_groups, nc16) != src_c
+            } else {
+                false
+            })
+            || (for gi in 0u64..opts.get_pats.len() {
+                let gp = opts.get_pats[gi].view_of()
+                if !(gp.len() == 1u64 && gp[0u64] == '#') && compat_bytes_has_byte(gp, '*') {
+                    break true
+                }
+            } else {
+                false
+            })
+        if !needs_cross {
+            return false
+        }
+        let keys: Vec<Vec<u8>> = [cmd.args[1u64].clone()]
+        rx_mc_start_fetch_gather(
+            core_id,
+            num_cores,
+            num_groups,
+            mut node,
+            mut cst,
+            RxCrossFetchOp.SortPhase1 { opts: move opts, resp3: r3 },
             keys.view_of(),
             now_ms,
             mut vsr_effects,

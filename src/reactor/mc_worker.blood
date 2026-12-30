@@ -2093,6 +2093,15 @@ priv fn rx_run_standalone_multicore(
 // Cluster Mode Fused Poll Reactor (Client :6379 + Inter-Pod Multi-VSR+ Bus :16379)
 // ---------------------------------------------------------------------------
 
+/// Tracks an active cluster-proxied (or sibling-core) `WATCH` session anchored on a remote primary.
+@derive(Copy, Eq)
+priv struct RxRemoteWatch {
+    peer_node_id: u16
+    gid: u16
+    vcid: u64
+    dirty: bool
+}
+
 priv struct RxClusterClientConn {
     fd: i32
     conn_id: u64
@@ -2111,6 +2120,10 @@ priv struct RxClusterClientConn {
     watched_mask: u8
     closing: bool
     in_multi: bool
+    remote_watch: Option<RxRemoteWatch>
+    remote_watch_setup_seq: u64
+    remote_watch_setup_first: bool
+    watch_gen: u16
     next_seq: u64
     last_active_ms: u64
     pending_slots: Vec<RxReplySlot>
@@ -2137,6 +2150,10 @@ priv fn rx_cluster_client_new(fd: i32, conn_id: u64, now_ms: u64) -> RxClusterCl
         watched_mask: RX_WATCH_NONE,
         closing: false,
         in_multi: false,
+        remote_watch: .None,
+        remote_watch_setup_seq: 0u64,
+        remote_watch_setup_first: false,
+        watch_gen: 0u16,
         next_seq: 1u64,
         last_active_ms: now_ms,
         pending_slots: [],
@@ -2150,6 +2167,128 @@ priv fn rx_cluster_client_pending_write(c: RxClusterClientConn) -> u64 {
         c.write_buf.len() - c.write_off
     } else {
         0u64
+    }
+}
+
+/// Builds a deterministic persistent virtual connection ID for cluster-proxied `WATCH`/`EXEC`
+/// encoding `(origin_node_id, core_id, watch_gen, conn_id)` under `RX_PROXY_WATCH_BIT`.
+priv fn rx_make_proxy_watch_vcid(self_node_id: u16, core_id: u64, watch_gen: u16, conn_id: u64) -> u64 {
+    RX_PROXY_WATCH_BIT
+        | ((self_node_id.to_u64() & 0x0fffu64) << 48u64)
+        | ((core_id & 0x3fu64) << 42u64)
+        | ((watch_gen.to_u64() & 0x0fffu64) << 30u64)
+        | (conn_id & 0x3fff_ffffu64)
+}
+
+/// Encodes `val` as ASCII decimal bytes for internal cluster-bus control frames.
+priv fn rx_u64_decimal_bytes(val: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(24u64)
+    b.push_u64(val)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Sends a fire-and-forget `__SOLEN_PUNWATCH` frame (`req_id = 0`, never tracked in `local_proxy_waiters`)
+/// to `rw.peer_node_id` if currently connected; on write-buffer saturation queues retry in
+/// `st.pending_unwatches` (disconnecting the saturated peer once `>= 256` unwatches back up so
+/// peer disconnect cleans all watches on that peer).
+priv fn rx_send_proxy_unwatch(
+    mut st: RxClusterState,
+    mut poll: std.sys.Poller,
+    rw: RxRemoteWatch,
+    now_ms: u64,
+) needs { std.sys.Poll, std.sys.Net, OpenSslTls } {
+    let .Some(p) = st.peers.remove(rw.peer_node_id) else {
+        return
+    }
+    let disconnected_saturated: bool = false
+    if p.state == RxPeerState.Connected {
+        let raw_buf = std.bytes.Bytes.with_capacity(64u64)
+        let cmd = RespCommand {
+            args: [
+                std.bytes.of_str("__SOLEN_PUNWATCH"),
+                rx_u64_decimal_bytes(rw.vcid),
+            ],
+        }
+        encode_resp_command_raw(cmd, mut raw_buf)
+        let frame = BusFrame.ProxyReq {
+            req_id: 0u64,
+            resp3: false,
+            raw_cmd: std.bytes.Bytes.into_vec(move raw_buf),
+        }
+        if !rx_peer_enqueue_frame_tiered(mut p, frame) {
+            if st.pending_unwatches.len() >= 256u64 {
+                let _ = rx_peer_disconnect(mut poll, mut p, now_ms)
+                disconnected_saturated = true
+            } else {
+                st.pending_unwatches.push((rw.peer_node_id, rw.vcid))
+            }
+        }
+    }
+    st.peers.insert(rw.peer_node_id, move p)
+    if disconnected_saturated {
+        rx_cluster_on_peer_crash(mut st, rw.peer_node_id)
+        rx_cluster_mark_peer_watches_dirty(mut st, rw.peer_node_id)
+        let kept: Vec<(u16, u64)> = []
+        let prev = std.mem.take(mut st.pending_unwatches)
+        for item in move prev {
+            if item.0 != rw.peer_node_id {
+                kept.push(item)
+            }
+        }
+        // Sentinel `vcid == 0u64` signals `rx_cluster_flush_all_peers` to fail any in-flight proxy waiters.
+        kept.push((rw.peer_node_id, 0u64))
+        st.pending_unwatches = move kept
+    }
+}
+
+/// Releases an active remote or sibling-core watch across single-core and multi-core cluster modes.
+priv fn rx_cluster_release_remote_watch(
+    mut st: RxClusterState,
+    mut poll: std.sys.Poller,
+    rw: RxRemoteWatch,
+    now_ms: u64,
+) needs { std.sys.Poll, std.sys.Net, OpenSslTls } {
+    let owner_core = if st.num_cores > 1u64 {
+        rw.gid.to_u64() % st.num_cores
+    } else {
+        st.core_id
+    }
+    if owner_core == st.core_id {
+        if rw.peer_node_id == st.self_node_id {
+            st.node.clear_watch_for_conn(rw.vcid)
+        } else {
+            rx_send_proxy_unwatch(mut st, mut poll, rw, now_ms)
+        }
+    } else {
+        st.extra_core_msgs.push((owner_core, RxCoreMsg.ClusterUnwatch {
+            peer_node_id: rw.peer_node_id,
+            vcid: rw.vcid,
+        }))
+    }
+}
+
+/// Updates `c.remote_watch` when a pending proxied/cross-core `WATCH` reply arrives.
+/// Clears `remote_watch` if the very first `WATCH` failed while idle so retries work cleanly;
+/// otherwise latches `dirty = true` so any subsequent/pipelined `EXEC` aborts safely.
+priv fn rx_cluster_on_remote_watch_reply(mut c: RxClusterClientConn, seq: u64, reply_failed: bool) {
+    if c.remote_watch_setup_seq == 0u64 || c.remote_watch_setup_seq != seq {
+        return
+    }
+    let was_first = c.remote_watch_setup_first
+    c.remote_watch_setup_seq = 0u64
+    c.remote_watch_setup_first = false
+    if !reply_failed {
+        return
+    }
+    if was_first && !c.in_multi && c.pending_cmds.is_empty() {
+        c.remote_watch = .None
+    } else if c.remote_watch is .Some(rw) {
+        c.remote_watch = .Some(RxRemoteWatch {
+            peer_node_id: rw.peer_node_id,
+            gid: rw.gid,
+            vcid: rw.vcid,
+            dirty: true,
+        })
     }
 }
 

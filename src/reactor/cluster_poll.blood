@@ -356,6 +356,7 @@ priv fn rx_run_cluster_poll(
         out_reqs: [],
         out_resps: [],
         extra_core_msgs: [],
+        pending_unwatches: [],
         sync_lua_ready_replies: [],
         pending_multislot_lua: [],
         next_conn_id: 1u64,
@@ -656,7 +657,7 @@ priv fn rx_run_cluster_poll(
                     }
                 }
 
-                rx_cluster_finish_client(mut st, mut poll, move c, alive)
+                rx_cluster_finish_client(mut st, mut poll, move c, alive, now_ms)
                 rx_cluster_drain_outputs(mut st, mut poll, opt_tune_ring, client_listen_raw, now_ms, mut vsr_effects, mut completed, sync_watch)
             } else if (tok & RX_TOK_MASK) == RX_TOK_PEER_OUT {
                 let pid = (tok & RX_TOK_ID_MASK).to_u16()
@@ -947,14 +948,11 @@ priv fn rx_run_cluster_poll(
                         inb.watched_mask = wm
                         st.inbound_peers.insert(iid, move inb)
                     } else {
-                        rx_tls_close_opt(mut inb.tls)
-                        std.sys.Poll.deregister(mut poll, ifd) ?? ()
-                        rx_close_fd(ifd)
+                        rx_close_inbound_peer(mut st, mut poll, move inb)
+                        alive = false
                     }
                 } else {
-                    rx_tls_close_opt(mut inb.tls)
-                    std.sys.Poll.deregister(mut poll, ifd) ?? ()
-                    rx_close_fd(ifd)
+                    rx_close_inbound_peer(mut st, mut poll, move inb)
                 }
 
                 if alive && !decoded_frames.is_empty() {
@@ -1082,7 +1080,10 @@ priv fn rx_run_cluster_poll(
                 }
                 if any_psnap {
                     match try st.wal.persist_meta(st.node) {
-                        .Ok(_) => rx_wal_gc_for_node(mut st.wal, st.node),
+                        .Ok(_) => {
+                            rx_wal_gc_for_node(mut st.wal, st.node)
+                            st.node.record_last_save(now_ms)
+                        },
                         .Err(e) => {
                             std.sys.Stdio.eprintln("solen: periodic cluster v3 superblock persist failed: $e")
                             rx_cluster_sync_wal_io_failed(mut st, mut poll, opt_tune_ring, client_listen_raw, now_ms, mut vsr_effects)
@@ -1417,7 +1418,7 @@ priv fn rx_cluster_drain_inbox(
             },
             .RespBatch { items } => {
                 for resp in move items {
-                    if (resp.conn_id & RX_PROXY_CONN_ID_BIT) != 0u64 {
+                    if rx_is_proxy_conn_id(resp.conn_id) {
                         if st.remote_proxy_waiters.remove(resp.conn_id) is .Some(rw) {
                             rx_enqueue_inbound_frame(
                                 mut st,
@@ -1427,6 +1428,8 @@ priv fn rx_cluster_drain_inbox(
                         }
                     } else if st.clients.remove(resp.conn_id) is .Some(c_raw) {
                         let c = move c_raw
+                        let reply_failed = resp.bytes.is_empty() || resp.bytes[0u64] == '-'
+                        rx_cluster_on_remote_watch_reply(mut c, resp.seq, reply_failed)
                         rx_apply_reply_slot(
                             mut c.pending_slots,
                             mut c.pending_raw,
@@ -1505,6 +1508,7 @@ priv fn rx_cluster_drain_inbox(
             .RdbDumpResp { conn_id, seq, part_idx, entry_count, raw_entries } => {
                 if st.clients.remove(conn_id) is .Some(c_raw) {
                     let c = move c_raw
+                    let wb_before = c.write_buf.len()
                     rx_apply_rdb_dump_resp(
                         mut c.pending_slots,
                         mut c.pending_raw,
@@ -1514,6 +1518,20 @@ priv fn rx_cluster_drain_inbox(
                         entry_count,
                         move raw_entries,
                     )
+                    let rdb_ok: bool = if c.write_buf.len() > wb_before && c.write_buf.view_of()[wb_before] == '+' {
+                        true
+                    } else if rx_find_reply_slot_idx(c.pending_slots.view_of(), seq) is .Some(sidx) {
+                        if c.pending_slots[sidx] is .Ready { bytes: ref_b, .. } {
+                            !ref_b.is_empty() && ref_b[0u64] == '+'
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                    if rdb_ok {
+                        st.node.record_last_save(now_ms)
+                    }
                     st.clients.insert(conn_id, move c)
                     dirty_clients.push(conn_id)
                 }
@@ -1621,6 +1639,82 @@ priv fn rx_cluster_drain_inbox(
                     },
                 }
             },
+            .ClusterWatchReq { from_core, conn_id, seq, resp3, peer_node_id, gid, vcid, cmd } => {
+                rx_cluster_exec_watch_req(
+                    mut st,
+                    mut poll,
+                    opt_tune_ring,
+                    from_core,
+                    conn_id,
+                    seq,
+                    resp3,
+                    peer_node_id,
+                    gid,
+                    vcid,
+                    cmd,
+                    now_ms,
+                    mut vsr_effects,
+                    mut dirty_clients,
+                )
+            },
+            .ClusterExecReq { from_core, conn_id, seq, resp3, peer_node_id, gid, vcid, queue } => {
+                rx_cluster_exec_tx_req(
+                    mut st,
+                    mut poll,
+                    opt_tune_ring,
+                    client_listen_raw,
+                    from_core,
+                    conn_id,
+                    seq,
+                    resp3,
+                    peer_node_id,
+                    gid,
+                    vcid,
+                    queue,
+                    now_ms,
+                    mut vsr_effects,
+                    mut dirty_clients,
+                )
+            },
+            .ClusterUnwatch { peer_node_id, vcid } => {
+                if (vcid & RX_PROXY_WATCH_BIT) != 0u64 {
+                    st.node.clear_watch_for_conn(vcid)
+                    if peer_node_id != st.self_node_id {
+                        rx_send_proxy_unwatch(
+                            mut st,
+                            mut poll,
+                            RxRemoteWatch {
+                                peer_node_id,
+                                gid: 0u16,
+                                vcid,
+                                dirty: false,
+                            },
+                            now_ms,
+                        )
+                    }
+                }
+            },
+            .ClusterPeerDown { dead_peer_id } => {
+                if !st.clients.is_empty() {
+                    let cids = st.clients.keys()
+                    for ci in 0u64..cids.len() {
+                        if st.clients.index_of_opt(cids[ci]) is .Some(cidx) {
+                            st.clients.with_value_mut(cidx) { mut cv =>
+                                if cv.remote_watch is .Some(rw) {
+                                    if rw.peer_node_id == dead_peer_id && !rw.dirty {
+                                        cv.remote_watch = .Some(RxRemoteWatch {
+                                            peer_node_id: rw.peer_node_id,
+                                            gid: rw.gid,
+                                            vcid: rw.vcid,
+                                            dirty: true,
+                                        })
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            },
             .FireAndForget { cmd } => {
                 let tmp = std.bytes.Bytes.with_capacity(64u64)
                 let _ = st.node.exec_command(0u64, false, cmd, now_ms, mut tmp, mut vsr_effects)
@@ -1634,6 +1728,9 @@ priv fn rx_cluster_drain_inbox(
             | .ListMovePop { .. }
             | .ListMovePush { .. }
             | .ListMoveRestore { .. }
+            | .SetMoveRemove { .. }
+            | .SetMoveAdd { .. }
+            | .SetMoveRestore { .. }
             | .WatchExec { .. }
             | .KeyPushed { .. }
             | .XBlockProbe { .. }

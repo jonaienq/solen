@@ -1,0 +1,2490 @@
+namespace solen
+
+// ---------------------------------------------------------------------------
+// Compatibility Commands: LINSERT, LPUSHX, RPUSHX, SMOVE, BITFIELD/BITFIELD_RO,
+// OBJECT, LASTSAVE, ZRANGESTORE, SORT/SORT_RO, WAIT, INCREX, DEBUG
+// ---------------------------------------------------------------------------
+
+priv const COMPAT_BF_GET: u8 = 0u8
+priv const COMPAT_BF_SET: u8 = 1u8
+priv const COMPAT_BF_INCRBY: u8 = 2u8
+priv const COMPAT_BF_OVERFLOW: u8 = 3u8
+
+priv const COMPAT_BF_OVF_WRAP: u8 = 0u8
+priv const COMPAT_BF_OVF_SAT: u8 = 1u8
+priv const COMPAT_BF_OVF_FAIL: u8 = 2u8
+
+priv const COMPAT_ZRS_BYSCORE: u8 = 1u8
+priv const COMPAT_ZRS_BYLEX: u8 = 2u8
+priv const COMPAT_ZRS_REV: u8 = 4u8
+priv const COMPAT_ZRS_HAS_LIMIT: u8 = 8u8
+
+priv const COMPAT_SORT_DESC: u8 = 1u8
+priv const COMPAT_SORT_ALPHA: u8 = 2u8
+priv const COMPAT_SORT_HAS_LIMIT: u8 = 4u8
+priv const COMPAT_SORT_HAS_BY: u8 = 8u8
+
+priv const COMPAT_SORT_MAX_OUT: u64 = 1_048_576u64
+priv const COMPAT_SORT_MAX_EXT_KEYS: u64 = 65_536u64
+
+priv const COMPAT_INCREX_FLOAT: u8 = 1u8
+priv const COMPAT_INCREX_LBOUND: u8 = 2u8
+priv const COMPAT_INCREX_UBOUND: u8 = 4u8
+priv const COMPAT_INCREX_SATURATE: u8 = 8u8
+priv const COMPAT_INCREX_ENX: u8 = 16u8
+
+priv const COMPAT_BF_BAD_TYPE_ERR: str = "ERR Invalid bitfield type. Use something like i16 u8. Note that u64 is not supported but i64 is."
+priv const COMPAT_BF_BAD_OFFSET_ERR: str = "ERR bit offset is not an integer or out of range"
+priv const COMPAT_DEBUG_DISABLED_ERR: str = "ERR DEBUG command not allowed. If the enable-debug-command option is set to \"local\", you can run it from a local connection, otherwise you need to set this option in the configuration file, and then restart the server."
+
+// ---------------------------------------------------------------------------
+// Shared Low-Level Helpers
+// ---------------------------------------------------------------------------
+
+priv fn compat_cmp_bytes(a: [u8], b: [u8]) -> Ordering {
+    let min_len = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0u64..min_len {
+        if a[i] < b[i] { return Ordering.Less }
+        if a[i] > b[i] { return Ordering.Greater }
+    }
+    if a.len() < b.len() { Ordering.Less } else if a.len() > b.len() { Ordering.Greater } else { Ordering.Equal }
+}
+
+priv fn compat_bytes_has_byte(s: [u8], target: u8) -> bool {
+    for i in 0u64..s.len() {
+        if s[i] == target { return true }
+    }
+    false
+}
+
+/// Extracts all elements of a `ListVal` in head-to-tail order.
+priv fn compat_list_to_vec(l: ListVal) -> Vec<Vec<u8>> {
+    match l {
+        .Packed { count, blob } => {
+            let out: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(count)
+            let b = blob.view_of()
+            let bn = b.len()
+            let off: u64 = 0u64
+            while off + 2u64 <= bn {
+                let elen = std.bytes.load_u16_le(b, off).to_u64()
+                let es = off + 2u64
+                let ee = es + elen
+                if ee > bn { break }
+                out.push(std.slice.to_vec(b[es..ee]))
+                off = ee
+            }
+            out
+        },
+        .QuickList { items, .. } => {
+            let n = items.len()
+            let out: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(n)
+            for i in 0u64..n {
+                if items.get(i) is .Some(v) { out.push(std.slice.to_vec(v.view_of())) }
+            }
+            out
+        },
+    }
+}
+
+priv fn compat_build_del_op(gid: u16, key: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(16u64 + key.len())
+    eng_push_op_header(mut b, gid, ENG_OP_DEL)
+    b.push_u32_le(1u32)
+    eng_push_len_bytes(mut b, key)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn compat_build_put_raw_op(gid: u16, slot: u16, exp: u64, key: [u8], val: CompactVal) -> Vec<u8> {
+    let enc = std.bytes.Bytes.new()
+    encode_compact_val(val, mut enc)
+    let b = std.bytes.Bytes.with_capacity(24u64 + key.len() + enc.len())
+    eng_push_op_header(mut b, gid, ENG_OP_PUT_RAW)
+    b.push_u64_le(exp)
+    b.push_u16_le(slot)
+    eng_push_len_bytes(mut b, key)
+    eng_push_len_bytes(mut b, enc.view_of())
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Wakes standalone RF=1 blocking list/zset waiters when a non-empty collection is stored at `key`.
+priv fn compat_maybe_wake_store_waiters(mut node: SolenNode, gid: u16, key: [u8], now_ms: u64) {
+    if node.vsr_node.router.num_nodes > 1u8 || (node.blocking.is_empty() && node.mpop_waiters.is_empty()) { return }
+    let gidx = gid.to_u64()
+    if gidx >= node.stores.len() { return }
+    let .Some(loc) = node.stores[gidx].table.locate(key, hash_key(key)) else { return }
+    if eng_is_entry_dead(node.stores[gidx], loc, now_ms) { return }
+    let vt = node.stores[gidx].table.get_at_meta(loc.0, loc.1, loc.2).val_type
+    if vt == ValueType.List {
+        let n = ext_store_list_len(mut node.stores[gidx], key, now_ms)
+        if n > 0u64 { eng_ext_wake_list_standalone(mut node, gid, key, n, now_ms) }
+    } else if vt == ValueType.ZSet {
+        let n = ext_store_zset_len(mut node.stores[gidx], key, now_ms)
+        if n > 0u64 { eng_ext_wake_zset_standalone(mut node, gid, key, n, now_ms) }
+    }
+}
+
+/// Completes a standalone RF=1 `*STORE` overwrite or empty-delete on `dst_gid`, persisting to WAL when enabled.
+priv fn compat_finish_rf1_store_write(
+    mut node: SolenNode,
+    conn_id: u64,
+    resp3: bool,
+    dst_gid: u16,
+    dst_slot: u16,
+    dst_k: [u8],
+    move val_opt: Option<CompactVal>,
+    reply_cnt: i64,
+    now_ms: u64,
+    mut reply_buf: std.bytes.Bytes,
+    mut vsr_effects: Vec<vsr.Effect>,
+) -> ExecOutcome {
+    let didx = dst_gid.to_u64()
+    let dh = hash_key(dst_k)
+    match move val_opt {
+        .None => {
+            if eng_store_delete_live(mut node.stores[didx], dst_k, dh, now_ms) {
+                eng_touch_key_version(mut node, dst_k)
+            }
+            if !eng_is_rf1_ephemeral(node) {
+                let group_ops: Vec<(u16, Vec<BatchedWriteOp>)> = []
+                eng_wal_push_group_op(
+                    mut group_ops,
+                    dst_gid,
+                    BatchedWriteOp { sub_op_payload: compat_build_del_op(dst_gid, dst_k), key_hashes: [dh], conn_id },
+                )
+                let rep = std.bytes.Bytes.new()
+                resp_write_int(mut rep, 0i64)
+                return eng_persist_standalone_wal_groups(
+                    mut node, conn_id, resp3, move group_ops,
+                    std.bytes.Bytes.into_vec(move rep), now_ms, mut reply_buf, mut vsr_effects,
+                )
+            }
+            resp_write_int(mut reply_buf, 0i64)
+            ExecOutcome.Replied
+        },
+        .Some(cv) => {
+            let est = cv.approx_bytes() + 64u64 + dst_k.len()
+            if !eng_ensure_memory(mut node, dst_gid, est) {
+                eng_write_kv_err(mut reply_buf, KvError.OutOfMemory)
+                return ExecOutcome.Replied
+            }
+            let vt = cv.value_type()
+            let wal_op_opt: Option<Vec<u8>> = if !eng_is_rf1_ephemeral(node) {
+                .Some(compat_build_put_raw_op(dst_gid, dst_slot, NO_EXPIRE, dst_k, cv))
+            } else {
+                .None
+            }
+            let meta = EntryMeta { expire_at_ms: NO_EXPIRE, slot: dst_slot, val_type: vt }
+            eng_store_put_val(mut node.stores[didx], std.slice.to_vec(dst_k), dh, meta, move cv, now_ms)
+            eng_touch_key_version(mut node, dst_k)
+            if reply_cnt > 0i64 {
+                compat_maybe_wake_store_waiters(mut node, dst_gid, dst_k, now_ms)
+            }
+            if move wal_op_opt is .Some(wal_op) {
+                let group_ops: Vec<(u16, Vec<BatchedWriteOp>)> = []
+                eng_wal_push_group_op(
+                    mut group_ops,
+                    dst_gid,
+                    BatchedWriteOp { sub_op_payload: move wal_op, key_hashes: [dh], conn_id },
+                )
+                let rep = std.bytes.Bytes.new()
+                resp_write_int(mut rep, reply_cnt)
+                return eng_persist_standalone_wal_groups(
+                    mut node, conn_id, resp3, move group_ops,
+                    std.bytes.Bytes.into_vec(move rep), now_ms, mut reply_buf, mut vsr_effects,
+                )
+            }
+            resp_write_int(mut reply_buf, reply_cnt)
+            ExecOutcome.Replied
+        },
+    }
+}
+
+/// Removes `member` from a live Set at `sloc`, deleting the key if now empty.
+priv fn compat_store_set_remove_member(
+    mut store: GroupStore,
+    key: [u8],
+    sloc: (u64, u64, u64),
+    member: [u8],
+    ts_ms: u64,
+) {
+    let .Some(sval) = store.table.take_at_val(sloc.0, sloc.1, sloc.2) else { return }
+    let sold_bytes = sval.approx_bytes()
+    match move sval {
+        .Set { val: sv } => {
+            let ms = move sv
+            let _ = set_val_remove_at(mut ms, member, ts_ms)
+            if set_val_is_effectively_empty(ms, ts_ms) {
+                if store.ttl.tracked > 0u64 {
+                    let _ = store.ttl.cancel(key)
+                }
+                let _ = store.table.remove_at(sloc.0, sloc.1, sloc.2, 0u64)
+                store.table.sub_bytes(sold_bytes)
+            } else {
+                let updated = CompactVal.Set { val: move ms }
+                let new_bytes = updated.approx_bytes()
+                store.table.put_at_val(sloc.0, sloc.1, sloc.2, move updated, sold_bytes, new_bytes)
+            }
+        },
+        other => store.table.put_at_val(sloc.0, sloc.1, sloc.2, move other, sold_bytes, sold_bytes),
+    }
+}
+
+/// Adds `member` into destination Set `dst_k` (creating a new Set key if absent).
+priv fn compat_store_set_add_member(
+    mut store: GroupStore,
+    move dst_k: Vec<u8>,
+    dh: u64,
+    dslot: u16,
+    move member: Vec<u8>,
+    ts_ms: u64,
+) {
+    if eng_store_locate_live_mut(mut store, dst_k.view_of(), dh, ts_ms) is .Some(dloc) {
+        if store.table.take_at_val(dloc.0, dloc.1, dloc.2) is .Some(dval) {
+            let dold_bytes = dval.approx_bytes()
+            match move dval {
+                .Set { val: dv } => {
+                    let md = move dv
+                    let _ = set_val_add_at(mut md, move member, ts_ms)
+                    let updated = CompactVal.Set { val: move md }
+                    let new_bytes = updated.approx_bytes()
+                    store.table.put_at_val(dloc.0, dloc.1, dloc.2, move updated, dold_bytes, new_bytes)
+                },
+                other => store.table.put_at_val(dloc.0, dloc.1, dloc.2, move other, dold_bytes, dold_bytes),
+            }
+        }
+        return
+    }
+    let ds = SetVal.new()
+    let _ = SetVal.add(mut ds, move member)
+    let meta = EntryMeta { expire_at_ms: NO_EXPIRE, slot: dslot, val_type: ValueType.Set }
+    eng_store_put_val(mut store, move dst_k, dh, meta, CompactVal.Set { val: move ds }, ts_ms)
+}
+
+// ---------------------------------------------------------------------------
+// 1. LINSERT (`ENG_OP_LINSERT = 88`)
+// ---------------------------------------------------------------------------
+
+priv fn compat_encode_linsert(gid: u16, cmd: RespCommand) -> (Vec<u8>, u64) fails { EngEncodeErr } {
+    if cmd.args.len() != 5u64 {
+        fail EngEncodeErr.Msg { text: eng_arity_err_str("linsert") }
+    }
+    let dir = cmd.args[2u64].view_of()
+    let before_b: u8 = if cmd_eq_ascii(dir, "BEFORE") {
+        1u8
+    } else if cmd_eq_ascii(dir, "AFTER") {
+        0u8
+    } else {
+        fail EngEncodeErr.Msg { text: kv_error_message(KvError.SyntaxError) }
+    }
+    let key = cmd.args[1u64].view_of()
+    let pivot = cmd.args[3u64].view_of()
+    let elem = cmd.args[4u64].view_of()
+    let b = std.bytes.Bytes.with_capacity(24u64 + key.len() + pivot.len() + elem.len())
+    eng_push_op_header(mut b, gid, ENG_OP_LINSERT)
+    b.push_byte(before_b)
+    eng_push_len_bytes(mut b, key)
+    eng_push_len_bytes(mut b, pivot)
+    eng_push_len_bytes(mut b, elem)
+    (std.bytes.Bytes.into_vec(move b), 64u64 + key.len() + elem.len())
+}
+
+priv fn compat_apply_linsert(
+    mut store: GroupStore,
+    mut r: std.bytes.Reader,
+    ts_ms: u64,
+    want_reply: bool,
+    mut out: std.bytes.Bytes,
+) -> bool {
+    let .Some(before_b) = r.u8() else { return false }
+    let .Some(key) = eng_read_len_vec(mut r) else { return false }
+    let .Some(pivot) = eng_read_len_vec(mut r) else { return false }
+    let .Some(elem) = eng_read_len_vec(mut r) else { return false }
+    let h = hash_key(key.view_of())
+    let .Some(loc) = eng_store_locate_live_mut(mut store, key.view_of(), h, ts_ms) else {
+        if want_reply { resp_write_int(mut out, 0i64) }
+        return false
+    }
+    if store.table.get_at_meta(loc.0, loc.1, loc.2).val_type != ValueType.List {
+        if want_reply { eng_write_kv_err(mut out, KvError.WrongType) }
+        return false
+    }
+    let .Some(val) = store.table.take_at_val(loc.0, loc.1, loc.2) else { return false }
+    let old_bytes = val.approx_bytes()
+    match move val {
+        .List { val: l } => {
+            let ml = move l
+            let res = ml.insert(before_b == 1u8, pivot.view_of(), move elem)
+            let updated = CompactVal.List { val: move ml }
+            let new_bytes = updated.approx_bytes()
+            store.table.put_at_val(loc.0, loc.1, loc.2, move updated, old_bytes, new_bytes)
+            if want_reply { resp_write_int(mut out, res) }
+            res > 0i64
+        },
+        other => {
+            store.table.put_at_val(loc.0, loc.1, loc.2, move other, old_bytes, old_bytes)
+            if want_reply { eng_write_kv_err(mut out, KvError.WrongType) }
+            false
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. LPUSHX / RPUSHX (`ENG_OP_LPUSHX = 89`, `ENG_OP_RPUSHX = 90`)
+// ---------------------------------------------------------------------------
+
+priv fn compat_encode_pushx(gid: u16, cmd: RespCommand, is_left: bool) -> (Vec<u8>, u64) fails { EngEncodeErr } {
+    if cmd.args.len() < 3u64 {
+        fail EngEncodeErr.Msg { text: eng_arity_err_str(if is_left { "lpushx" } else { "rpushx" }) }
+    }
+    let key = cmd.args[1u64].view_of()
+    let cnt = cmd.args.len() - 2u64
+    let b = std.bytes.Bytes.with_capacity(24u64 + key.len() + cnt * 16u64)
+    eng_push_op_header(mut b, gid, if is_left { ENG_OP_LPUSHX } else { ENG_OP_RPUSHX })
+    eng_push_len_bytes(mut b, key)
+    b.push_u32_le(cnt.to_u32())
+    let est: u64 = 64u64 + key.len()
+    for i in 2u64..cmd.args.len() {
+        eng_push_len_bytes(mut b, cmd.args[i].view_of())
+        est += 16u64 + cmd.args[i].len()
+    }
+    (std.bytes.Bytes.into_vec(move b), est)
+}
+
+priv fn compat_apply_pushx(
+    mut store: GroupStore,
+    mut r: std.bytes.Reader,
+    is_left: bool,
+    ts_ms: u64,
+    want_reply: bool,
+    mut out: std.bytes.Bytes,
+) -> bool {
+    let .Some(key) = eng_read_len_vec(mut r) else { return false }
+    let .Some(cnt_u32) = r.u32_le() else { return false }
+    let cnt = cnt_u32.to_u64()
+    if cnt == 0u64 || cnt > MAX_RESP_ARRAY_LEN { return false }
+    let elems: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(cnt)
+    for _ in 0u64..cnt {
+        let .Some(e) = eng_read_len_vec(mut r) else { return false }
+        elems.push(move e)
+    }
+    let h = hash_key(key.view_of())
+    let .Some(loc) = eng_store_locate_live_mut(mut store, key.view_of(), h, ts_ms) else {
+        if want_reply { resp_write_int(mut out, 0i64) }
+        return false
+    }
+    if store.table.get_at_meta(loc.0, loc.1, loc.2).val_type != ValueType.List {
+        if want_reply { eng_write_kv_err(mut out, KvError.WrongType) }
+        return false
+    }
+    let .Some(val) = store.table.take_at_val(loc.0, loc.1, loc.2) else { return false }
+    let old_bytes = val.approx_bytes()
+    match move val {
+        .List { val: l } => {
+            let ml = move l
+            let final_len: u64 = ml.len()
+            for elem in move elems {
+                final_len = if is_left { ml.lpush(move elem) } else { ml.rpush(move elem) }
+            }
+            let updated = CompactVal.List { val: move ml }
+            let new_bytes = updated.approx_bytes()
+            store.table.put_at_val(loc.0, loc.1, loc.2, move updated, old_bytes, new_bytes)
+            if want_reply { resp_write_int(mut out, final_len.to_i64()) }
+            true
+        },
+        other => {
+            store.table.put_at_val(loc.0, loc.1, loc.2, move other, old_bytes, old_bytes)
+            if want_reply { eng_write_kv_err(mut out, KvError.WrongType) }
+            false
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. SMOVE (`ENG_OP_SMOVE = 91`)
+// ---------------------------------------------------------------------------
+
+priv fn compat_encode_smove_payload(gid: u16, src: [u8], dst: [u8], member: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(24u64 + src.len() + dst.len() + member.len())
+    eng_push_op_header(mut b, gid, ENG_OP_SMOVE)
+    eng_push_len_bytes(mut b, src)
+    eng_push_len_bytes(mut b, dst)
+    eng_push_len_bytes(mut b, member)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn compat_apply_smove(
+    mut store: GroupStore,
+    mut r: std.bytes.Reader,
+    ts_ms: u64,
+    want_reply: bool,
+    mut out: std.bytes.Bytes,
+) -> bool {
+    let .Some(src_k) = eng_read_len_vec(mut r) else { return false }
+    let .Some(dst_k) = eng_read_len_vec(mut r) else { return false }
+    let .Some(member) = eng_read_len_vec(mut r) else { return false }
+    let sh = hash_key(src_k.view_of())
+    let .Some(sloc) = eng_store_locate_live_mut(mut store, src_k.view_of(), sh, ts_ms) else {
+        if want_reply { resp_write_int(mut out, 0i64) }
+        return false
+    }
+    if store.table.get_at_meta(sloc.0, sloc.1, sloc.2).val_type != ValueType.Set {
+        if want_reply { eng_write_kv_err(mut out, KvError.WrongType) }
+        return false
+    }
+    let has_member: bool = match store.table.get_at_val(sloc.0, sloc.1, sloc.2) {
+        .Some(.Set { val }) => set_val_contains_at(val, member.view_of(), ts_ms),
+        _ => false,
+    }
+    if !has_member {
+        if want_reply { resp_write_int(mut out, 0i64) }
+        return false
+    }
+    if std.bytes.eq(src_k.view_of(), dst_k.view_of()) {
+        if want_reply { resp_write_int(mut out, 1i64) }
+        return false
+    }
+    let dh = hash_key(dst_k.view_of())
+    if eng_store_locate_live_mut(mut store, dst_k.view_of(), dh, ts_ms) is .Some(dloc) {
+        if store.table.get_at_meta(dloc.0, dloc.1, dloc.2).val_type != ValueType.Set {
+            if want_reply { eng_write_kv_err(mut out, KvError.WrongType) }
+            return false
+        }
+    }
+    compat_store_set_remove_member(mut store, src_k.view_of(), sloc, member.view_of(), ts_ms)
+    let dslot = vsr.redis_hash_slot(dst_k.view_of())
+    compat_store_set_add_member(mut store, move dst_k, dh, dslot, move member, ts_ms)
+    if want_reply { resp_write_int(mut out, 1i64) }
+    true
+}
+
+priv fn compat_exec_smove(
+    mut node: SolenNode,
+    conn_id: u64,
+    resp3: bool,
+    cmd: RespCommand,
+    now_ms: u64,
+    mut reply_buf: std.bytes.Bytes,
+    mut vsr_effects: Vec<vsr.Effect>,
+) -> ExecOutcome {
+    if cmd.args.len() != 4u64 {
+        eng_write_arity_err(mut reply_buf, "smove")
+        return ExecOutcome.Replied
+    }
+    let src_k = cmd.args[1u64].view_of()
+    let dst_k = cmd.args[2u64].view_of()
+    let member = cmd.args[3u64].view_of()
+    let src_slot = vsr.redis_hash_slot(src_k)
+    let dst_slot = vsr.redis_hash_slot(dst_k)
+    let src_gid = node.placement.group_for_slot(src_slot)
+    let dst_gid = node.placement.group_for_slot(dst_slot)
+    if node.vsr_node.router.num_nodes > 1u8 {
+        if eng_check_write_owner(node, src_k, mut reply_buf) is .Done { outcome } { return outcome }
+        if src_gid != dst_gid {
+            resp_write_error(mut reply_buf, "CROSSSLOT Keys in request don't hash to the same slot")
+            return ExecOutcome.Replied
+        }
+    }
+    let est = 64u64 + dst_k.len() + member.len()
+    if src_gid == dst_gid {
+        if !eng_ensure_memory(mut node, src_gid, est) {
+            eng_write_kv_err(mut reply_buf, KvError.OutOfMemory)
+            return ExecOutcome.Replied
+        }
+        let payload = compat_encode_smove_payload(src_gid, src_k, dst_k, member)
+        let khs: [u64; 2] = [hash_key(src_k), hash_key(dst_k)]
+        return eng_propose_multi_key(
+            mut node, conn_id, resp3, src_gid, src_slot, khs,
+            move payload, now_ms, mut reply_buf, mut vsr_effects,
+        )
+    }
+    // Standalone RF=1 cross-group SMOVE.
+    let sidx = src_gid.to_u64()
+    let didx = dst_gid.to_u64()
+    let sh = hash_key(src_k)
+    let .Some(sloc) = eng_store_locate_live_mut(mut node.stores[sidx], src_k, sh, now_ms) else {
+        resp_write_int(mut reply_buf, 0i64)
+        return ExecOutcome.Replied
+    }
+    if node.stores[sidx].table.get_at_meta(sloc.0, sloc.1, sloc.2).val_type != ValueType.Set {
+        eng_write_kv_err(mut reply_buf, KvError.WrongType)
+        return ExecOutcome.Replied
+    }
+    let has_member: bool = match node.stores[sidx].table.get_at_val(sloc.0, sloc.1, sloc.2) {
+        .Some(.Set { val }) => set_val_contains_at(val, member, now_ms),
+        _ => false,
+    }
+    if !has_member {
+        resp_write_int(mut reply_buf, 0i64)
+        return ExecOutcome.Replied
+    }
+    let dh = hash_key(dst_k)
+    if eng_store_locate_live_mut(mut node.stores[didx], dst_k, dh, now_ms) is .Some(dloc) {
+        if node.stores[didx].table.get_at_meta(dloc.0, dloc.1, dloc.2).val_type != ValueType.Set {
+            eng_write_kv_err(mut reply_buf, KvError.WrongType)
+            return ExecOutcome.Replied
+        }
+    }
+    if !eng_ensure_memory(mut node, dst_gid, est) {
+        eng_write_kv_err(mut reply_buf, KvError.OutOfMemory)
+        return ExecOutcome.Replied
+    }
+    compat_store_set_remove_member(mut node.stores[sidx], src_k, sloc, member, now_ms)
+    compat_store_set_add_member(mut node.stores[didx], std.slice.to_vec(dst_k), dh, dst_slot, std.slice.to_vec(member), now_ms)
+    eng_touch_key_version(mut node, src_k)
+    eng_touch_key_version(mut node, dst_k)
+    if !eng_is_rf1_ephemeral(node) {
+        let group_ops: Vec<(u16, Vec<BatchedWriteOp>)> = []
+        let rb_srem = std.bytes.Bytes.with_capacity(24u64 + src_k.len() + member.len())
+        eng_push_op_header(mut rb_srem, src_gid, ENG_OP_SREM)
+        eng_push_len_bytes(mut rb_srem, src_k)
+        rb_srem.push_u32_le(1u32)
+        eng_push_len_bytes(mut rb_srem, member)
+        eng_wal_push_group_op(mut group_ops, src_gid, BatchedWriteOp { sub_op_payload: std.bytes.Bytes.into_vec(move rb_srem), key_hashes: [sh], conn_id })
+        let rb_sadd = std.bytes.Bytes.with_capacity(24u64 + dst_k.len() + member.len())
+        eng_push_op_header(mut rb_sadd, dst_gid, ENG_OP_SADD)
+        eng_push_len_bytes(mut rb_sadd, dst_k)
+        rb_sadd.push_u32_le(1u32)
+        eng_push_len_bytes(mut rb_sadd, member)
+        eng_wal_push_group_op(mut group_ops, dst_gid, BatchedWriteOp { sub_op_payload: std.bytes.Bytes.into_vec(move rb_sadd), key_hashes: [dh], conn_id })
+        let rep = std.bytes.Bytes.new()
+        resp_write_int(mut rep, 1i64)
+        return eng_persist_standalone_wal_groups(
+            mut node, conn_id, resp3, move group_ops,
+            std.bytes.Bytes.into_vec(move rep), now_ms, mut reply_buf, mut vsr_effects,
+        )
+    }
+    resp_write_int(mut reply_buf, 1i64)
+    ExecOutcome.Replied
+}
+
+// ---------------------------------------------------------------------------
+// 4. BITFIELD / BITFIELD_RO (`ENG_OP_BITFIELD = 92`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+priv struct CompatBfSubOp {
+    kind: u8
+    signed: bool
+    bits: u8
+    offset: u64
+    val_bits: u64
+}
+
+priv fn compat_bf_parse_type(raw: [u8]) -> Result<(bool, u8), str> {
+    if raw.len() < 2u64 { return .Err(COMPAT_BF_BAD_TYPE_ERR) }
+    let signed = if raw[0u64] == 'i' {
+        true
+    } else if raw[0u64] == 'u' {
+        false
+    } else {
+        return .Err(COMPAT_BF_BAD_TYPE_ERR)
+    }
+    let bits: u64 = 0u64
+    for i in 1u64..raw.len() {
+        let c = raw[i]
+        if c < '0' || c > '9' { return .Err(COMPAT_BF_BAD_TYPE_ERR) }
+        bits = bits * 10u64 + (c - '0').to_u64()
+        if bits > 64u64 { return .Err(COMPAT_BF_BAD_TYPE_ERR) }
+    }
+    let max_b: u64 = if signed { 64u64 } else { 63u64 }
+    if bits < 1u64 || bits > max_b { return .Err(COMPAT_BF_BAD_TYPE_ERR) }
+    .Ok((signed, bits.to_u8()))
+}
+
+priv fn compat_bf_parse_offset(raw: [u8], bits: u8) -> Result<u64, str> {
+    if raw.is_empty() { return .Err(COMPAT_BF_BAD_OFFSET_ERR) }
+    let has_hash = raw[0u64] == '#'
+    let slice = if has_hash { raw[1u64..raw.len()] } else { raw }
+    if slice.is_empty() { return .Err(COMPAT_BF_BAD_OFFSET_ERR) }
+    let .Ok(val_i) = try parse_i64_bytes(slice) else { return .Err(COMPAT_BF_BAD_OFFSET_ERR) }
+    if val_i < 0i64 { return .Err(COMPAT_BF_BAD_OFFSET_ERR) }
+    let vu = val_i.to_u64()
+    let max_bits = MAX_BITMAP_BYTES * 8u64
+    let bits_u = bits.to_u64()
+    let bit_off: u64 = if has_hash {
+        if vu > max_bits / bits_u { return .Err(COMPAT_BF_BAD_OFFSET_ERR) }
+        vu * bits_u
+    } else {
+        vu
+    }
+    if bit_off >= max_bits || bits_u > max_bits - bit_off { return .Err(COMPAT_BF_BAD_OFFSET_ERR) }
+    .Ok(bit_off)
+}
+
+/// Parses all subcommands of `BITFIELD` or `BITFIELD_RO`, returning `(subops, has_write, max_end_byte)`.
+priv fn compat_bf_parse_ops(
+    cmd: RespCommand,
+    read_only: bool,
+) -> Result<(Vec<CompatBfSubOp>, bool, u64), str> {
+    if cmd.args.len() < 2u64 {
+        return .Err(eng_arity_err_str(if read_only { "bitfield_ro" } else { "bitfield" }))
+    }
+    let ops: Vec<CompatBfSubOp> = []
+    let has_write = false
+    let max_end_byte: u64 = 0u64
+    let i: u64 = 2u64
+    while i < cmd.args.len() {
+        let tok = cmd.args[i].view_of()
+        if cmd_eq_ascii(tok, "GET") {
+            if i + 2u64 >= cmd.args.len() { return .Err(kv_error_message(KvError.SyntaxError)) }
+            let (signed, bits) = match compat_bf_parse_type(cmd.args[i + 1u64].view_of()) {
+                .Ok(p) => p,
+                .Err(msg) => return .Err(msg),
+            }
+            let off = match compat_bf_parse_offset(cmd.args[i + 2u64].view_of(), bits) {
+                .Ok(o) => o,
+                .Err(msg) => return .Err(msg),
+            }
+            ops.push(CompatBfSubOp { kind: COMPAT_BF_GET, signed, bits, offset: off, val_bits: 0u64 })
+            i += 3u64
+        } else if cmd_eq_ascii(tok, "SET") || cmd_eq_ascii(tok, "INCRBY") {
+            if read_only { return .Err("ERR BITFIELD_RO only supports the GET subcommand") }
+            if i + 3u64 >= cmd.args.len() { return .Err(kv_error_message(KvError.SyntaxError)) }
+            let is_set = cmd_eq_ascii(tok, "SET")
+            let (signed, bits) = match compat_bf_parse_type(cmd.args[i + 1u64].view_of()) {
+                .Ok(p) => p,
+                .Err(msg) => return .Err(msg),
+            }
+            let off = match compat_bf_parse_offset(cmd.args[i + 2u64].view_of(), bits) {
+                .Ok(o) => o,
+                .Err(msg) => return .Err(msg),
+            }
+            let .Ok(val_i) = try parse_i64_bytes(cmd.args[i + 3u64].view_of()) else {
+                return .Err(kv_error_message(KvError.NotInteger))
+            }
+            let end_b = (off + bits.to_u64() - 1u64) / 8u64 + 1u64
+            if end_b > max_end_byte { max_end_byte = end_b }
+            has_write = true
+            ops.push(CompatBfSubOp {
+                kind: if is_set { COMPAT_BF_SET } else { COMPAT_BF_INCRBY },
+                signed,
+                bits,
+                offset: off,
+                val_bits: val_i.to_u64(),
+            })
+            i += 4u64
+        } else if cmd_eq_ascii(tok, "OVERFLOW") {
+            if read_only { return .Err("ERR BITFIELD_RO only supports the GET subcommand") }
+            if i + 1u64 >= cmd.args.len() { return .Err(kv_error_message(KvError.SyntaxError)) }
+            let mtok = cmd.args[i + 1u64].view_of()
+            let mode: u8 = if cmd_eq_ascii(mtok, "WRAP") {
+                COMPAT_BF_OVF_WRAP
+            } else if cmd_eq_ascii(mtok, "SAT") {
+                COMPAT_BF_OVF_SAT
+            } else if cmd_eq_ascii(mtok, "FAIL") {
+                COMPAT_BF_OVF_FAIL
+            } else {
+                return .Err("ERR Invalid OVERFLOW type specified")
+            }
+            ops.push(CompatBfSubOp { kind: COMPAT_BF_OVERFLOW, signed: false, bits: 0u8, offset: 0u64, val_bits: mode.to_u64() })
+            i += 2u64
+        } else if read_only {
+            return .Err("ERR BITFIELD_RO only supports the GET subcommand")
+        } else {
+            return .Err(kv_error_message(KvError.SyntaxError))
+        }
+    }
+    .Ok((move ops, has_write, max_end_byte))
+}
+
+priv fn compat_bitfield_is_write(cmd: RespCommand) -> bool {
+    match compat_bf_parse_ops(cmd, false) {
+        .Ok(triple) => triple.1,
+        .Err(_) => false,
+    }
+}
+
+priv fn compat_bf_get_raw_u64(buf: [u8], offset: u64, bits: u8) -> u64 {
+    let res: u64 = 0u64
+    let n = bits.to_u64()
+    for i in 0u64..n {
+        res = (res << 1u64) | bitmap_getbit(buf, offset + i).to_u64()
+    }
+    res
+}
+
+priv fn compat_bf_set_raw_u64(mut buf: Vec<u8>, offset: u64, bits: u8, raw: u64) {
+    let n = bits.to_u64()
+    if n == 0u64 { return }
+    let end_byte = (offset + n - 1u64) / 8u64
+    if end_byte >= MAX_BITMAP_BYTES { return }
+    if end_byte >= buf.len() { buf.resize_u8(end_byte + 1u64, 0u8) }
+    for i in 0u64..n {
+        let shift = (n - 1u64) - i
+        let _ = bitmap_setbit(mut buf, offset + i, ((raw >> shift) & 1u64) != 0u64)
+    }
+}
+
+priv fn compat_bf_mask(bits: u8) -> u64 {
+    if bits >= 64u8 { std.u64.MAX } else { (1u64 << bits.to_u64()) - 1u64 }
+}
+
+priv fn compat_bf_decode_val(raw: u64, signed: bool, bits: u8) -> i64 {
+    let masked = raw & compat_bf_mask(bits)
+    if !signed || bits >= 64u8 { return masked.to_i64() }
+    let sign_bit = 1u64 << (bits.to_u64() - 1u64)
+    if (masked & sign_bit) != 0u64 {
+        (masked | (std.u64.MAX << bits.to_u64())).to_i64()
+    } else {
+        masked.to_i64()
+    }
+}
+
+priv fn compat_bf_bounds(signed: bool, bits: u8) -> (i64, i64) {
+    if !signed { return (0i64, ((1u64 << bits.to_u64()) - 1u64).to_i64()) }
+    if bits >= 64u8 { return (std.i64.MIN, std.i64.MAX) }
+    let half = (1u64 << (bits.to_u64() - 1u64)).to_i64()
+    (-half, half - 1i64)
+}
+
+@overflow(wrap)
+priv fn compat_bf_wrap_add_u64(a: u64, b: u64) -> u64 { a + b }
+
+priv fn compat_bf_compute_set(val_i: i64, signed: bool, bits: u8, ovf_mode: u8) -> Option<u64> {
+    let (min_i, max_i) = compat_bf_bounds(signed, bits)
+    let mask = compat_bf_mask(bits)
+    if val_i >= min_i && val_i <= max_i { return .Some(val_i.to_u64() & mask) }
+    if ovf_mode == COMPAT_BF_OVF_FAIL { return .None }
+    if ovf_mode == COMPAT_BF_OVF_SAT {
+        let clamped = if val_i < min_i { min_i } else { max_i }
+        return .Some(clamped.to_u64() & mask)
+    }
+    .Some(val_i.to_u64() & mask)
+}
+
+priv fn compat_bf_compute_incrby(cur: i64, inc: i64, signed: bool, bits: u8, ovf_mode: u8) -> Option<(i64, u64)> {
+    let (min_i, max_i) = compat_bf_bounds(signed, bits)
+    let mask = compat_bf_mask(bits)
+    let ovf_pos = inc > 0i64 && cur > std.i64.MAX - inc
+    let ovf_neg = inc < 0i64 && cur < std.i64.MIN - inc
+    if ovf_mode == COMPAT_BF_OVF_WRAP {
+        let masked = compat_bf_wrap_add_u64(cur.to_u64(), inc.to_u64()) & mask
+        return .Some((compat_bf_decode_val(masked, signed, bits), masked))
+    }
+    if ovf_mode == COMPAT_BF_OVF_SAT {
+        let next_i: i64 = if ovf_pos {
+            max_i
+        } else if ovf_neg {
+            min_i
+        } else {
+            let s = cur + inc
+            if s > max_i { max_i } else if s < min_i { min_i } else { s }
+        }
+        return .Some((next_i, next_i.to_u64() & mask))
+    }
+    if ovf_pos || ovf_neg { return .None }
+    let s = cur + inc
+    if s < min_i || s > max_i { return .None }
+    .Some((s, s.to_u64() & mask))
+}
+
+priv fn compat_encode_bitfield_ops(gid: u16, key: [u8], ops: [CompatBfSubOp], max_end_byte: u64) -> (Vec<u8>, u64) {
+    let b = std.bytes.Bytes.with_capacity(16u64 + key.len() + ops.len() * 19u64)
+    eng_push_op_header(mut b, gid, ENG_OP_BITFIELD)
+    eng_push_len_bytes(mut b, key)
+    b.push_u32_le(ops.len().to_u32())
+    for i in 0u64..ops.len() {
+        let op = ops[i]
+        b.push_byte(op.kind)
+        b.push_byte(if op.signed { 1u8 } else { 0u8 })
+        b.push_byte(op.bits)
+        b.push_u64_le(op.offset)
+        b.push_u64_le(op.val_bits)
+    }
+    let est = if max_end_byte > 0u64 { max_end_byte + 64u64 + key.len() } else { 0u64 }
+    (std.bytes.Bytes.into_vec(move b), est)
+}
+
+priv fn compat_encode_bitfield(gid: u16, cmd: RespCommand) -> (Vec<u8>, u64) fails { EngEncodeErr } {
+    match compat_bf_parse_ops(cmd, false) {
+        .Ok(triple) => compat_encode_bitfield_ops(gid, cmd.args[1u64].view_of(), triple.0.view_of(), triple.2),
+        .Err(msg) => fail EngEncodeErr.Msg { text: msg },
+    }
+}
+
+priv fn compat_exec_bitfield_read_on_store(
+    mut store: GroupStore,
+    cmd: RespCommand,
+    read_only: bool,
+    now_ms: u64,
+    mut out: std.bytes.Bytes,
+) {
+    let parsed = match compat_bf_parse_ops(cmd, read_only) {
+        .Ok(t) => t,
+        .Err(msg) => {
+            resp_write_error(mut out, msg)
+            return
+        },
+    }
+    let ops = parsed.0
+    let key = cmd.args[1u64].view_of()
+    let h = hash_key(key)
+    let buf: Vec<u8> = []
+    if store.table.locate(key, h) is .Some(loc) {
+        if !eng_is_entry_dead(store, loc, now_ms) {
+            if store.table.get_at_meta(loc.0, loc.1, loc.2).val_type != ValueType.String {
+                eng_write_kv_err(mut out, KvError.WrongType)
+                return
+            }
+            if store.table.get_at_val(loc.0, loc.1, loc.2) is .Some(v) {
+                match try v.as_string_bytes() {
+                    .Ok(sb) => buf = move sb,
+                    .Err(e) => {
+                        eng_write_kv_err(mut out, e)
+                        return
+                    },
+                }
+            }
+            store.table.touch(loc.0, loc.1, loc.2)
+        }
+    }
+    let reply_cnt: u64 = 0u64
+    for i in 0u64..ops.len() {
+        if ops[i].kind != COMPAT_BF_OVERFLOW { reply_cnt += 1u64 }
+    }
+    resp_write_array_header(mut out, reply_cnt)
+    let view = buf.view_of()
+    for i in 0u64..ops.len() {
+        let op = ops[i]
+        if op.kind == COMPAT_BF_GET {
+            resp_write_int(mut out, compat_bf_decode_val(compat_bf_get_raw_u64(view, op.offset, op.bits), op.signed, op.bits))
+        }
+    }
+}
+
+priv fn compat_apply_bitfield(
+    mut store: GroupStore,
+    mut r: std.bytes.Reader,
+    ts_ms: u64,
+    resp3: bool,
+    want_reply: bool,
+    mut out: std.bytes.Bytes,
+) -> bool {
+    let .Some(key) = eng_read_len_vec(mut r) else { return false }
+    let .Some(nop_u32) = r.u32_le() else { return false }
+    let nop = nop_u32.to_u64()
+    if nop > MAX_RESP_ARRAY_LEN { return false }
+    let max_bits = MAX_BITMAP_BYTES * 8u64
+    let ops: Vec<CompatBfSubOp> = Vec.with_capacity<CompatBfSubOp>(nop)
+    for _ in 0u64..nop {
+        let .Some(kind) = r.u8() else { return false }
+        let .Some(signed_b) = r.u8() else { return false }
+        let .Some(bits) = r.u8() else { return false }
+        let .Some(offset) = r.u64_le() else { return false }
+        let .Some(val_bits) = r.u64_le() else { return false }
+        if kind > COMPAT_BF_OVERFLOW { return false }
+        let signed = signed_b == 1u8
+        if kind != COMPAT_BF_OVERFLOW {
+            if bits == 0u8 || (signed && bits > 64u8) || (!signed && bits > 63u8) { return false }
+            let bits_u = bits.to_u64()
+            if offset >= max_bits || bits_u > max_bits - offset { return false }
+        } else if val_bits > COMPAT_BF_OVF_FAIL.to_u64() {
+            return false
+        }
+        ops.push(CompatBfSubOp { kind, signed, bits, offset, val_bits })
+    }
+    let h = hash_key(key.view_of())
+    let slot = vsr.redis_hash_slot(key.view_of())
+    let existing = eng_store_locate_live_mut(mut store, key.view_of(), h, ts_ms)
+    let buf: Vec<u8> = []
+    let old_exp: u64 = NO_EXPIRE
+    if existing is .Some(loc) {
+        let meta = store.table.get_at_meta(loc.0, loc.1, loc.2)
+        if meta.val_type != ValueType.String {
+            if want_reply { eng_write_kv_err(mut out, KvError.WrongType) }
+            return false
+        }
+        old_exp = meta.expire_at_ms
+        if store.table.get_at_val(loc.0, loc.1, loc.2) is .Some(v) {
+            match try v.as_string_bytes() {
+                .Ok(sb) => buf = move sb,
+                .Err(e) => {
+                    if want_reply { eng_write_kv_err(mut out, e) }
+                    return false
+                },
+            }
+        }
+    }
+    let results: Vec<Option<i64>> = Vec.with_capacity<Option<i64>>(ops.len())
+    let ovf_mode: u8 = COMPAT_BF_OVF_WRAP
+    let wrote_any = false
+    for i in 0u64..ops.len() {
+        let op = ops[i]
+        if op.kind == COMPAT_BF_OVERFLOW {
+            ovf_mode = op.val_bits.to_u8()
+        } else if op.kind == COMPAT_BF_GET {
+            results.push(.Some(compat_bf_decode_val(compat_bf_get_raw_u64(buf.view_of(), op.offset, op.bits), op.signed, op.bits)))
+        } else if op.kind == COMPAT_BF_SET {
+            let old_val = compat_bf_decode_val(compat_bf_get_raw_u64(buf.view_of(), op.offset, op.bits), op.signed, op.bits)
+            match compat_bf_compute_set(op.val_bits.to_i64(), op.signed, op.bits, ovf_mode) {
+                .Some(write_bits) => {
+                    compat_bf_set_raw_u64(mut buf, op.offset, op.bits, write_bits)
+                    wrote_any = true
+                    results.push(.Some(old_val))
+                },
+                .None => results.push(.None),
+            }
+        } else if op.kind == COMPAT_BF_INCRBY {
+            let cur_val = compat_bf_decode_val(compat_bf_get_raw_u64(buf.view_of(), op.offset, op.bits), op.signed, op.bits)
+            match compat_bf_compute_incrby(cur_val, op.val_bits.to_i64(), op.signed, op.bits, ovf_mode) {
+                .Some(pair) => {
+                    compat_bf_set_raw_u64(mut buf, op.offset, op.bits, pair.1)
+                    wrote_any = true
+                    results.push(.Some(pair.0))
+                },
+                .None => results.push(.None),
+            }
+        }
+    }
+    if wrote_any {
+        let meta = EntryMeta { expire_at_ms: old_exp, slot, val_type: ValueType.String }
+        eng_store_put_val(mut store, move key, h, meta, CompactVal.Str { bytes: move buf }, ts_ms)
+    }
+    if want_reply {
+        resp_write_array_header(mut out, results.len())
+        for i in 0u64..results.len() {
+            match results[i] {
+                .Some(v) => resp_write_int(mut out, v),
+                .None => resp_write_null(mut out, resp3),
+            }
+        }
+    }
+    wrote_any
+}
+
+priv fn compat_exec_bitfield(
+    mut node: SolenNode,
+    conn_id: u64,
+    resp3: bool,
+    cmd: RespCommand,
+    now_ms: u64,
+    mut reply_buf: std.bytes.Bytes,
+    mut vsr_effects: Vec<vsr.Effect>,
+) -> ExecOutcome {
+    let parsed = match compat_bf_parse_ops(cmd, false) {
+        .Ok(t) => t,
+        .Err(msg) => {
+            resp_write_error(mut reply_buf, msg)
+            return ExecOutcome.Replied
+        },
+    }
+    let (ops, has_write, max_end_byte) = parsed
+    let key = cmd.args[1u64].view_of()
+    if !has_write {
+        let gid = match eng_check_read_gate(node, key, now_ms, mut reply_buf) {
+            .Ready { gid, .. } => gid,
+            .Fence { gid, op } => return eng_park_fenced_read(mut node, gid, op, conn_id, resp3, cmd.clone(), mut reply_buf),
+            .Done { outcome } => return outcome,
+        }
+        compat_exec_bitfield_read_on_store(mut node.stores[gid.to_u64()], cmd, false, now_ms, mut reply_buf)
+        eng_maybe_observe_hotkey(mut node, key, 0u64)
+        eng_maybe_on_key_read(mut node, key, conn_id)
+        return ExecOutcome.Replied
+    }
+    let (gid, slot) = match eng_check_write_owner(node, key, mut reply_buf) {
+        .Ready { gid, slot, .. } => (gid, slot),
+        .Done { outcome } => return outcome,
+    }
+    let (payload, est) = compat_encode_bitfield_ops(gid, key, ops.view_of(), max_end_byte)
+    if est > 0u64 && !eng_ensure_memory(mut node, gid, est) {
+        eng_write_kv_err(mut reply_buf, KvError.OutOfMemory)
+        return ExecOutcome.Replied
+    }
+    eng_propose_single_key(mut node, conn_id, resp3, slot, key, move payload, now_ms, mut reply_buf, mut vsr_effects)
+}
+
+// ---------------------------------------------------------------------------
+// 5. OBJECT (`HELP`, `ENCODING`, `REFCOUNT`, `IDLETIME`, `FREQ`) & LASTSAVE
+// ---------------------------------------------------------------------------
+
+priv fn compat_object_encoding_name(v: CompactVal) -> str {
+    match v {
+        .Int { .. } => "int",
+        .Str { bytes } => if bytes.len() <= 44u64 { "embstr" } else { "raw" },
+        .Hash { val } => match val { .Packed { .. } => "listpack", .Full { .. } => "hashtable" },
+        .Set { val } => match val { .IntSet { .. } => "intset", .Packed { .. } => "listpack", .Full { .. } => "hashtable" },
+        .List { val } => match val { .Packed { .. } => "listpack", .QuickList { .. } => "quicklist" },
+        .ZSet { val } => match val { .Packed { .. } => "listpack", .Tree { .. } => "skiplist" },
+        .Stream { .. } => "stream",
+        _ => "raw",
+    }
+}
+
+priv fn compat_write_object_help(mut out: std.bytes.Bytes) {
+    let lines: [str; 12] = [
+        "OBJECT <subcommand> [<arg> [value] [opt] ...]. Subcommands are:",
+        "ENCODING <key>",
+        "    Return the kind of internal representation used in order to store the value",
+        "    associated with a <key>.",
+        "FREQ <key>",
+        "    Return the access frequency index of the <key>. The returned integer is",
+        "    proportional to the logarithm of the recent access frequency of the key.",
+        "IDLETIME <key>",
+        "    Return the idle time of the <key>, that is the approximated number of",
+        "    seconds elapsed since the last access to the key.",
+        "REFCOUNT <key>",
+        "    Return the number of references of the value associated with the specified <key>.",
+    ]
+    resp_write_array_header(mut out, 12u64)
+    for i in 0u64..12u64 { resp_write_bulk_str(mut out, lines[i]) }
+}
+
+priv fn compat_exec_object_on_store(store: GroupStore, cmd: RespCommand, now_ms: u64, resp3: bool, mut out: std.bytes.Bytes) {
+    if cmd.args.len() < 2u64 {
+        eng_write_arity_err(mut out, "object")
+        return
+    }
+    let sub = cmd.args[1u64].view_of()
+    if cmd_eq_ascii(sub, "HELP") {
+        if cmd.args.len() != 2u64 {
+            resp_write_error(mut out, "ERR unknown subcommand or wrong number of arguments for 'object|help'")
+        } else {
+            compat_write_object_help(mut out)
+        }
+        return
+    }
+    let is_enc = cmd_eq_ascii(sub, "ENCODING")
+    let is_ref = cmd_eq_ascii(sub, "REFCOUNT")
+    let is_idle = cmd_eq_ascii(sub, "IDLETIME")
+    let is_freq = cmd_eq_ascii(sub, "FREQ")
+    if (!is_enc && !is_ref && !is_idle && !is_freq) || cmd.args.len() != 3u64 {
+        let sub_l = eng_sanitize_resp_line(eng_cmd_lower_ascii(sub))
+        resp_write_error(mut out, "ERR unknown subcommand or wrong number of arguments for 'object|$sub_l'")
+        return
+    }
+    let key = cmd.args[2u64].view_of()
+    let .Some(loc) = store.table.locate(key, hash_key(key)) else {
+        resp_write_null(mut out, resp3)
+        return
+    }
+    if eng_is_entry_dead(store, loc, now_ms) {
+        resp_write_null(mut out, resp3)
+        return
+    }
+    if is_enc {
+        match store.table.get_at_val(loc.0, loc.1, loc.2) {
+            .Some(v) => resp_write_bulk_str(mut out, compat_object_encoding_name(v)),
+            .None => resp_write_null(mut out, resp3),
+        }
+    } else if is_idle {
+        resp_write_int(mut out, 0i64)
+    } else {
+        resp_write_int(mut out, 1i64)
+    }
+}
+
+priv fn compat_exec_object(
+    mut node: SolenNode,
+    conn_id: u64,
+    resp3: bool,
+    cmd: RespCommand,
+    now_ms: u64,
+    mut reply_buf: std.bytes.Bytes,
+) -> ExecOutcome {
+    if cmd.args.len() < 2u64 {
+        eng_write_arity_err(mut reply_buf, "object")
+        return ExecOutcome.Replied
+    }
+    let sub = cmd.args[1u64].view_of()
+    if cmd_eq_ascii(sub, "HELP") {
+        if cmd.args.len() != 2u64 {
+            resp_write_error(mut reply_buf, "ERR unknown subcommand or wrong number of arguments for 'object|help'")
+        } else {
+            compat_write_object_help(mut reply_buf)
+        }
+        return ExecOutcome.Replied
+    }
+    let is_known = cmd_eq_ascii(sub, "ENCODING") || cmd_eq_ascii(sub, "REFCOUNT")
+        || cmd_eq_ascii(sub, "IDLETIME") || cmd_eq_ascii(sub, "FREQ")
+    if !is_known || cmd.args.len() != 3u64 {
+        let sub_l = eng_sanitize_resp_line(eng_cmd_lower_ascii(sub))
+        resp_write_error(mut reply_buf, "ERR unknown subcommand or wrong number of arguments for 'object|$sub_l'")
+        return ExecOutcome.Replied
+    }
+    let key = cmd.args[2u64].view_of()
+    let gid = match eng_check_read_gate(node, key, now_ms, mut reply_buf) {
+        .Ready { gid, .. } => gid,
+        .Fence { gid, op } => return eng_park_fenced_read(mut node, gid, op, conn_id, resp3, cmd.clone(), mut reply_buf),
+        .Done { outcome } => return outcome,
+    }
+    compat_exec_object_on_store(node.stores[gid.to_u64()], cmd, now_ms, resp3, mut reply_buf)
+    ExecOutcome.Replied
+}
+
+priv fn compat_exec_lastsave(mut node: SolenNode, cmd: RespCommand, now_ms: u64, mut reply_buf: std.bytes.Bytes) -> ExecOutcome {
+    if cmd.args.len() != 1u64 {
+        eng_write_arity_err(mut reply_buf, "lastsave")
+        return ExecOutcome.Replied
+    }
+    let ts_sec = node.effective_last_save_sec(now_ms)
+    resp_write_int(mut reply_buf, ts_sec.to_i64())
+    ExecOutcome.Replied
+}
+
+// ---------------------------------------------------------------------------
+// 6. ZRANGESTORE (`ENG_OP_ZRANGESTORE = 93`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+priv struct CompatZRangeStoreSpec {
+    flags: u8
+    lim_off: i64
+    lim_cnt: i64
+}
+
+priv fn compat_parse_zrangestore_spec(cmd: RespCommand) -> Result<CompatZRangeStoreSpec, str> {
+    if cmd.args.len() < 5u64 { return .Err(eng_arity_err_str("zrangestore")) }
+    let by_score = false
+    let by_lex = false
+    let rev = false
+    let has_limit = false
+    let lim_off: i64 = 0i64
+    let lim_cnt: i64 = -1i64
+    let oi: u64 = 5u64
+    while oi < cmd.args.len() {
+        let opt = cmd.args[oi].view_of()
+        if cmd_eq_ascii(opt, "REV") {
+            rev = true
+            oi += 1u64
+        } else if cmd_eq_ascii(opt, "BYSCORE") {
+            if by_lex { return .Err(kv_error_message(KvError.SyntaxError)) }
+            by_score = true
+            oi += 1u64
+        } else if cmd_eq_ascii(opt, "BYLEX") {
+            if by_score { return .Err(kv_error_message(KvError.SyntaxError)) }
+            by_lex = true
+            oi += 1u64
+        } else if cmd_eq_ascii(opt, "LIMIT") {
+            if oi + 2u64 >= cmd.args.len() { return .Err(kv_error_message(KvError.SyntaxError)) }
+            let .Ok(o_val) = try parse_i64_bytes(cmd.args[oi + 1u64].view_of()) else {
+                return .Err(kv_error_message(KvError.NotInteger))
+            }
+            let .Ok(c_val) = try parse_i64_bytes(cmd.args[oi + 2u64].view_of()) else {
+                return .Err(kv_error_message(KvError.NotInteger))
+            }
+            has_limit = true
+            lim_off = o_val
+            lim_cnt = c_val
+            oi += 3u64
+        } else {
+            return .Err(kv_error_message(KvError.SyntaxError))
+        }
+    }
+    if has_limit && !by_score && !by_lex {
+        return .Err("ERR syntax error, LIMIT is only supported in combination with either BYSCORE or BYLEX")
+    }
+    if by_score {
+        if eng_parse_score_bound_v2(cmd.args[3u64].view_of()).is_err()
+            || eng_parse_score_bound_v2(cmd.args[4u64].view_of()).is_err()
+        {
+            return .Err("ERR min or max is not a float")
+        }
+    } else if by_lex {
+        if eng_parse_lex_bound(cmd.args[3u64].view_of()) is .Err(msg) { return .Err(msg) }
+        if eng_parse_lex_bound(cmd.args[4u64].view_of()) is .Err(msg) { return .Err(msg) }
+    } else if (try parse_i64_bytes(cmd.args[3u64].view_of())).is_err()
+        || (try parse_i64_bytes(cmd.args[4u64].view_of())).is_err()
+    {
+        return .Err(kv_error_message(KvError.NotInteger))
+    }
+    let flags: u8 = 0u8
+    if by_score { flags = flags | COMPAT_ZRS_BYSCORE }
+    if by_lex { flags = flags | COMPAT_ZRS_BYLEX }
+    if rev { flags = flags | COMPAT_ZRS_REV }
+    if has_limit { flags = flags | COMPAT_ZRS_HAS_LIMIT }
+    .Ok(CompatZRangeStoreSpec { flags, lim_off, lim_cnt })
+}
+
+priv fn compat_zrange_pairs_from_val(
+    val: ZSetVal,
+    flags: u8,
+    lim_off: i64,
+    lim_cnt: i64,
+    min_raw: [u8],
+    max_raw: [u8],
+    now_ms: u64,
+) -> Result<Vec<(Vec<u8>, f64)>, str> {
+    let by_score = (flags & COMPAT_ZRS_BYSCORE) != 0u8
+    let by_lex = (flags & COMPAT_ZRS_BYLEX) != 0u8
+    let rev = (flags & COMPAT_ZRS_REV) != 0u8
+    let has_limit = (flags & COMPAT_ZRS_HAS_LIMIT) != 0u8
+    if by_score {
+        let .Ok(b1) = eng_parse_score_bound_v2(min_raw) else { return .Err("ERR min or max is not a float") }
+        let .Ok(b2) = eng_parse_score_bound_v2(max_raw) else { return .Err("ERR min or max is not a float") }
+        if has_limit && (lim_off < 0i64 || lim_cnt == 0i64) { return .Ok([]) }
+        let (min_b, max_b) = if rev { (b2, b1) } else { (b1, b2) }
+        let off_u = if has_limit { lim_off.to_u64() } else { 0u64 }
+        let cnt_opt: Option<u64> = if has_limit && lim_cnt > 0i64 { .Some(lim_cnt.to_u64()) } else { .None }
+        let dir = if rev { ZRangeDir.Desc } else { ZRangeDir.Asc }
+        return .Ok(zset_val_range_by_score_ext_at(val, min_b, max_b, dir, off_u, cnt_opt, now_ms))
+    }
+    if by_lex {
+        let b1 = match eng_parse_lex_bound(min_raw) { .Ok(b) => b, .Err(msg) => return .Err(msg) }
+        let b2 = match eng_parse_lex_bound(max_raw) { .Ok(b) => b, .Err(msg) => return .Err(msg) }
+        if has_limit && (lim_off < 0i64 || lim_cnt == 0i64) { return .Ok([]) }
+        let (min_b, max_b) = if rev { (move b2, move b1) } else { (move b1, move b2) }
+        let off_u = if has_limit { lim_off.to_u64() } else { 0u64 }
+        let cnt_opt: Option<u64> = if has_limit && lim_cnt > 0i64 { .Some(lim_cnt.to_u64()) } else { .None }
+        let dir = if rev { ZRangeDir.Desc } else { ZRangeDir.Asc }
+        let members = zset_val_range_by_lex_at(val, min_b, max_b, dir, off_u, cnt_opt, now_ms)
+        let pairs: Vec<(Vec<u8>, f64)> = Vec.with_capacity<(Vec<u8>, f64)>(members.len())
+        for m in move members {
+            let sc = zset_val_score_at(val, m.view_of(), now_ms) ?? 0.0f64
+            pairs.push((move m, sc))
+        }
+        return .Ok(move pairs)
+    }
+    let .Ok(start_i) = try parse_i64_bytes(min_raw) else { return .Err(kv_error_message(KvError.NotInteger)) }
+    let .Ok(stop_i) = try parse_i64_bytes(max_raw) else { return .Err(kv_error_message(KvError.NotInteger)) }
+    .Ok(zset_val_range_at(val, start_i, stop_i, rev, now_ms))
+}
+
+priv fn compat_encode_zrangestore_payload(
+    gid: u16,
+    spec: CompatZRangeStoreSpec,
+    dst: [u8],
+    src: [u8],
+    min_raw: [u8],
+    max_raw: [u8],
+) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(40u64 + dst.len() + src.len() + min_raw.len() + max_raw.len())
+    eng_push_op_header(mut b, gid, ENG_OP_ZRANGESTORE)
+    b.push_byte(spec.flags)
+    b.push_u64_le(spec.lim_off.to_u64())
+    b.push_u64_le(spec.lim_cnt.to_u64())
+    eng_push_len_bytes(mut b, dst)
+    eng_push_len_bytes(mut b, src)
+    eng_push_len_bytes(mut b, min_raw)
+    eng_push_len_bytes(mut b, max_raw)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn compat_apply_zrangestore(
+    mut store: GroupStore,
+    mut r: std.bytes.Reader,
+    ts_ms: u64,
+    want_reply: bool,
+    mut out: std.bytes.Bytes,
+) -> bool {
+    let .Some(flags) = r.u8() else { return false }
+    let .Some(lim_off_u) = r.u64_le() else { return false }
+    let .Some(lim_cnt_u) = r.u64_le() else { return false }
+    let .Some(dst_k) = eng_read_len_vec(mut r) else { return false }
+    let .Some(src_k) = eng_read_len_vec(mut r) else { return false }
+    let .Some(min_raw) = eng_read_len_vec(mut r) else { return false }
+    let .Some(max_raw) = eng_read_len_vec(mut r) else { return false }
+    let sh = hash_key(src_k.view_of())
+    let pairs: Vec<(Vec<u8>, f64)> = []
+    if eng_store_locate_live_mut(mut store, src_k.view_of(), sh, ts_ms) is .Some(sloc) {
+        if store.table.get_at_meta(sloc.0, sloc.1, sloc.2).val_type != ValueType.ZSet {
+            if want_reply { eng_write_kv_err(mut out, KvError.WrongType) }
+            return false
+        }
+        if store.table.get_at_val(sloc.0, sloc.1, sloc.2) is .Some(.ZSet { val }) {
+            match compat_zrange_pairs_from_val(val, flags, lim_off_u.to_i64(), lim_cnt_u.to_i64(), min_raw.view_of(), max_raw.view_of(), ts_ms) {
+                .Ok(ps) => pairs = move ps,
+                .Err(msg) => {
+                    if want_reply { resp_write_error(mut out, msg) }
+                    return false
+                },
+            }
+        }
+    }
+    let dh = hash_key(dst_k.view_of())
+    if pairs.is_empty() {
+        let deleted = eng_store_delete_live(mut store, dst_k.view_of(), dh, ts_ms)
+        if want_reply { resp_write_int(mut out, 0i64) }
+        return deleted
+    }
+    let cnt = pairs.len()
+    let z = ZSetVal.new()
+    for p in move pairs { let _ = z.add(p.1, move p.0) }
+    let dslot = vsr.redis_hash_slot(dst_k.view_of())
+    let meta = EntryMeta { expire_at_ms: NO_EXPIRE, slot: dslot, val_type: ValueType.ZSet }
+    eng_store_put_val(mut store, move dst_k, dh, meta, CompactVal.ZSet { val: move z }, ts_ms)
+    if want_reply { resp_write_int(mut out, cnt.to_i64()) }
+    true
+}
+
+priv fn compat_estimate_zrangestore_bytes(
+    node: SolenNode, src_gid: u16, dst_k: [u8], src_k: [u8], spec: CompatZRangeStoreSpec,
+    min_raw: [u8], max_raw: [u8], now_ms: u64, fallback_if_missing: bool,
+) -> u64 {
+    if eng_effective_maxmemory(node) == 0u64 { return 0u64 }
+    let sidx = src_gid.to_u64()
+    if sidx >= node.stores.len() { return 0u64 }
+    let .Some(sloc) = node.stores[sidx].table.locate(src_k, hash_key(src_k)) else {
+        return if fallback_if_missing { 64u64 + dst_k.len() } else { 0u64 }
+    }
+    if eng_is_entry_dead(node.stores[sidx], sloc, now_ms) {
+        return if fallback_if_missing { 64u64 + dst_k.len() } else { 0u64 }
+    }
+    match node.stores[sidx].table.get_at_val(sloc.0, sloc.1, sloc.2) {
+        .Some(.ZSet { val }) => match compat_zrange_pairs_from_val(val, spec.flags, spec.lim_off, spec.lim_cnt, min_raw, max_raw, now_ms) {
+            .Ok(pairs) => {
+                if pairs.is_empty() { return 0u64 }
+                let est: u64 = 64u64 + dst_k.len()
+                for i in 0u64..pairs.len() { est += pairs[i].0.len() + 48u64 }
+                est
+            },
+            .Err(_) => 0u64,
+        },
+        _ => 0u64,
+    }
+}
+
+priv fn compat_exec_zrangestore(
+    mut node: SolenNode,
+    conn_id: u64,
+    resp3: bool,
+    cmd: RespCommand,
+    now_ms: u64,
+    mut reply_buf: std.bytes.Bytes,
+    mut vsr_effects: Vec<vsr.Effect>,
+) -> ExecOutcome {
+    let spec = match compat_parse_zrangestore_spec(cmd) {
+        .Ok(s) => s,
+        .Err(msg) => {
+            resp_write_error(mut reply_buf, msg)
+            return ExecOutcome.Replied
+        },
+    }
+    let dst_k = cmd.args[1u64].view_of()
+    let src_k = cmd.args[2u64].view_of()
+    let dst_slot = vsr.redis_hash_slot(dst_k)
+    let src_slot = vsr.redis_hash_slot(src_k)
+    let dst_gid = node.placement.group_for_slot(dst_slot)
+    let src_gid = node.placement.group_for_slot(src_slot)
+    if node.vsr_node.router.num_nodes > 1u8 {
+        if eng_check_write_owner(node, dst_k, mut reply_buf) is .Done { outcome } { return outcome }
+        if dst_gid != src_gid {
+            resp_write_error(mut reply_buf, "CROSSSLOT Keys in request don't hash to the same slot")
+            return ExecOutcome.Replied
+        }
+    }
+    if dst_gid == src_gid {
+        let est = compat_estimate_zrangestore_bytes(
+            node, src_gid, dst_k, src_k, spec, cmd.args[3u64].view_of(), cmd.args[4u64].view_of(), now_ms, false,
+        )
+        if est > 0u64 && !eng_ensure_memory(mut node, dst_gid, est) {
+            eng_write_kv_err(mut reply_buf, KvError.OutOfMemory)
+            return ExecOutcome.Replied
+        }
+        let payload = compat_encode_zrangestore_payload(dst_gid, spec, dst_k, src_k, cmd.args[3u64].view_of(), cmd.args[4u64].view_of())
+        let khs: [u64; 2] = [hash_key(dst_k), hash_key(src_k)]
+        return eng_propose_multi_key(mut node, conn_id, resp3, dst_gid, dst_slot, khs, move payload, now_ms, mut reply_buf, mut vsr_effects)
+    }
+    // Standalone RF=1 cross-group ZRANGESTORE.
+    let sidx = src_gid.to_u64()
+    let sh = hash_key(src_k)
+    let pairs: Vec<(Vec<u8>, f64)> = []
+    if eng_store_locate_live_mut(mut node.stores[sidx], src_k, sh, now_ms) is .Some(sloc) {
+        if node.stores[sidx].table.get_at_meta(sloc.0, sloc.1, sloc.2).val_type != ValueType.ZSet {
+            eng_write_kv_err(mut reply_buf, KvError.WrongType)
+            return ExecOutcome.Replied
+        }
+        if node.stores[sidx].table.get_at_val(sloc.0, sloc.1, sloc.2) is .Some(.ZSet { val }) {
+            match compat_zrange_pairs_from_val(val, spec.flags, spec.lim_off, spec.lim_cnt, cmd.args[3u64].view_of(), cmd.args[4u64].view_of(), now_ms) {
+                .Ok(ps) => pairs = move ps,
+                .Err(msg) => {
+                    resp_write_error(mut reply_buf, msg)
+                    return ExecOutcome.Replied
+                },
+            }
+        }
+    }
+    let cnt = pairs.len().to_i64()
+    let val_opt: Option<CompactVal> = if pairs.is_empty() {
+        .None
+    } else {
+        let z = ZSetVal.new()
+        for p in move pairs { let _ = z.add(p.1, move p.0) }
+        .Some(CompactVal.ZSet { val: move z })
+    }
+    compat_finish_rf1_store_write(mut node, conn_id, resp3, dst_gid, dst_slot, dst_k, move val_opt, cnt, now_ms, mut reply_buf, mut vsr_effects)
+}
+
+// ---------------------------------------------------------------------------
+// 7. SORT / SORT_RO (`ENG_OP_SORT_STORE = 94`)
+// ---------------------------------------------------------------------------
+
+priv struct CompatSortOpts {
+    desc: bool
+    alpha: bool
+    has_limit: bool
+    lim_off: i64
+    lim_cnt: i64
+    has_by: bool
+    by_pat: Vec<u8>
+    get_pats: Vec<Vec<u8>>
+    store_dst: Option<Vec<u8>>
+}
+
+priv struct CompatSortItem {
+    elem: Vec<u8>
+    sort_key: Vec<u8>
+    score: f64
+    orig_idx: u64
+}
+
+/// Option-aware `SORT`/`SORT_RO` inspector returning `(has_ext_lookup, store_dst_opt, dup_store_err)`.
+priv fn compat_inspect_sort_cmd(cmd: RespCommand) -> (bool, Option<Vec<u8>>, bool) {
+    let has_ext = false
+    let store_dst: Option<Vec<u8>> = .None
+    let dup_store = false
+    let argc = cmd.args.len()
+    let i: u64 = 2u64
+    while i < argc {
+        let tok = cmd.args[i].view_of()
+        if cmd_eq_ascii(tok, "BY") {
+            if i + 1u64 < argc {
+                let pat = cmd.args[i + 1u64].view_of()
+                if !cmd_eq_ascii(pat, "NOSORT") && compat_bytes_has_byte(pat, '*') { has_ext = true }
+                i += 2u64
+            } else { i += 1u64 }
+        } else if cmd_eq_ascii(tok, "GET") {
+            if i + 1u64 < argc {
+                let pat = cmd.args[i + 1u64].view_of()
+                if !(pat.len() == 1u64 && pat[0u64] == '#') { has_ext = true }
+                i += 2u64
+            } else { i += 1u64 }
+        } else if cmd_eq_ascii(tok, "LIMIT") {
+            i += 3u64
+        } else if cmd_eq_ascii(tok, "ASC") || cmd_eq_ascii(tok, "DESC") || cmd_eq_ascii(tok, "ALPHA") {
+            i += 1u64
+        } else if cmd_eq_ascii(tok, "STORE") {
+            if store_dst.is_some() || i + 1u64 >= argc {
+                dup_store = true
+                i += if i + 1u64 < argc { 2u64 } else { 1u64 }
+            } else {
+                store_dst = .Some(cmd.args[i + 1u64].clone())
+                i += 2u64
+            }
+        } else { i += 1u64 }
+    }
+    (has_ext, move store_dst, dup_store)
+}
+
+priv fn compat_parse_sort_opts(cmd: RespCommand, is_ro: bool) -> Result<CompatSortOpts, str> {
+    if cmd.args.len() < 2u64 {
+        return .Err(eng_arity_err_str(if is_ro { "sort_ro" } else { "sort" }))
+    }
+    let desc = false
+    let alpha = false
+    let has_limit = false
+    let lim_off: i64 = 0i64
+    let lim_cnt: i64 = -1i64
+    let has_by = false
+    let by_pat: Vec<u8> = []
+    let get_pats: Vec<Vec<u8>> = []
+    let store_dst: Option<Vec<u8>> = .None
+    let i: u64 = 2u64
+    while i < cmd.args.len() {
+        let tok = cmd.args[i].view_of()
+        if cmd_eq_ascii(tok, "ASC") {
+            desc = false
+            i += 1u64
+        } else if cmd_eq_ascii(tok, "DESC") {
+            desc = true
+            i += 1u64
+        } else if cmd_eq_ascii(tok, "ALPHA") {
+            alpha = true
+            i += 1u64
+        } else if cmd_eq_ascii(tok, "BY") {
+            if i + 1u64 >= cmd.args.len() { return .Err(kv_error_message(KvError.SyntaxError)) }
+            has_by = true
+            by_pat = cmd.args[i + 1u64].clone()
+            i += 2u64
+        } else if cmd_eq_ascii(tok, "LIMIT") {
+            if i + 2u64 >= cmd.args.len() { return .Err(kv_error_message(KvError.SyntaxError)) }
+            let .Ok(o_val) = try parse_i64_bytes(cmd.args[i + 1u64].view_of()) else { return .Err(kv_error_message(KvError.NotInteger)) }
+            let .Ok(c_val) = try parse_i64_bytes(cmd.args[i + 2u64].view_of()) else { return .Err(kv_error_message(KvError.NotInteger)) }
+            has_limit = true
+            lim_off = o_val
+            lim_cnt = c_val
+            i += 3u64
+        } else if cmd_eq_ascii(tok, "GET") {
+            if i + 1u64 >= cmd.args.len() { return .Err(kv_error_message(KvError.SyntaxError)) }
+            get_pats.push(cmd.args[i + 1u64].clone())
+            i += 2u64
+        } else if cmd_eq_ascii(tok, "STORE") {
+            if is_ro || store_dst.is_some() || i + 1u64 >= cmd.args.len() { return .Err(kv_error_message(KvError.SyntaxError)) }
+            store_dst = .Some(cmd.args[i + 1u64].clone())
+            i += 2u64
+        } else {
+            return .Err(kv_error_message(KvError.SyntaxError))
+        }
+    }
+    .Ok(CompatSortOpts { desc, alpha, has_limit, lim_off, lim_cnt, has_by, by_pat: move by_pat, get_pats: move get_pats, store_dst: move store_dst })
+}
+
+priv fn compat_sort_subst_pattern(pat: [u8], elem: [u8]) -> Option<(Vec<u8>, Option<Vec<u8>>)> {
+    let star_opt: Option<u64> = for i in 0u64..pat.len() {
+        if pat[i] == '*' { break .Some(i) }
+    } else {
+        .None
+    }
+    let .Some(star_idx) = star_opt else { return .None }
+    let arrow_opt: Option<u64> = for i in (star_idx + 1u64)..pat.len() {
+        if pat[i] == '-' && i + 1u64 < pat.len() && pat[i + 1u64] == '>' { break .Some(i) }
+    } else {
+        .None
+    }
+    match arrow_opt {
+        .Some(ai) => {
+            let kbuf: Vec<u8> = Vec.with_capacity_u8(ai - 1u64 + elem.len())
+            kbuf.push_bytes(pat[0u64..star_idx])
+            kbuf.push_bytes(elem)
+            kbuf.push_bytes(pat[(star_idx + 1u64)..ai])
+            .Some((move kbuf, .Some(std.slice.to_vec(pat[(ai + 2u64)..pat.len()]))))
+        },
+        .None => {
+            let kbuf: Vec<u8> = Vec.with_capacity_u8(pat.len() - 1u64 + elem.len())
+            kbuf.push_bytes(pat[0u64..star_idx])
+            kbuf.push_bytes(elem)
+            kbuf.push_bytes(pat[(star_idx + 1u64)..pat.len()])
+            .Some((move kbuf, .None))
+        },
+    }
+}
+
+priv fn compat_sort_lookup_store(store: GroupStore, key: [u8], field_opt: Option<[u8]>, now_ms: u64) -> Option<Vec<u8>> {
+    let .Some(loc) = store.table.locate(key, hash_key(key)) else { return .None }
+    if eng_is_entry_dead(store, loc, now_ms) { return .None }
+    match field_opt {
+        .Some(field) => match store.table.get_at_val(loc.0, loc.1, loc.2) {
+            .Some(.Hash { val }) => val.get(field, now_ms),
+            _ => .None,
+        },
+        .None => match store.table.get_at_val(loc.0, loc.1, loc.2) {
+            .Some(v) => match try v.as_string_bytes() { .Ok(sb) => .Some(move sb), .Err(_) => .None },
+            .None => .None,
+        },
+    }
+}
+
+priv fn compat_sort_lookup_node(node: SolenNode, key: [u8], field_opt: Option<[u8]>, now_ms: u64) -> Option<Vec<u8>> {
+    let gidx = node.placement.group_for_slot(vsr.redis_hash_slot(key)).to_u64()
+    if gidx >= node.stores.len() { return .None }
+    compat_sort_lookup_store(node.stores[gidx], key, field_opt, now_ms)
+}
+
+priv fn compat_sort_extract_source(store: GroupStore, key: [u8], now_ms: u64) -> Result<Vec<Vec<u8>>, KvError> {
+    let .Some(loc) = store.table.locate(key, hash_key(key)) else { return .Ok([]) }
+    if eng_is_entry_dead(store, loc, now_ms) { return .Ok([]) }
+    match store.table.get_at_val(loc.0, loc.1, loc.2) {
+        .Some(.List { val }) => .Ok(compat_list_to_vec(val)),
+        .Some(.Set { val }) => .Ok(set_val_members_at(val, now_ms)),
+        .Some(.ZSet { val }) => {
+            let pairs = zset_val_range_at(val, 0i64, -1i64, false, now_ms)
+            let out: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(pairs.len())
+            for p in move pairs { out.push(move p.0) }
+            .Ok(move out)
+        },
+        .Some(_) => .Err(KvError.WrongType),
+        .None => .Ok([]),
+    }
+}
+
+priv fn compat_sort_cmp_items(a: CompatSortItem, b: CompatSortItem, alpha: bool, desc: bool) -> Ordering {
+    let base: Ordering = if alpha {
+        let kc = compat_cmp_bytes(a.sort_key.view_of(), b.sort_key.view_of())
+        if !(kc is .Equal) { kc } else { compat_cmp_bytes(a.elem.view_of(), b.elem.view_of()) }
+    } else if a.score < b.score {
+        Ordering.Less
+    } else if a.score > b.score {
+        Ordering.Greater
+    } else {
+        compat_cmp_bytes(a.elem.view_of(), b.elem.view_of())
+    }
+    let ordered: Ordering = if desc {
+        match base { .Less => Ordering.Greater, .Greater => Ordering.Less, .Equal => Ordering.Equal }
+    } else {
+        base
+    }
+    if !(ordered is .Equal) { return ordered }
+    if a.orig_idx < b.orig_idx { Ordering.Less } else if a.orig_idx > b.orig_idx { Ordering.Greater } else { Ordering.Equal }
+}
+
+priv fn compat_sort_eval(
+    move raw_elems: Vec<Vec<u8>>,
+    opts: CompatSortOpts,
+    lookup: ([u8], Option<[u8]>) -> Option<Vec<u8>>,
+) -> Result<Vec<Option<Vec<u8>>>, str> {
+    if raw_elems.is_empty() { return .Ok([]) }
+    let is_nosort = opts.has_by
+        && (cmd_eq_ascii(opts.by_pat.view_of(), "NOSORT") || !compat_bytes_has_byte(opts.by_pat.view_of(), '*'))
+    let items: Vec<CompatSortItem> = Vec.with_capacity<CompatSortItem>(raw_elems.len())
+    let idx: u64 = 0u64
+    for elem in move raw_elems {
+        let sort_key: Vec<u8> = []
+        let score: f64 = 0.0f64
+        if !is_nosort {
+            let weight_opt: Option<Vec<u8>> = if opts.has_by {
+                match compat_sort_subst_pattern(opts.by_pat.view_of(), elem.view_of()) {
+                    .Some((lk, lf)) => match lf {
+                        .Some(fv) => lookup(lk.view_of(), .Some(fv.view_of())),
+                        .None => lookup(lk.view_of(), .None),
+                    },
+                    .None => .None,
+                }
+            } else {
+                .Some(elem.clone())
+            }
+            if opts.alpha {
+                if weight_opt is .Some(wb) { sort_key = move wb }
+            } else if weight_opt is .Some(wb) {
+                if !wb.is_empty() {
+                    let .Some(parsed) = cv_parse_redis_f64(wb.view_of()) else {
+                        return .Err("ERR One or more scores can't be converted into double")
+                    }
+                    if std.f64.is_nan(parsed) {
+                        return .Err("ERR One or more scores can't be converted into double")
+                    }
+                    score = parsed
+                }
+            }
+        }
+        items.push(CompatSortItem { elem: move elem, sort_key: move sort_key, score, orig_idx: idx })
+        idx += 1u64
+    }
+    if !is_nosort {
+        let alpha = opts.alpha
+        let desc = opts.desc
+        items.sort_by { a, b => compat_sort_cmp_items(a, b, alpha, desc) }
+    } else if opts.desc {
+        items.reverse()
+    }
+    let start: u64 = if opts.has_limit && opts.lim_off > 0i64 { opts.lim_off.to_u64() } else { 0u64 }
+    if start >= items.len() { return .Ok([]) }
+    let avail = items.len() - start
+    let take: u64 = if opts.has_limit && opts.lim_cnt >= 0i64 && opts.lim_cnt.to_u64() < avail {
+        opts.lim_cnt.to_u64()
+    } else {
+        avail
+    }
+    let end = start + take
+    if opts.get_pats.is_empty() {
+        if take > COMPAT_SORT_MAX_OUT {
+            return .Err("ERR SORT output exceeds maximum allowed size")
+        }
+        let out: Vec<Option<Vec<u8>>> = Vec.with_capacity<Option<Vec<u8>>>(take)
+        for i in start..end { out.push(.Some(items[i].elem.clone())) }
+        return .Ok(move out)
+    }
+    if take > COMPAT_SORT_MAX_OUT / opts.get_pats.len() {
+        return .Err("ERR SORT output exceeds maximum allowed size")
+    }
+    let out: Vec<Option<Vec<u8>>> = Vec.with_capacity<Option<Vec<u8>>>(take * opts.get_pats.len())
+    for i in start..end {
+        let ev = items[i].elem.view_of()
+        for gi in 0u64..opts.get_pats.len() {
+            let gp = opts.get_pats[gi].view_of()
+            if gp.len() == 1u64 && gp[0u64] == '#' {
+                out.push(.Some(items[i].elem.clone()))
+            } else {
+                match compat_sort_subst_pattern(gp, ev) {
+                    .Some((lk, lf)) => match lf {
+                        .Some(fv) => out.push(lookup(lk.view_of(), .Some(fv.view_of()))),
+                        .None => out.push(lookup(lk.view_of(), .None)),
+                    },
+                    .None => out.push(.None),
+                }
+            }
+        }
+    }
+    .Ok(move out)
+}
+
+priv fn compat_write_sort_reply(items: [Option<Vec<u8>>], resp3: bool, mut out: std.bytes.Bytes) {
+    resp_write_array_header(mut out, items.len())
+    for i in 0u64..items.len() {
+        match items[i] {
+            .Some(v) => resp_write_bulk(mut out, v.view_of()),
+            .None => resp_write_null(mut out, resp3),
+        }
+    }
+}
+
+priv fn compat_encode_sort_store_payload(gid: u16, src_key: [u8], dst_key: [u8], opts: CompatSortOpts) -> Vec<u8> {
+    let flags: u8 = 0u8
+    if opts.desc { flags = flags | COMPAT_SORT_DESC }
+    if opts.alpha { flags = flags | COMPAT_SORT_ALPHA }
+    if opts.has_limit { flags = flags | COMPAT_SORT_HAS_LIMIT }
+    if opts.has_by { flags = flags | COMPAT_SORT_HAS_BY }
+    let b = std.bytes.Bytes.with_capacity(48u64 + dst_key.len() + src_key.len() + opts.by_pat.len())
+    eng_push_op_header(mut b, gid, ENG_OP_SORT_STORE)
+    b.push_byte(flags)
+    b.push_u64_le(opts.lim_off.to_u64())
+    b.push_u64_le(opts.lim_cnt.to_u64())
+    eng_push_len_bytes(mut b, dst_key)
+    eng_push_len_bytes(mut b, src_key)
+    eng_push_len_bytes(mut b, opts.by_pat.view_of())
+    b.push_u32_le(opts.get_pats.len().to_u32())
+    for i in 0u64..opts.get_pats.len() { eng_push_len_bytes(mut b, opts.get_pats[i].view_of()) }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn compat_apply_sort_store(
+    mut store: GroupStore,
+    mut r: std.bytes.Reader,
+    ts_ms: u64,
+    want_reply: bool,
+    mut out: std.bytes.Bytes,
+) -> bool {
+    let .Some(flags) = r.u8() else { return false }
+    let .Some(lim_off_u) = r.u64_le() else { return false }
+    let .Some(lim_cnt_u) = r.u64_le() else { return false }
+    let .Some(dst_k) = eng_read_len_vec(mut r) else { return false }
+    let .Some(src_k) = eng_read_len_vec(mut r) else { return false }
+    let .Some(by_pat) = eng_read_len_vec(mut r) else { return false }
+    let .Some(get_cnt_u32) = r.u32_le() else { return false }
+    let get_cnt = get_cnt_u32.to_u64()
+    if get_cnt > MAX_RESP_ARRAY_LEN { return false }
+    let get_pats: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(get_cnt)
+    for _ in 0u64..get_cnt {
+        let .Some(gp) = eng_read_len_vec(mut r) else { return false }
+        get_pats.push(move gp)
+    }
+    let raw_elems = match compat_sort_extract_source(store, src_k.view_of(), ts_ms) {
+        .Ok(v) => move v,
+        .Err(e) => {
+            if want_reply { eng_write_kv_err(mut out, e) }
+            return false
+        },
+    }
+    let opts = CompatSortOpts {
+        desc: (flags & COMPAT_SORT_DESC) != 0u8,
+        alpha: (flags & COMPAT_SORT_ALPHA) != 0u8,
+        has_limit: (flags & COMPAT_SORT_HAS_LIMIT) != 0u8,
+        lim_off: lim_off_u.to_i64(),
+        lim_cnt: lim_cnt_u.to_i64(),
+        has_by: (flags & COMPAT_SORT_HAS_BY) != 0u8,
+        by_pat: move by_pat,
+        get_pats: move get_pats,
+        store_dst: .None,
+    }
+    let sort_res = compat_sort_eval(move raw_elems, opts) { lk, lf => compat_sort_lookup_store(store, lk, lf, ts_ms) }
+    let results = match sort_res {
+        .Ok(res) => move res,
+        .Err(msg) => {
+            if want_reply { resp_write_error(mut out, msg) }
+            return false
+        },
+    }
+    let dh = hash_key(dst_k.view_of())
+    if results.is_empty() {
+        let deleted = eng_store_delete_live(mut store, dst_k.view_of(), dh, ts_ms)
+        if want_reply { resp_write_int(mut out, 0i64) }
+        return deleted
+    }
+    let cnt = results.len()
+    let lv = ListVal.new()
+    for item_opt in move results {
+        let elem: Vec<u8> = match move item_opt { .Some(v) => move v, .None => [] }
+        let _ = lv.rpush(move elem)
+    }
+    let dslot = vsr.redis_hash_slot(dst_k.view_of())
+    let meta = EntryMeta { expire_at_ms: NO_EXPIRE, slot: dslot, val_type: ValueType.List }
+    eng_store_put_val(mut store, move dst_k, dh, meta, CompactVal.List { val: move lv }, ts_ms)
+    if want_reply { resp_write_int(mut out, cnt.to_i64()) }
+    true
+}
+
+/// Pre-sorts (or reverses for `BY nosort DESC`) and applies `LIMIT` when no external `BY` lookup is needed.
+priv fn compat_sort_preslice_local(move raw_elems: Vec<Vec<u8>>, opts: CompatSortOpts) -> Result<Vec<Vec<u8>>, str> {
+    if raw_elems.is_empty() { return .Ok([]) }
+    let local_opts = CompatSortOpts {
+        desc: opts.desc, alpha: opts.alpha, has_limit: opts.has_limit, lim_off: opts.lim_off,
+        lim_cnt: opts.lim_cnt, has_by: opts.has_by, by_pat: opts.by_pat.clone(), get_pats: [], store_dst: .None,
+    }
+    let eval_res = compat_sort_eval(move raw_elems, local_opts) { _, _ => .None }
+    let res = match eval_res {
+        .Ok(v) => move v,
+        .Err(msg) => return .Err(msg),
+    }
+    if !opts.get_pats.is_empty() && res.len() > COMPAT_SORT_MAX_OUT / opts.get_pats.len() {
+        return .Err("ERR SORT output exceeds maximum allowed size")
+    }
+    let out: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(res.len())
+    for item in move res { if move item is .Some(v) { out.push(move v) } }
+    .Ok(move out)
+}
+
+priv fn compat_estimate_sort_store_bytes(
+    node: SolenNode, src_gid: u16, dst_k: [u8], src_k: [u8], opts: CompatSortOpts, now_ms: u64, fallback_if_missing: bool,
+) -> u64 {
+    if eng_effective_maxmemory(node) == 0u64 || (opts.has_limit && opts.lim_cnt == 0i64) { return 0u64 }
+    let sidx = src_gid.to_u64()
+    if sidx >= node.stores.len() { return 0u64 }
+    let .Some(sloc) = node.stores[sidx].table.locate(src_k, hash_key(src_k)) else {
+        return if fallback_if_missing { 64u64 + dst_k.len() } else { 0u64 }
+    }
+    if eng_is_entry_dead(node.stores[sidx], sloc, now_ms) {
+        return if fallback_if_missing { 64u64 + dst_k.len() } else { 0u64 }
+    }
+    let vt = node.stores[sidx].table.get_at_meta(sloc.0, sloc.1, sloc.2).val_type
+    if vt != ValueType.List && vt != ValueType.Set && vt != ValueType.ZSet { return 0u64 }
+    let sb: u64 = match node.stores[sidx].table.get_at_val(sloc.0, sloc.1, sloc.2) { .Some(v) => v.approx_bytes(), .None => 0u64 }
+    if sb == 0u64 { 0u64 } else { 64u64 + dst_k.len() + sb }
+}
+
+priv fn compat_exec_sort_read_on_node(
+    node: SolenNode,
+    gidx: u64,
+    cmd: RespCommand,
+    is_ro: bool,
+    now_ms: u64,
+    resp3: bool,
+    mut out: std.bytes.Bytes,
+) {
+    let opts = match compat_parse_sort_opts(cmd, is_ro) {
+        .Ok(o) => move o,
+        .Err(msg) => {
+            resp_write_error(mut out, msg)
+            return
+        },
+    }
+    let raw_elems = match compat_sort_extract_source(node.stores[gidx], cmd.args[1u64].view_of(), now_ms) {
+        .Ok(v) => move v,
+        .Err(e) => {
+            eng_write_kv_err(mut out, e)
+            return
+        },
+    }
+    let sort_res = if node.vsr_node.router.num_nodes > 1u8 {
+        compat_sort_eval(move raw_elems, opts) { lk, lf => compat_sort_lookup_store(node.stores[gidx], lk, lf, now_ms) }
+    } else {
+        compat_sort_eval(move raw_elems, opts) { lk, lf => compat_sort_lookup_node(node, lk, lf, now_ms) }
+    }
+    match sort_res {
+        .Ok(res) => compat_write_sort_reply(res.view_of(), resp3, mut out),
+        .Err(msg) => resp_write_error(mut out, msg),
+    }
+}
+
+priv fn compat_exec_sort_read_on_store(store: GroupStore, cmd: RespCommand, is_ro: bool, now_ms: u64, resp3: bool, mut out: std.bytes.Bytes) {
+    let opts = match compat_parse_sort_opts(cmd, is_ro) {
+        .Ok(o) => move o,
+        .Err(msg) => {
+            resp_write_error(mut out, msg)
+            return
+        },
+    }
+    let raw_elems = match compat_sort_extract_source(store, cmd.args[1u64].view_of(), now_ms) {
+        .Ok(v) => move v,
+        .Err(e) => {
+            eng_write_kv_err(mut out, e)
+            return
+        },
+    }
+    let sort_res = compat_sort_eval(move raw_elems, opts) { lk, lf => compat_sort_lookup_store(store, lk, lf, now_ms) }
+    match sort_res {
+        .Ok(res) => compat_write_sort_reply(res.view_of(), resp3, mut out),
+        .Err(msg) => resp_write_error(mut out, msg),
+    }
+}
+
+priv fn compat_exec_sort(
+    mut node: SolenNode,
+    conn_id: u64,
+    resp3: bool,
+    cmd: RespCommand,
+    is_ro: bool,
+    now_ms: u64,
+    mut reply_buf: std.bytes.Bytes,
+    mut vsr_effects: Vec<vsr.Effect>,
+) -> ExecOutcome {
+    let opts = match compat_parse_sort_opts(cmd, is_ro) {
+        .Ok(o) => move o,
+        .Err(msg) => {
+            resp_write_error(mut reply_buf, msg)
+            return ExecOutcome.Replied
+        },
+    }
+    let src_k = cmd.args[1u64].view_of()
+    let src_slot = vsr.redis_hash_slot(src_k)
+    let src_gid = node.placement.group_for_slot(src_slot)
+    let is_cluster = node.vsr_node.router.num_nodes > 1u8
+    if opts.store_dst is .Some(dst_vec) {
+        let dst_k = dst_vec.view_of()
+        let dst_slot = vsr.redis_hash_slot(dst_k)
+        let dst_gid = node.placement.group_for_slot(dst_slot)
+        if is_cluster {
+            if eng_check_write_owner(node, dst_k, mut reply_buf) is .Done { outcome } { return outcome }
+            if dst_gid != src_gid {
+                resp_write_error(mut reply_buf, "CROSSSLOT Keys in request don't hash to the same slot")
+                return ExecOutcome.Replied
+            }
+            let est = compat_estimate_sort_store_bytes(node, src_gid, dst_k, src_k, opts, now_ms, false)
+            if est > 0u64 && !eng_ensure_memory(mut node, dst_gid, est) {
+                eng_write_kv_err(mut reply_buf, KvError.OutOfMemory)
+                return ExecOutcome.Replied
+            }
+            let payload = compat_encode_sort_store_payload(dst_gid, src_k, dst_k, opts)
+            let khs: [u64; 2] = [hash_key(dst_k), hash_key(src_k)]
+            return eng_propose_multi_key(mut node, conn_id, resp3, dst_gid, dst_slot, khs, move payload, now_ms, mut reply_buf, mut vsr_effects)
+        }
+        let has_external_lookup = (opts.has_by && !cmd_eq_ascii(opts.by_pat.view_of(), "NOSORT") && compat_bytes_has_byte(opts.by_pat.view_of(), '*'))
+            || !opts.get_pats.is_empty()
+        if dst_gid == src_gid && !has_external_lookup {
+            let est = compat_estimate_sort_store_bytes(node, src_gid, dst_k, src_k, opts, now_ms, false)
+            if est > 0u64 && !eng_ensure_memory(mut node, dst_gid, est) {
+                eng_write_kv_err(mut reply_buf, KvError.OutOfMemory)
+                return ExecOutcome.Replied
+            }
+            let payload = compat_encode_sort_store_payload(dst_gid, src_k, dst_k, opts)
+            let khs: [u64; 2] = [hash_key(dst_k), hash_key(src_k)]
+            return eng_propose_multi_key(mut node, conn_id, resp3, dst_gid, dst_slot, khs, move payload, now_ms, mut reply_buf, mut vsr_effects)
+        }
+        let raw_elems = match compat_sort_extract_source(node.stores[src_gid.to_u64()], src_k, now_ms) {
+            .Ok(v) => move v,
+            .Err(e) => {
+                eng_write_kv_err(mut reply_buf, e)
+                return ExecOutcome.Replied
+            },
+        }
+        let sort_res = compat_sort_eval(move raw_elems, opts) { lk, lf => compat_sort_lookup_node(node, lk, lf, now_ms) }
+        let results = match sort_res {
+            .Ok(res) => move res,
+            .Err(msg) => {
+                resp_write_error(mut reply_buf, msg)
+                return ExecOutcome.Replied
+            },
+        }
+        let cnt = results.len().to_i64()
+        let val_opt: Option<CompactVal> = if results.is_empty() {
+            .None
+        } else {
+            let lv = ListVal.new()
+            for item_opt in move results {
+                let elem: Vec<u8> = match move item_opt { .Some(v) => move v, .None => [] }
+                let _ = lv.rpush(move elem)
+            }
+            .Some(CompactVal.List { val: move lv })
+        }
+        return compat_finish_rf1_store_write(mut node, conn_id, resp3, dst_gid, dst_slot, dst_k, move val_opt, cnt, now_ms, mut reply_buf, mut vsr_effects)
+    }
+    let gid = match eng_check_read_gate(node, src_k, now_ms, mut reply_buf) {
+        .Ready { gid, .. } => gid,
+        .Fence { gid, op } => return eng_park_fenced_read(mut node, gid, op, conn_id, resp3, cmd.clone(), mut reply_buf),
+        .Done { outcome } => return outcome,
+    }
+    let gidx = gid.to_u64()
+    let raw_elems = match compat_sort_extract_source(node.stores[gidx], src_k, now_ms) {
+        .Ok(v) => move v,
+        .Err(e) => {
+            eng_write_kv_err(mut reply_buf, e)
+            return ExecOutcome.Replied
+        },
+    }
+    let res = if is_cluster {
+        compat_sort_eval(move raw_elems, opts) { lk, lf => compat_sort_lookup_store(node.stores[gidx], lk, lf, now_ms) }
+    } else {
+        compat_sort_eval(move raw_elems, opts) { lk, lf => compat_sort_lookup_node(node, lk, lf, now_ms) }
+    }
+    match res {
+        .Ok(items) => compat_write_sort_reply(items.view_of(), resp3, mut reply_buf),
+        .Err(msg) => resp_write_error(mut reply_buf, msg),
+    }
+    eng_maybe_observe_hotkey(mut node, src_k, 0u64)
+    eng_maybe_on_key_read(mut node, src_k, conn_id)
+    ExecOutcome.Replied
+}
+
+// ---------------------------------------------------------------------------
+// 8. WAIT & DEBUG
+// ---------------------------------------------------------------------------
+
+priv fn compat_exec_wait(node: SolenNode, cmd: RespCommand, now_ms: u64, mut reply_buf: std.bytes.Bytes) -> ExecOutcome {
+    if cmd.args.len() != 3u64 {
+        eng_write_arity_err(mut reply_buf, "wait")
+        return ExecOutcome.Replied
+    }
+    let .Ok(numrep) = try parse_i64_bytes(cmd.args[1u64].view_of()) else {
+        eng_write_kv_err(mut reply_buf, KvError.NotInteger)
+        return ExecOutcome.Replied
+    }
+    if numrep < 0i64 {
+        eng_write_kv_err(mut reply_buf, KvError.NotInteger)
+        return ExecOutcome.Replied
+    }
+    let .Ok(timeout_ms) = try parse_i64_bytes(cmd.args[2u64].view_of()) else {
+        eng_write_kv_err(mut reply_buf, KvError.NotInteger)
+        return ExecOutcome.Replied
+    }
+    if timeout_ms < 0i64 {
+        resp_write_error(mut reply_buf, "ERR timeout is negative")
+        return ExecOutcome.Replied
+    }
+    if node.vsr_node.router.num_nodes <= 1u8 {
+        resp_write_int(mut reply_buf, 0i64)
+        return ExecOutcome.Replied
+    }
+    let peers: Set<u16> = Set.new<u16>()
+    let ng = node.vsr_node.groups.len()
+    for gi in 0u64..ng {
+        let grp = node.vsr_node.groups[gi]
+        if !grp.retired && (grp.status is .Normal) {
+            let alive_m = grp.alive_mask(now_ms)
+            let nv = grp.voters.len()
+            for vi in 0u64..nv {
+                let vid = grp.voters[vi]
+                if vid != node.config.node_id && vi < 64u64 && (alive_m & (1u64 << vi)) != 0u64 {
+                    let _ = peers.insert(vid)
+                }
+            }
+        }
+    }
+    let max_peers: u64 = if node.config.replication_factor > 1u8 {
+        (node.config.replication_factor - 1u8).to_u64()
+    } else {
+        (node.vsr_node.router.num_nodes - 1u8).to_u64()
+    }
+    let acked = if peers.len() > max_peers { max_peers } else { peers.len() }
+    resp_write_int(mut reply_buf, acked.to_i64())
+    ExecOutcome.Replied
+}
+
+priv fn compat_exec_debug(cmd: RespCommand, mut reply_buf: std.bytes.Bytes) -> ExecOutcome {
+    if cmd.args.len() < 2u64 {
+        eng_write_arity_err(mut reply_buf, "debug")
+        return ExecOutcome.Replied
+    }
+    if cmd_eq_ascii(cmd.args[1u64].view_of(), "HELP") && cmd.args.len() == 2u64 {
+        let lines: [str; 3] = [
+            "DEBUG <subcommand> [<arg> [value] [opt] ...]. Subcommands are:",
+            "HELP",
+            "    Print this help.",
+        ]
+        resp_write_array_header(mut reply_buf, 3u64)
+        for i in 0u64..3u64 { resp_write_bulk_str(mut reply_buf, lines[i]) }
+        return ExecOutcome.Replied
+    }
+    resp_write_error(mut reply_buf, COMPAT_DEBUG_DISABLED_ERR)
+    ExecOutcome.Replied
+}
+
+// ---------------------------------------------------------------------------
+// 9. INCREX (`ENG_OP_INCREX = 95`)
+// ---------------------------------------------------------------------------
+
+priv fn compat_encode_increx(gid: u16, cmd: RespCommand, now_ms: u64) -> (Vec<u8>, u64) fails { EngEncodeErr } {
+    if cmd.args.len() < 2u64 {
+        fail EngEncodeErr.Msg { text: eng_arity_err_str("increx") }
+    }
+    let has_byint = false
+    let has_byfloat = false
+    let inc_i: i64 = 1i64
+    let inc_f: f64 = 1.0f64
+    let lo_idx: Option<u64> = .None
+    let hi_idx: Option<u64> = .None
+    let saturate = false
+    let enx = false
+    let has_ttl_opt = false
+    let ttl_mode: u8 = ENG_TTL_KEEP
+    let abs_exp: u64 = 0u64
+    let i: u64 = 2u64
+    while i < cmd.args.len() {
+        let tok = cmd.args[i].view_of()
+        if cmd_eq_ascii(tok, "BYINT") {
+            if has_byint || has_byfloat || i + 1u64 >= cmd.args.len() { fail EngEncodeErr.Msg { text: kv_error_message(KvError.SyntaxError) } }
+            let .Ok(v) = try parse_i64_bytes(cmd.args[i + 1u64].view_of()) else { fail EngEncodeErr.Msg { text: kv_error_message(KvError.NotInteger) } }
+            has_byint = true
+            inc_i = v
+            i += 2u64
+        } else if cmd_eq_ascii(tok, "BYFLOAT") {
+            if has_byint || has_byfloat || i + 1u64 >= cmd.args.len() { fail EngEncodeErr.Msg { text: kv_error_message(KvError.SyntaxError) } }
+            let .Some(v) = cv_parse_redis_f64(cmd.args[i + 1u64].view_of()) else { fail EngEncodeErr.Msg { text: "ERR value is not a valid float" } }
+            if !std.f64.is_finite(v) { fail EngEncodeErr.Msg { text: "ERR increment would produce NaN or Infinity" } }
+            has_byfloat = true
+            inc_f = v
+            i += 2u64
+        } else if cmd_eq_ascii(tok, "LBOUND") {
+            if lo_idx.is_some() || i + 1u64 >= cmd.args.len() { fail EngEncodeErr.Msg { text: kv_error_message(KvError.SyntaxError) } }
+            lo_idx = .Some(i + 1u64)
+            i += 2u64
+        } else if cmd_eq_ascii(tok, "UBOUND") {
+            if hi_idx.is_some() || i + 1u64 >= cmd.args.len() { fail EngEncodeErr.Msg { text: kv_error_message(KvError.SyntaxError) } }
+            hi_idx = .Some(i + 1u64)
+            i += 2u64
+        } else if cmd_eq_ascii(tok, "SATURATE") {
+            saturate = true
+            i += 1u64
+        } else if cmd_eq_ascii(tok, "ENX") {
+            enx = true
+            i += 1u64
+        } else if cmd_eq_ascii(tok, "PERSIST") {
+            if has_ttl_opt { fail EngEncodeErr.Msg { text: kv_error_message(KvError.SyntaxError) } }
+            has_ttl_opt = true
+            ttl_mode = ENG_TTL_CLEAR
+            i += 1u64
+        } else if cmd_eq_ascii(tok, "EX") || cmd_eq_ascii(tok, "PX") || cmd_eq_ascii(tok, "EXAT") || cmd_eq_ascii(tok, "PXAT") {
+            if has_ttl_opt || i + 1u64 >= cmd.args.len() { fail EngEncodeErr.Msg { text: kv_error_message(KvError.SyntaxError) } }
+            let .Ok(raw_t) = try parse_i64_bytes(cmd.args[i + 1u64].view_of()) else { fail EngEncodeErr.Msg { text: kv_error_message(KvError.NotInteger) } }
+            let unit = if cmd_eq_ascii(tok, "EX") || cmd_eq_ascii(tok, "EXAT") { TtlUnit.Sec } else { TtlUnit.Ms }
+            let kind = if cmd_eq_ascii(tok, "EXAT") || cmd_eq_ascii(tok, "PXAT") { TtlKind.Abs } else { TtlKind.Rel }
+            match eng_validate_ttl(raw_t, unit, kind, now_ms, "increx", TtlNonPos.Reject) {
+                .Ok(.Some(exp_ms)) => {
+                    ttl_mode = ENG_TTL_ABS
+                    abs_exp = exp_ms
+                },
+                .Ok(.None) => {
+                    ttl_mode = ENG_TTL_IMMEDIATE
+                    abs_exp = 0u64
+                },
+                .Err(msg) => fail EngEncodeErr.Msg { text: msg.clone() },
+            }
+            has_ttl_opt = true
+            i += 2u64
+        } else {
+            fail EngEncodeErr.Msg { text: kv_error_message(KvError.SyntaxError) }
+        }
+    }
+    if saturate && lo_idx.is_none() && hi_idx.is_none() {
+        fail EngEncodeErr.Msg { text: kv_error_message(KvError.SyntaxError) }
+    }
+    if enx && (!has_ttl_opt || ttl_mode == ENG_TTL_CLEAR) {
+        fail EngEncodeErr.Msg { text: kv_error_message(KvError.SyntaxError) }
+    }
+    let flags: u8 = 0u8
+    let inc_bits: u64 = 0u64
+    let lo_bits: u64 = 0u64
+    let hi_bits: u64 = 0u64
+    if has_byfloat {
+        flags = flags | COMPAT_INCREX_FLOAT
+        inc_bits = std.f64.to_bits(inc_f)
+        let lo_f: f64 = 0.0f64
+        let hi_f: f64 = 0.0f64
+        if lo_idx is .Some(li) {
+            let .Some(v) = cv_parse_redis_f64(cmd.args[li].view_of()) else { fail EngEncodeErr.Msg { text: "ERR value is not a valid float" } }
+            if !std.f64.is_finite(v) { fail EngEncodeErr.Msg { text: "ERR value is not a valid float" } }
+            flags = flags | COMPAT_INCREX_LBOUND
+            lo_f = v
+            lo_bits = std.f64.to_bits(v)
+        }
+        if hi_idx is .Some(hi) {
+            let .Some(v) = cv_parse_redis_f64(cmd.args[hi].view_of()) else { fail EngEncodeErr.Msg { text: "ERR value is not a valid float" } }
+            if !std.f64.is_finite(v) { fail EngEncodeErr.Msg { text: "ERR value is not a valid float" } }
+            flags = flags | COMPAT_INCREX_UBOUND
+            hi_f = v
+            hi_bits = std.f64.to_bits(v)
+        }
+        if lo_idx.is_some() && hi_idx.is_some() && lo_f > hi_f {
+            fail EngEncodeErr.Msg { text: "ERR LBOUND cannot be greater than UBOUND" }
+        }
+    } else {
+        inc_bits = inc_i.to_u64()
+        let lo_i: i64 = 0i64
+        let hi_i: i64 = 0i64
+        if lo_idx is .Some(li) {
+            let .Ok(v) = try parse_i64_bytes(cmd.args[li].view_of()) else { fail EngEncodeErr.Msg { text: kv_error_message(KvError.NotInteger) } }
+            flags = flags | COMPAT_INCREX_LBOUND
+            lo_i = v
+            lo_bits = v.to_u64()
+        }
+        if hi_idx is .Some(hi) {
+            let .Ok(v) = try parse_i64_bytes(cmd.args[hi].view_of()) else { fail EngEncodeErr.Msg { text: kv_error_message(KvError.NotInteger) } }
+            flags = flags | COMPAT_INCREX_UBOUND
+            hi_i = v
+            hi_bits = v.to_u64()
+        }
+        if lo_idx.is_some() && hi_idx.is_some() && lo_i > hi_i {
+            fail EngEncodeErr.Msg { text: "ERR LBOUND cannot be greater than UBOUND" }
+        }
+    }
+    if saturate { flags = flags | COMPAT_INCREX_SATURATE }
+    if enx { flags = flags | COMPAT_INCREX_ENX }
+    let key = cmd.args[1u64].view_of()
+    let b = std.bytes.Bytes.with_capacity(48u64 + key.len())
+    eng_push_op_header(mut b, gid, ENG_OP_INCREX)
+    b.push_byte(flags)
+    b.push_byte(ttl_mode)
+    b.push_u64_le(abs_exp)
+    b.push_u64_le(inc_bits)
+    b.push_u64_le(lo_bits)
+    b.push_u64_le(hi_bits)
+    eng_push_len_bytes(mut b, key)
+    (std.bytes.Bytes.into_vec(move b), 96u64 + key.len())
+}
+
+priv fn compat_sat_sub_i64(a: i64, b: i64) -> i64 {
+    if b < 0i64 && a > std.i64.MAX + b {
+        std.i64.MAX
+    } else if b > 0i64 && a < std.i64.MIN + b {
+        std.i64.MIN
+    } else {
+        a - b
+    }
+}
+
+priv fn compat_apply_increx(
+    mut store: GroupStore,
+    mut r: std.bytes.Reader,
+    ts_ms: u64,
+    want_reply: bool,
+    mut out: std.bytes.Bytes,
+) -> bool {
+    let .Some(flags) = r.u8() else { return false }
+    let .Some(ttl_mode) = r.u8() else { return false }
+    let .Some(abs_exp) = r.u64_le() else { return false }
+    let .Some(inc_bits) = r.u64_le() else { return false }
+    let .Some(lo_bits) = r.u64_le() else { return false }
+    let .Some(hi_bits) = r.u64_le() else { return false }
+    let .Some(key) = eng_read_len_vec(mut r) else { return false }
+    let is_float = (flags & COMPAT_INCREX_FLOAT) != 0u8
+    let has_lo = (flags & COMPAT_INCREX_LBOUND) != 0u8
+    let has_hi = (flags & COMPAT_INCREX_UBOUND) != 0u8
+    let saturate = (flags & COMPAT_INCREX_SATURATE) != 0u8
+    let enx = (flags & COMPAT_INCREX_ENX) != 0u8
+    let h = hash_key(key.view_of())
+    let slot = vsr.redis_hash_slot(key.view_of())
+    let existing = eng_store_locate_live_mut(mut store, key.view_of(), h, ts_ms)
+    let old_exp: u64 = NO_EXPIRE
+    if existing is .Some(loc) {
+        let meta = store.table.get_at_meta(loc.0, loc.1, loc.2)
+        if meta.val_type != ValueType.String {
+            if want_reply { eng_write_kv_err(mut out, KvError.WrongType) }
+            return false
+        }
+        old_exp = meta.expire_at_ms
+    }
+    let apply_ttl = !enx || (old_exp == NO_EXPIRE)
+    let immediate_del = apply_ttl && (ttl_mode == ENG_TTL_IMMEDIATE || (ttl_mode == ENG_TTL_ABS && abs_exp <= ts_ms))
+    let next_exp: u64 = if !apply_ttl || ttl_mode == ENG_TTL_KEEP {
+        old_exp
+    } else if ttl_mode == ENG_TTL_CLEAR {
+        NO_EXPIRE
+    } else {
+        abs_exp
+    }
+    if !is_float {
+        let cur: i64 = match existing {
+            .None => 0i64,
+            .Some(loc) => match store.table.get_at_val(loc.0, loc.1, loc.2) {
+                .Some(v) => match try v.as_i64() {
+                    .Ok(iv) => iv,
+                    .Err(e) => {
+                        if want_reply { eng_write_kv_err(mut out, e) }
+                        return false
+                    },
+                },
+                .None => 0i64,
+            },
+        }
+        let inc = inc_bits.to_i64()
+        let lo_i = lo_bits.to_i64()
+        let hi_i = hi_bits.to_i64()
+        let ovf_pos = inc > 0i64 && cur > std.i64.MAX - inc
+        let ovf_neg = inc < 0i64 && cur < std.i64.MIN - inc
+        if (ovf_pos || ovf_neg) && !has_lo && !has_hi && !saturate {
+            if want_reply { resp_write_error(mut out, "ERR increment or decrement would overflow") }
+            return false
+        }
+        let violated_hi = ovf_pos || (!ovf_neg && has_hi && (cur + inc) > hi_i)
+        let violated_lo = ovf_neg || (!ovf_pos && has_lo && (cur + inc) < lo_i)
+        if (violated_lo || violated_hi) && !saturate {
+            if want_reply {
+                resp_write_array_header(mut out, 2u64)
+                resp_write_int(mut out, cur)
+                resp_write_int(mut out, 0i64)
+            }
+            return false
+        }
+        let new_val: i64 = if violated_hi {
+            if has_hi { hi_i } else { std.i64.MAX }
+        } else if violated_lo {
+            if has_lo { lo_i } else { std.i64.MIN }
+        } else {
+            cur + inc
+        }
+        let applied: i64 = if !violated_lo && !violated_hi { inc } else { compat_sat_sub_i64(new_val, cur) }
+        if immediate_del {
+            let _ = eng_store_delete_live(mut store, key.view_of(), h, ts_ms)
+        } else {
+            let meta = EntryMeta { expire_at_ms: next_exp, slot, val_type: ValueType.String }
+            eng_store_put_val(mut store, move key, h, meta, CompactVal.Int { value: new_val }, ts_ms)
+        }
+        if want_reply {
+            resp_write_array_header(mut out, 2u64)
+            resp_write_int(mut out, new_val)
+            resp_write_int(mut out, applied)
+        }
+        return true
+    }
+    let cur_f: f64 = match existing {
+        .None => 0.0f64,
+        .Some(loc) => match store.table.get_at_val(loc.0, loc.1, loc.2) {
+            .Some(v) => match try v.as_string_bytes() {
+                .Ok(sb) => match cv_parse_redis_f64(sb.view_of()) {
+                    .Some(fv) => fv,
+                    .None => {
+                        if want_reply { resp_write_error(mut out, "ERR value is not a valid float") }
+                        return false
+                    },
+                },
+                .Err(e) => {
+                    if want_reply { eng_write_kv_err(mut out, e) }
+                    return false
+                },
+            },
+            .None => 0.0f64,
+        },
+    }
+    let inc_f = std.f64.from_bits(inc_bits)
+    let lo_f = std.f64.from_bits(lo_bits)
+    let hi_f = std.f64.from_bits(hi_bits)
+    let raw_cand = cur_f + inc_f
+    let new_f: f64 = 0.0f64
+    let applied_f: f64 = 0.0f64
+    if !std.f64.is_finite(raw_cand) {
+        if saturate && raw_cand > 0.0f64 && has_hi {
+            new_f = hi_f
+            applied_f = new_f - cur_f
+        } else if saturate && raw_cand < 0.0f64 && has_lo {
+            new_f = lo_f
+            applied_f = new_f - cur_f
+        } else {
+            if want_reply { resp_write_error(mut out, "ERR increment would produce NaN or Infinity") }
+            return false
+        }
+    } else {
+        let violated_hi = has_hi && raw_cand > hi_f
+        let violated_lo = has_lo && raw_cand < lo_f
+        if (violated_hi || violated_lo) && !saturate {
+            if want_reply {
+                resp_write_array_header(mut out, 2u64)
+                resp_write_bulk_str(mut out, ext_format_f64(cur_f))
+                resp_write_bulk_str(mut out, "0")
+            }
+            return false
+        }
+        if violated_hi {
+            new_f = hi_f
+            applied_f = new_f - cur_f
+        } else if violated_lo {
+            new_f = lo_f
+            applied_f = new_f - cur_f
+        } else {
+            new_f = raw_cand
+            applied_f = inc_f
+        }
+    }
+    if !std.f64.is_finite(new_f) || !std.f64.is_finite(applied_f) {
+        if want_reply { resp_write_error(mut out, "ERR increment would produce NaN or Infinity") }
+        return false
+    }
+    let norm_new = if new_f == 0.0f64 { 0.0f64 } else { new_f }
+    let norm_app = if applied_f == 0.0f64 { 0.0f64 } else { applied_f }
+    let fmt_new = ext_format_f64(norm_new)
+    if immediate_del {
+        let _ = eng_store_delete_live(mut store, key.view_of(), h, ts_ms)
+    } else {
+        let meta = EntryMeta { expire_at_ms: next_exp, slot, val_type: ValueType.String }
+        eng_store_put_val(mut store, move key, h, meta, CompactVal.Str { bytes: std.bytes.of_str(fmt_new) }, ts_ms)
+    }
+    if want_reply {
+        resp_write_array_header(mut out, 2u64)
+        resp_write_bulk_str(mut out, fmt_new)
+        resp_write_bulk_str(mut out, ext_format_f64(norm_app))
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Top-Level Thin Dispatch & Op Applier Entrypoints
+// ---------------------------------------------------------------------------
+
+priv fn compat_apply_op(
+    mut store: GroupStore,
+    opcode: u8,
+    mut r: std.bytes.Reader,
+    ts_ms: u64,
+    resp3: bool,
+    want_reply: bool,
+    mut out: std.bytes.Bytes,
+) -> bool {
+    if opcode == ENG_OP_LINSERT {
+        compat_apply_linsert(mut store, mut r, ts_ms, want_reply, mut out)
+    } else if opcode == ENG_OP_LPUSHX {
+        compat_apply_pushx(mut store, mut r, true, ts_ms, want_reply, mut out)
+    } else if opcode == ENG_OP_RPUSHX {
+        compat_apply_pushx(mut store, mut r, false, ts_ms, want_reply, mut out)
+    } else if opcode == ENG_OP_SMOVE {
+        compat_apply_smove(mut store, mut r, ts_ms, want_reply, mut out)
+    } else if opcode == ENG_OP_BITFIELD {
+        compat_apply_bitfield(mut store, mut r, ts_ms, resp3, want_reply, mut out)
+    } else if opcode == ENG_OP_ZRANGESTORE {
+        compat_apply_zrangestore(mut store, mut r, ts_ms, want_reply, mut out)
+    } else if opcode == ENG_OP_SORT_STORE {
+        compat_apply_sort_store(mut store, mut r, ts_ms, want_reply, mut out)
+    } else if opcode == ENG_OP_INCREX {
+        compat_apply_increx(mut store, mut r, ts_ms, want_reply, mut out)
+    } else {
+        false
+    }
+}
+
+priv fn compat_exec_command(
+    mut node: SolenNode,
+    conn_id: u64,
+    resp3: bool,
+    cmd: RespCommand,
+    now_ms: u64,
+    mut reply_buf: std.bytes.Bytes,
+    mut vsr_effects: Vec<vsr.Effect>,
+) -> Option<ExecOutcome> {
+    let name = cmd.args[0u64].view_of()
+    if cmd_eq_ascii(name, "SMOVE") {
+        return .Some(compat_exec_smove(mut node, conn_id, resp3, cmd, now_ms, mut reply_buf, mut vsr_effects))
+    }
+    if cmd_eq_ascii(name, "BITFIELD") {
+        return .Some(compat_exec_bitfield(mut node, conn_id, resp3, cmd, now_ms, mut reply_buf, mut vsr_effects))
+    }
+    if cmd_eq_ascii(name, "OBJECT") {
+        return .Some(compat_exec_object(mut node, conn_id, resp3, cmd, now_ms, mut reply_buf))
+    }
+    if cmd_eq_ascii(name, "LASTSAVE") {
+        return .Some(compat_exec_lastsave(mut node, cmd, now_ms, mut reply_buf))
+    }
+    if cmd_eq_ascii(name, "ZRANGESTORE") {
+        return .Some(compat_exec_zrangestore(mut node, conn_id, resp3, cmd, now_ms, mut reply_buf, mut vsr_effects))
+    }
+    if cmd_eq_ascii(name, "SORT") || cmd_eq_ascii(name, "SORT_RO") {
+        return .Some(compat_exec_sort(mut node, conn_id, resp3, cmd, cmd_eq_ascii(name, "SORT_RO"), now_ms, mut reply_buf, mut vsr_effects))
+    }
+    if cmd_eq_ascii(name, "WAIT") {
+        return .Some(compat_exec_wait(node, cmd, now_ms, mut reply_buf))
+    }
+    if cmd_eq_ascii(name, "DEBUG") {
+        return .Some(compat_exec_debug(cmd, mut reply_buf))
+    }
+    .None
+}
+
+priv fn compat_exec_read_on_store(
+    mut store: GroupStore,
+    cmd: RespCommand,
+    now_ms: u64,
+    resp3: bool,
+    mut out: std.bytes.Bytes,
+) -> bool {
+    let name = cmd.args[0u64].view_of()
+    if cmd_eq_ascii(name, "BITFIELD_RO") {
+        compat_exec_bitfield_read_on_store(mut store, cmd, true, now_ms, mut out)
+        return true
+    }
+    if cmd_eq_ascii(name, "BITFIELD") {
+        compat_exec_bitfield_read_on_store(mut store, cmd, false, now_ms, mut out)
+        return true
+    }
+    if cmd_eq_ascii(name, "OBJECT") {
+        compat_exec_object_on_store(store, cmd, now_ms, resp3, mut out)
+        return true
+    }
+    if cmd_eq_ascii(name, "SORT") || cmd_eq_ascii(name, "SORT_RO") {
+        compat_exec_sort_read_on_store(store, cmd, cmd_eq_ascii(name, "SORT_RO"), now_ms, resp3, mut out)
+        return true
+    }
+    false
+}

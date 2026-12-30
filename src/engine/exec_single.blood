@@ -337,7 +337,10 @@ priv fn eng_exec_single(
             return ExecOutcome.Replied
         }
         match eng_save_snapshots_to_disk(mut node, now_ms) {
-            .Ok(_) => resp_write_ok(mut reply_buf),
+            .Ok(_) => {
+                node.record_last_save(now_ms)
+                resp_write_ok(mut reply_buf)
+            },
             .Err(msg) => resp_write_error(mut reply_buf, msg),
         }
         return ExecOutcome.Replied
@@ -353,7 +356,10 @@ priv fn eng_exec_single(
             return ExecOutcome.Replied
         }
         match eng_save_snapshots_to_disk(mut node, now_ms) {
-            .Ok(_) => resp_write_simple(mut reply_buf, "Background saving started"),
+            .Ok(_) => {
+                node.record_last_save(now_ms)
+                resp_write_simple(mut reply_buf, "Background saving started")
+            },
             .Err(msg) => resp_write_error(mut reply_buf, msg),
         }
         return ExecOutcome.Replied
@@ -2388,20 +2394,42 @@ priv fn eng_exec_cluster_tx(
             continue
         }
         let nm = queue[i].args[0u64].view_of()
+        let sort_dst_opt: Option<Vec<u8>> = if cmd_eq_ascii(nm, "SORT") {
+            let (_, d_opt, d_err) = compat_inspect_sort_cmd(queue[i])
+            if d_err { .None } else { move d_opt }
+        } else {
+            .None
+        }
+        let sort_has_store = sort_dst_opt.is_some()
+        let is_bf_write = cmd_eq_ascii(nm, "BITFIELD") && compat_bitfield_is_write(queue[i])
+        let is_bf_read = cmd_eq_ascii(nm, "BITFIELD") && !is_bf_write
+        let is_obj_keyed = cmd_eq_ascii(nm, "OBJECT")
+            && queue[i].args.len() == 3u64
+            && !cmd_eq_ascii(queue[i].args[1u64].view_of(), "HELP")
         let is_w = eng_is_single_key_write_cmd(nm)
             || eng_ext_is_single_key_write_cmd(nm)
             || cmd_eq_ascii(nm, "DEL")
             || cmd_eq_ascii(nm, "UNLINK")
             || cmd_eq_ascii(nm, "MSET")
             || cmd_eq_ascii(nm, "RENAME")
-        let is_r = eng_is_single_key_read_cmd(nm) || eng_ext_is_single_key_read_cmd(nm)
+            || cmd_eq_ascii(nm, "SMOVE")
+            || cmd_eq_ascii(nm, "ZRANGESTORE")
+            || is_bf_write
+            || sort_has_store
+        let is_r = eng_is_single_key_read_cmd(nm)
+            || eng_ext_is_single_key_read_cmd(nm)
+            || is_bf_read
+            || is_obj_keyed
+            || cmd_eq_ascii(nm, "SORT_RO")
+            || (cmd_eq_ascii(nm, "SORT") && !sort_has_store)
         if !is_w && !is_r {
             continue
         }
         if is_w {
             has_write = true
         }
-        let kslot = vsr.redis_hash_slot(queue[i].args[1u64].view_of())
+        let key_arg_idx: u64 = if is_obj_keyed { 2u64 } else { 1u64 }
+        let kslot = vsr.redis_hash_slot(queue[i].args[key_arg_idx].view_of())
         let kgid = node.placement.group_for_slot(kslot)
         if !has_gid {
             has_gid = true
@@ -2428,18 +2456,74 @@ priv fn eng_exec_cluster_tx(
                 }
                 ai += 2u64
             }
-        } else if cmd_eq_ascii(nm, "RENAME") && queue[i].args.len() == 3u64 {
+        } else if (cmd_eq_ascii(nm, "RENAME") && queue[i].args.len() == 3u64)
+            || (cmd_eq_ascii(nm, "SMOVE") && queue[i].args.len() == 4u64)
+            || (cmd_eq_ascii(nm, "ZRANGESTORE") && queue[i].args.len() >= 5u64)
+        {
             if node.placement.group_for_slot(vsr.redis_hash_slot(queue[i].args[2u64].view_of())) != tx_gid {
+                resp_write_error(mut reply_buf, "CROSSSLOT Keys in request don't hash to the same slot")
+                return ExecOutcome.Replied
+            }
+        } else if sort_dst_opt is .Some(dst_v) {
+            if node.placement.group_for_slot(vsr.redis_hash_slot(dst_v.view_of())) != tx_gid {
                 resp_write_error(mut reply_buf, "CROSSSLOT Keys in request don't hash to the same slot")
                 return ExecOutcome.Replied
             }
         }
     }
 
-    if !has_write || !has_gid {
+    if !has_write && !has_gid {
         resp_write_array_header(mut reply_buf, queue.len())
         for qcmd in move queue {
             let _ = eng_exec_single(mut node, conn_id, resp3, qcmd, now_ms, mut reply_buf, mut vsr_effects)
+        }
+        return ExecOutcome.Replied
+    }
+    if !has_write {
+        let gidx = tx_gid.to_u64()
+        if gidx >= node.vsr_node.groups.len()
+            || !node.vsr_node.groups[gidx].is_primary()
+            || node.vsr_node.groups[gidx].retired
+            || !(node.vsr_node.groups[gidx].status is .Normal)
+        {
+            let hint = if gidx < node.vsr_node.groups.len()
+                && !node.vsr_node.groups[gidx].retired
+                && (node.vsr_node.groups[gidx].status is .Normal)
+            {
+                node.vsr_node.groups[gidx].primary_node_id()
+            } else {
+                node.placement.route_slot(tx_slot).1
+            }
+            node.last_proxied_tx = move queue
+            return eng_redirect_or_proxy(node, tx_slot, hint, mut reply_buf)
+        }
+        resp_write_array_header(mut reply_buf, queue.len())
+        for qcmd in move queue {
+            if qcmd.args.is_empty() {
+                resp_write_error(mut reply_buf, "ERR empty command")
+                continue
+            }
+            let nm = qcmd.args[0u64].view_of()
+            let is_store_read = eng_is_single_key_read_cmd(nm)
+                || eng_ext_is_single_key_read_cmd(nm)
+                || cmd_eq_ascii(nm, "BITFIELD")
+                || cmd_eq_ascii(nm, "BITFIELD_RO")
+                || cmd_eq_ascii(nm, "SORT")
+                || cmd_eq_ascii(nm, "SORT_RO")
+                || cmd_eq_ascii(nm, "OBJECT")
+            if is_store_read {
+                if !eng_exec_read_on_store(mut node.stores[gidx], qcmd, now_ms, resp3, mut reply_buf) {
+                    let clean_cmd = eng_sanitize_resp_line(arg_to_upper_ascii(nm))
+                    resp_write_error(mut reply_buf, "ERR unknown command '$clean_cmd'")
+                }
+            } else {
+                let before_len = reply_buf.len()
+                let dummy_fx: Vec<vsr.Effect> = []
+                let _ = eng_exec_single(mut node, conn_id, resp3, qcmd, now_ms, mut reply_buf, mut dummy_fx)
+                if reply_buf.len() == before_len {
+                    resp_write_error(mut reply_buf, "ERR command could not execute synchronously inside EXEC")
+                }
+            }
         }
         return ExecOutcome.Replied
     }
@@ -2549,7 +2633,127 @@ priv fn eng_exec_cluster_tx(
             khs.push(hash_key(queue[i].args[2u64].view_of()))
             batch.push_byte(ENG_TX_SUB_OP)
             eng_push_len_bytes(mut batch, sub.view_of())
-        } else if (eng_is_single_key_read_cmd(nm) || eng_ext_is_single_key_read_cmd(nm)) && queue[i].args.len() >= 2u64 {
+        } else if cmd_eq_ascii(nm, "SMOVE") && queue[i].args.len() == 4u64 {
+            let sub_payload = compat_encode_smove_payload(
+                tx_gid,
+                queue[i].args[1u64].view_of(),
+                queue[i].args[2u64].view_of(),
+                queue[i].args[3u64].view_of(),
+            )
+            khs.push(hash_key(queue[i].args[1u64].view_of()))
+            khs.push(hash_key(queue[i].args[2u64].view_of()))
+            total_est += 64u64 + queue[i].args[2u64].len() + queue[i].args[3u64].len()
+            batch.push_byte(ENG_TX_SUB_OP)
+            eng_push_len_bytes(mut batch, sub_payload.view_of())
+        } else if cmd_eq_ascii(nm, "ZRANGESTORE") && queue[i].args.len() >= 5u64 {
+            match compat_parse_zrangestore_spec(queue[i]) {
+                .Ok(spec) => {
+                    let z_est = compat_estimate_zrangestore_bytes(
+                        node,
+                        tx_gid,
+                        queue[i].args[1u64].view_of(),
+                        queue[i].args[2u64].view_of(),
+                        spec,
+                        queue[i].args[3u64].view_of(),
+                        queue[i].args[4u64].view_of(),
+                        now_ms,
+                        true,
+                    )
+                    total_est = if z_est > std.u64.MAX - total_est { std.u64.MAX } else { total_est + z_est }
+                    let sub_payload = compat_encode_zrangestore_payload(
+                        tx_gid,
+                        spec,
+                        queue[i].args[1u64].view_of(),
+                        queue[i].args[2u64].view_of(),
+                        queue[i].args[3u64].view_of(),
+                        queue[i].args[4u64].view_of(),
+                    )
+                    khs.push(hash_key(queue[i].args[1u64].view_of()))
+                    khs.push(hash_key(queue[i].args[2u64].view_of()))
+                    batch.push_byte(ENG_TX_SUB_OP)
+                    eng_push_len_bytes(mut batch, sub_payload.view_of())
+                },
+                .Err(msg) => {
+                    let eb = std.bytes.Bytes.new()
+                    resp_write_error(mut eb, msg)
+                    batch.push_byte(ENG_TX_SUB_RAW_REPLY)
+                    eng_push_len_bytes(mut batch, eb.view_of())
+                },
+            }
+        } else if cmd_eq_ascii(nm, "BITFIELD") && queue[i].args.len() >= 2u64 {
+            if compat_bitfield_is_write(queue[i]) {
+                let err_txt: str = ""
+                let enc_opt: Option<(Vec<u8>, u64)> = try {
+                    .Some(compat_encode_bitfield(tx_gid, queue[i])?)
+                } catch {
+                    EngEncodeErr.Msg { text } => {
+                        err_txt = text
+                        .None
+                    }
+                }
+                if enc_opt is .Some(pair) {
+                    batch.push_byte(ENG_TX_SUB_OP)
+                    eng_push_len_bytes(mut batch, pair.0.view_of())
+                    khs.push(hash_key(queue[i].args[1u64].view_of()))
+                    total_est = if pair.1 > std.u64.MAX - total_est { std.u64.MAX } else { total_est + pair.1 }
+                } else {
+                    let eb = std.bytes.Bytes.new()
+                    resp_write_error(mut eb, err_txt)
+                    batch.push_byte(ENG_TX_SUB_RAW_REPLY)
+                    eng_push_len_bytes(mut batch, eb.view_of())
+                }
+            } else {
+                batch.push_byte(ENG_TX_SUB_READ_CMD)
+                batch.push_u32_le(queue[i].args.len().to_u32())
+                for ai in 0u64..queue[i].args.len() {
+                    eng_push_len_bytes(mut batch, queue[i].args[ai].view_of())
+                }
+            }
+        } else if cmd_eq_ascii(nm, "SORT") && queue[i].args.len() >= 2u64 {
+            match compat_parse_sort_opts(queue[i], false) {
+                .Ok(opts) => {
+                    if opts.store_dst is .Some(dst_v) {
+                        let s_est = compat_estimate_sort_store_bytes(
+                            node,
+                            tx_gid,
+                            dst_v.view_of(),
+                            queue[i].args[1u64].view_of(),
+                            opts,
+                            now_ms,
+                            true,
+                        )
+                        total_est = if s_est > std.u64.MAX - total_est { std.u64.MAX } else { total_est + s_est }
+                        let sub_payload = compat_encode_sort_store_payload(
+                            tx_gid,
+                            queue[i].args[1u64].view_of(),
+                            dst_v.view_of(),
+                            opts,
+                        )
+                        khs.push(hash_key(queue[i].args[1u64].view_of()))
+                        khs.push(hash_key(dst_v.view_of()))
+                        batch.push_byte(ENG_TX_SUB_OP)
+                        eng_push_len_bytes(mut batch, sub_payload.view_of())
+                    } else {
+                        batch.push_byte(ENG_TX_SUB_READ_CMD)
+                        batch.push_u32_le(queue[i].args.len().to_u32())
+                        for ai in 0u64..queue[i].args.len() {
+                            eng_push_len_bytes(mut batch, queue[i].args[ai].view_of())
+                        }
+                    }
+                },
+                .Err(msg) => {
+                    let eb = std.bytes.Bytes.new()
+                    resp_write_error(mut eb, msg)
+                    batch.push_byte(ENG_TX_SUB_RAW_REPLY)
+                    eng_push_len_bytes(mut batch, eb.view_of())
+                },
+            }
+        } else if (eng_is_single_key_read_cmd(nm)
+            || eng_ext_is_single_key_read_cmd(nm)
+            || cmd_eq_ascii(nm, "SORT_RO")
+            || (cmd_eq_ascii(nm, "OBJECT") && queue[i].args.len() == 3u64 && !cmd_eq_ascii(queue[i].args[1u64].view_of(), "HELP")))
+            && queue[i].args.len() >= 2u64
+        {
             batch.push_byte(ENG_TX_SUB_READ_CMD)
             batch.push_u32_le(queue[i].args.len().to_u32())
             for ai in 0u64..queue[i].args.len() {

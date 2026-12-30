@@ -362,6 +362,7 @@ priv struct RxClusterState {
     out_reqs: Vec<Vec<RxCrossReq>>
     out_resps: Vec<Vec<RxCrossResp>>
     extra_core_msgs: Vec<(u64, RxCoreMsg)>
+    pending_unwatches: Vec<(u16, u64)>
     sync_lua_ready_replies: Vec<Vec<u8>>
     pending_multislot_lua: Vec<(u64, u64, u64, u64, bool, RespCommand)>
     next_conn_id: u64
@@ -1249,6 +1250,7 @@ priv fn rx_cluster_on_inbound_peer_identified(
                 became_connected = true
             }
             st.peers.insert(nid, move p)
+            rx_cluster_mark_peer_watches_dirty(mut st, nid)
             if became_connected {
                 rx_cluster_gossip_mesh_to_peer(mut st, mut poll, opt_tune_ring, nid, now_ms)
             }
@@ -1633,6 +1635,41 @@ priv fn rx_enqueue_inbound_frame(
     st.inbound_peers.insert(inbound_id, move inb)
 }
 
+/// Closes an inbound cluster-bus peer socket and releases all proxy `WATCH` state owned by that peer
+/// as well as any in-flight `remote_proxy_waiters` bound to `inb.id`.
+priv fn rx_close_inbound_peer(
+    mut st: RxClusterState,
+    mut poll: std.sys.Poller,
+    move inb_in: RxInboundPeer,
+) needs { std.sys.Poll, std.sys.Net, OpenSslTls } {
+    let inb = move inb_in
+    let ifd = inb.fd
+    let iid = inb.id
+    let pid_opt = inb.peer_node_id
+    rx_tls_close_opt(mut inb.tls)
+    std.sys.Poll.deregister(mut poll, ifd) ?? ()
+    rx_close_fd(ifd)
+    if pid_opt is .Some(pid) {
+        st.node.clear_proxy_watches_for_node(pid)
+    }
+    if !st.remote_proxy_waiters.is_empty() {
+        let rids = st.remote_proxy_waiters.keys()
+        for i in 0u64..rids.len() {
+            let rid = rids[i]
+            let matched = match st.remote_proxy_waiters.get_view(rid) {
+                .Some(rw) => rw.inbound_id == iid,
+                .None => false,
+            }
+            if matched {
+                let _ = st.remote_proxy_waiters.remove(rid)
+                if (rid & RX_PROXY_WATCH_BIT) != 0u64 {
+                    st.node.clear_watch_for_conn(rid)
+                }
+            }
+        }
+    }
+}
+
 /// Flushes all pending outbound and inbound peer TCP buffers once per reactor batch (coalesced send).
 priv fn rx_cluster_flush_all_peers(
     mut st: RxClusterState,
@@ -1666,6 +1703,83 @@ priv fn rx_cluster_flush_all_peers(
             }
         }
         st.peers.insert(pid, move p)
+    }
+
+    if !st.pending_unwatches.is_empty() {
+        let prev = std.mem.take(mut st.pending_unwatches)
+        let retry: Vec<(u16, u64)> = []
+        let rewritten_peers: Vec<u16> = []
+        for item in move prev {
+            let (pid, vcid) = item
+            if vcid == 0u64 {
+                if !rx_vec_contains_u16(dead_peers.view_of(), pid) {
+                    dead_peers.push(pid)
+                }
+                continue
+            }
+            let .Some(p) = st.peers.remove(pid) else { continue }
+            let drop_sat: bool = false
+            if p.state == RxPeerState.Connected {
+                let raw_buf = std.bytes.Bytes.with_capacity(64u64)
+                let cmd = RespCommand {
+                    args: [
+                        std.bytes.of_str("__SOLEN_PUNWATCH"),
+                        rx_u64_decimal_bytes(vcid),
+                    ],
+                }
+                encode_resp_command_raw(cmd, mut raw_buf)
+                let frame = BusFrame.ProxyReq {
+                    req_id: 0u64,
+                    resp3: false,
+                    raw_cmd: std.bytes.Bytes.into_vec(move raw_buf),
+                }
+                if rx_peer_enqueue_frame_tiered(mut p, frame) {
+                    if !rx_vec_contains_u16(rewritten_peers.view_of(), pid) {
+                        rewritten_peers.push(pid)
+                    }
+                } else if retry.len() >= 256u64 {
+                    let _ = rx_peer_disconnect(mut poll, mut p, now_ms)
+                    drop_sat = true
+                } else {
+                    retry.push((pid, vcid))
+                }
+            }
+            st.peers.insert(pid, move p)
+            if drop_sat && !rx_vec_contains_u16(dead_peers.view_of(), pid) {
+                dead_peers.push(pid)
+            }
+        }
+        for item in move retry {
+            if !rx_vec_contains_u16(dead_peers.view_of(), item.0) {
+                st.pending_unwatches.push(item)
+            }
+        }
+        for ri in 0u64..rewritten_peers.len() {
+            let pid = rewritten_peers[ri]
+            if rx_vec_contains_u16(dead_peers.view_of(), pid) {
+                continue
+            }
+            let .Some(p) = st.peers.remove(pid) else { continue }
+            if p.state == RxPeerState.Connected && p.tls_ready && rx_peer_pending_write(p) > 0u64 {
+                let pfd = p.fd
+                let (ok_w, want_r) = rx_flush_2tier_tls(
+                    pfd,
+                    mut p.tls,
+                    mut p.write_buf,
+                    mut p.write_off,
+                    mut p.bulk_write_buf,
+                    mut p.bulk_write_off,
+                    mut p.bulk_frame_lens,
+                    mut p.bulk_frame_rem,
+                )
+                p.tls_want_read = want_r
+                if !ok_w || !rx_peer_update_watch(mut poll, mut p) {
+                    let _ = rx_peer_disconnect(mut poll, mut p, now_ms)
+                    dead_peers.push(pid)
+                }
+            }
+            st.peers.insert(pid, move p)
+        }
     }
 
     let iids = st.inbound_peers.keys()
@@ -1707,20 +1821,16 @@ priv fn rx_cluster_flush_all_peers(
                 inb.watched_mask = wm
                 st.inbound_peers.insert(iid, move inb)
             } else {
-                rx_tls_close_opt(mut inb.tls)
-                std.sys.Poll.deregister(mut poll, ifd) ?? ()
-                rx_close_fd(ifd)
+                rx_close_inbound_peer(mut st, mut poll, move inb)
             }
         } else {
-            rx_tls_close_opt(mut inb.tls)
-            std.sys.Poll.deregister(mut poll, ifd) ?? ()
-            rx_close_fd(ifd)
+            rx_close_inbound_peer(mut st, mut poll, move inb)
         }
     }
 
     for di in 0u64..dead_peers.len() {
         let pid = dead_peers[di]
-        let _ = st.node.placement.on_pod_crash(pid)
+        rx_cluster_on_peer_crash(mut st, pid)
         rx_cluster_fail_peer_proxies(
             mut st,
             mut poll,

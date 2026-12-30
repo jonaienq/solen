@@ -968,6 +968,28 @@ priv struct RxDeferredListPush {
     elem: Vec<u8>
 }
 
+priv struct RxDeferredSetRemove {
+    from_core: u64
+    conn_id: u64
+    seq: u64
+    part_idx: u64
+    dst_core: u64
+    src_key: Vec<u8>
+    dst_key: Vec<u8>
+    member: Vec<u8>
+}
+
+priv struct RxDeferredSetAdd {
+    from_core: u64
+    conn_id: u64
+    seq: u64
+    part_idx: u64
+    src_core: u64
+    src_key: Vec<u8>
+    dst_key: Vec<u8>
+    member: Vec<u8>
+}
+
 priv struct RxDeferredWatchTx {
     from_core: u64
     conn_id: u64
@@ -996,6 +1018,9 @@ priv struct RxMcMoveState {
     deferred_list_pops: Vec<RxDeferredListPop>
     deferred_list_pushes: Vec<RxDeferredListPush>
     deferred_list_restores: Vec<(Vec<u8>, bool, Vec<u8>)>
+    deferred_set_removes: Vec<RxDeferredSetRemove>
+    deferred_set_adds: Vec<RxDeferredSetAdd>
+    deferred_set_restores: Vec<(Vec<u8>, Vec<u8>)>
     deferred_txs: Vec<RxDeferredWatchTx>
     deferred_xprobes: Vec<RxDeferredXBlockProbe>
 }
@@ -1008,6 +1033,9 @@ priv fn rx_mc_move_state_new() -> RxMcMoveState {
         deferred_list_pops: [],
         deferred_list_pushes: [],
         deferred_list_restores: [],
+        deferred_set_removes: [],
+        deferred_set_adds: [],
+        deferred_set_restores: [],
         deferred_txs: [],
         deferred_xprobes: [],
     }
@@ -1146,7 +1174,7 @@ priv fn rx_cmd_touches_locked_key(cmd: RespCommand, locked: Map<Vec<u8>, RxLocke
         }
         return false
     }
-    if cmd_eq_ascii(op, "XGROUP") {
+    if cmd_eq_ascii(op, "XGROUP") || cmd_eq_ascii(op, "OBJECT") {
         return cmd.args.len() >= 3u64 && locked.contains(cmd.args[2u64])
     }
     if cmd_eq_ascii(op, "XREADGROUP") || cmd_eq_ascii(op, "XREAD") {
@@ -1170,12 +1198,11 @@ priv fn rx_cmd_touches_locked_key(cmd: RespCommand, locked: Map<Vec<u8>, RxLocke
         if locked.contains(cmd.args[1u64]) {
             return true
         }
-        let i: u64 = 2u64
-        while i + 1u64 < cmd.args.len() {
-            if cmd_eq_ascii(cmd.args[i].view_of(), "STORE") && locked.contains(cmd.args[i + 1u64]) {
+        let (_, dst_opt, _) = compat_inspect_sort_cmd(cmd)
+        if dst_opt is .Some(dv) {
+            if locked.contains(dv) {
                 return true
             }
-            i += 1u64
         }
         return false
     }
@@ -1456,6 +1483,167 @@ priv fn rx_mc_exec_list_move_push(
     .None
 }
 
+/// Helper to emit a reply either directly (for deferred local items) or into `resp_batches[from_core]`.
+priv fn rx_mc_emit_set_move_reply(
+    core_id: u64,
+    from_core: u64,
+    conn_id: u64,
+    seq: u64,
+    part_idx: u64,
+    move bytes: Vec<u8>,
+    mut resp_batches: Vec<Vec<RxCrossResp>>,
+    direct_local: bool,
+) -> Option<(u64, u64, u64, Vec<u8>)> {
+    if direct_local && from_core == core_id {
+        return .Some((conn_id, seq, part_idx, move bytes))
+    }
+    if from_core < resp_batches.len() {
+        resp_batches[from_core].push(RxCrossResp { conn_id, seq, part_idx, bytes: move bytes })
+    }
+    .None
+}
+
+/// Executes phase-1 (`SetMoveRemove`) of atomic cross-core `SMOVE` on `src_key`'s owning core.
+priv fn rx_mc_exec_set_move_remove(
+    core_id: u64,
+    mut node: SolenNode,
+    mut move_st: RxMcMoveState,
+    from_core: u64,
+    conn_id: u64,
+    seq: u64,
+    part_idx: u64,
+    dst_core: u64,
+    move src_key: Vec<u8>,
+    move dst_key: Vec<u8>,
+    move member: Vec<u8>,
+    now_ms: u64,
+    mut resp_batches: Vec<Vec<RxCrossResp>>,
+    channels: Vec<std.sync.Channel<RxCoreMsg>>,
+    peer_wakers: Vec<RxWake>,
+    mut retry_queues: Vec<std.VecDeque<RxCoreMsg>>,
+    watch_active: Shared<Atomic<u32>>,
+    watch_vers: Shared<Mutex<RxWatchTable>>,
+    direct_local: bool,
+) -> Option<(u64, u64, u64, Vec<u8>)> {
+    let sidx = node.placement.group_for_slot(vsr.redis_hash_slot(src_key.view_of())).to_u64()
+    if sidx >= node.stores.len() {
+        return rx_mc_emit_set_move_reply(core_id, from_core, conn_id, seq, part_idx, rx_vec_copy(b":0\r\n"), mut resp_batches, direct_local)
+    }
+    let sh = hash_key(src_key.view_of())
+    let .Some(sloc) = eng_store_locate_live_mut(mut node.stores[sidx], src_key.view_of(), sh, now_ms) else {
+        return rx_mc_emit_set_move_reply(core_id, from_core, conn_id, seq, part_idx, rx_vec_copy(b":0\r\n"), mut resp_batches, direct_local)
+    }
+    if node.stores[sidx].table.get_at_meta(sloc.0, sloc.1, sloc.2).val_type != ValueType.Set {
+        let eb = std.bytes.Bytes.new()
+        eng_write_kv_err(mut eb, KvError.WrongType)
+        return rx_mc_emit_set_move_reply(core_id, from_core, conn_id, seq, part_idx, std.bytes.Bytes.into_vec(move eb), mut resp_batches, direct_local)
+    }
+    let has_member: bool = match node.stores[sidx].table.get_at_val(sloc.0, sloc.1, sloc.2) {
+        .Some(.Set { val }) => set_val_contains_at(val, member.view_of(), now_ms),
+        _ => false,
+    }
+    if !has_member {
+        return rx_mc_emit_set_move_reply(core_id, from_core, conn_id, seq, part_idx, rx_vec_copy(b":0\r\n"), mut resp_batches, direct_local)
+    }
+    compat_store_set_remove_member(mut node.stores[sidx], src_key.view_of(), sloc, member.view_of(), now_ms)
+    eng_touch_key_version(mut node, src_key.view_of())
+    rx_mc_mark_move_overwritten(mut move_st, src_key.view_of())
+    rx_mc_watch_touch_key(watch_active, watch_vers, src_key.view_of())
+    rx_send_core_msg(
+        channels,
+        peer_wakers,
+        mut retry_queues,
+        dst_core,
+        RxCoreMsg.SetMoveAdd {
+            from_core,
+            conn_id,
+            seq,
+            part_idx,
+            src_core: core_id,
+            src_key: move src_key,
+            dst_key: move dst_key,
+            member: move member,
+        },
+    )
+    .None
+}
+
+/// Executes phase-2 (`SetMoveAdd`) of atomic cross-core `SMOVE` on `dst_key`'s owning core.
+priv fn rx_mc_exec_set_move_add(
+    core_id: u64,
+    mut node: SolenNode,
+    mut move_st: RxMcMoveState,
+    from_core: u64,
+    conn_id: u64,
+    seq: u64,
+    part_idx: u64,
+    src_core: u64,
+    move src_key: Vec<u8>,
+    move dst_key: Vec<u8>,
+    move member: Vec<u8>,
+    now_ms: u64,
+    mut resp_batches: Vec<Vec<RxCrossResp>>,
+    channels: Vec<std.sync.Channel<RxCoreMsg>>,
+    peer_wakers: Vec<RxWake>,
+    mut retry_queues: Vec<std.VecDeque<RxCoreMsg>>,
+    watch_active: Shared<Atomic<u32>>,
+    watch_vers: Shared<Mutex<RxWatchTable>>,
+    direct_local: bool,
+) -> Option<(u64, u64, u64, Vec<u8>)> {
+    let dslot = vsr.redis_hash_slot(dst_key.view_of())
+    let dgid = node.placement.group_for_slot(dslot)
+    let didx = dgid.to_u64()
+    if didx >= node.stores.len() {
+        rx_send_core_msg(channels, peer_wakers, mut retry_queues, src_core, RxCoreMsg.SetMoveRestore { key: move src_key, member: move member })
+        let eb = std.bytes.Bytes.new()
+        eng_write_kv_err(mut eb, KvError.InternalError)
+        return rx_mc_emit_set_move_reply(core_id, from_core, conn_id, seq, part_idx, std.bytes.Bytes.into_vec(move eb), mut resp_batches, direct_local)
+    }
+    let dh = hash_key(dst_key.view_of())
+    if eng_store_locate_live_mut(mut node.stores[didx], dst_key.view_of(), dh, now_ms) is .Some(dloc) {
+        if node.stores[didx].table.get_at_meta(dloc.0, dloc.1, dloc.2).val_type != ValueType.Set {
+            rx_send_core_msg(channels, peer_wakers, mut retry_queues, src_core, RxCoreMsg.SetMoveRestore { key: move src_key, member: move member })
+            let eb = std.bytes.Bytes.new()
+            eng_write_kv_err(mut eb, KvError.WrongType)
+            return rx_mc_emit_set_move_reply(core_id, from_core, conn_id, seq, part_idx, std.bytes.Bytes.into_vec(move eb), mut resp_batches, direct_local)
+        }
+    }
+    let est = 64u64 + dst_key.len() + member.len()
+    if !eng_ensure_memory(mut node, dgid, est) {
+        rx_send_core_msg(channels, peer_wakers, mut retry_queues, src_core, RxCoreMsg.SetMoveRestore { key: move src_key, member: move member })
+        let eb = std.bytes.Bytes.new()
+        eng_write_kv_err(mut eb, KvError.OutOfMemory)
+        return rx_mc_emit_set_move_reply(core_id, from_core, conn_id, seq, part_idx, std.bytes.Bytes.into_vec(move eb), mut resp_batches, direct_local)
+    }
+    let dkv = dst_key.clone()
+    compat_store_set_add_member(mut node.stores[didx], move dst_key, dh, dslot, move member, now_ms)
+    eng_touch_key_version(mut node, dkv.view_of())
+    rx_mc_mark_move_overwritten(mut move_st, dkv.view_of())
+    rx_mc_watch_touch_key(watch_active, watch_vers, dkv.view_of())
+    rx_mc_emit_set_move_reply(core_id, from_core, conn_id, seq, part_idx, rx_vec_copy(b":1\r\n"), mut resp_batches, direct_local)
+}
+
+/// Restores `member` back into `key` on `src_core` if phase-2 cross-core `SMOVE` hit WRONGTYPE or OOM.
+priv fn rx_mc_exec_set_move_restore(
+    mut node: SolenNode,
+    mut move_st: RxMcMoveState,
+    move key: Vec<u8>,
+    move member: Vec<u8>,
+    now_ms: u64,
+    watch_active: Shared<Atomic<u32>>,
+    watch_vers: Shared<Mutex<RxWatchTable>>,
+) {
+    let slot = vsr.redis_hash_slot(key.view_of())
+    let gidx = node.placement.group_for_slot(slot).to_u64()
+    if gidx >= node.stores.len() { return }
+    let kh = hash_key(key.view_of())
+    let kv = key.clone()
+    compat_store_set_add_member(mut node.stores[gidx], move key, kh, slot, move member, now_ms)
+    eng_touch_key_version(mut node, kv.view_of())
+    rx_mc_mark_move_overwritten(mut move_st, kv.view_of())
+    rx_mc_watch_touch_key(watch_active, watch_vers, kv.view_of())
+}
+
 /// Maps a packed `ENG_FAST_*` opcode back to its uppercase ASCII command name when a `FastReqBatch`
 /// item omitted the command token (`skip_op == true`) and must be materialized for deferred execution.
 priv fn rx_fast_op_name(fast_op: u8) -> [u8] {
@@ -1548,6 +1736,9 @@ priv fn rx_mc_drain_move_deferred(
         && move_st.deferred_list_pops.is_empty()
         && move_st.deferred_list_pushes.is_empty()
         && move_st.deferred_list_restores.is_empty()
+        && move_st.deferred_set_removes.is_empty()
+        && move_st.deferred_set_adds.is_empty()
+        && move_st.deferred_set_restores.is_empty()
         && move_st.deferred_txs.is_empty()
         && move_st.deferred_xprobes.is_empty()
     {
@@ -1778,6 +1969,55 @@ priv fn rx_mc_drain_move_deferred(
             }
         }
         move_st.deferred_list_pushes = move still_pushes
+    }
+    if !move_st.deferred_set_restores.is_empty() {
+        let pending_srest = std.mem.take(mut move_st.deferred_set_restores)
+        let still_srest: Vec<(Vec<u8>, Vec<u8>)> = []
+        for sritem in move pending_srest {
+            let (skey, smem) = move sritem
+            if !move_st.locked_move_keys.is_empty() && move_st.locked_move_keys.contains(skey) {
+                still_srest.push((move skey, move smem))
+                continue
+            }
+            rx_mc_exec_set_move_restore(mut node, mut move_st, move skey, move smem, now_ms, watch_active, watch_vers)
+        }
+        move_st.deferred_set_restores = move still_srest
+    }
+    if !move_st.deferred_set_removes.is_empty() {
+        let pending_srem = std.mem.take(mut move_st.deferred_set_removes)
+        let still_srem: Vec<RxDeferredSetRemove> = []
+        for sr in move pending_srem {
+            if !move_st.locked_move_keys.is_empty() && move_st.locked_move_keys.contains(sr.src_key) {
+                still_srem.push(move sr)
+                continue
+            }
+            if rx_mc_exec_set_move_remove(
+                core_id, mut node, mut move_st, sr.from_core, sr.conn_id, sr.seq, sr.part_idx, sr.dst_core,
+                move sr.src_key, move sr.dst_key, move sr.member, now_ms, mut resp_batches,
+                channels, peer_wakers, mut retry_queues, watch_active, watch_vers, true,
+            ) is .Some(lrep) {
+                local_replies.push(move lrep)
+            }
+        }
+        move_st.deferred_set_removes = move still_srem
+    }
+    if !move_st.deferred_set_adds.is_empty() {
+        let pending_sadd = std.mem.take(mut move_st.deferred_set_adds)
+        let still_sadd: Vec<RxDeferredSetAdd> = []
+        for sa in move pending_sadd {
+            if !move_st.locked_move_keys.is_empty() && move_st.locked_move_keys.contains(sa.dst_key) {
+                still_sadd.push(move sa)
+                continue
+            }
+            if rx_mc_exec_set_move_add(
+                core_id, mut node, mut move_st, sa.from_core, sa.conn_id, sa.seq, sa.part_idx, sa.src_core,
+                move sa.src_key, move sa.dst_key, move sa.member, now_ms, mut resp_batches,
+                channels, peer_wakers, mut retry_queues, watch_active, watch_vers, true,
+            ) is .Some(lrep) {
+                local_replies.push(move lrep)
+            }
+        }
+        move_st.deferred_set_adds = move still_sadd
     }
     if !move_st.deferred_txs.is_empty() {
         let pending_txs = std.mem.take(mut move_st.deferred_txs)

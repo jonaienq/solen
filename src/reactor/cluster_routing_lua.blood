@@ -243,6 +243,9 @@ priv fn rx_cluster_drain_s3_results(
                         st.s3_last_backup_ts = res.now_ms / 1000u64
                     }
                 }
+                if res.first_err.is_none() && res.error_count == 0u64 {
+                    st.node.record_last_save(res.now_ms)
+                }
                 if st.s3_pending_explicit.remove(res.job_id) is .Some(waiter) {
                     let rep: Vec<u8> = match move res.first_err {
                         .Some(err_msg) => {
@@ -288,6 +291,428 @@ priv fn rx_cluster_drain_s3_results(
     }
     if need_peer_flush {
         rx_cluster_flush_all_peers(mut st, mut poll, opt_tune_ring, client_listen_raw, now_ms, mut vsr_effects)
+    }
+}
+
+/// Executes a strongly-typed sibling-core `RxCoreMsg.ClusterWatchReq` on the group-owning core.
+priv fn rx_cluster_exec_watch_req(
+    mut st: RxClusterState,
+    mut poll: std.sys.Poller,
+    opt_tune_ring: Option<std.sys.Uring>,
+    reply_core: u64,
+    conn_id: u64,
+    seq: u64,
+    resp3: bool,
+    expected_peer_id: u16,
+    gid: u16,
+    watch_vcid: u64,
+    cmd: RespCommand,
+    now_ms: u64,
+    mut vsr_effects: Vec<vsr.Effect>,
+    mut dirty_clients: Vec<u64>,
+) needs { std.sys.Poll, std.sys.Net, std.sys.Dns, OpenSslTls } {
+    if (watch_vcid & RX_PROXY_WATCH_BIT) == 0u64 || cmd.args.len() < 2u64 {
+        rx_cluster_deliver_waiter_reply(
+            mut st,
+            reply_core,
+            conn_id,
+            seq,
+            0u64,
+            rx_vec_copy(b"-ERR invalid cross-core watch request\r\n"),
+            mut dirty_clients,
+        )
+        return
+    }
+    let first_slot = vsr.redis_hash_slot(cmd.args[1u64].view_of())
+    let actual_gid = st.node.placement.group_for_slot(first_slot)
+    let gidx = actual_gid.to_u64()
+    if actual_gid != gid {
+        rx_cluster_deliver_waiter_reply(
+            mut st,
+            reply_core,
+            conn_id,
+            seq,
+            0u64,
+            rx_vec_copy(b"-CROSSSLOT Keys in request don't hash to the same slot\r\n"),
+            mut dirty_clients,
+        )
+        return
+    }
+    let is_local_primary = gidx < st.node.vsr_node.groups.len()
+        && st.node.vsr_node.groups[gidx].is_primary()
+        && !st.node.vsr_node.groups[gidx].retired
+        && (st.node.vsr_node.groups[gidx].status is .Normal)
+    if is_local_primary {
+        if expected_peer_id != st.self_node_id {
+            rx_cluster_deliver_waiter_reply(
+                mut st,
+                reply_core,
+                conn_id,
+                seq,
+                0u64,
+                rx_vec_copy(b"-TRYAGAIN primary changed during WATCH\r\n"),
+                mut dirty_clients,
+            )
+            return
+        }
+        let tmp = std.bytes.Bytes.with_capacity(64u64)
+        let outc = st.node.exec_command(watch_vcid, resp3, cmd, now_ms, mut tmp, mut vsr_effects)
+        if !st.node.has_watch_for_conn(watch_vcid) {
+            st.node.clear_watch_for_conn(watch_vcid)
+        }
+        if outc is .ProxyTo { .. } {
+            rx_cluster_deliver_waiter_reply(
+                mut st,
+                reply_core,
+                conn_id,
+                seq,
+                0u64,
+                rx_vec_copy(b"-TRYAGAIN primary changed during WATCH\r\n"),
+                mut dirty_clients,
+            )
+        } else {
+            rx_cluster_deliver_waiter_reply(
+                mut st,
+                reply_core,
+                conn_id,
+                seq,
+                0u64,
+                std.bytes.Bytes.into_vec(move tmp),
+                mut dirty_clients,
+            )
+        }
+        return
+    }
+    let target_node_id = if gidx < st.node.vsr_node.groups.len()
+        && !st.node.vsr_node.groups[gidx].retired
+        && (st.node.vsr_node.groups[gidx].status is .Normal)
+    {
+        st.node.vsr_node.groups[gidx].primary_node_id()
+    } else {
+        st.node.placement.route_slot(first_slot).1
+    }
+    if !(st.node.config.routing is .TransparentProxy) {
+        let tmp = std.bytes.Bytes.with_capacity(64u64)
+        let _ = eng_redirect_or_proxy(st.node, first_slot, target_node_id, mut tmp)
+        rx_cluster_deliver_waiter_reply(
+            mut st,
+            reply_core,
+            conn_id,
+            seq,
+            0u64,
+            std.bytes.Bytes.into_vec(move tmp),
+            mut dirty_clients,
+        )
+        return
+    }
+    if target_node_id == st.self_node_id {
+        rx_cluster_deliver_waiter_reply(
+            mut st,
+            reply_core,
+            conn_id,
+            seq,
+            0u64,
+            rx_vec_copy(b"-TRYAGAIN Cluster primary unavailable\r\n"),
+            mut dirty_clients,
+        )
+        return
+    }
+    if target_node_id != expected_peer_id {
+        rx_cluster_deliver_waiter_reply(
+            mut st,
+            reply_core,
+            conn_id,
+            seq,
+            0u64,
+            rx_vec_copy(b"-TRYAGAIN primary changed during WATCH\r\n"),
+            mut dirty_clients,
+        )
+        return
+    }
+    let raw_buf = std.bytes.Bytes.with_capacity(96u64)
+    encode_resp_command_raw(
+        RespCommand {
+            args: [
+                std.bytes.of_str("__SOLEN_PWATCH"),
+                rx_u64_decimal_bytes(watch_vcid),
+            ],
+        },
+        mut raw_buf,
+    )
+    encode_resp_command_raw(cmd, mut raw_buf)
+    let req_id = st.next_proxy_req_id
+    st.next_proxy_req_id += 1u64
+    let frame = BusFrame.ProxyReq {
+        req_id,
+        resp3,
+        raw_cmd: std.bytes.Bytes.into_vec(move raw_buf),
+    }
+    if rx_enqueue_peer_proxy_frame(mut st, mut poll, opt_tune_ring, target_node_id, frame, now_ms) {
+        st.local_proxy_waiters.insert(req_id, RxLocalProxyWaiter {
+            reply_core,
+            conn_id,
+            seq,
+            part_idx: 0u64,
+            peer_node_id: target_node_id,
+        })
+    } else {
+        rx_cluster_deliver_waiter_reply(
+            mut st,
+            reply_core,
+            conn_id,
+            seq,
+            0u64,
+            rx_vec_copy(b"-TRYAGAIN proxy target node unavailable\r\n"),
+            mut dirty_clients,
+        )
+    }
+}
+
+/// Executes a strongly-typed sibling-core `RxCoreMsg.ClusterExecReq` on the group-owning core.
+priv fn rx_cluster_exec_tx_req(
+    mut st: RxClusterState,
+    mut poll: std.sys.Poller,
+    opt_tune_ring: Option<std.sys.Uring>,
+    client_listen_raw: i32,
+    reply_core: u64,
+    conn_id: u64,
+    seq: u64,
+    resp3: bool,
+    peer_node_id: u16,
+    gid: u16,
+    watch_vcid: u64,
+    queue: Vec<RespCommand>,
+    now_ms: u64,
+    mut vsr_effects: Vec<vsr.Effect>,
+    mut dirty_clients: Vec<u64>,
+) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Stdio, OpenSslTls } {
+    if (watch_vcid & RX_PROXY_WATCH_BIT) == 0u64 {
+        let nb = std.bytes.Bytes.new()
+        resp_write_null_array(mut nb, resp3)
+        rx_cluster_deliver_waiter_reply(
+            mut st,
+            reply_core,
+            conn_id,
+            seq,
+            0u64,
+            std.bytes.Bytes.into_vec(move nb),
+            mut dirty_clients,
+        )
+        return
+    }
+    if peer_node_id == st.self_node_id {
+        if !st.node.has_watch_for_conn(watch_vcid) {
+            st.node.clear_watch_for_conn(watch_vcid)
+            let nb = std.bytes.Bytes.new()
+            resp_write_null_array(mut nb, resp3)
+            rx_cluster_deliver_waiter_reply(
+                mut st,
+                reply_core,
+                conn_id,
+                seq,
+                0u64,
+                std.bytes.Bytes.into_vec(move nb),
+                mut dirty_clients,
+            )
+            return
+        }
+        let blocks_auth = for ci in 0u64..queue.len() {
+            if rx_cluster_unprotected_bus_blocks_auth(st, queue[ci]) {
+                break true
+            }
+        } else {
+            false
+        }
+        if blocks_auth {
+            st.node.clear_watch_for_conn(watch_vcid)
+            rx_cluster_deliver_waiter_reply(
+                mut st,
+                reply_core,
+                conn_id,
+                seq,
+                0u64,
+                rx_vec_copy(b"-ERR refusing to enable authentication on cluster without --cluster-secret or --cluster-tls-require-client-cert\r\n"),
+                mut dirty_clients,
+            )
+            return
+        }
+        if rx_wal_check_io_err(mut st.wal, mut st.wal_io_failed) {
+            rx_cluster_sync_wal_io_failed(mut st, mut poll, opt_tune_ring, client_listen_raw, now_ms, mut vsr_effects)
+            let has_w = for ci in 0u64..queue.len() {
+                if st.node.is_write_command(queue[ci]) {
+                    break true
+                }
+            } else {
+                false
+            }
+            if has_w {
+                st.node.clear_watch_for_conn(watch_vcid)
+                rx_cluster_deliver_waiter_reply(
+                    mut st,
+                    reply_core,
+                    conn_id,
+                    seq,
+                    0u64,
+                    rx_vec_copy(b"-MISCONF Solen is configured to persist WAL but disk writes failed\r\n"),
+                    mut dirty_clients,
+                )
+                return
+            }
+        }
+        let _ = st.node.take_multi_for_proxy_exec(watch_vcid)
+        let scratch = std.bytes.Bytes.with_capacity(64u64)
+        let _ = st.node.exec_command(
+            watch_vcid,
+            resp3,
+            RespCommand { args: [rx_vec_copy(b"MULTI")] },
+            now_ms,
+            mut scratch,
+            mut vsr_effects,
+        )
+        for ci in 0u64..queue.len() {
+            scratch.clear()
+            let _ = st.node.exec_command(watch_vcid, resp3, queue[ci], now_ms, mut scratch, mut vsr_effects)
+        }
+        let reply_buf = std.bytes.Bytes.with_capacity(256u64)
+        let outc = st.node.exec_command(
+            watch_vcid,
+            resp3,
+            RespCommand { args: [rx_vec_copy(b"EXEC")] },
+            now_ms,
+            mut reply_buf,
+            mut vsr_effects,
+        )
+        if !(outc is .PendingReplication { .. }) && !(outc is .Blocked) {
+            st.node.on_client_disconnect(watch_vcid)
+            st.node.on_client_disconnect_state(watch_vcid)
+        }
+        match outc {
+            .PendingReplication { group_id, .. } => {
+                st.local_vsr_waiters.insert(watch_vcid, RxClusterWaiter {
+                    reply_core,
+                    conn_id,
+                    seq,
+                    part_idx: 0u64,
+                    group_id: .Some(group_id),
+                })
+            },
+            .Blocked => {
+                st.local_vsr_waiters.insert(watch_vcid, RxClusterWaiter {
+                    reply_core,
+                    conn_id,
+                    seq,
+                    part_idx: 0u64,
+                    group_id: .None,
+                })
+            },
+            .ProxyTo { .. } => {
+                let nb = std.bytes.Bytes.new()
+                resp_write_null_array(mut nb, resp3)
+                rx_cluster_deliver_waiter_reply(
+                    mut st,
+                    reply_core,
+                    conn_id,
+                    seq,
+                    0u64,
+                    std.bytes.Bytes.into_vec(move nb),
+                    mut dirty_clients,
+                )
+            },
+            .StartDrain => {
+                let drain_comp: Vec<CompletedReply> = []
+                rx_cluster_start_drain(mut st, mut poll, client_listen_raw, now_ms, "drain initiated via CLUSTER DRAIN", mut vsr_effects, mut drain_comp)
+                rx_cluster_deliver_waiter_reply(
+                    mut st,
+                    reply_core,
+                    conn_id,
+                    seq,
+                    0u64,
+                    std.bytes.Bytes.into_vec(move reply_buf),
+                    mut dirty_clients,
+                )
+            },
+            .Replied | .SwitchProtocol { .. } => {
+                rx_cluster_deliver_waiter_reply(
+                    mut st,
+                    reply_core,
+                    conn_id,
+                    seq,
+                    0u64,
+                    std.bytes.Bytes.into_vec(move reply_buf),
+                    mut dirty_clients,
+                )
+            },
+        }
+        return
+    }
+
+    if !(st.node.config.routing is .TransparentProxy) {
+        let nb = std.bytes.Bytes.new()
+        resp_write_null_array(mut nb, resp3)
+        rx_cluster_deliver_waiter_reply(
+            mut st,
+            reply_core,
+            conn_id,
+            seq,
+            0u64,
+            std.bytes.Bytes.into_vec(move nb),
+            mut dirty_clients,
+        )
+        return
+    }
+    let raw_buf = std.bytes.Bytes.with_capacity(160u64)
+    encode_resp_command_raw(
+        RespCommand {
+            args: [
+                std.bytes.of_str("__SOLEN_PEXEC"),
+                rx_u64_decimal_bytes(watch_vcid),
+            ],
+        },
+        mut raw_buf,
+    )
+    encode_resp_command_raw(RespCommand { args: [rx_vec_copy(b"MULTI")] }, mut raw_buf)
+    for ci in 0u64..queue.len() {
+        encode_resp_command_raw(queue[ci], mut raw_buf)
+    }
+    encode_resp_command_raw(RespCommand { args: [rx_vec_copy(b"EXEC")] }, mut raw_buf)
+    let req_id = st.next_proxy_req_id
+    st.next_proxy_req_id += 1u64
+    let frame = BusFrame.ProxyReq {
+        req_id,
+        resp3,
+        raw_cmd: std.bytes.Bytes.into_vec(move raw_buf),
+    }
+    if rx_enqueue_peer_proxy_frame(mut st, mut poll, opt_tune_ring, peer_node_id, frame, now_ms) {
+        st.local_proxy_waiters.insert(req_id, RxLocalProxyWaiter {
+            reply_core,
+            conn_id,
+            seq,
+            part_idx: 0u64,
+            peer_node_id,
+        })
+    } else {
+        rx_send_proxy_unwatch(
+            mut st,
+            mut poll,
+            RxRemoteWatch {
+                peer_node_id,
+                gid,
+                vcid: watch_vcid,
+                dirty: false,
+            },
+            now_ms,
+        )
+        let nb = std.bytes.Bytes.new()
+        resp_write_null_array(mut nb, resp3)
+        rx_cluster_deliver_waiter_reply(
+            mut st,
+            reply_core,
+            conn_id,
+            seq,
+            0u64,
+            std.bytes.Bytes.into_vec(move nb),
+            mut dirty_clients,
+        )
     }
 }
 
@@ -437,6 +862,7 @@ priv fn rx_cluster_exec_for_slot(
                 part_idx,
             }
             if rx_cluster_start_bgsave_s3_for_waiter(mut st, cmd, waiter, now_ms) is .Some(imm_rep) {
+                rx_cluster_note_admin_save(mut st, cmd, imm_rep.view_of(), now_ms)
                 rx_cluster_deliver_waiter_reply(
                     mut st,
                     reply_core,
@@ -451,6 +877,7 @@ priv fn rx_cluster_exec_for_slot(
             return
         }
         if rx_cluster_try_handle_admin(mut st, mut poll, opt_tune_ring, cmd, now_ms, mut vsr_effects) is .Some(admin_rep) {
+            rx_cluster_note_admin_save(mut st, cmd, admin_rep.view_of(), now_ms)
             rx_cluster_deliver_waiter_reply(
                 mut st,
                 reply_core,
