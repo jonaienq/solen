@@ -8,14 +8,14 @@
 
 <p align="center">
   <strong>Cloud-native, Kubernetes-first, Redis-compatible active-active KV store written in <a href="https://blood-lang.org/">Blood</a>.</strong><br>
-  Unkillable in Kubernetes · Live elastic scaling · Up to <strong>5.90M rps</strong> standalone
+  Unkillable in Kubernetes · Live elastic scaling · Up to <strong>5.88M rps</strong> standalone (<strong>55/56</strong> #1 or tied #1)
 </p>
 
 <p align="center">
   <a href="https://solen.bloodpkgs.org/"><img src="https://img.shields.io/badge/docs-solen.bloodpkgs.org-e5484d?style=for-the-badge" alt="Docs"></a>
   <img src="https://img.shields.io/badge/Kubernetes-Native%20Operator-326ce5?style=for-the-badge&logo=kubernetes&logoColor=white" alt="Kubernetes">
   <img src="https://img.shields.io/badge/Consensus-Multi--VSR%2B-10b981?style=for-the-badge" alt="Multi-VSR+">
-  <img src="https://img.shields.io/badge/Throughput-5.90M%20rps-f59e0b?style=for-the-badge" alt="Throughput">
+  <img src="https://img.shields.io/badge/Throughput-5.88M%20rps-f59e0b?style=for-the-badge" alt="Throughput">
   <img src="https://img.shields.io/badge/Lost%20Writes-0-06b6d4?style=for-the-badge" alt="Zero Lost Writes">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-64748b?style=for-the-badge" alt="MIT"></a>
 </p>
@@ -38,7 +38,7 @@
 |---|---|---|
 | 🛡️ | **Unkillable HA** | Active-active **Multi-VSR+** across 12 groups — force-kill pods or scale `3 ↔ 5+` live with **0 lost acked writes** & **0 stale reads** |
 | ☸️ | **Kubernetes-Native** | 1.5 MB native Blood [`solen-operator`](operator/) — HPA/KEDA `/scale`, quorum-safe upgrades, zero-restart TLS/ACL reload, online PVC auto-expand |
-| ⚡ | **Blazing Fast** | **#1 or tied #1 on 52 / 56 commands** standalone (**5.90M PUBLISH · 5.88M PING · 4.72M GET · 4.02M SET**) on shared-nothing `io_uring` cores + SIMD DashTable |
+| ⚡ | **Blazing Fast** | **#1 or tied #1 on 55 / 56 commands** standalone 4c (**5.88M PING · 5.86M PUBLISH · 5.00M GET · 4.03M SET**) &amp; **21 / 21 unbeaten** on 1 core |
 | 🧰 | **Batteries Included** | Atomic compound ops, per-member TTL (`HEXPIRE`/`SEXPIRE`/`ZEXPIRE`), cross-slot `MGET`/`MSET`/`DEL`, JSON, Bloom, Cuckoo, HNSW Vectors, Geo, Lua — **zero C-module CVEs** |
 | 💾 | **Disaster-Proof Storage** | CRC32C disk WAL, `.solen-ballast` ENOSPC guard, disk-stall watchdog, corrupt-WAL quarantine, & 5-layer fenced S3 cold-start auto-recovery |
 
@@ -54,29 +54,33 @@
   </picture>
 </p>
 
-Measured across **5 full trials (~13.0M live ops, 253,469 unique never-overwritten acked keys audited 100%)** on **Kind `v1.37.0`** managed by `solen-operator` (`RF=3`, 12 groups, 2 cores/pod, 24 dedicated per-group writers/readers):
+Measured across **3 full trials (~7.1M live ops, `3,455,103` unique never-overwritten acked keys audited 100%)** on **Kind `v1.37.0`** managed by `solen-operator` (`RF=3`, 12 groups, 1 core/pod zero-oversubscription, 24 dedicated per-group writers/readers):
 
 | Event | Affected Write Gap (Med / Worst) | Unaffected Groups Gap | Full Heal (Med / Worst) | Lost Writes | Stale Reads |
 |---|---:|---:|---:|---:|---:|
-| ☠️ **True `kill -9` (`SIGKILL`)** (at 3 pods) | **268.8 ms** / 278.5 ms | **13.3 ms** | **6.22 s** / 7.08 s | **0** | **0** |
-| 💥 **Force-delete pod** (at 3 pods) | **23.6 ms** / 26.5 ms | **22.4 ms** | **6.09 s** / 6.67 s | **0** | **0** |
-| 📈 **Live scale-up** (`3 → 5` pods) | **95.5 ms** / 105.2 ms | — | **9.33 s** / 10.35 s | **0** | **0** |
-| ☠️ **True `kill -9` (`SIGKILL`)** (at 5 pods) | **262.7 ms** / 264.5 ms | **14.2 ms** | **5.52 s** / 5.67 s | **0** | **0** |
-| 📉 **Live scale-down** (`5 → 3` pods) | **125.0 ms** / 147.5 ms | — | **6.07 s** / 7.03 s | **0** | **0** |
+| ☠️ **True `kill -9` (`SIGKILL`)** (at 3 pods) | **269.4 ms** / 273.3 ms | **14.8 ms** | **8.06 s** / 8.18 s | **0** | **0** |
+| 💥 **Force-delete pod** (at 3 pods) | **20.0 ms** / 260.3 ms | **20.0 ms** | **8.10 s** / 9.80 s | **0** | **0** |
+| 📈 **Live scale-up** (`3 → 5` pods) | **67.5 ms** / 67.8 ms | — | **11.37 s** / 12.41 s | **0** | **0** |
+| ☠️ **True `kill -9` (`SIGKILL`)** (at 5 pods) | **264.9 ms** / 272.7 ms | **23.4 ms** | **3.60 s** / 4.62 s | **0** | **0** |
+| 📉 **Live scale-down** (`5 → 3` pods) | **108.7 ms** / 137.4 ms | — | **6.16 s** / 9.15 s | **0** | **0** |
 
 <details>
-<summary>🆚 <strong>Same-cluster Kubernetes <code>SIGKILL</code> HA comparison</strong> (Solen vs. DragonflyDB Operator, Redis Sentinel &amp; Valkey Sentinel)</summary>
+<summary>🆚 <strong>Same-cluster Kubernetes failover comparison</strong> (Solen vs. DragonflyDB Operator, Redis Cluster/Sentinel &amp; Valkey Cluster/Sentinel)</summary>
 
-Measured on the same Kind `v1.37.0` cluster (3 trials per competitor, killing the active primary container process with `kill -9` / exit `137` under continuous traffic with unique-key durability auditing):
+Measured on the same Kind `v1.37.0` cluster (3 trials per configuration under continuous 12-group traffic with 100% unique-key durability auditing). For Redis/Valkey Cluster &amp; Sentinel, the primary process is hard-killed (`kill -9` / exit `137` for instant TCP EOF) followed 50 ms later by pod `eth0` isolation so kubelet cannot silently revive the dead container on its local `emptyDir` — forcing **18/18 confirmed primary-to-replica failovers**:
 
-| Engine (K8s HA Deployment) | Write Gap (Med / Worst) | Recovery (Med) | Lost Acked Writes | Stale Reads |
-|---|---:|---:|---:|---:|
-| **Solen** (`solen-operator`, Multi-VSR+ RF=3) | **268.8 ms** / 278.5 ms *(unaffected: 13.3 ms)* | **6.22 s** | **0** / 253,469 | **0** |
-| **DragonflyDB 2.2.1** (`dragonfly-operator v1.9.0`, 3 pods) | 1,865.3 ms / 1,908.3 ms | 14.33 s | **13** / 73,336 | **69** |
-| **Redis 8** Sentinel (default 30s / tuned 2s)\* | 687 ms / 473 ms\* | 66.2 s / 45.8 s | **14,510** / **14,430** | **307** / **160** |
-| **Valkey 8.1** Sentinel (default 30s / tuned 2s)\* | 707 ms / 669 ms\* | 66.2 s / 46.1 s | **14,441** / **14,512** | **202** / **269** |
+| Engine (K8s HA Deployment) | Affected Write Gap (Med / Worst) | Unaffected Shards Gap | Failover Confirmed | Lost Acked Writes | Stale Reads |
+|---|---:|---:|:---:|---:|---:|
+| **Solen** (`solen-operator`, Multi-VSR+ RF=3, 3 pods) | **269.4 ms** / 273.3 ms | **14.8 ms** | **3/3** | **0** / 3,455,103 | **0** |
+| **DragonflyDB 2.2.1** (`dragonfly-operator v1.9.0`, 3 pods) | 1,865.3 ms / 1,908.3 ms | — | **3/3** | **13** / 73,336 | **69** |
+| **Redis 8.12.2** Sentinel (tuned `2s`, AOF everysec, 3 pods) | 3,926.7 ms / 3,929.4 ms | — | **3/3** | 0 / 503,318\* | 0 |
+| **Valkey 8.1.13** Sentinel (tuned `2s`, AOF everysec, 3 pods) | 3,927.2 ms / 3,928.6 ms | — | **3/3** | 0 / 499,912\* | 0 |
+| **Redis 8.12.2** Cluster (6 pods 3M+3R, tuned `2s`, AOF) | 4,887.1 ms / 6,100.7 ms | 944.5 ms | **3/3** | 0 / 625,613\* | 0 |
+| **Valkey 8.1.13** Cluster (6 pods 3M+3R, tuned `2s`, AOF) | 4,892.4 ms / 6,099.2 ms | 971.2 ms | **3/3** | 0 / 617,702\* | 0 |
+| **Redis 8.12.2** Cluster (6 pods 3M+3R, default `15s`, AOF) | 20,579.6 ms / 22,991.5 ms | 815.5 ms | **3/3** | 0 / 1,439,883\* | 0 |
+| **Valkey 8.1.13** Cluster (6 pods 3M+3R, default `15s`, AOF) | 20,591.3 ms / 23,005.7 ms | 860.2 ms | **3/3** | 0 / 1,365,504\* | 0 |
 
-\* *Why Sentinel shows a short ~500–700 ms write gap while losing ~4,800 acked keys per trial:* in Kubernetes without AOF/RDB persistence, kubelet restarts the `SIGKILL`ed primary container in ~650 ms — faster than Sentinel's `down-after-ms` threshold — so the pod returns empty as master, accepts writes immediately, and wipes replicas on resync.
+\* *Methodology note:* On single-node Kind loopback (`<0.1 ms` RTT, unpipelined per-group probe traffic), Redis/Valkey async replication kept pace with the probe before `kill -9`, so 0 writes were lost in this local run (cross-AZ latency or bursty pipelined writes expose async replication's non-zero RPO window; without AOF/RDB persistence, kubelet's ~650 ms in-place restart of a `SIGKILL`ed Sentinel master wipes ~4,800 acked keys/trial on resync). Solen enforces zero-RPO synchronously on every write via Multi-VSR+ quorum regardless of network latency, while failing over **14.6× faster than tuned Sentinel**, **18.1× faster than tuned Cluster**, and **76.4× faster than default Cluster**.
 
 </details>
 
@@ -121,81 +125,81 @@ Peak container working set across all 6 phases: **425.8 MiB / 500 MiB** (`0` OOM
   </picture>
 </p>
 
-> 📌 **Standalone vs. HA are strictly separated.** Chart bars show **same-session 5× interleaved 1-node standalone** (4 pinned P-cores, `io_uring`, no replication, persistence off, `-P 16`). **3-Pod RF=3 HA cluster** numbers are in the bottom strip and collapsible table below.
+> 📌 **Standalone vs. HA are strictly separated.** Chart bars show **same-session 5× interleaved 1-node standalone** (4 pinned P-cores, `io_uring`, no replication, persistence off, `-P 16`). **1-core apples-to-apples** and **10-topology Cluster/HA** matrices are in the collapsible tables below.
 
-| Standalone 5-Run Interleaved Spread | Median | Min – Max | Median p50 |
+| Standalone 5-Run Interleaved Spread (4c, `-P 16`) | Median | Min – Max | Median p50 |
 |---|---:|---:|---:|
-| ✍️ **SET** | **4,024,803 rps** | 3.93M – 4.06M | **0.30 ms** |
-| 📖 **GET** | **4,720,854 rps** | 4.25M – 4.98M | **0.28 ms** |
-| 🏆 **ZADD** | **2,610,191 rps** | 2.51M – 2.63M | **0.58 ms** |
+| ✍️ **SET** | **4,030,709 rps** | 3.41M – 4.14M | **0.32 ms** |
+| 📖 **GET** | **5,000,391 rps** | 4.88M – 5.05M | **0.26 ms** |
+| 🏆 **ZADD** | **2,610,584 rps** | 2.58M – 2.69M | **0.56 ms** |
 
 <details>
-<summary>📊 <strong>Full 56-command 5× interleaved standalone table</strong> (39 clear #1, 13 tied #1, 4 behind · transparent losses included)</summary>
+<summary>📊 <strong>Full 56-command 5× interleaved standalone table (4c)</strong> (44 clear #1, 11 tied #1, 1 behind · transparent losses included)</summary>
 
 *Rigorous win rule: a clear win requires `median(A) > median(B)`, median gap `> IQR(A) + IQR(B)`, AND non-overlapping `[p25, p75]`.*
 
 - **vs. Valkey 8.1.13:** **53 clear wins, 2 ties, 0 losses** *(undefeated across all 55 supported commands; `HEXPIRE` N/A)*
-- **vs. DragonflyDB 2.2.1:** **52 clear wins, 3 ties, 1 loss** *(Dragonfly leads: `HGETALL (10f)` -19.8%)*
-- **vs. Redis 8.12.2:** **39 clear wins, 14 ties, 3 losses** *(Redis leads: `GETRANGE` -2.7%, `LRANGE (10)` -6.9%, `LRANGE (100)` -2.5%)*
+- **vs. DragonflyDB 2.2.1:** **50 clear wins, 6 ties, 0 losses** *(undefeated across all 56 commands; `HGETALL (10f)` ties due to Dragonfly's 595k–1.06M run spread)*
+- **vs. Redis 8.12.2:** **45 clear wins, 10 ties, 1 loss** *(Redis leads: `LRANGE (10)` -5.8%)*
 
 | Command | `solen` | Redis 8.12.2 | Valkey 8.1.13 | DragonflyDB 2.2.1 |
 |---|---:|---:|---:|---:|
-| PING | **5,882,352** | 5,498,478 | 4,255,801 | 5,820,268 |
-| SET | **4,024,803** | 3,726,175 | 1,958,393 | 3,193,853 |
-| GET | **4,720,854** | 4,482,456 | 2,560,020 | 3,628,909 |
-| INCR | **4,400,527** | 4,251,225 | 2,640,408 | 3,636,514 |
-| DECR | **4,376,895** | 4,245,559 | 2,644,765 | 3,645,009 |
-| INCRBY | **4,384,722** | 4,129,702 | 2,395,210 | 3,463,268 |
-| APPEND | **4,260,020** | 4,081,845 | 2,272,727 | 3,065,270 |
-| STRLEN | 5,001,954 | **5,050,265** | 2,631,579 | 3,981,381 |
-| GETRANGE | 4,475,757 | **4,602,212** | 2,144,818 | 3,368,466 |
-| MSET (4 keys) | **1,593,853** | 1,086,956 | 704,230 | 980,392 |
-| MGET (4 keys) | **2,162,731** | 1,810,140 | 1,194,041 | 1,322,325 |
-| EXISTS | **5,280,702** | 4,525,119 | 2,862,282 | 3,942,513 |
-| TYPE | **4,910,029** | 3,884,039 | 2,644,650 | 3,894,117 |
-| EXPIRE | **4,562,954** | 2,689,221 | 1,911,597 | 3,305,898 |
-| TTL | **5,146,136** | 4,753,459 | 2,469,136 | 3,875,054 |
-| DEL | 4,499,348 | **4,551,334** | 2,454,080 | 3,555,764 |
-| HSET | **4,014,970** | 3,722,945 | 2,165,100 | 3,137,303 |
-| HGET | **4,749,540** | 4,446,640 | 2,519,754 | 3,285,463 |
-| HMGET (4f) | **3,101,052** | 2,536,591 | 1,538,473 | 2,051,552 |
-| HINCRBY | **4,585,562** | 3,326,446 | 2,020,202 | 3,119,325 |
-| HLEN | **5,315,789** | 4,986,898 | 2,914,419 | 3,951,466 |
-| HGETALL (10f) | 612,924 | 642,063 | 642,069 | **764,042** |
-| HDEL | **4,598,308** | 4,169,440 | 2,373,950 | 3,149,801 |
-| HEXPIRE | **4,188,830** | 2,133,379 | N/A | 2,702,703 |
-| LPUSH | **4,011,484** | 640,001 | 559,441 | 2,726,068 |
-| RPUSH | **4,376,421** | 3,721,333 | 2,059,212 | 3,082,977 |
-| LPOP | **4,249,404** | 552,296 | 495,971 | 2,585,214 |
-| RPOP | **4,153,992** | 3,082,977 | 2,000,000 | 3,082,886 |
-| LLEN | **5,369,369** | 5,051,124 | 2,898,551 | 4,116,704 |
-| LRANGE (10) | 1,785,714 | **1,918,498** | 1,625,774 | 1,818,332 |
-| LRANGE (100) | 337,098 | **345,848** | 343,172 | 298,020 |
-| SADD | **4,093,660** | 1,941,793 | 1,423,488 | 2,914,496 |
-| SISMEMBER | **5,182,392** | 4,638,112 | 2,511,792 | 3,801,384 |
-| SCARD | **4,969,136** | 4,725,773 | 2,862,282 | 4,157,278 |
-| SMEMBERS (20) | 1,447,003 | **1,578,073** | 897,907 | 1,396,744 |
-| SPOP | **3,059,307** | 1,442,773 | 548,887 | 2,644,708 |
-| SINTER (2×20) | **1,762,395** | 646,731 | 514,470 | 847,100 |
-| ZADD | **2,610,191** | 920,600 | 705,158 | 2,038,253 |
-| ZSCORE | **4,790,591** | 4,001,383 | 2,263,097 | 3,572,437 |
-| ZCARD | **5,405,406** | 4,878,048 | 2,787,490 | 4,189,975 |
-| ZRANK | **5,081,143** | 3,089,033 | 2,051,282 | 3,493,651 |
-| ZRANGE (10) | **2,380,952** | 2,083,786 | 1,482,173 | 2,137,834 |
-| ZINCRBY | **3,065,359** | 1,118,905 | 864,398 | 2,113,736 |
-| ZPOPMIN | **2,773,121** | 2,234,637 | 1,641,031 | 2,699,637 |
-| XADD | **4,331,713** | 1,818,257 | 1,322,325 | 2,556,832 |
-| XLEN | **5,065,666** | 4,926,861 | 2,919,708 | 4,157,752 |
-| XRANGE (10) | **703,616** | 485,455 | 411,324 | 657,437 |
-| XREAD (5) | **1,133,226** | 590,905 | 497,204 | 549,078 |
-| SETBIT | **4,551,806** | 4,375,970 | 2,366,864 | 3,333,334 |
-| GETBIT | **5,315,789** | 4,639,674 | 2,614,379 | 3,846,510 |
-| BITCOUNT | **5,298,246** | 4,679,826 | 2,623,035 | 3,800,880 |
-| PFADD | **4,423,917** | 1,603,213 | 1,197,605 | 2,450,986 |
-| PFCOUNT | **4,776,586** | 4,560,288 | 2,744,450 | 105,842 |
-| PUBLISH | **5,904,302** | 4,925,462 | 2,680,089 | 2,614,435 |
-| EVAL (INCR) | **1,451,920** | 736,651 | 618,242 | 1,151,086 |
-| EVALSHA (INCR) | **1,596,877** | 886,922 | 704,852 | 1,318,026 |
+| PING | 5,882,352 | **5,904,302** | 4,260,939 | 5,885,536 |
+| SET | **4,030,709** | 3,773,585 | 1,965,614 | 3,213,318 |
+| GET | **5,000,391** | 4,507,434 | 2,584,835 | 3,620,874 |
+| INCR | **4,589,510** | 4,250,699 | 2,653,422 | 3,661,689 |
+| DECR | **4,680,141** | 4,241,480 | 2,649,007 | 3,644,854 |
+| INCRBY | **4,422,762** | 4,113,192 | 2,395,210 | 3,470,765 |
+| APPEND | **4,261,597** | 4,081,845 | 2,279,257 | 3,065,543 |
+| STRLEN | **5,263,158** | 5,013,089 | 2,635,936 | 3,990,899 |
+| GETRANGE | **4,848,663** | 4,576,261 | 2,159,256 | 3,382,709 |
+| MSET (4 keys) | **1,459,893** | 1,088,489 | 711,126 | 981,600 |
+| MGET (4 keys) | **1,976,591** | 1,818,182 | 1,203,016 | 1,315,987 |
+| EXISTS | **5,370,337** | 4,510,284 | 2,862,282 | 3,883,678 |
+| TYPE | **5,032,442** | 4,235,024 | 2,653,480 | 3,932,612 |
+| EXPIRE | **4,699,016** | 2,627,279 | 1,911,597 | 3,285,573 |
+| TTL | **5,263,614** | 4,762,930 | 2,480,638 | 3,884,411 |
+| DEL | **4,763,255** | 4,608,923 | 2,439,024 | 3,556,334 |
+| HSET | **4,172,548** | 3,867,935 | 2,162,162 | 3,119,039 |
+| HGET | **4,908,536** | 4,429,247 | 2,523,684 | 3,292,347 |
+| HMGET (4f) | **3,090,642** | 2,512,832 | 1,553,416 | 2,046,076 |
+| HINCRBY | **4,635,733** | 3,340,452 | 2,027,893 | 3,089,313 |
+| HLEN | **5,387,387** | 5,005,797 | 2,877,772 | 3,921,757 |
+| HGETALL (10f) | 632,914 | 640,530 | 634,962 | **820,226** |
+| HDEL | **4,671,167** | 4,214,729 | 2,409,639 | 3,149,801 |
+| HEXPIRE | **4,494,950** | 2,110,862 | N/A | 2,702,703 |
+| LPUSH | **4,016,829** | 641,283 | 559,441 | 2,739,920 |
+| RPUSH | **4,326,948** | 3,653,349 | 2,061,856 | 3,065,179 |
+| LPOP | **4,366,683** | 551,534 | 495,663 | 2,589,079 |
+| RPOP | **4,313,168** | 3,059,396 | 1,997,512 | 3,100,868 |
+| LLEN | **5,370,337** | 5,032,036 | 2,877,698 | 4,104,399 |
+| LRANGE (10) | 1,789,736 | **1,900,270** | 1,628,774 | 1,787,028 |
+| LRANGE (100) | 337,669 | **347,657** | **347,657** | 300,336 |
+| SADD | **4,167,798** | 1,932,412 | 1,423,488 | 2,914,419 |
+| SISMEMBER | **5,387,881** | 4,680,107 | 2,527,816 | 3,773,921 |
+| SCARD | **5,333,807** | 4,777,598 | 2,847,011 | 4,135,115 |
+| SMEMBERS (20) | 1,529,832 | 1,600,000 | 892,866 | **1,666,667** |
+| SPOP | **3,100,868** | 1,433,701 | 548,888 | 2,640,293 |
+| SINTER (2×20) | **1,860,505** | 641,026 | 517,132 | 834,431 |
+| ZADD | **2,610,584** | 921,659 | 708,906 | 2,030,483 |
+| ZSCORE | **5,032,036** | 4,023,505 | 2,256,713 | 3,579,472 |
+| ZCARD | **5,405,406** | 4,794,717 | 2,792,347 | 4,113,192 |
+| ZRANK | **5,246,964** | 3,100,775 | 2,056,596 | 3,493,648 |
+| ZRANGE (10) | 2,163,345 | 2,077,964 | 1,476,035 | **2,255,849** |
+| ZINCRBY | **3,138,278** | 1,122,022 | 867,211 | 2,108,196 |
+| ZPOPMIN | **2,848,493** | 2,194,800 | 1,646,090 | 2,698,168 |
+| XADD | **4,431,078** | 1,826,522 | 1,326,711 | 2,557,489 |
+| XLEN | **5,281,157** | 4,808,397 | 2,903,916 | 4,135,327 |
+| XRANGE (10) | **696,359** | 485,144 | 410,889 | 675,157 |
+| XREAD (5) | **1,146,141** | 589,542 | 497,824 | 548,698 |
+| SETBIT | **5,096,154** | 4,290,631 | 2,370,386 | 3,312,672 |
+| GETBIT | **5,333,807** | 4,678,522 | 2,576,510 | 3,856,201 |
+| BITCOUNT | **5,301,859** | 4,624,432 | 2,627,449 | 3,819,566 |
+| PFADD | **4,466,149** | 1,595,257 | 1,203,016 | 2,409,682 |
+| PFCOUNT | **4,638,416** | 4,558,516 | 2,749,238 | 107,041 |
+| PUBLISH | **5,861,676** | 4,855,724 | 2,689,159 | 2,601,976 |
+| EVAL (INCR) | **1,473,351** | 735,972 | 621,118 | 1,157,769 |
+| EVALSHA (INCR) | **1,663,398** | 889,881 | 701,141 | 1,322,325 |
 
 ```sh
 python3 scripts/bench_all_cmds.py --solen-bin ./target/solen --server-cpus 2-5 --client-cpus 6-9 --out bench_results.json
@@ -204,16 +208,38 @@ python3 scripts/bench_all_cmds.py --solen-bin ./target/solen --server-cpus 2-5 -
 </details>
 
 <details>
-<summary>🔄 <strong>3-Pod RF=3 HA Cluster throughput matrix</strong> (12 Multi-VSR+ groups, 3× repeats, non-oversubscribed 10-CPU host)</summary>
+<summary>⚖️ <strong>1-Core Standalone vs. 4-Core Standalone vs. 10-Topology Cluster / HA Matrix</strong> (apples-to-apples, 3× repeats)</summary>
 
-| Configuration | Durability | SET (p50) | GET (p50) |
-|---|---|---:|---:|
-| 3 pods × 1c, `MOVED`, HMAC bus auth | `quorum-durable` (`fdatasync`) | **359,043 rps** (2.21 ms) | **3,590,438 rps** (0.18 ms) |
-| 3 pods × 1c, `MOVED`, no HMAC | `quorum-durable` (`fdatasync`) | **358,804 rps** (2.24 ms) | **3,590,438 rps** (0.17 ms) |
-| 3 pods × 1c, `MOVED`, HMAC bus auth | `quorum-ram` | **597,610 rps** (2.14 ms) | **3,590,438 rps** (0.21 ms) |
-| 3 pods × 1c, `MOVED`, no HMAC | `quorum-ram` | **597,874 rps** (2.20 ms) | **3,590,438 rps** (0.20 ms) |
-| 3 pods × 2c, `MOVED`, HMAC bus auth | `quorum-ram` | **598,670 rps** (1.69 ms) | **1,796,412 rps** (0.33 ms) |
-| 3 pods × 2c, `MOVED`, no HMAC | `quorum-ram` | **598,936 rps** (1.83 ms) | **1,796,407 rps** (0.32 ms) |
+**Single-Core Standalone (1 pinned CPU, zero multi-core advantage, `-P 16`):** Solen is **21 / 21 unbeaten** (`18` clear wins, `3` ties within ±0.4%, `0` losses) — e.g. `GET 1.71M` (+19%), `HGET 1.98M` (+42%), `LRANGE (10) 1.83M` (+71%), `LRANGE (100) 341K` (+14%), `HGETALL (10f) 646K` (tied #1), `LPUSH 1.41M` (+84%), `ZRANGE (10) 1.87M` (+89%).
+
+**12-Tag Core 6 Standalone (`1c` vs. `4c`, `-P 16`):**
+
+| Setup | `SET` | `GET` | `INCR` | `HSET` | `LPUSH` | `ZADD` |
+|---|---:|---:|---:|---:|---:|---:|
+| **Solen 1c** | **1.81M** | **2.07M** | **2.04M** | **1.43M** | **1.40M** | **1.33M** |
+| Redis 1c / Valkey 1c / Dragonfly 1c | 1.24M / 1.22M / 872K | 1.44M / 1.37M / 1.03M | 1.39M / 1.40M / 1.01M | 1.22M / 1.21M / 867K | 861K / 839K / 806K | 865K / 825K / 690K |
+| **Solen 4c** | **5.82M** | **6.04M** | **6.56M** | **5.05M** | **4.36M** | **4.26M** |
+| Redis 4c / Valkey 4c / Dragonfly 4c | 3.63M / 1.95M / 2.97M | 4.54M / 2.65M / 3.55M | 4.19M / 2.70M / 3.55M | 3.43M / 2.08M / 3.05M | 1.34M / 1.01M / 2.68M | 1.40M / 1.04M / 2.38M |
+
+**Cluster &amp; HA Topologies (12 deterministic slot-tag workers, 3× repeats, `-P 16` &amp; `-P 1`):**
+
+| Topology | Durability Semantics | `GET` P=16 | `SET` P=16 | `INCR` P=16 | `HSET` P=16 | `SET` P=1 |
+|---|---|---:|---:|---:|---:|---:|
+| **Solen 3-pod RF=3 (`quorum-ram`, 2c, direct)** | Sync Multi-VSR+ quorum RAM + HMAC | **5.43M** | 1.26M | 1.54M | 1.21M | 213K |
+| **Solen 3-pod RF=3 (`quorum-ram`, 2c, proxy)** | Sync Multi-VSR+ quorum RAM + HMAC | **5.17M** | 1.21M | 1.58M | 1.19M | 217K |
+| **Solen 3-pod RF=3 (`quorum-durable`, 1c, direct)** | Sync quorum WAL `fdatasync` + HMAC | **5.57M** | 881K | 1.16M | 880K | 134K |
+| Redis Cluster 6-pod (3M+3R, 1c, no AOF) | Async replication, RAM only | 4.04M | **3.16M** | 3.59M | **3.03M** | **414K** |
+| Redis Cluster 6-pod (3M+3R, 1c, AOF everysec) | Async replication + AOF everysec | 4.03M | 2.67M | 3.08M | 2.46M | 394K |
+| Valkey Cluster 6-pod (3M+3R, 1c, no AOF) | Async replication, RAM only | 3.96M | 3.03M | **3.74M** | 2.91M | 406K |
+| Valkey Cluster 6-pod (3M+3R, 1c, AOF everysec) | Async replication + AOF everysec | 3.97M | 2.41M | 3.00M | 2.36M | 388K |
+| DragonflyDB 1-pod 4c (`--cluster_mode=emulated`) | Single-node RAM (no replication) | 3.92M | 3.48M | 3.90M | 3.30M | 440K |
+| DragonflyDB 3-pod HA (1M+2R, 2c, no persistence) | Async replication, RAM only | 662K | 211K | 241K | 206K | 76K |
+
+*Honest trade-off:* Solen 3-pod RF=3 leads reads (**5.17M–5.57M GET/s**, +37–40% over 6-pod Redis/Valkey Cluster and 8.4× over 3-pod Dragonfly HA), with only ~3% overhead for transparent `--proxy-redirects`. Redis/Valkey 6-pod Cluster are 2.1–2.5× faster on writes than Solen `quorum-ram` (3.0× vs `quorum-durable`) because they acknowledge writes locally on a single master *before* replicating asynchronously (non-zero RPO on master loss), whereas Solen pays one synchronous Multi-VSR+ quorum round-trip (+ `fdatasync` in `quorum-durable`) on every write for zero-RPO durability — while still running 4.2× faster on writes than OSS DragonflyDB 3-pod HA.
+
+```sh
+python3 scripts/bench_standalone_vs_cluster.py --solen-bin ./target/solen --rounds 3 --cluster-repeats 3 --out standalone_vs_cluster.json
+```
 
 </details>
 
@@ -339,8 +365,8 @@ valkey-cli -p 17000 CLUSTER SAFETOEXIT 5   # wait for :1 before stopping pod 5
 <details>
 <summary>✅ <strong>Verification, compatibility &amp; chaos test suites</strong></summary>
 
-- **Unit &amp; lint:** `261` guarded server tests + `70` guarded operator tests + `57` `vsr-blood` tests (`0` lint findings).
-- **Drop-in parity:** `80/80` compat checks ([test_redis_compat.py](tests/compat/test_redis_compat.py)), `117/117` peer regressions ([test_peer_consolidated.py](tests/compat/test_peer_consolidated.py)), plus **`redis-py`**, **`ioredis`**, and **`go-redis/v9`** SDK suites.
+- **Unit &amp; lint:** `272` guarded server tests + `70` guarded operator tests + `57` `vsr-blood` tests (`0` lint findings).
+- **Drop-in parity:** `80/80` compat checks ([test_redis_compat.py](tests/compat/test_redis_compat.py)), `117/117` peer regressions ([test_peer_consolidated.py](tests/compat/test_peer_consolidated.py)), native **`Bun.RedisClient`** RESP3 suite (`34/34` tests / `1,405` assertions across 1-pod 4c &amp; 3-pod RF=3 proxy/MOVED, 100% method coverage — [solen.test.ts](tests/compat/bun/solen.test.ts)), plus **`redis-py`**, **`ioredis`**, and **`go-redis/v9`** SDK suites.
 - **Torture &amp; DR:** `16/16` killer-feature E2E, `6/6` extensive multi-pod placement, `13/13` eviction torture, `7/7` DR/corruption/S3 wipe suites.
 - **Kubernetes &amp; Jepsen:** `36/36` Kyverno Chainsaw passes across K8s `v1.27 → v1.37` + linearizability soak (`781k ops`, 26 faults including simultaneous all-pod `kill -9` → `0` violations, `0` lost keys).
 
