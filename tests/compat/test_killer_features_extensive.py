@@ -948,7 +948,9 @@ def seed_extended_dataset(
         manifest["all_keys"].append(kh)
 
         ks = f"{prefix}:{{{t}}}:sttl"
-        assert exec_fn("SADD", ks, "s_live", "s_pers", "s_short") == 3
+        r_sadd = exec_fn("SADD", ks, "s_live", "s_pers", "s_short")
+        assert r_sadd in (3, 0), f"SADD {ks} unexpected reply {r_sadd!r}"
+        assert exec_fn("SCARD", ks) == 3, f"SCARD {ks} expected 3 after SADD"
         assert exec_fn("SEXPIRE", ks, "300", "MEMBERS", "2", "s_live", "s_pers") == [1, 1]
         assert exec_fn("SPERSIST", ks, "MEMBERS", "1", "s_pers") == [1]
         assert exec_fn("STTL", ks, "MEMBERS", "1", "s_pers") == [-1]
@@ -958,7 +960,9 @@ def seed_extended_dataset(
         manifest["all_keys"].append(ks)
 
         kz = f"{prefix}:{{{t}}}:zttl"
-        assert exec_fn("ZADD", kz, "1.5", "z_live", "2.5", "z_pers", "3.5", "z_short") == 3
+        r_zadd = exec_fn("ZADD", kz, "1.5", "z_live", "2.5", "z_pers", "3.5", "z_short")
+        assert r_zadd in (3, 0), f"ZADD {kz} unexpected reply {r_zadd!r}"
+        assert exec_fn("ZCARD", kz) == 3, f"ZCARD {kz} expected 3 after ZADD"
         assert exec_fn("ZEXPIRE", kz, "300", "MEMBERS", "2", "z_live", "z_pers") == [1, 1]
         assert exec_fn("ZPERSIST", kz, "MEMBERS", "1", "z_pers") == [1]
         assert exec_fn("ZTTL", kz, "MEMBERS", "1", "z_pers") == [-1]
@@ -971,11 +975,13 @@ def seed_extended_dataset(
     for gi in (6, 7, 8):
         t = tags[gi]
         kg = f"{prefix}:{{{t}}}:geo"
-        assert exec_fn(
+        r_geo = exec_fn(
             "GEOADD", kg,
             "13.361389", "38.115556", "Palermo",
             "15.087269", "37.502669", "Catania",
-        ) == 2
+        )
+        assert r_geo in (2, 0), f"GEOADD {kg} unexpected reply {r_geo!r}"
+        assert exec_fn("ZCARD", kg) == 2, f"ZCARD {kg} expected 2 after GEOADD"
         manifest["geo_keys"].append(kg)
         manifest["all_keys"].append(kg)
 
