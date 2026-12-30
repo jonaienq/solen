@@ -8,7 +8,7 @@
 
 <p align="center">
   <strong>Cloud-native, Kubernetes-first, Redis-compatible active-active KV store written in <a href="https://blood-lang.org/">Blood</a>.</strong><br>
-  Unkillable in Kubernetes · Live elastic scaling · Up to <strong>5.88M rps</strong> standalone (<strong>55/56</strong> #1 or tied #1)
+  Disruption-resistant HA in Kubernetes · Live elastic scaling · Up to <strong>5.88M rps</strong> standalone (<strong>55/56</strong> #1 or tied #1)
 </p>
 
 <p align="center">
@@ -21,7 +21,7 @@
 </p>
 
 <p align="center">
-  <a href="#-unkillable-in-kubernetes">☸️ Kubernetes</a> ·
+  <a href="#-kubernetes-fault-tolerance--elastic-scaling">☸️ Kubernetes</a> ·
   <a href="#-performance">⚡ Benchmarks</a> ·
   <a href="#-built-in-features">🧰 Features</a> ·
   <a href="#-solen-operator">🤖 Operator</a> ·
@@ -36,7 +36,7 @@
 
 | | Capability | What you get |
 |---|---|---|
-| 🛡️ | **Unkillable HA** | Active-active **Multi-VSR+** across 12 groups — force-kill pods or scale `3 ↔ 5+` live with **0 lost acked writes** & **0 stale reads** |
+| 🛡️ | **Disruption-Resistant HA** | Active-active **Multi-VSR+** across 12 groups — survives pod `SIGKILL` and live `3 ↔ 5+` scaling with measured sub-300 ms failover pauses, **0 lost acked writes**, &amp; **0 stale reads** |
 | ☸️ | **Kubernetes-Native** | 1.5 MB native Blood [`solen-operator`](operator/) — HPA/KEDA `/scale`, quorum-safe upgrades, zero-restart TLS/ACL reload, online PVC auto-expand |
 | ⚡ | **Blazing Fast** | **#1 or tied #1 on 55 / 56 commands** standalone 4c (**5.88M PING · 5.86M PUBLISH · 5.00M GET · 4.03M SET**) &amp; **21 / 21 unbeaten** on 1 core |
 | 🧰 | **Batteries Included** | Atomic compound ops, per-member TTL (`HEXPIRE`/`SEXPIRE`/`ZEXPIRE`), cross-slot `MGET`/`MSET`/`DEL`, JSON, Bloom, Cuckoo, HNSW Vectors, Geo, Lua — **zero C-module CVEs** |
@@ -44,7 +44,7 @@
 
 ---
 
-## ☸️ Unkillable in Kubernetes
+## ☸️ Kubernetes Fault Tolerance &amp; Elastic Scaling
 
 <p align="center">
   <picture>
@@ -65,22 +65,20 @@ Measured across **3 full trials (~7.1M live ops, `3,455,103` unique never-overwr
 | 📉 **Live scale-down** (`5 → 3` pods) | **108.7 ms** / 137.4 ms | — | **6.16 s** / 9.15 s | **0** | **0** |
 
 <details>
-<summary>🆚 <strong>Same-cluster Kubernetes failover comparison</strong> (Solen vs. DragonflyDB Operator, Redis Cluster/Sentinel &amp; Valkey Cluster/Sentinel)</summary>
+<summary>🆚 <strong>Same-fault Kubernetes <code>kill -9</code> comparison</strong> (Solen vs. DragonflyDB Operator, Redis Cluster/Sentinel &amp; Valkey Cluster/Sentinel)</summary>
 
-Measured on the same Kind `v1.37.0` cluster (3 trials per configuration under continuous 12-group traffic with 100% unique-key durability auditing). For Redis/Valkey Cluster &amp; Sentinel, the primary process is hard-killed (`kill -9` / exit `137` for instant TCP EOF) followed 50 ms later by pod `eth0` isolation so kubelet cannot silently revive the dead container on its local `emptyDir` — forcing **18/18 confirmed primary-to-replica failovers**:
+Measured on the same Kind `v1.37.0` cluster using the **exact same fault** — plain `kill -9` (`SIGKILL`, exit `137`) on the primary container process with no network isolation (3 trials each under continuous 12-group traffic with 100% unique-key durability auditing):
 
-| Engine (K8s HA Deployment) | Affected Write Gap (Med / Worst) | Unaffected Shards Gap | Failover Confirmed | Lost Acked Writes | Stale Reads |
-|---|---:|---:|:---:|---:|---:|
-| **Solen** (`solen-operator`, Multi-VSR+ RF=3, 3 pods) | **269.4 ms** / 273.3 ms | **14.8 ms** | **3/3** | **0** / 3,455,103 | **0** |
-| **DragonflyDB 2.2.1** (`dragonfly-operator v1.9.0`, 3 pods) | 1,865.3 ms / 1,908.3 ms | — | **3/3** | **13** / 73,336 | **69** |
-| **Redis 8.12.2** Sentinel (tuned `2s`, AOF everysec, 3 pods) | 3,926.7 ms / 3,929.4 ms | — | **3/3** | 0 / 503,318\* | 0 |
-| **Valkey 8.1.13** Sentinel (tuned `2s`, AOF everysec, 3 pods) | 3,927.2 ms / 3,928.6 ms | — | **3/3** | 0 / 499,912\* | 0 |
-| **Redis 8.12.2** Cluster (6 pods 3M+3R, tuned `2s`, AOF) | 4,887.1 ms / 6,100.7 ms | 944.5 ms | **3/3** | 0 / 625,613\* | 0 |
-| **Valkey 8.1.13** Cluster (6 pods 3M+3R, tuned `2s`, AOF) | 4,892.4 ms / 6,099.2 ms | 971.2 ms | **3/3** | 0 / 617,702\* | 0 |
-| **Redis 8.12.2** Cluster (6 pods 3M+3R, default `15s`, AOF) | 20,579.6 ms / 22,991.5 ms | 815.5 ms | **3/3** | 0 / 1,439,883\* | 0 |
-| **Valkey 8.1.13** Cluster (6 pods 3M+3R, default `15s`, AOF) | 20,591.3 ms / 23,005.7 ms | 860.2 ms | **3/3** | 0 / 1,365,504\* | 0 |
+| Engine (K8s HA Deployment) | Affected Write Gap (Med / Worst) | Unaffected Shards Gap | Behavior on Plain `kill -9` | Lost Acked Writes | Stale Reads |
+|---|---:|---:|---|---:|---:|
+| **Solen** (`solen-operator`, Multi-VSR+ RF=3, 3 pods) | **269.4 ms** / 273.3 ms | **14.8 ms** | Cross-pod VSR primary failover | **0** / 3,455,103 | **0** |
+| **Valkey 8.1.13** Sentinel (tuned `2s`, AOF everysec, 3 pods) | 852.7 ms / 910.5 ms | — | Old primary restarts in-place on `emptyDir` (no promotion)\* | 0 / 2,834,686 | 0 |
+| **Redis 8.12.2** Sentinel (tuned `2s`, AOF everysec, 3 pods) | 968.1 ms / 972.7 ms | — | Old primary restarts in-place on `emptyDir` (no promotion)\* | 0 / 2,816,657 | 0 |
+| **DragonflyDB 2.2.1** (`dragonfly-operator v1.9.0`, 3 pods) | 1,865.3 ms / 1,908.3 ms | — | Replica promoted by operator | **13** / 73,336 | **69** |
+| **Redis 8.12.2** Cluster (6 pods 3M+3R, default `15s` / tuned `2s`, AOF) | 2,696.8 ms / 2,791.1 ms *(worst 3.23 s)* | 6 – 14 ms | Old primary restarts in-place on `emptyDir` (no promotion)\* | 0 / 2.86M · 2.63M | 0 |
+| **Valkey 8.1.13** Cluster (6 pods 3M+3R, default `15s` / tuned `2s`, AOF) | 2,740.2 ms / 3,246.4 ms *(worst 3.36 s)* | 11 – 14 ms | Old primary restarts in-place on `emptyDir` (no promotion)\* | 0 / 2.85M · 2.63M | 0 |
 
-\* *Methodology note:* On single-node Kind loopback (`<0.1 ms` RTT, unpipelined per-group probe traffic), Redis/Valkey async replication kept pace with the probe before `kill -9`, so 0 writes were lost in this local run (cross-AZ latency or bursty pipelined writes expose async replication's non-zero RPO window; without AOF/RDB persistence, kubelet's ~650 ms in-place restart of a `SIGKILL`ed Sentinel master wipes ~4,800 acked keys/trial on resync). Solen enforces zero-RPO synchronously on every write via Multi-VSR+ quorum regardless of network latency, while failing over **14.6× faster than tuned Sentinel**, **18.1× faster than tuned Cluster**, and **76.4× faster than default Cluster**.
+\* *Important context:* On plain `kill -9` with AOF on `emptyDir`, kubelet restarts the killed Redis/Valkey container in-place faster than Sentinel (`2s`) or Cluster (`2s`/`15s`) timeouts, so the old primary reloads AOF and stays master without promoting a replica. (Without AOF/RDB persistence, that same fast in-place restart revives an empty master and wipes ~4,800 acked keys/trial on resync.) Matched-fault `kill -9` + pod network isolation and silent-drop (node-loss) comparisons across all engines are being run separately under identical fault injection.
 
 </details>
 
@@ -103,7 +101,7 @@ Peak container working set across all 6 phases: **425.8 MiB / 500 MiB** (`0` OOM
 </details>
 
 <details>
-<summary>🔍 <strong>How Solen stays unkillable</strong> (consensus, storage hardening, disk-stall watchdog &amp; S3 auto-recovery)</summary>
+<summary>🔍 <strong>How Solen handles faults &amp; live scaling</strong> (consensus, storage hardening, disk-stall watchdog &amp; S3 auto-recovery)</summary>
 
 - **Active-active Multi-VSR+ ([`vsr-blood`](https://vsr.bloodpkgs.org/)):** Omni-Paxos quorum-connected view selection, proactive primary abdication on quorum loss, monotonic leader leases (`election_timeout > lease`), and PreVote-style disruption guards prevent split-brain and stale reads.
 - **RF-preserving elastic scaling:** Every scale-up and drain uses Ongaro §4.1 two-step (`3 → 4 → 3`) voter swaps with `CLUSTER SAFETOEXIT` verification — never dropping a group below quorum.
@@ -223,19 +221,18 @@ python3 scripts/bench_all_cmds.py --solen-bin ./target/solen --server-cpus 2-5 -
 
 **Cluster &amp; HA Topologies (12 deterministic slot-tag workers, 3× repeats, `-P 16` &amp; `-P 1`):**
 
-| Topology | Durability Semantics | `GET` P=16 | `SET` P=16 | `INCR` P=16 | `HSET` P=16 | `SET` P=1 |
-|---|---|---:|---:|---:|---:|---:|
-| **Solen 3-pod RF=3 (`quorum-ram`, 2c, direct)** | Sync Multi-VSR+ quorum RAM + HMAC | **5.43M** | 1.26M | 1.54M | 1.21M | 213K |
-| **Solen 3-pod RF=3 (`quorum-ram`, 2c, proxy)** | Sync Multi-VSR+ quorum RAM + HMAC | **5.17M** | 1.21M | 1.58M | 1.19M | 217K |
-| **Solen 3-pod RF=3 (`quorum-durable`, 1c, direct)** | Sync quorum WAL `fdatasync` + HMAC | **5.57M** | 881K | 1.16M | 880K | 134K |
-| Redis Cluster 6-pod (3M+3R, 1c, no AOF) | Async replication, RAM only | 4.04M | **3.16M** | 3.59M | **3.03M** | **414K** |
-| Redis Cluster 6-pod (3M+3R, 1c, AOF everysec) | Async replication + AOF everysec | 4.03M | 2.67M | 3.08M | 2.46M | 394K |
-| Valkey Cluster 6-pod (3M+3R, 1c, no AOF) | Async replication, RAM only | 3.96M | 3.03M | **3.74M** | 2.91M | 406K |
-| Valkey Cluster 6-pod (3M+3R, 1c, AOF everysec) | Async replication + AOF everysec | 3.97M | 2.41M | 3.00M | 2.36M | 388K |
-| DragonflyDB 1-pod 4c (`--cluster_mode=emulated`) | Single-node RAM (no replication) | 3.92M | 3.48M | 3.90M | 3.30M | 440K |
-| DragonflyDB 3-pod HA (1M+2R, 2c, no persistence) | Async replication, RAM only | 662K | 211K | 241K | 206K | 76K |
+| Topology | Durability Semantics | `GET` P=16 | `SET` P=16 | `INCR` P=16 | `HSET` P=16 | `GET` P=1 | `SET` P=1 |
+|---|---|---:|---:|---:|---:|---:|---:|
+| **Solen 3-pod RF=3 (`quorum-ram`, 2c, direct)** | Sync Multi-VSR+ quorum RAM + HMAC | **5.43M** | 1.26M | 1.54M | 1.21M | 414K | 213K |
+| **Solen 3-pod RF=3 (`quorum-ram`, 2c, proxy)** | Sync Multi-VSR+ quorum RAM + HMAC | **5.17M** | 1.21M | 1.58M | 1.19M | **425K** | 217K |
+| **Solen 3-pod RF=3 (`quorum-durable`, 1c, direct)** | Sync quorum WAL `fdatasync` + HMAC | **5.57M** | 881K | 1.16M | 880K | 354K | 134K |
+| Redis Cluster 6-pod (3M+3R, 1c, no AOF) | Async replication, RAM only | 4.04M | **3.16M** | 3.59M | **3.03M** | 418K | **414K** |
+| Redis Cluster 6-pod (3M+3R, 1c, AOF everysec) | Async replication + AOF everysec | 4.03M | 2.67M | 3.08M | 2.46M | 416K | 394K |
+| Valkey Cluster 6-pod (3M+3R, 1c, no AOF) | Async replication, RAM only | 3.96M | 3.03M | **3.74M** | 2.91M | 412K | 406K |
+| Valkey Cluster 6-pod (3M+3R, 1c, AOF everysec) | Async replication + AOF everysec | 3.97M | 2.41M | 3.00M | 2.36M | 410K | 388K |
+| DragonflyDB 1-pod 4c (`--cluster_mode=emulated`) | Single-node RAM (no replication) | 3.92M | 3.48M | 3.90M | 3.30M | 459K | 440K |
 
-*Honest trade-off:* Solen 3-pod RF=3 leads reads (**5.17M–5.57M GET/s**, +37–40% over 6-pod Redis/Valkey Cluster and 8.4× over 3-pod Dragonfly HA), with only ~3% overhead for transparent `--proxy-redirects`. Redis/Valkey 6-pod Cluster are 2.1–2.5× faster on writes than Solen `quorum-ram` (3.0× vs `quorum-durable`) because they acknowledge writes locally on a single master *before* replicating asynchronously (non-zero RPO on master loss), whereas Solen pays one synchronous Multi-VSR+ quorum round-trip (+ `fdatasync` in `quorum-durable`) on every write for zero-RPO durability — while still running 4.2× faster on writes than OSS DragonflyDB 3-pod HA.
+*Honest trade-off:* With `-P 16` pipelining, Solen 3-pod RF=3 leads cluster reads (**5.17M–5.57M GET/s**, +37–40% over 6-pod Redis/Valkey Cluster) with only ~3% overhead for transparent `--proxy-redirects`; without pipelining (`-P 1`), `GET` ties or trails slightly (`354K–425K` vs `410K–418K`). On writes, Redis/Valkey 6-pod Cluster are **2–3× faster** in both `-P 1` and `-P 16` because they acknowledge locally on one master *before* replicating asynchronously (non-zero RPO on master loss), whereas Solen pays one synchronous Multi-VSR+ quorum round-trip (+ `fdatasync` in `quorum-durable`) on every write for zero-RPO durability. *(DragonflyDB 3-pod replicated HA is omitted from this table pending an isolated CPU-placement re-measure.)*
 
 ```sh
 python3 scripts/bench_standalone_vs_cluster.py --solen-bin ./target/solen --rounds 3 --cluster-repeats 3 --out standalone_vs_cluster.json
