@@ -54,29 +54,31 @@
   </picture>
 </p>
 
-Measured across **3 full trials (~7.1M live ops, `3,455,103` unique never-overwritten acked keys audited 100%)** on **Kind `v1.37.0`** managed by `solen-operator` (`RF=3`, 12 groups, 1 core/pod zero-oversubscription, 24 dedicated per-group writers/readers):
+Measured across **3 full trials (~7.16M live ops, `3,483,808` unique never-overwritten acked keys audited 100%)** on **Kind `v1.37.0`** managed by `solen-operator` (`RF=3`, 12 groups, 1 core/pod zero-oversubscription, 24 dedicated per-group writers/readers):
 
-| Event | Affected Write Gap (Med / Worst) | Unaffected Groups Gap | Full Heal (Med / Worst) | Lost Writes | Stale Reads |
+| Event | Max Write Gap (Med / Worst) | Unaffected Groups Gap | Full Heal (Med / Worst) | Lost Writes | Stale Reads |
 |---|---:|---:|---:|---:|---:|
-| ☠️ **True `kill -9` (`SIGKILL`)** (at 3 pods) | **269.4 ms** / 273.3 ms | **14.8 ms** | **8.06 s** / 8.18 s | **0** | **0** |
-| 💥 **Force-delete pod** (at 3 pods) | **20.0 ms** / 260.3 ms | **20.0 ms** | **8.10 s** / 9.80 s | **0** | **0** |
-| 📈 **Live scale-up** (`3 → 5` pods) | **67.5 ms** / 67.8 ms | — | **11.37 s** / 12.41 s | **0** | **0** |
-| ☠️ **True `kill -9` (`SIGKILL`)** (at 5 pods) | **264.9 ms** / 272.7 ms | **23.4 ms** | **3.60 s** / 4.62 s | **0** | **0** |
-| 📉 **Live scale-down** (`5 → 3` pods) | **108.7 ms** / 137.4 ms | — | **6.16 s** / 9.15 s | **0** | **0** |
+| ☠️ **True `kill -9` (`SIGKILL`)** (at 3 pods) | **274.2 ms** / 274.6 ms | **16.9 ms** | **8.28 s** / 8.35 s | **0** | **0** |
+| 💥 **Force-delete pod** (at 3 pods) | **253.2 ms** / 260.6 ms\* | — | **10.11 s** / 10.16 s | **0** | **0** |
+| 📈 **Live scale-up** (`3 → 5` pods) | **68.2 ms** / 97.1 ms | — | **10.41 s** / 12.38 s | **0** | **0** |
+| ☠️ **True `kill -9` (`SIGKILL`)** (at 5 pods) | **267.2 ms** / 272.0 ms | **257.0 ms**\* *(min 41.5 ms)* | **4.64 s** / 6.68 s | **0** | **0** |
+| 📉 **Live scale-down** (`5 → 3` pods) | **105.5 ms** / 116.1 ms | — | **5.27 s** / 9.13 s | **0** | **0** |
+
+*\*Post-restart automatic leader rebalancing briefly hands off a shard back to the rejoined pod (~250 ms single-group handoff).*
 
 <details>
 <summary>🆚 <strong>Matched-fault Kubernetes failover comparison</strong> (3 faults × Solen, DragonflyDB Operator, Redis &amp; Valkey Cluster/Sentinel)</summary>
 
-Every row within each table uses the **exact same fault injection** and the **exact same client probe** (`probe_timeline.py` v2: 12 per-group writers + 12 linearizable readers, `1.2 s` socket timeout, `--unique-every 1` auditing 100% of acknowledged writes) on **Kind `v1.37.0`** (3 trials each).
+Every row within each table uses the **exact same fault injection** and the **exact same client probe** (`probe_timeline.py` v2: 12 per-group writers + 12 linearizable readers, `1.2 s` socket timeout, `--unique-every 1` auditing 100% of acknowledged writes) on **Kind `v1.37.0`** backed by real LUKS+`btrfs` NVMe (`APPLE SSD AP2048R 1.8T`, `local-path` PVCs — zero `tmpfs`, 3 trials each).
 
 #### 1. Crash + Pod Network Isolation (`kill -9` + 50 ms TCP EOF + `ip link set eth0 down`)
 Forces a **true primary-to-replica failover** (`3/3` confirmed on every engine) by preventing kubelet's in-place container restart from reclaiming the primary role:
 
-| Engine (K8s HA Deployment) | Confirmed Failovers | Affected Write Gap (Med / Worst) | Unaffected Shards Gap (Med) | Lost Acked Writes | Stale Reads |
+| Engine (K8s HA Deployment) | Confirmed Failovers | Affected Write Gap (Med / Worst) | Unaffected Shards Gap (W / R Med) | Lost Acked Writes | Stale Reads |
 |---|---:|---:|---:|---:|---:|
-| **Solen** (`solen-operator`, RF=3, 3 pods, 1c, `quorum-ram`) | **3 / 3** | **1,262.7 ms** / 2,474.6 ms | **5.8 ms** | **0** / 585,339 | **0** |
-| **Solen** (`solen-operator`, RF=3, 3 pods, 1c, `quorum-ram-wal` PVC) | **3 / 3** | **1,294.2 ms** / 2,536.8 ms | **136.4 ms** | **0** / 300,372 | **0** |
-| **Solen** (`solen-operator`, RF=3, 3 pods, 1c, `quorum-durable` PVC)† | 2 / 2† | 2,412.9 ms / 2,425.9 ms *(reads 8.3–15.3 s)* | 514.9 ms *(reads **5.7–17.4 s**)* | **0** / 1,812 | **0** |
+| **Solen** (`solen-operator`, RF=3, 3 pods, 1c, `quorum-ram`) | **3 / 3** | **1,266.5 ms** / 1,266.8 ms | **4.9 ms** / **4.6 ms** | **0** / 564,945 | **0** |
+| **Solen** (`solen-operator`, RF=3, 3 pods, 1c, `quorum-ram-wal` PVC) | **3 / 3** | **1,269.4 ms** / 1,270.7 ms | **7.6 ms** / **6.0 ms** | **0** / 604,527 | **0** |
+| **Solen** (`solen-operator`, RF=3, 3 pods, 1c, `quorum-durable` PVC) | **3 / 3** | **1,308.8 ms** / 1,326.2 ms | **72.6 ms** / **3.5 ms** | **0** / 13,874 | **0** |
 | **DragonflyDB `v2.2.1`** (`dragonfly-operator v1.9.0`, 3 pods) | 3 / 3 | 2,307.9 ms / 2,326.9 ms | — | **29** / 644,364 | **39** |
 | **Redis `8.12.2`** Sentinel (tuned `2s`, AOF everysec, 3 pods) | 3 / 3 | 3,926.7 ms / 3,929.4 ms | — | 0 / 503,318 | 0 |
 | **Valkey `8.1.13`** Sentinel (tuned `2s`, AOF everysec, 3 pods) | 3 / 3 | 3,927.2 ms / 3,928.6 ms | — | 0 / 499,912 | 0 |
@@ -85,17 +87,16 @@ Forces a **true primary-to-replica failover** (`3/3` confirmed on every engine) 
 | **Redis `8.12.2`** Cluster (6 pods 3M+3R, default `15s`, AOF) | 3 / 3 | 20,579.6 ms / 22,991.5 ms | **815.5 ms** (`CLUSTERDOWN`) | 0 / 1,439,883 | 0 |
 | **Valkey `8.1.13`** Cluster (6 pods 3M+3R, default `15s`, AOF) | 3 / 3 | 20,591.3 ms / 23,005.7 ms | **860.2 ms** (`CLUSTERDOWN`) | 0 / 1,365,504 | 0 |
 
-*Why Solen's affected gap is ~1.26 s (worst 2.47 s) here vs 269 ms under plain `kill -9`:* once `eth0` is blackholed, any client retry routed to the isolated pod waits on the probe's `1.2 s` TCP connect timeout (`1×` or `2× 1.2 s`). That same `1.2 s` client timeout applies equally to every engine in the table. Meanwhile, Redis and Valkey Cluster stall **all unaffected shards for 816–971 ms** (`CLUSTERDOWN` under default `cluster-require-full-coverage yes`), whereas Solen's unaffected shards stay at **5.8 ms** (`quorum-ram`) / **136.4 ms** (`quorum-ram-wal`).
-
-† *Known `quorum-durable` bug on real disk (tracked for immediate fix):* Only 2 of 3 trials reached fault injection (`trial 3` aborted pre-fault when `CLUSTER SLOTS` timed out), achieving only `745` and `1,067` acked writes/trial with **5.7–17.4 s read stalls even on healthy unaffected groups** (`733–740` `-TRYAGAIN` read errors vs `3–4` write errors). Root cause: `cluster_poll` flushes WAL synchronously per socket event (no cross-socket group commit) and `rx_wal_process_effects` runs **two** blocking `fdatasync()` calls per flush (`Prepare` + `WAL_TAG_COMMIT`) directly on the reactor thread. On LUKS+btrfs NVMe (~15 ms/fsync), chained fsyncs stall the reactor past `DEFAULT_LEASE_MS` (`150 ms`), starving VSR heartbeats and keeping 0-RTT read leases continuously expired. Use `quorum-ram-wal` (or `quorum-ram`) until the offloaded WAL-flusher thread + per-tick group-commit fix lands.
+*Why Solen's affected gap is ~1.27–1.31 s here vs 274 ms under plain `kill -9`:* once `eth0` is blackholed, any client retry routed to the isolated pod waits on the probe's `1.2 s` TCP connect timeout (`1× 1.2 s`; note 1 of 3 `quorum-ram` trials hit a `2× 1.2 s` = `2,462.2 ms` affected read gap). That same `1.2 s` client timeout applies equally to every engine in the table. Because all WAL `fdatasync()`, snapshot, RDB, and metadata I/O run on a dedicated background worker thread with per-tick cross-socket group commit, even zero-RPO `quorum-durable` on real LUKS+`btrfs` NVMe keeps unaffected reads at **3.5 ms** (`72.6 ms` unaffected writes = one hardware `fdatasync`) while Redis/Valkey Cluster stall **all unaffected shards for 816–971 ms** (`CLUSTERDOWN` under default `cluster-require-full-coverage yes`).
 
 #### 2. Isolated Pod (`ip link set eth0 down` ONLY — no `kill -9`, no TCP FIN/RST)
 Cuts one primary pod's network interface while its Kubernetes node stays healthy and the primary process stays alive with no TCP close, so peers and clients must detect the unreachable pod via heartbeats, leases, and timeouts:
 
-| Engine (K8s HA Deployment) | Confirmed Failovers | Affected Write Gap (Med / Worst) | Unaffected Shards Gap (Med) | Lost Acked Writes | Stale Reads |
+| Engine (K8s HA Deployment) | Confirmed Failovers | Affected Write Gap (Med / Worst) | Unaffected Shards Gap (W / R Med) | Lost Acked Writes | Stale Reads |
 |---|---:|---:|---:|---:|---:|
-| **Solen** (`solen-operator`, RF=3, 3 pods, 1c, `quorum-ram-wal` PVC) | **3 / 3** | **1,273.8 ms** / 1,461.2 ms | **137.8 ms** | **0** / 312,163 | **0** |
-| **Solen** (`solen-operator`, RF=3, 3 pods, 1c, `quorum-ram`) | **3 / 3** | **1,458.7 ms** / 1,458.8 ms | **4.1 ms** | **0** / 641,490 | **0** |
+| **Solen** (`solen-operator`, RF=3, 3 pods, 1c, `quorum-ram-wal` PVC) | **3 / 3** | **1,208.1 ms** / 1,209.8 ms | **6.8 ms** / **6.0 ms** | **0** / 549,959 | **0** |
+| **Solen** (`solen-operator`, RF=3, 3 pods, 1c, `quorum-ram`) | **3 / 3** | **1,459.4 ms** / 1,459.8 ms | **4.7 ms** / **3.8 ms** | **0** / 544,113 | **0** |
+| **Solen** (`solen-operator`, RF=3, 3 pods, 1c, `quorum-durable` PVC) | **3 / 3** | **1,483.9 ms** / 1,491.8 ms | **43.9 ms** / **2.4 ms** | **0** / 16,133 | **0** |
 | **Valkey `8.1.13`** Cluster (6 pods 3M+3R, tuned `2s`, AOF) | 3 / 3 | 3,876.4 ms / 3,878.7 ms | **949.9 ms** (`CLUSTERDOWN`) | 0 / 621,627 | 0 |
 | **Redis `8.12.2`** Cluster (6 pods 3M+3R, tuned `2s`, AOF) | 3 / 3 | 3,877.7 ms / 5,082.2 ms | **1,129.8 ms** (`CLUSTERDOWN`) | 0 / 623,636 | 0 |
 | **Redis `8.12.2`** Sentinel (tuned `2s`, AOF everysec, 3 pods) | 3 / 3 | 5,077.4 ms / 5,079.1 ms | — | 0 / 493,331 | 0 |
@@ -104,14 +105,14 @@ Cuts one primary pod's network interface while its Kubernetes node stays healthy
 | **Valkey `8.1.13`** Cluster (6 pods 3M+3R, default `15s`, AOF) | 3 / 3 | 20,781.6 ms / 23,192.3 ms | **813.9 ms** (`CLUSTERDOWN`) | 0 / 1,442,025 | 0 |
 | **DragonflyDB `v2.2.1`** (`dragonfly-operator v1.9.0`, 3 pods) | **0 / 3** | **>75,000 ms** *(isolated pod only; no failover in 75 s)*\* | — | *(total outage)* | — |
 
-*\*Solen finishes Multi-VSR+ consensus failover in **~652–692 ms** on an isolated pod, so the measured `1.27–1.46 s` client write gap is dominated by the probe's `1.2 s` TCP read timeout (+ `0.25 s` dead-seed timeout when the isolated pod is `seeds[0]`). `dragonfly-operator v1.9.0` checks pod health via an in-container `localhost:9999` `exec` probe; because `lo` and the Kind node remain healthy while `eth0` is down, `df-ha-0` stayed `1/1 Ready` (`role=master`) for the entire 75 s window. This demonstrates an isolated-pod failure mode, not a full Kubernetes node loss (where Kubernetes eventually marks the node and its pods `NotReady`, allowing the operator to react).*
+*\*Solen finishes Multi-VSR+ consensus failover in **~652–1,163 ms** on an isolated pod, so the measured `1.21–1.48 s` client write gap is dominated by the probe's `1.2 s` TCP read timeout (+ `0.25 s` dead-seed timeout when the isolated pod is `seeds[0]`). `dragonfly-operator v1.9.0` checks pod health via an in-container `localhost:9999` `exec` probe; because `lo` and the Kind node remain healthy while `eth0` is down, `df-ha-0` stayed `1/1 Ready` (`role=master`) for the entire 75 s window. This demonstrates an isolated-pod failure mode, not a full Kubernetes node loss (where Kubernetes eventually marks the node and its pods `NotReady`, allowing the operator to react).*
 
 #### 3. Plain `kill -9` (`SIGKILL`, no network isolation)
 Process crash inside the running pod (`exit 137`) with pod networking intact:
 
 | Engine (K8s HA Deployment) | Affected Write Gap (Med / Worst) | Unaffected Shards Gap | Behavior on Plain `kill -9` | Lost Acked Writes | Stale Reads |
 |---|---:|---:|---|---:|---:|
-| **Solen** (`solen-operator`, Multi-VSR+ RF=3, 3 pods) | **269.4 ms** / 273.3 ms | **14.8 ms** | Cross-pod VSR primary failover | **0** / 3,455,103 | **0** |
+| **Solen** (`solen-operator`, Multi-VSR+ RF=3, 3 pods) | **274.2 ms** / 274.6 ms | **16.9 ms** | Cross-pod VSR primary failover | **0** / 3,483,808 | **0** |
 | **Valkey `8.1.13`** Sentinel (tuned `2s`, AOF everysec, 3 pods) | 852.7 ms / 910.5 ms | — | Old primary restarts in-place on `emptyDir` (no promotion)\* | 0 / 2,834,686 | 0 |
 | **Redis `8.12.2`** Sentinel (tuned `2s`, AOF everysec, 3 pods) | 968.1 ms / 972.7 ms | — | Old primary restarts in-place on `emptyDir` (no promotion)\* | 0 / 2,816,657 | 0 |
 | **DragonflyDB `v2.2.1`** (`dragonfly-operator v1.9.0`, 3 pods) | 1,865.3 ms / 1,908.3 ms | — | Replica promoted by operator | **13** / 73,336 | **69** |
@@ -145,7 +146,7 @@ Peak container working set across all 6 phases: **425.8 MiB / 500 MiB** (`0` OOM
 
 - **Active-active Multi-VSR+ ([`vsr-blood`](https://vsr.bloodpkgs.org/)):** Omni-Paxos quorum-connected view selection, proactive primary abdication on quorum loss, monotonic leader leases (`election_timeout > lease`), and PreVote-style disruption guards prevent split-brain and stale reads.
 - **RF-preserving elastic scaling:** Every scale-up and drain uses Ongaro §4.1 two-step (`3 → 4 → 3`) voter swaps with `CLUSTER SAFETOEXIT` verification — never dropping a group below quorum.
-- **Corruption, ENOSPC &amp; disk-stall hardening:** CRC32C hash-chained WAL, dir-fsync, ping-pong `meta-a`/`meta-b`, benign torn-tail truncation, interior-corruption quarantine into non-voting VSR §4.3 `Recovering`, pre-allocated `.solen-ballast` reserve, and a background `DiskStallDetector` watchdog to detect hung `fdatasync()` calls (note: `quorum-durable` currently flushes synchronously on the reactor thread — see Table 1 caveat).
+- **Offloaded async disk I/O &amp; storage hardening:** All WAL `fdatasync()` (with per-tick cross-socket group commit), incremental CoW snapshots, received checkpoints, `BGSAVE RDB`, `admin-state.bin`, `statvfs`, and DNS lookups run off the reactor event loop so VSR heartbeats, leases, and reads never stall on slow disks. Paired with CRC32C hash-chained WAL, dir-fsync, ping-pong `meta-a`/`meta-b`, benign torn-tail truncation, interior-corruption quarantine into non-voting VSR §4.3 `Recovering`, pre-allocated `.solen-ballast` reserve, and a background `DiskStallDetector` watchdog.
 - **2-tier peer queues:** VSR heartbeats and elections always drain ahead of 1 MiB `CheckpointChunk` transfers so slow followers never trigger view-change storms.
 - **5-layer fenced S3 recovery:** Pure-Blood SigV4 streaming backups (fresh wall-clock signing) with `StatusProbe` quorum fencing, SHA-256 verification, and non-regressing manifests recover automatically from total PVC loss.
 
@@ -261,20 +262,25 @@ python3 scripts/bench_all_cmds.py --solen-bin ./target/solen --server-cpus 2-5 -
 
 **Cluster &amp; HA Topologies (12 deterministic slot-tag workers, 3× repeats, `-P 16` &amp; `-P 1`):**
 
+*All disk-backed rows below were measured on real physical NVMe (`APPLE SSD AP2048R 1.8T`, LUKS `/dev/mapper/root`, `btrfs` `compress=zstd:3,ssd`, `--data-root /home/jon/.cache/solen-bench`, zero `tmpfs`).*
+
 | Topology | Durability Semantics | `GET` P=16 | `SET` P=16 | `INCR` P=16 | `HSET` P=16 | `GET` P=1 | `SET` P=1 |
 |---|---|---:|---:|---:|---:|---:|---:|
+| **Solen 3-pod RF=3 (`quorum-ram`, 1c, direct)** | Sync Multi-VSR+ quorum RAM + HMAC | **5.73M** | 1.02M | 1.41M | 1.06M | **433K** | 180K |
 | **Solen 3-pod RF=3 (`quorum-ram`, 2c, direct)** | Sync Multi-VSR+ quorum RAM + HMAC | **5.43M** | 1.26M | 1.54M | 1.21M | 414K | 213K |
 | **Solen 3-pod RF=3 (`quorum-ram`, 2c, proxy)** | Sync Multi-VSR+ quorum RAM + HMAC | **5.17M** | 1.21M | 1.58M | 1.19M | **425K** | 217K |
+| **Solen 3-pod RF=3 (`quorum-ram-wal`, 1c, NVMe `btrfs`)** | Sync quorum RAM + async WAL (`1s fdatasync`) | **5.71M** | 820K | 1.06M | 810K | **421K** | 96K |
+| **Solen 3-pod RF=3 (`quorum-durable`, 1c, NVMe `btrfs`)** | **Zero-RPO quorum `fdatasync` per batch** | **5.72M** | 41.9K | 33.8K | 43.7K | 296K | 1.6K\* |
 | Redis Cluster 6-pod (3M+3R, 1c, no AOF) | Async replication, RAM only | 4.04M | **3.16M** | 3.59M | **3.03M** | 418K | **414K** |
-| Redis Cluster 6-pod (3M+3R, 1c, AOF everysec\*) | Async replication + AOF everysec *(on `/tmp` `tmpfs`)* | 4.03M | 2.67M | 3.08M | 2.46M | 416K | 394K |
+| Redis Cluster 6-pod (3M+3R, 1c, AOF everysec, NVMe `btrfs`) | Async replication + AOF everysec (non-zero RPO) | 4.03M | **1.99M** | 2.65M | **2.09M** | 416K | **366K** |
 | Valkey Cluster 6-pod (3M+3R, 1c, no AOF) | Async replication, RAM only | 3.96M | 3.03M | **3.74M** | 2.91M | 412K | 406K |
-| Valkey Cluster 6-pod (3M+3R, 1c, AOF everysec\*) | Async replication + AOF everysec *(on `/tmp` `tmpfs`)* | 3.97M | 2.41M | 3.00M | 2.36M | 410K | 388K |
+| Valkey Cluster 6-pod (3M+3R, 1c, AOF everysec, NVMe `btrfs`) | Async replication + AOF everysec (non-zero RPO) | 3.95M | 1.91M | **2.77M** | 1.91M | 382K | 333K |
 | DragonflyDB 1-pod 4c (`--cluster_mode=emulated`) | Single-node RAM (no replication) | 3.92M | 3.48M | 3.90M | 3.30M | 459K | 440K |
 
-*Honest trade-off:* With `-P 16` pipelining, Solen 3-pod RF=3 (`quorum-ram`) leads cluster reads (**5.17M–5.43M GET/s**, +28–37% over 6-pod Redis/Valkey Cluster) with only ~3–5% overhead for transparent `--proxy-redirects`; without pipelining (`-P 1`), `GET` ties (`414K–425K` vs `410K–418K`). On writes, Redis/Valkey 6-pod Cluster are **2–3× faster** in both `-P 1` and `-P 16` because they acknowledge locally on one master *before* replicating asynchronously (non-zero RPO on master loss), whereas Solen pays one synchronous Multi-VSR+ quorum round-trip on every write. *\*Note on disk-backed rows:* `scripts/bench_standalone_vs_cluster.py` used `tempfile.mkdtemp()` on `/tmp` (`tmpfs`), so Solen `quorum-durable` has been removed from this table until fixed and re-measured on a physical disk, and the Redis/Valkey AOF rows above also wrote to `tmpfs` (not physical NVMe). DragonflyDB 3-pod replicated HA is omitted pending an isolated CPU-placement re-measure.*
+*Honest trade-off:* With `-P 16` pipelining, Solen 3-pod RF=3 leads cluster reads across **all three durability modes** (**5.71M–5.73M GET/s** at 1c/pod, +42–45% over 6-pod Redis/Valkey Cluster), proving reads stay completely decoupled from WAL `fdatasync()`. Without pipelining (`-P 1`), `GET` ties (`421K–433K` vs `382K–418K`; `296K` under `quorum-durable`). On writes, Redis/Valkey 6-pod Cluster are **2–3× faster** than `quorum-ram`/`quorum-ram-wal` because they acknowledge locally on one master *before* replicating asynchronously (non-zero RPO on master loss), whereas Solen pays one synchronous Multi-VSR+ quorum round-trip on every write. *\*In `quorum-durable` on this LUKS+`btrfs` NVMe, hardware `fdatasync()` takes ~18–39 ms per batch (p50 `39.2 ms` at `-P 1`), capping `-P 1` at `1.6K/s` while per-tick cross-socket group commit batches `-P 16` up to `41.9K/s` with zero-RPO quorum durability on disk.* DragonflyDB 3-pod replicated HA is omitted pending an isolated CPU-placement re-measure.
 
 ```sh
-python3 scripts/bench_standalone_vs_cluster.py --solen-bin ./target/solen --rounds 3 --cluster-repeats 3 --out standalone_vs_cluster.json
+python3 scripts/bench_standalone_vs_cluster.py --solen-bin ./target/solen --data-root ~/.cache/solen-bench --rounds 3 --cluster-repeats 3 --out standalone_vs_cluster.json
 ```
 
 </details>

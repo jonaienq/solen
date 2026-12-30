@@ -712,6 +712,7 @@ def measure_solen_cluster_config(
             os.makedirs(pdir, exist_ok=True)
             cmd = [
                 "docker", "run", "-d", "--rm", "--name", names[i],
+                "--user", f"{os.getuid()}:{os.getgid()}",
                 "--network", "host",
                 "--security-opt", "seccomp=unconfined",
                 "--ulimit", "memlock=-1",
@@ -757,14 +758,14 @@ def measure_solen_cluster_config(
                     ready += 1
             if ready == 3:
                 maps = []
-                min_m = 99
+                balanced = True
                 for i in range(3):
                     r = run(["docker", "exec", client_container, "valkey-cli", "-p", str(base_c + i), "CLUSTER", "NODES"], check=False, capture=True)
                     if r.returncode != 0:
                         maps = []
                         break
                     lines = []
-                    m = 0
+                    slot_counts = []
                     for ln in r.stdout.strip().splitlines():
                         parts = ln.split()
                         if len(parts) < 8 or "fail" in parts[2] or "disconnected" in parts[7]:
@@ -772,14 +773,15 @@ def measure_solen_cluster_config(
                             break
                         slots = " ".join(sorted(parts[8:]))
                         if "master" in parts[2] and slots:
-                            m += 1
+                            slot_counts.append(len(parts[8:]))
                         lines.append(f"{parts[0]}:{parts[1]}:{slots}")
                     if len(lines) != 3:
                         maps = []
                         break
-                    min_m = min(min_m, m)
+                    if sorted(slot_counts) != [4, 4, 4]:
+                        balanced = False
                     maps.append("|".join(sorted(lines)))
-                if len(maps) == 3 and len(set(maps)) == 1 and min_m == 3:
+                if len(maps) == 3 and len(set(maps)) == 1 and balanced:
                     if maps[0] == last_map:
                         streak += 1
                     else:
@@ -809,7 +811,7 @@ def measure_solen_cluster_config(
             repeats=repeats,
             label=label,
             flush_fn=flush_all_pods,
-            n_p1_per_tag=(3000 if durability == "quorum-durable" else 5000),
+            n_p1_per_tag=(1000 if durability == "quorum-durable" else 5000),
             n_p16_write_per_tag=(10000 if durability == "quorum-durable" else 25000),
             n_p16_read_per_tag=40000,
         )
