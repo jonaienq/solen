@@ -2,13 +2,51 @@ namespace solen
 
 /// Three-tier Redis/Valkey Set representation:
 /// - `IntSet`: sorted `Vec<i64>` with binary search while all members are canonical `i64`s (`<= T1_MAX_ELEMS`).
-/// - `Packed`: contiguous length-framed blob (`mlen(u16 LE) || member`) for small non-int sets.
+/// - `Packed`: contiguous pre-framed RESP bulk strings (`$<mlen>\r\n<member>\r\n`) with packed `u32`
+///   metadata index `meta` (`m_start | (mlen << 16)`) for O(1) `SMEMBERS` bulk copy, length-filtered
+///   `SISMEMBER`, and O(1) indexed `SPOP`/`SSCAN`.
 /// - `Full`: `Map<Vec<u8>, u8>` for zero-alloc slice lookups (`index_of_slice_opt`) and optional
 ///   cold per-member TTL (`has_ttl == false` -> 0% hot-path overhead).
 pub enum SetVal {
     IntSet { items: Vec<i64> }
-    Packed { count: u64, blob: Vec<u8> }
+    Packed { blob: Vec<u8>, meta: Vec<u32> }
     Full { items: Map<Vec<u8>, u8>, payload_bytes: u64, has_ttl: bool, expiries: Map<Vec<u8>, u64> }
+}
+
+@inline
+priv fn sv_meta_pack(m_start: u64, mlen: u64) -> u32 {
+    (m_start & 0xffffu64).to_u32() | ((mlen & 0xffffu64).to_u32() << 16u32)
+}
+
+@inline
+priv fn sv_meta_start(m: u32) -> u64 {
+    (m & 0xffffu32).to_u64()
+}
+
+@inline
+priv fn sv_meta_len(m: u32) -> u64 {
+    (m >> 16u32).to_u64()
+}
+
+@inline
+priv fn sv_meta_rec_start(m: u32) -> u64 {
+    sv_meta_start(m) - hv_bulk_hdr_len(sv_meta_len(m))
+}
+
+@inline
+priv fn sv_meta_rec_end(m: u32) -> u64 {
+    sv_meta_start(m) + sv_meta_len(m) + 2u64
+}
+
+@inline
+priv fn sv_rec_len(mlen: u64) -> u64 {
+    hv_bulk_hdr_len(mlen) + mlen + 2u64
+}
+
+@inline
+priv fn sv_packed_push(mut blob: Vec<u8>, mut meta: Vec<u32>, member: [u8]) {
+    let m_start = hv_push_bulk_vec(mut blob, member)
+    meta.push(sv_meta_pack(m_start, member.len()))
 }
 
 priv fn sv_i64_lower_bound(items: [i64], target: i64) -> u64 {
@@ -25,23 +63,39 @@ priv fn sv_i64_lower_bound(items: [i64], target: i64) -> u64 {
     lo
 }
 
-/// Locates `member` inside a packed `SetVal` blob, returning `(rec_start, rec_end)`.
-priv fn sv_packed_find(blob: [u8], member: [u8]) -> Option<(u64, u64)> {
-    let n = blob.len()
-    let off: u64 = 0u64
-    while off + 2u64 <= n {
-        let mlen = std.bytes.load_u16_le(blob, off).to_u64()
-        let m_start = off + 2u64
-        let m_end = m_start + mlen
-        if m_end > n {
-            break
+/// Locates `member` inside a packed `SetVal` via packed `meta`, checking length before touching `blob`.
+@inline
+priv fn sv_packed_find_idx(blob: [u8], meta: [u32], member: [u8]) -> Option<u64> {
+    let mlen = member.len()
+    let n = meta.len()
+    for i in 0u64..n {
+        let m = meta[i]
+        if sv_meta_len(m) == mlen {
+            let ms = sv_meta_start(m)
+            if std.bytes.eq(blob[ms..(ms + mlen)], member) {
+                return .Some(i)
+            }
         }
-        if mlen == member.len() && std.bytes.eq(blob[m_start..m_end], member) {
-            return .Some((off, m_end))
-        }
-        off = m_end
     }
     .None
+}
+
+/// Removes entry `idx` from a packed `SetVal` in place, shifting `blob` and `meta` with zero allocation.
+priv fn sv_packed_remove_at(mut blob: Vec<u8>, mut meta: Vec<u32>, idx: u64) {
+    let n = meta.len()
+    if idx >= n {
+        return
+    }
+    let m = meta[idx]
+    let rs = sv_meta_rec_start(m)
+    let re = sv_meta_rec_end(m)
+    let delta = re - rs
+    cv_packed_erase_range(mut blob, rs, re)
+    for j in (idx + 1u64)..n {
+        let mj = meta[j]
+        meta[j - 1u64] = sv_meta_pack(sv_meta_start(mj) - delta, sv_meta_len(mj))
+    }
+    let _ = meta.try_pop()
 }
 
 /// Creates an empty `SetVal` starting in the `IntSet` fast path.
@@ -54,7 +108,7 @@ pub fn SetVal.new() -> SetVal {
 pub fn SetVal.len(s: SetVal) -> u64 {
     match s {
         .IntSet { items } => items.len(),
-        .Packed { count, .. } => count,
+        .Packed { meta, .. } => meta.len(),
         .Full { items, .. } => items.len(),
     }
 }
@@ -67,7 +121,7 @@ pub fn SetVal.contains(s: SetVal, member: [u8]) -> bool {
             let pos = sv_i64_lower_bound(items.view_of(), val)
             pos < items.len() && items[pos] == val
         },
-        .Packed { blob, .. } => sv_packed_find(blob.view_of(), member) is .Some(_),
+        .Packed { blob, meta } => sv_packed_find_idx(blob.view_of(), meta.view_of(), member) is .Some(_),
         .Full { items, .. } => items.index_of_slice_opt(member).is_some(),
     }
 }
@@ -112,23 +166,23 @@ pub fn SetVal.add(mut s: SetVal, move member: Vec<u8>) -> bool {
             // Non-canonical-i64 member: upgrade `IntSet -> Packed` (or `Full` if exceeding T1 bounds).
             let new_count = nums.len() + 1u64
             let mlen = member.len()
-            let total_bytes: u64 = 2u64 + mlen
+            let size_ok = mlen <= CV_MAX_PACKED_ITEM_LEN
+            let total_bytes: u64 = if size_ok { sv_rec_len(mlen) } else { T1_MAX_BLOB_BYTES + 1u64 }
             for i in 0u64..nums.len() {
-                total_bytes += 2u64 + cv_i64_decimal_len(nums[i])
+                total_bytes += sv_rec_len(cv_i64_decimal_len(nums[i]))
             }
-            let fits_t1 = (new_count <= T1_MAX_ELEMS)
+            let fits_t1 = size_ok
+                && (new_count <= T1_MAX_ELEMS)
                 && (total_bytes <= T1_MAX_BLOB_BYTES)
-                && (mlen <= CV_MAX_PACKED_ITEM_LEN)
             if fits_t1 {
                 let blob: Vec<u8> = Vec.with_capacity_u8(total_bytes)
+                let meta: Vec<u32> = Vec.with_capacity<u32>(new_count)
                 for i in 0u64..nums.len() {
                     let dec = cv_i64_to_vec(nums[i])
-                    blob.push_u16_le(dec.len().to_u16())
-                    blob.push_bytes(dec.view_of())
+                    sv_packed_push(mut blob, mut meta, dec.view_of())
                 }
-                blob.push_u16_le(mlen.to_u16())
-                blob.push_bytes(member.view_of())
-                s = SetVal.Packed { count: new_count, blob: move blob }
+                sv_packed_push(mut blob, mut meta, member.view_of())
+                s = SetVal.Packed { blob: move blob, meta: move meta }
                 return true
             }
             let full: Map<Vec<u8>, u8> = Map.with_capacity<Vec<u8>, u8>(new_count)
@@ -148,42 +202,39 @@ pub fn SetVal.add(mut s: SetVal, move member: Vec<u8>) -> bool {
             }
             true
         },
-        .Packed { count, blob } => {
+        .Packed { blob, meta } => {
             let buf = move blob
-            if sv_packed_find(buf.view_of(), member.view_of()) is .Some(_) {
-                s = SetVal.Packed { count, blob: move buf }
+            let mv = move meta
+            if sv_packed_find_idx(buf.view_of(), mv.view_of(), member.view_of()) is .Some(_) {
+                s = SetVal.Packed { blob: move buf, meta: move mv }
                 return false
             }
             let mlen = member.len()
-            let new_count = count + 1u64
-            let new_bytes = buf.len() + 2u64 + mlen
-            let fits_t1 = (new_count <= T1_MAX_ELEMS)
+            let new_count = mv.len() + 1u64
+            let size_ok = mlen <= CV_MAX_PACKED_ITEM_LEN
+            let new_bytes = if size_ok { buf.len() + sv_rec_len(mlen) } else { T1_MAX_BLOB_BYTES + 1u64 }
+            let fits_t1 = size_ok
+                && (new_count <= T1_MAX_ELEMS)
                 && (new_bytes <= T1_MAX_BLOB_BYTES)
-                && (mlen <= CV_MAX_PACKED_ITEM_LEN)
             if fits_t1 {
-                buf.push_u16_le(mlen.to_u16())
-                buf.push_bytes(member.view_of())
-                s = SetVal.Packed { count: new_count, blob: move buf }
+                sv_packed_push(mut buf, mut mv, member.view_of())
+                s = SetVal.Packed { blob: move buf, meta: move mv }
                 return true
             }
             // Upgrade `Packed -> Full`.
             let full: Map<Vec<u8>, u8> = Map.with_capacity<Vec<u8>, u8>(new_count)
             let pb: u64 = 0u64
             let b = buf.view_of()
-            let n = b.len()
-            let off: u64 = 0u64
-            while off + 2u64 <= n {
-                let rlen = std.bytes.load_u16_le(b, off).to_u64()
-                let m_start = off + 2u64
-                let m_end = m_start + rlen
-                if m_end > n {
-                    break
-                }
-                if full.index_of_slice_opt(b[m_start..m_end]).is_none() {
-                    full.insert(std.slice.to_vec(b[m_start..m_end]), 1u8)
+            let n = mv.len()
+            for i in 0u64..n {
+                let m = mv[i]
+                let ms = sv_meta_start(m)
+                let rlen = sv_meta_len(m)
+                let elem = b[ms..(ms + rlen)]
+                if full.index_of_slice_opt(elem).is_none() {
+                    full.insert(std.slice.to_vec(elem), 1u8)
                     pb += rlen
                 }
-                off = m_end
             }
             if full.index_of_slice_opt(member.view_of()).is_none() {
                 full.insert(move member, 1u8)
@@ -243,16 +294,16 @@ pub fn SetVal.remove(mut s: SetVal, member: [u8]) -> bool {
             s = SetVal.IntSet { items: move nums }
             false
         },
-        .Packed { count, blob } => {
+        .Packed { blob, meta } => {
             let buf = move blob
-            let found_opt = sv_packed_find(buf.view_of(), member)
-            let .Some(found) = found_opt else {
-                s = SetVal.Packed { count, blob: move buf }
+            let mv = move meta
+            let found_opt = sv_packed_find_idx(buf.view_of(), mv.view_of(), member)
+            let .Some(idx) = found_opt else {
+                s = SetVal.Packed { blob: move buf, meta: move mv }
                 return false
             }
-            cv_packed_erase_range(mut buf, found.0, found.1)
-            let next_count = if count > 0u64 { count - 1u64 } else { 0u64 }
-            s = SetVal.Packed { count: next_count, blob: move buf }
+            sv_packed_remove_at(mut buf, mut mv, idx)
+            s = SetVal.Packed { blob: move buf, meta: move mv }
             true
         },
         .Full { items, payload_bytes, has_ttl, expiries } => {
@@ -302,20 +353,14 @@ pub fn SetVal.members(s: SetVal) -> Vec<Vec<u8>> {
             }
             out
         },
-        .Packed { count, blob } => {
-            let out: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(count)
+        .Packed { blob, meta } => {
+            let n = meta.len()
+            let out: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(n)
             let b = blob.view_of()
-            let n = b.len()
-            let off: u64 = 0u64
-            while off + 2u64 <= n {
-                let mlen = std.bytes.load_u16_le(b, off).to_u64()
-                let m_start = off + 2u64
-                let m_end = m_start + mlen
-                if m_end > n {
-                    break
-                }
-                out.push(std.slice.to_vec(b[m_start..m_end]))
-                off = m_end
+            for i in 0u64..n {
+                let m = meta[i]
+                let ms = sv_meta_start(m)
+                out.push(std.slice.to_vec(b[ms..(ms + sv_meta_len(m))]))
             }
             out
         },
@@ -330,7 +375,8 @@ pub fn SetVal.members(s: SetVal) -> Vec<Vec<u8>> {
     }
 }
 
-/// Writes all members of `s` directly as a RESP array into `out` with zero intermediate `Vec` allocations.
+/// Writes all members of `s` directly as a RESP array into `out` with zero intermediate `Vec` allocations
+/// and O(1) bulk copy on `Packed` sets.
 pub fn SetVal.write_members_resp(s: SetVal, mut out: std.bytes.Bytes) {
     match s {
         .IntSet { items } => {
@@ -345,26 +391,16 @@ pub fn SetVal.write_members_resp(s: SetVal, mut out: std.bytes.Bytes) {
                 resp_write_bulk_i64_prealloc(mut out, items[i])
             }
         },
-        .Packed { count, blob } => {
+        .Packed { blob, meta } => {
+            let count = meta.len()
             if count == 0u64 {
                 resp_write_array_header(mut out, 0u64)
                 return
             }
             let b = blob.view_of()
-            let n = b.len()
-            out.reserve(n + count * 10u64 + 32u64)
+            out.reserve(b.len() + 12u64)
             resp_write_array_header(mut out, count)
-            let off: u64 = 0u64
-            while off + 2u64 <= n {
-                let mlen = std.bytes.load_u16_le(b, off).to_u64()
-                let m_start = off + 2u64
-                let m_end = m_start + mlen
-                if m_end > n {
-                    break
-                }
-                resp_write_bulk_prealloc(mut out, b[m_start..m_end])
-                off = m_end
-            }
+            out.push_bytes(b)
         },
         .Full { items, payload_bytes, .. } => {
             let view = items.keys_view()
@@ -404,23 +440,17 @@ pub fn SetVal.write_inter_resp(a: SetVal, b: SetVal, mut tmp: std.bytes.Bytes, m
                     }
                 }
             },
-            .Packed { blob, .. } => {
+            .Packed { blob, meta } => {
                 let bv = blob.view_of()
-                let n = bv.len()
-                let off: u64 = 0u64
-                while off + 2u64 <= n {
-                    let mlen = std.bytes.load_u16_le(bv, off).to_u64()
-                    let m_start = off + 2u64
-                    let m_end = m_start + mlen
-                    if m_end > n {
-                        break
-                    }
-                    let elem = bv[m_start..m_end]
-                    if SetVal.contains(b, elem) {
-                        resp_write_bulk(mut tmp, elem)
+                let n = meta.len()
+                for i in 0u64..n {
+                    let m = meta[i]
+                    let ms = sv_meta_start(m)
+                    let ml = sv_meta_len(m)
+                    if SetVal.contains(b, bv[ms..(ms + ml)]) {
+                        tmp.push_bytes(bv[sv_meta_rec_start(m)..sv_meta_rec_end(m)])
                         matched += 1u64
                     }
-                    off = m_end
                 }
             },
             .Full { items, .. } => {
@@ -445,23 +475,17 @@ pub fn SetVal.write_inter_resp(a: SetVal, b: SetVal, mut tmp: std.bytes.Bytes, m
                     }
                 }
             },
-            .Packed { blob, .. } => {
+            .Packed { blob, meta } => {
                 let bv = blob.view_of()
-                let n = bv.len()
-                let off: u64 = 0u64
-                while off + 2u64 <= n {
-                    let mlen = std.bytes.load_u16_le(bv, off).to_u64()
-                    let m_start = off + 2u64
-                    let m_end = m_start + mlen
-                    if m_end > n {
-                        break
-                    }
-                    let elem = bv[m_start..m_end]
-                    if SetVal.contains(a, elem) {
-                        resp_write_bulk(mut tmp, elem)
+                let n = meta.len()
+                for i in 0u64..n {
+                    let m = meta[i]
+                    let ms = sv_meta_start(m)
+                    let ml = sv_meta_len(m)
+                    if SetVal.contains(a, bv[ms..(ms + ml)]) {
+                        tmp.push_bytes(bv[sv_meta_rec_start(m)..sv_meta_rec_end(m)])
                         matched += 1u64
                     }
-                    off = m_end
                 }
             },
             .Full { items, .. } => {
@@ -527,44 +551,20 @@ pub fn SetVal.spop(mut s: SetVal, count: u64, seed: u64) -> Vec<Vec<u8>> {
             s = SetVal.IntSet { items: move nums }
             out
         },
-        .Packed { count: cnt, blob } => {
+        .Packed { blob, meta } => {
+            let cnt = meta.len()
             if count == 1u64 {
                 let buf = move blob
+                let mv = move meta
                 let target = sv_prng_next(mut rng) % cnt
-                let b = buf.view_of()
-                let bn = b.len()
-                let off: u64 = 0u64
-                let cur_i: u64 = 0u64
-                let found = false
-                let f_start: u64 = 0u64
-                let f_end: u64 = 0u64
-                let chosen: Vec<u8> = []
-                while off + 2u64 <= bn {
-                    let mlen = std.bytes.load_u16_le(b, off).to_u64()
-                    let m_start = off + 2u64
-                    let m_end = m_start + mlen
-                    if m_end > bn {
-                        break
-                    }
-                    if cur_i == target {
-                        chosen = std.slice.to_vec(b[m_start..m_end])
-                        f_start = off
-                        f_end = m_end
-                        found = true
-                        break
-                    }
-                    cur_i += 1u64
-                    off = m_end
-                }
-                if found {
-                    cv_packed_erase_range(mut buf, f_start, f_end)
-                    s = SetVal.Packed { count: cnt - 1u64, blob: move buf }
-                    return [move chosen]
-                }
-                s = SetVal.Packed { count: cnt, blob: move buf }
-                return []
+                let m = mv[target]
+                let ms = sv_meta_start(m)
+                let chosen = std.slice.to_vec(buf.view_of()[ms..(ms + sv_meta_len(m))])
+                sv_packed_remove_at(mut buf, mut mv, target)
+                s = SetVal.Packed { blob: move buf, meta: move mv }
+                return [move chosen]
             }
-            s = SetVal.Packed { count: cnt, blob: move blob }
+            s = SetVal.Packed { blob: move blob, meta: move meta }
             let members = SetVal.members(s)
             let n = members.len()
             for i in 0u64..count {
@@ -697,7 +697,8 @@ pub fn SetVal.sscan(s: SetVal, cursor: u64, count: u64) -> (u64, Vec<Vec<u8>>) {
             let next_cursor = if end >= n { 0u64 } else { end }
             (next_cursor, move out)
         },
-        .Packed { count: cnt, blob } => {
+        .Packed { blob, meta } => {
+            let cnt = meta.len()
             if cursor >= cnt {
                 return (0u64, [])
             }
@@ -706,21 +707,10 @@ pub fn SetVal.sscan(s: SetVal, cursor: u64, count: u64) -> (u64, Vec<Vec<u8>>) {
             let end = cursor + take
             let out: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(take)
             let b = blob.view_of()
-            let n = b.len()
-            let off: u64 = 0u64
-            let idx: u64 = 0u64
-            while off + 2u64 <= n && idx < end {
-                let mlen = std.bytes.load_u16_le(b, off).to_u64()
-                let m_start = off + 2u64
-                let m_end = m_start + mlen
-                if m_end > n {
-                    break
-                }
-                if idx >= cursor {
-                    out.push(std.slice.to_vec(b[m_start..m_end]))
-                }
-                idx += 1u64
-                off = m_end
+            for i in cursor..end {
+                let m = meta[i]
+                let ms = sv_meta_start(m)
+                out.push(std.slice.to_vec(b[ms..(ms + sv_meta_len(m))]))
             }
             let next_cursor = if end >= cnt { 0u64 } else { end }
             (next_cursor, move out)
@@ -791,19 +781,15 @@ pub fn set_inter_card(sets: [SetVal], limit: u64) -> u64 {
                 }
             }
         },
-        .Packed { blob, .. } => {
+        .Packed { blob, meta } => {
             let b = blob.view_of()
-            let n = b.len()
-            let off: u64 = 0u64
-            while off + 2u64 <= n {
-                let mlen = std.bytes.load_u16_le(b, off).to_u64()
-                let m_start = off + 2u64
-                let m_end = m_start + mlen
-                if m_end > n {
-                    break
-                }
+            let n = meta.len()
+            for i in 0u64..n {
+                let m = meta[i]
+                let ms = sv_meta_start(m)
+                let elem = b[ms..(ms + sv_meta_len(m))]
                 let in_all = for k in 0u64..sets.len() {
-                    if k != min_idx && !SetVal.contains(sets[k], b[m_start..m_end]) {
+                    if k != min_idx && !SetVal.contains(sets[k], elem) {
                         break false
                     }
                 } else {
@@ -815,7 +801,6 @@ pub fn set_inter_card(sets: [SetVal], limit: u64) -> u64 {
                         return matched
                     }
                 }
-                off = m_end
             }
         },
         .Full { items, .. } => {
@@ -918,7 +903,7 @@ pub fn set_diff(first: SetVal, others: [SetVal]) -> Vec<Vec<u8>> {
 pub fn SetVal.approx_bytes(s: SetVal) -> u64 {
     match s {
         .IntSet { items } => 48u64 + items.len() * 8u64,
-        .Packed { blob, .. } => 48u64 + blob.len(),
+        .Packed { blob, meta } => 48u64 + blob.len() + meta.len() * 4u64,
         .Full { items, payload_bytes, has_ttl, expiries } => {
             let exp_b = if has_ttl { expiries.len() * 48u64 } else { 0u64 }
             96u64 + items.len() * 40u64 + payload_bytes + exp_b
@@ -979,24 +964,20 @@ priv fn set_val_upgrade_to_full(mut s: SetVal) {
                 expiries: Map.new(),
             }
         },
-        .Packed { count, blob } => {
-            let full: Map<Vec<u8>, u8> = Map.with_capacity<Vec<u8>, u8>(count)
+        .Packed { blob, meta } => {
+            let n = meta.len()
+            let full: Map<Vec<u8>, u8> = Map.with_capacity<Vec<u8>, u8>(n)
             let pb: u64 = 0u64
             let b = blob.view_of()
-            let n = b.len()
-            let off: u64 = 0u64
-            while off + 2u64 <= n {
-                let rlen = std.bytes.load_u16_le(b, off).to_u64()
-                let m_start = off + 2u64
-                let m_end = m_start + rlen
-                if m_end > n {
-                    break
-                }
-                if full.index_of_slice_opt(b[m_start..m_end]).is_none() {
-                    full.insert(std.slice.to_vec(b[m_start..m_end]), 1u8)
+            for i in 0u64..n {
+                let m = meta[i]
+                let ms = sv_meta_start(m)
+                let rlen = sv_meta_len(m)
+                let elem = b[ms..(ms + rlen)]
+                if full.index_of_slice_opt(elem).is_none() {
+                    full.insert(std.slice.to_vec(elem), 1u8)
                     pb += rlen
                 }
-                off = m_end
             }
             s = SetVal.Full {
                 items: move full,
@@ -1043,7 +1024,7 @@ priv fn set_val_set_raw_expiry(mut s: SetVal, move member: Vec<u8>, expire_at_ms
 priv fn set_val_len_at(s: SetVal, now_ms: u64) -> u64 {
     match s {
         .IntSet { items } => items.len(),
-        .Packed { count, .. } => count,
+        .Packed { meta, .. } => meta.len(),
         .Full { items, has_ttl, expiries, .. } => {
             if !has_ttl {
                 return items.len()

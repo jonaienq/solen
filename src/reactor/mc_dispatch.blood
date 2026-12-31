@@ -202,65 +202,79 @@ priv fn rx_mc_dispatch_spans(
                 }
                 continue
             }
-            // Zero-alloc multi-core `MGET` span fast path (direct local DashTable + packed remote FastReqBatch).
+            // Zero-alloc multi-core `MGET` span fast path (single-pass routing + direct local DashTable + packed remote FastReqBatch).
             if nlen == 4u64 && (op[0u64] | 32u8) == 'm' && sc.arg_count >= 2u64 && node.metrics.slowlog_threshold_us > 0u64 && cmd_eq_ascii(op, "MGET") {
                 let key_count = sc.arg_count - 1u64
                 let r3 = cst.resp3
                 let watch_on = rx_flag_load(watch_active)
-                let all_local = if cst.pending_slots.is_empty() {
-                    for ki in 0u64..key_count {
-                        let sk = spans[sc.arg_offset + 1u64 + ki]
-                        if rx_key_owner(buf[sk.start..sk.end], num_groups, num_cores.to_u16()) != core_id {
-                            break false
-                        }
-                    } else {
-                        true
-                    }
-                } else {
-                    false
-                }
-                if all_local {
-                    node.total_commands += 1u64
-                    node.metrics.record_hot_idx(MET_HOT_MGET)
-                    resp_write_array_header(mut cst.write_buf, key_count)
-                    for ki in 0u64..key_count {
-                        let sk = spans[sc.arg_offset + 1u64 + ki]
-                        let k_sl = buf[sk.start..sk.end]
-                        let exp_before = if watch_on { node.total_expired } else { 0u64 }
-                        let _ = eng_exec_get_slice(mut node, cid, k_sl, now_ms, r3, mut cst.write_buf)
-                        if watch_on && node.total_expired > exp_before {
-                            rx_mc_watch_touch_key(watch_active, watch_vers, k_sl)
-                        }
-                    }
-                    continue
-                }
                 let seq = cst.next_seq
-                cst.next_seq += 1u64
-                cst.pending_slots.push(rx_cold_slot(seq, RxColdReplySlot.MGetFanOut {
-                    expected: key_count,
-                    received: 0u64,
-                    first_err: .None,
-                    buf: std.bytes.Bytes.with_capacity(key_count * 32u64),
-                    part_spans: Vec.filled<(u64, u64)>(key_count, (0u64, 0u64)),
-                }))
+                let init_cap = if key_count <= 4096u64 { key_count * 64u64 } else { 262_144u64 }
+                let mget_buf = std.bytes.Bytes.with_capacity(init_cap)
+                let part_spans: Vec<(u64, u64)> = Vec.filled<(u64, u64)>(key_count, (0u64, 0u64))
+                let local_done: u64 = 0u64
+                let first_err: Option<Vec<u8>> = .None
                 for ki in 0u64..key_count {
                     let sk = spans[sc.arg_offset + 1u64 + ki]
                     let k_sl = buf[sk.start..sk.end]
                     let (slot, gid, target) = rx_key_route(k_sl, num_groups, num_cores.to_u16())
                     if target == core_id {
                         let exp_before = if watch_on { node.total_expired } else { 0u64 }
-                        tmp_reply.clear()
-                        let _ = eng_exec_get_slice(mut node, cid, k_sl, now_ms, r3, mut tmp_reply)
+                        let ps = mget_buf.len()
+                        node.route_hint_slot = slot
+                        node.route_hint_gid = gid
+                        let _ = eng_exec_get_slice(mut node, cid, k_sl, now_ms, r3, mut mget_buf)
+                        node.route_hint_gid = ENG_NO_GID
+                        let pe = mget_buf.len()
                         if watch_on && node.total_expired > exp_before {
                             rx_mc_watch_touch_key(watch_active, watch_vers, k_sl)
                         }
-                        rx_apply_mc_reply_slice(mut cst, seq, ki, tmp_reply.view_of())
+                        part_spans[ki] = (ps, pe)
+                        if pe > ps && first_err.is_none() {
+                            let rv = mget_buf.view_range(ps, pe)
+                            if rv[0u64] == '-' {
+                                first_err = .Some(rx_vec_copy(rv))
+                            }
+                        }
+                        local_done += 1u64
                     } else if remote_batches[target].is_empty() && extra_core_msgs.is_empty() {
                         rx_fast_req_push_2(mut fast_req_batches[target], cid, seq, ki, r3, ENG_FAST_GET, slot, gid, true, b"GET", k_sl)
                     } else {
                         let sub_cmd = RespCommand { args: [rx_vec_copy(b"GET"), rx_vec_copy(k_sl)] }
                         remote_batches[target].push(rx_cross_req(cid, seq, ki, r3, cst.authed_user, move sub_cmd))
                     }
+                }
+                if local_done == key_count {
+                    node.total_commands += 1u64
+                    node.metrics.record_hot_idx(MET_HOT_MGET)
+                    if cst.pending_slots.is_empty() {
+                        if first_err is .Some(err_b) {
+                            cst.write_buf.push_bytes(err_b.view_of())
+                        } else {
+                            cst.write_buf.reserve(mget_buf.len() + 12u64)
+                            resp_write_array_header(mut cst.write_buf, key_count)
+                            cst.write_buf.push_bytes(mget_buf.view_of())
+                        }
+                    } else {
+                        cst.next_seq += 1u64
+                        if first_err is .Some(err_b) {
+                            cst.pending_slots.push(RxReplySlot.Ready { seq, bytes: move err_b })
+                        } else {
+                            let off = cst.pending_raw.len()
+                            cst.pending_raw.reserve(mget_buf.len() + 12u64)
+                            resp_write_array_header(mut cst.pending_raw, key_count)
+                            cst.pending_raw.push_bytes(mget_buf.view_of())
+                            cst.pending_slots.push(RxReplySlot.ReadySpan { seq, off, len: cst.pending_raw.len() - off })
+                        }
+                    }
+                } else {
+                    cst.next_seq += 1u64
+                    cst.pending_slots.push(rx_cold_slot(seq, RxColdReplySlot.MGetFanOut {
+                        expected: key_count,
+                        received: local_done,
+                        first_err: move first_err,
+                        buf: move mget_buf,
+                        part_spans: move part_spans,
+                    }))
                 }
                 continue
             }

@@ -1,5 +1,55 @@
 namespace solen
 
+/// Lock-free inbox check + brief read-only L1 spin (`my_inbox_flag.load(Acquire)`, zero mutex
+/// contention, zero bus traffic) when `spin_budget > 0`, followed by Dekker-safe `sleeping = 1`
+/// + `inbox_flag.load(SeqCst)` before blocking in `ring.submit_and_wait(1)` with 0% idle CPU.
+priv fn rx_mc_uring_poll_or_sleep(
+    core_id: u64,
+    channels: Vec<std.sync.Channel<RxCoreMsg>>,
+    my_sleeping: Shared<Atomic<u32>>,
+    my_inbox_flag: Shared<Atomic<u32>>,
+    mut ring: std.sys.Uring,
+    mut inbox_buf: Vec<RxCoreMsg>,
+    mut spin_budget: u32,
+) {
+    if !inbox_buf.is_empty() {
+        let _ = ring.submit_and_wait(0u32)
+        return
+    }
+    let chs = channels.view_linear()
+    if (my_inbox_flag.with { f => f.load(std.sync.Ordering.Acquire) != 0u32 }) {
+        my_inbox_flag.with { f => f.store(0u32, std.sync.Ordering.SeqCst) }
+        if std.sync.Channel.drain(chs[core_id], mut inbox_buf) > 0u64 {
+            let _ = ring.submit_and_wait(0u32)
+            return
+        }
+    }
+    if spin_budget > 0u32 {
+        let _ = ring.submit_and_wait(0u32)
+        let polls: u32 = spin_budget
+        spin_budget = 0u32
+        for _ in 0u32..polls {
+            if (my_inbox_flag.with { f => f.load(std.sync.Ordering.Acquire) != 0u32 }) {
+                my_inbox_flag.with { f => f.store(0u32, std.sync.Ordering.SeqCst) }
+                if std.sync.Channel.drain(chs[core_id], mut inbox_buf) > 0u64 {
+                    return
+                }
+            }
+        }
+    }
+    // Dekker pair with sender's `inbox_flag.store(1, SeqCst) -> sleeping.load(SeqCst)`.
+    my_sleeping.with { s => s.store(1u32, std.sync.Ordering.SeqCst) }
+    if (my_inbox_flag.with { f => f.load(std.sync.Ordering.SeqCst) != 0u32 }) {
+        my_sleeping.with { s => s.store(0u32, std.sync.Ordering.Relaxed) }
+        my_inbox_flag.with { f => f.store(0u32, std.sync.Ordering.SeqCst) }
+        let _ = std.sync.Channel.drain(chs[core_id], mut inbox_buf)
+        let _ = ring.submit_and_wait(0u32)
+        return
+    }
+    let _ = ring.submit_and_wait(1u32)
+    my_sleeping.with { s => s.store(0u32, std.sync.Ordering.Relaxed) }
+}
+
 priv fn rx_mc_drain_inbox_uring(
     core_id: u64,
     num_cores: u64,
@@ -8,6 +58,7 @@ priv fn rx_mc_drain_inbox_uring(
     mut ring: std.sys.Uring,
     mut clients: Map<u64, RxMcUringConn>,
     channels: Vec<std.sync.Channel<RxCoreMsg>>,
+    my_inbox_flag: Shared<Atomic<u32>>,
     req_recycle: Vec<std.sync.Channel<RxFastReqBatch>>,
     resp_recycle: Vec<std.sync.Channel<RxFastRespBatch>>,
     peer_wakers: Vec<RxWake>,
@@ -32,9 +83,12 @@ priv fn rx_mc_drain_inbox_uring(
     xblock_active: Shared<Atomic<u32>>,
     active_clients: Shared<Atomic<u64>>,
     mut core_has_subs: bool,
-) needs { std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     let chs = channels.view_linear()
-    let _ = std.sync.Channel.drain(chs[core_id], mut inbox_buf)
+    if (my_inbox_flag.with { f => f.load(std.sync.Ordering.Acquire) != 0u32 }) {
+        my_inbox_flag.with { f => f.store(0u32, std.sync.Ordering.SeqCst) }
+        let _ = std.sync.Channel.drain(chs[core_id], mut inbox_buf)
+    }
     if inbox_buf.is_empty() {
         if !dirty_cids.is_empty() {
             for di in 0u64..dirty_cids.len() {
@@ -56,7 +110,7 @@ priv fn rx_mc_drain_inbox_uring(
             }
             dirty_cids.clear()
         }
-        return
+        return false
     }
     for mi in 0u64..inbox_buf.len() {
         let msg = std.mem.replace(mut inbox_buf[mi], RxCoreMsg.Empty)
@@ -209,7 +263,7 @@ priv fn rx_mc_drain_inbox_uring(
                                 if !c.st.queued_cmds.is_empty() && !c.st.is_blocked {
                                     needs_resume = true
                                 }
-                                if (!c.st.write_buf.is_empty() && !c.send_inflight) || c.st.closing {
+                                if rx_mc_uring_should_flush(c) {
                                     needs_flush = true
                                 }
                             }
@@ -243,7 +297,7 @@ priv fn rx_mc_drain_inbox_uring(
                                     if c.st.write_buf.len() > MAX_CONN_WRITE_BUF {
                                         c.st.closing = true
                                     }
-                                    if (!c.st.write_buf.is_empty() && !c.send_inflight) || c.st.closing {
+                                    if rx_mc_uring_should_flush(c) {
                                         needs_flush = true
                                     }
                                     clients.insert(cid, move c)
@@ -1219,6 +1273,7 @@ priv fn rx_mc_drain_inbox_uring(
     inbox_buf.clear()
 
     // Coalesce outbound `FastRespBatch` and `RespBatch` per origin core (at most 1 channel push + 1 wake each!).
+    let sent_fast_resp: bool = false
     for origin in 0u64..num_cores {
         if !fast_resp_batches[origin].items.is_empty() {
             let fresh = rx_fast_resp_take_or_new(resp_recycle, core_id)
@@ -1230,6 +1285,7 @@ priv fn rx_mc_drain_inbox_uring(
                 origin,
                 RxCoreMsg.FastRespBatch { from_core: core_id, batch: move batch },
             )
+            sent_fast_resp = true
         }
         if !resp_batches[origin].is_empty() {
             let items = std.mem.take(mut resp_batches[origin])
@@ -1264,4 +1320,5 @@ priv fn rx_mc_drain_inbox_uring(
         }
         dirty_cids.clear()
     }
+    sent_fast_resp
 }

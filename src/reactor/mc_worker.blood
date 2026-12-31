@@ -166,11 +166,13 @@ priv fn rx_run_mc_worker(
                 .Some(uw) => {
                     let shared_uw = Shared.new(move uw)
                     let my_sleeping = Shared.new_atomic(0u32)
+                    let my_inbox_flag = Shared.new_atomic(0u32)
                     let accept_armed: bool = rx_uring_push_accept_flush(mut ring, listen_raw, RX_UD_ACCEPT)
                     let wake_armed: bool = shared_uw.with { w => rx_uring_push_wake_flush(mut ring, w, RX_UD_WAKE) }
                     if !accept_armed || !wake_armed {
                         rx_flag_set(startup_err)
                         rx_mc_publish_and_wait(core_id, RxWake.None, wakers_slot, ready_barrier)
+                        Shared.release_atomic(move my_inbox_flag)
                         Shared.release_atomic(move my_sleeping)
                         Shared.release_with(move shared_uw) { move w => std.sys.UringWake.close(move w) }
                         rx_uring_drain_and_close(move ring)
@@ -188,11 +190,16 @@ priv fn rx_run_mc_worker(
                     }
                     rx_mc_publish_and_wait(
                         core_id,
-                        RxWake.Uring { wake: shared_uw.share(), sleeping: my_sleeping.share() },
+                        RxWake.Uring {
+                            wake: shared_uw.share(),
+                            sleeping: my_sleeping.share(),
+                            inbox_flag: my_inbox_flag.share(),
+                        },
                         wakers_slot,
                         ready_barrier,
                     )
                     if rx_flag_load(startup_err) {
+                        Shared.release_atomic(move my_inbox_flag)
                         Shared.release_atomic(move my_sleeping)
                         Shared.release_with(move shared_uw) { move w => std.sys.UringWake.close(move w) }
                         rx_uring_drain_and_close(move ring)
@@ -243,36 +250,34 @@ priv fn rx_run_mc_worker(
                         retry_queues.push(std.VecDeque.new<RxCoreMsg>())
                     }
 
+                    let spin_budget: u32 = 0u32
+
                     loop {
-                        let pre_ms = rx_clock_now_ms(clk)
                         if !tick_armed {
                             tick_armed = rx_uring_push_timeout_flush(mut ring, RX_TICK_NS, RX_UD_TICK)
                         }
                         if !wake_armed {
                             wake_armed = shared_uw.with { w => rx_uring_push_wake_flush(mut ring, w, RX_UD_WAKE) }
                         }
-                        let stop_pre = draining || rx_flag_load(stop_flag)
-                        if !stop_pre && !accept_armed && pre_ms >= accept_resume_at_ms {
-                            accept_armed = rx_uring_push_accept_flush(mut ring, listen_raw, RX_UD_ACCEPT)
-                        }
-                        if !stop_pre && metrics_listen_raw >= 0i32 && !metrics_accept_armed && pre_ms >= metrics_accept_resume_at_ms {
-                            metrics_accept_armed = rx_uring_push_accept_flush(mut ring, metrics_listen_raw, RX_UD_METRICS_ACCEPT)
-                        }
-                        let has_inbox_work: bool = !inbox_buf.is_empty()
-                        if !has_inbox_work {
-                            my_sleeping.with { s => s.store(1u32, std.sync.Ordering.SeqCst) }
-                            let chs_chk = channels.view_linear()
-                            if std.sync.Channel.drain(chs_chk[core_id], mut inbox_buf) > 0u64 {
-                                my_sleeping.with { s => s.store(0u32, std.sync.Ordering.Relaxed) }
-                                has_inbox_work = true
+                        let need_accept_chk = !accept_armed || (metrics_listen_raw >= 0i32 && !metrics_accept_armed)
+                        if need_accept_chk && !draining && !rx_flag_load(stop_flag) {
+                            let pre_ms = rx_clock_now_ms(clk)
+                            if !accept_armed && pre_ms >= accept_resume_at_ms {
+                                accept_armed = rx_uring_push_accept_flush(mut ring, listen_raw, RX_UD_ACCEPT)
+                            }
+                            if metrics_listen_raw >= 0i32 && !metrics_accept_armed && pre_ms >= metrics_accept_resume_at_ms {
+                                metrics_accept_armed = rx_uring_push_accept_flush(mut ring, metrics_listen_raw, RX_UD_METRICS_ACCEPT)
                             }
                         }
-                        if has_inbox_work {
-                            let _ = ring.submit_and_wait(0u32)
-                        } else {
-                            let _ = ring.submit_and_wait(1u32)
-                            my_sleeping.with { s => s.store(0u32, std.sync.Ordering.Relaxed) }
-                        }
+                        rx_mc_uring_poll_or_sleep(
+                            core_id,
+                            channels,
+                            my_sleeping,
+                            my_inbox_flag,
+                            mut ring,
+                            mut inbox_buf,
+                            mut spin_budget,
+                        )
                         let now_ms = rx_clock_now_ms(clk)
                         let tick_fired: bool = false
                         let wake_fired: bool = false
@@ -325,7 +330,7 @@ priv fn rx_run_mc_worker(
                                                     } else {
                                                         move tx_buf
                                                     }
-                                                    if !c.st.write_buf.is_empty() {
+                                                    if rx_mc_uring_should_flush(c) && !c.st.write_buf.is_empty() {
                                                         let next_tx = std.mem.replace(mut c.st.write_buf, move recycled)
                                                         let pushed = rx_uring_push_send(mut ring, cfd, move next_tx, 0u64, RX_UD_SEND | id)
                                                         match move pushed {
@@ -589,7 +594,7 @@ priv fn rx_run_mc_worker(
                                             } else {
                                                 if c.st.pending_slots.is_empty() || c.st.closing {
                                                     let _ = rx_mc_uring_kick_send(mut ring, mut c)
-                                                } else if !c.st.write_buf.is_empty() && !c.send_inflight {
+                                                } else if rx_mc_uring_should_flush(c) {
                                                     defer_flush = true
                                                 }
                                                 let read_cap = rx_effective_read_cap(node.acl_is_auth_required(), c.st.authed)
@@ -657,7 +662,7 @@ priv fn rx_run_mc_worker(
                         }
 
                         // Coalesced batch flush: at most 1 channel push + 1 wake per remote core per CQE batch!
-                        rx_flush_fast_req_batches(
+                        let sent_fast_req = rx_flush_fast_req_batches(
                             core_id,
                             num_cores,
                             mut fast_req_batches,
@@ -681,7 +686,7 @@ priv fn rx_run_mc_worker(
                             mut retry_queues,
                         )
                         let _ = wake_fired
-                        rx_mc_drain_inbox_uring(
+                        let sent_fast_resp = rx_mc_drain_inbox_uring(
                             core_id,
                             num_cores,
                             cfg.num_groups,
@@ -689,6 +694,7 @@ priv fn rx_run_mc_worker(
                             mut ring,
                             mut clients,
                             channels,
+                            my_inbox_flag,
                             req_recycle,
                             resp_recycle,
                             peer_wakers,
@@ -714,6 +720,11 @@ priv fn rx_run_mc_worker(
                             active_clients,
                             mut core_has_subs,
                         )
+                        if sent_fast_req {
+                            spin_budget = 8_192u32
+                        } else if sent_fast_resp {
+                            spin_budget = 2_048u32
+                        }
                         rx_mc_drain_push_and_async_uring(
                             core_id,
                             num_cores,
@@ -1111,6 +1122,7 @@ priv fn rx_run_mc_worker(
                         rx_close_fd(c.fd)
                     }
                     std.Vec.drain_with(move peer_wakers) { move w => rx_wake_release(move w) }
+                    Shared.release_atomic(move my_inbox_flag)
                     Shared.release_atomic(move my_sleeping)
                     Shared.release_with(move shared_uw) { move w => std.sys.UringWake.close(move w) }
                     rx_uring_drain_and_close(move ring)
@@ -1613,7 +1625,7 @@ priv fn rx_run_mc_worker(
             rx_mc_sync_pubsub(node, mut core_has_subs, pubsub_active)
         }
 
-        rx_flush_fast_req_batches(
+        let _ = rx_flush_fast_req_batches(
             core_id,
             num_cores,
             mut fast_req_batches,
