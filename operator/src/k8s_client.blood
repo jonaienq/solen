@@ -964,21 +964,113 @@ pub fn k8s_tls_cache_prefix(cache_dir: str, ns: str, cluster_name: str) -> str {
     "$cache_dir/${k8s_tls_safe_path_token(eff_ns)}_${k8s_tls_safe_path_token(cluster_name)}"
 }
 
-/// Atomically writes `pem` to a deterministic `path` only when missing or content changed.
-/// Avoids temp-file accumulation and unnecessary disk churn across reconcile ticks.
+/// Private POSIX permission bits for the operator TLS cache directory (`0700` = owner rwx only).
+priv const K8S_TLS_CACHE_DIR_MODE: u32 = 448u32
+
+/// Private POSIX permission bits for cached TLS PEM files (`0600` = owner rw only).
+priv const K8S_TLS_CACHE_FILE_MODE: u32 = 384u32
+
+/// POSIX permission-bit mask (`0777`) for checking `std.sys.Stat.mode`.
+priv const K8S_TLS_MODE_PERM_MASK: u16 = 511u16
+
+/// Ensures `cache_dir` exists as a real non-symlink directory created with `0700` permissions.
+pub fn k8s_tls_cache_ensure_dir(cache_dir: str) -> bool needs { std.sys.Fs } {
+    if cache_dir.is_empty() {
+        return false
+    }
+    let created: bool = try {
+        std.sys.Fs.create_dir_mode(cache_dir, K8S_TLS_CACHE_DIR_MODE)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if created {
+        return true
+    }
+    let existing_ok: bool = try {
+        let st = std.sys.Fs.lstat(cache_dir)?
+        st.kind == std.sys.FileKind.Dir
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if existing_ok {
+        return true
+    }
+    // Create missing parent directories first, then atomically create leaf with `0700`.
+    let parent_opt: Option<str> = try {
+        .Some(std.path.parent(cache_dir)?)
+    } catch {
+        std.NotFound {} => .None,
+    }
+    if parent_opt is .Some(parent) && !parent.is_empty() && parent != cache_dir {
+        let parent_ok: bool = try {
+            std.sys.Fs.make_dir_all(parent)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !parent_ok {
+            return false
+        }
+    }
+    let retry_ok: bool = try {
+        std.sys.Fs.create_dir_mode(cache_dir, K8S_TLS_CACHE_DIR_MODE)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if retry_ok {
+        return true
+    }
+    try {
+        let st = std.sys.Fs.lstat(cache_dir)?
+        st.kind == std.sys.FileKind.Dir
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// Atomically writes `pem` to a deterministic `path` with strict `0600` permissions, skipping
+/// rewrites when the existing file already matches both bytes and `0600` permissions.
 pub fn k8s_tls_cache_write_pem(path: str, pem: str) -> bool needs { std.sys.Fs } {
     let desired = std.bytes.of_str("$pem\n")
     let unchanged: bool = try {
-        let existing = std.sys.Fs.read(path)?
-        std.bytes.eq(existing.view_of(), desired.view_of())
+        let st = std.sys.Fs.lstat(path)?
+        if st.kind != std.sys.FileKind.File {
+            false
+        } else if st.mode != 0u16 && (st.mode & K8S_TLS_MODE_PERM_MASK) != K8S_TLS_CACHE_FILE_MODE.to_u16() {
+            false
+        } else {
+            let existing = std.sys.Fs.read(path)?
+            std.bytes.eq(existing.view_of(), desired.view_of())
+        }
     } catch {
         std.sys.IoError { .. } => false,
     }
     if unchanged {
         return true
     }
+    let af_res: Result<std.sys.AtomicFile, std.sys.IoError> = try {
+        .Ok(std.sys.AtomicFile.create(path, K8S_TLS_CACHE_FILE_MODE)?)
+    } catch {
+        err => .Err(err),
+    }
+    let af = match move af_res {
+        .Ok(f) => move f,
+        .Err(_) => return false,
+    }
+    let write_ok: bool = try {
+        af.write_all(desired.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !write_ok {
+        af.abort()
+        return false
+    }
     try {
-        std.sys.Fs.write_atomic(path, desired.view_of())?
+        af.commit()?
         true
     } catch {
         std.sys.IoError { .. } => false,
@@ -1072,9 +1164,12 @@ pub struct InMemoryK8sState {
     pub events: Vec<K8sEvent> = []
     pub next_rv: u64 = 1u64
     pub status_patch_count: u64 = 0u64
+    pub backup_status_patch_count: u64 = 0u64
     pub secret_create_count: u64 = 0u64
     pub inject_lease_error: Option<K8sError> = .None
     pub inject_lease_update_error: Option<K8sError> = .None
+    pub inject_pvc_patch_error: Option<K8sError> = .None
+    pub inject_get_secret_error: Option<K8sError> = .None
 }
 
 priv fn in_memory_k8s_state_new() -> InMemoryK8sState {
@@ -1306,6 +1401,9 @@ pub layer K8sApi.InMemory(move store: Shared<Mutex<InMemoryK8sState>>): K8sApi {
     fn patch_pvc_storage(ns: str, name: str, size: str) fails { K8sError } {
         let key = in_mem_key(ns, name)
         let res: Result<(), K8sError> = Shared.with_mutex<InMemoryK8sState, Result<(), K8sError>>(store, { mut st =>
+            if st.inject_pvc_patch_error is .Some(err) {
+                return .Err(err.clone())
+            }
             let existing = match st.pvcs.lookup(key) {
                 .Some(p) => p,
                 .None => return .Err(K8sError {
@@ -1356,9 +1454,16 @@ pub layer K8sApi.InMemory(move store: Shared<Mutex<InMemoryK8sState>>): K8sApi {
 
     fn get_secret(ns: str, name: str) -> Option<Secret> fails { K8sError } {
         let key = in_mem_key(ns, name)
-        Shared.with_mutex<InMemoryK8sState, Option<Secret>>(store, { mut st =>
-            st.secrets.lookup(key)
+        let res: Result<Option<Secret>, K8sError> = Shared.with_mutex<InMemoryK8sState, Result<Option<Secret>, K8sError>>(store, { mut st =>
+            if st.inject_get_secret_error is .Some(err) {
+                return .Err(err.clone())
+            }
+            .Ok(st.secrets.lookup(key))
         })
+        match res {
+            .Ok(v) => v,
+            .Err(err) => fail err,
+        }
     }
 
     fn create_secret(ns: str, body_json: str) fails { K8sError } {
@@ -1512,6 +1617,7 @@ pub layer K8sApi.InMemory(move store: Shared<Mutex<InMemoryK8sState>>): K8sApi {
                 ..existing
             }
             st.backups.insert(key, updated)
+            st.backup_status_patch_count += 1u64
             .Ok(())
         })
         if res is .Err(err) { fail err }

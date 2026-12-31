@@ -1,0 +1,835 @@
+namespace solen
+
+priv fn rx_r6_make_state(
+    self_node_id: u16,
+    core_id: u64,
+    num_cores: u64,
+    move node: SolenNode,
+) -> RxClusterState {
+    let wal = WalStore.disabled()
+    let wc = rx_wal_client_from_store(wal, node, 1_000u64)
+    let ng = node.vsr_node.groups.len()
+    let out_reqs: Vec<Vec<RxCrossReq>> = []
+    let out_resps: Vec<Vec<RxCrossResp>> = []
+    for _ in 0u64..num_cores {
+        out_reqs.push([])
+        out_resps.push([])
+    }
+    RxClusterState {
+        self_node_id,
+        core_id,
+        num_cores,
+        boot_ms: 1_000u64,
+        booted_blank: false,
+        reached_quorum_once: true,
+        metrics_listen_raw: -1i32,
+        limits: ReactorLimits.default(),
+        reads_paused: false,
+        closed_clients: 0u64,
+        bus_auth_boot_salt: 1u64,
+        bus_auth_nonce_seq: 0u64,
+        seen_bus_auth_nonces: Map.new<u16, Vec<u64>>(),
+        peer_max_admin_epoch: 0u64,
+        s3_periodic_in_flight: false,
+        next_s3_job_id: 1u64,
+        s3_pending_explicit: Map.new<u64, RxS3ExplicitWaiter>(),
+        s3_queued_jobs: [],
+        vsr_msgs_rx: 0u64,
+        peer_known_commit: Vec.filled<u64>(ng, 0u64),
+        group_peer_seen: Vec.filled<bool>(ng, true),
+        last_snap_op: Vec.filled<u64>(ng, 0u64),
+        last_s3_snap_op: Vec.filled<u64>(ng, 0u64),
+        s3_last_backup_ts: 0u64,
+        s3_backup_errors: 0u64,
+        last_periodic_snap_ms: 1_000u64,
+        last_s3_backup_ms: 1_000u64,
+        last_wal_recovery_ms: 1_000u64,
+        node: move node,
+        wal_client: move wc,
+        snap_mgr: rx_snap_mgr_new(),
+        dns: rx_dns_client_new(),
+        pending_disk_jobs: [],
+        pending_dns_reqs: [],
+        disk_free_bytes: Shared.new_atomic(std.u64.MAX),
+        next_disk_req_id: 1u64,
+        rdb_waiters: Map.new(),
+        save_waiters: [],
+        released_vsr: [],
+        received_snap_in_flight: [],
+        write_batcher: GroupWriteBatcher.new(ng.to_u16()),
+        clients: Map.new(),
+        metrics_conns: Map.new(),
+        peers: Map.new(),
+        inbound_peers: Map.new(),
+        pending_cp: Map.new(),
+        cp_reassembly: Map.new(),
+        outbound_cp_transfers: Map.new(),
+        pod_cp_tx_active: Shared.new_atomic(0u64),
+        pod_cp_rx_active: Shared.new_atomic(0u64),
+        group_swaps: Map.new(),
+        core_reconfiguring_counts: Vec.filled<u64>(num_cores, 0u64),
+        last_local_reconf_count: 0u64,
+        rebalance_target_nodes: [],
+        local_vsr_waiters: Map.new(),
+        local_proxy_waiters: Map.new(),
+        remote_proxy_waiters: Map.new(),
+        cross_fanouts: Map.new(),
+        out_reqs,
+        out_resps,
+        extra_core_msgs: [],
+        pending_unwatches: [],
+        sync_lua_ready_replies: [],
+        pending_multislot_lua: [],
+        next_conn_id: 1u64,
+        next_metrics_id: 1u64,
+        next_wait_id: 1u64,
+        next_inbound_id: 1u64,
+        next_proxy_req_id: 1u64,
+        next_proxy_conn_seq: 1u64,
+        next_cross_fanout_id: 1u64,
+        draining: false,
+        drain_start_ms: 0u64,
+        drain_deadline_ms: 0u64,
+        client_tls_cfg: .None,
+        client_tls_ctx: .None,
+        cluster_tls_srv_cfg: .None,
+        cluster_tls_srv_ctx: .None,
+        cluster_tls_cli_cfg: .None,
+        cluster_tls_cli_ctx: .None,
+        acl_file_fp: [0u8; 32],
+        requirepass_file_fp: [0u8; 32],
+        tls_reload_ticks: 0u64,
+        wal_io_failed: false,
+        last_drain_reconcile_ms: 0u64,
+        last_leader_rebalance_ms: 0u64,
+        last_gossip_ms: 0u64,
+    }
+}
+
+priv fn rx_r6_free_state(move st: RxClusterState) {
+    Shared.release_atomic(move st.disk_free_bytes)
+    Shared.release_atomic(move st.pod_cp_tx_active)
+    Shared.release_atomic(move st.pod_cp_rx_active)
+}
+
+priv fn rx_r6_encode_raw_cmd(parts: [str]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let args: Vec<Vec<u8>> = []
+    for i in 0u64..parts.len() {
+        args.push(std.bytes.of_str(parts[i]))
+    }
+    encode_resp_command_raw(RespCommand { args }, mut out)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "reactor_r6_fastpath_proxywatch_learner_lifecycle_and_partial_rewind" {
+    provide { std.sys.Host, OpenSslTls } {
+        let peers4: Vec<PeerSpec> = [
+            PeerSpec { node_id: 0u16, host: "127.0.0.1", client_port: 17200u16, cluster_port: 18200u16 },
+            PeerSpec { node_id: 1u16, host: "127.0.0.1", client_port: 17201u16, cluster_port: 18201u16 },
+            PeerSpec { node_id: 2u16, host: "127.0.0.1", client_port: 17202u16, cluster_port: 18202u16 },
+            PeerSpec { node_id: 3u16, host: "127.0.0.1", client_port: 17203u16, cluster_port: 18203u16 },
+        ]
+        let n0 = SolenNode.new(ServerConfig {
+            node_id: 0u16, role: NodeRole.Cluster, num_groups: 1u16, replication_factor: 3u8,
+            peers: peers4.clone(), durability: DurabilityMode.QuorumRam,
+        })?
+        let n_prim = SolenNode.new(ServerConfig {
+            node_id: 0u16, role: NodeRole.Cluster, num_groups: 1u16, replication_factor: 3u8,
+            peers: peers4.clone(), durability: DurabilityMode.QuorumRam,
+        })?
+        let n_l1 = SolenNode.new(ServerConfig {
+            node_id: 3u16, role: NodeRole.Cluster, num_groups: 1u16, replication_factor: 3u8,
+            peers: peers4.clone(), durability: DurabilityMode.QuorumRam,
+            requirepass: "bootpw", maxmemory_bytes: 67_108_864u64, eviction: EvictionPolicy.Sieve,
+        })?
+        let n_acl = SolenNode.new(ServerConfig {
+            node_id: 3u16, role: NodeRole.Cluster, num_groups: 1u16, replication_factor: 3u8,
+            peers: peers4.clone(), durability: DurabilityMode.QuorumRam,
+        })?
+        let n_p3_c0 = SolenNode.new(ServerConfig {
+            node_id: 3u16, role: NodeRole.Cluster, num_groups: 1u16, replication_factor: 3u8,
+            peers: peers4.clone(), durability: DurabilityMode.QuorumRam,
+        })?
+        let n_p3_c1 = SolenNode.new(ServerConfig {
+            node_id: 3u16, role: NodeRole.Cluster, num_groups: 1u16, replication_factor: 3u8,
+            peers: peers4.clone(), durability: DurabilityMode.QuorumRam,
+        })?
+        let poll = std.sys.Poll.open()?
+        // Seed local string + hash keys directly into Group 0 so fast-path GET/HGET would leak plaintext if unguarded.
+        let s_key = rx_vec_copy(b"secret")
+        let s_val = CompactVal.from_string_bytes(rx_vec_copy(b"topsecret"))
+        let s_vb = s_val.approx_bytes()
+        let s_h = eng_table_hash(n0.stores[0u64], s_key.view_of())
+        let _ = n0.stores[0u64].table.put(
+            move s_key, s_h, EntryMeta { expire_at_ms: NO_EXPIRE, slot: vsr.redis_hash_slot(b"secret"), val_type: ValueType.String }, move s_val, s_vb,
+        )
+        let hm = HashVal.new()
+        let _ = hm.set(rx_vec_copy(b"f"), rx_vec_copy(b"hval"), 1_000u64)
+        let h_key = rx_vec_copy(b"h")
+        let h_val = CompactVal.Hash { val: move hm }
+        let h_vb = h_val.approx_bytes()
+        let h_h = eng_table_hash(n0.stores[0u64], h_key.view_of())
+        let _ = n0.stores[0u64].table.put(
+            move h_key, h_h, EntryMeta { expire_at_ms: NO_EXPIRE, slot: vsr.redis_hash_slot(b"h"), val_type: ValueType.Hash }, move h_val, h_vb,
+        )
+        let dummy = std.bytes.Bytes.new()
+
+        let st = rx_r6_make_state(0u16, 0u64, 2u64, move n0)
+        st.node.core_id = 0u64
+        st.node.shard_cores = 2u64
+        let opt_ring: Option<std.sys.Uring> = .None
+        defer rx_close_opt_uring(move opt_ring)
+        let fx: Vec<vsr.Effect> = []
+        let scmds: Vec<RespSliceCmd> = []
+        let sargs: Vec<RespSpan> = []
+
+        // 1. R6-P0-1 + Gap 1: Raw TCP `rx_cluster_ingest_read_buf` fast-path MUST block GET & HGET
+        //    with `-LOADING` while recovering (even when `acl_is_auth_required() == false, acl_epoch == 1`).
+        assert !st.node.acl_is_auth_required() && st.node.acl_epoch() <= 1u64
+        st.peer_max_admin_epoch = 2u64
+        assert rx_cluster_admin_state_recovering(st)
+        let c_fp = rx_cluster_client_new(-1i32, 101u64, 1_050u64)
+        c_fp.read_buf.push_bytes(b"*2\r\n$3\r\nGET\r\n$6\r\nsecret\r\n*3\r\n$4\r\nHGET\r\n$1\r\nh\r\n$1\r\nf\r\n*1\r\n$4\r\nPING\r\n")
+        assert rx_cluster_ingest_read_buf(mut st, mut poll, opt_ring, -1i32, mut c_fp, 1_050u64, mut scmds, mut sargs, mut fx)
+        assert std.bytes.eq(
+            c_fp.write_buf.view_of(),
+            b"-LOADING Admin state recovering\r\n-LOADING Admin state recovering\r\n+PONG\r\n",
+        )
+
+        // 2. Gap 2: Static `--requirepass` + recovering enforces `-NOAUTH` BEFORE `-LOADING` on PING & GET!
+        assert st.node.acl_reload_requirepass("s3cret").is_ok()
+        let c_auth = rx_cluster_client_new(-1i32, 102u64, 1_060u64)
+        c_auth.read_buf.push_bytes(b"*1\r\n$4\r\nPING\r\n*2\r\n$3\r\nGET\r\n$6\r\nsecret\r\n")
+        assert rx_cluster_ingest_read_buf(mut st, mut poll, opt_ring, -1i32, mut c_auth, 1_060u64, mut scmds, mut sargs, mut fx)
+        assert std.bytes.eq(
+            c_auth.write_buf.view_of(),
+            b"-NOAUTH Authentication required.\r\n-NOAUTH Authentication required.\r\n",
+        )
+        c_auth.write_buf.clear()
+        c_auth.read_buf.push_bytes(b"*2\r\n$4\r\nAUTH\r\n$6\r\ns3cret\r\n*1\r\n$4\r\nPING\r\n*2\r\n$3\r\nGET\r\n$6\r\nsecret\r\n")
+        assert rx_cluster_ingest_read_buf(mut st, mut poll, opt_ring, -1i32, mut c_auth, 1_065u64, mut scmds, mut sargs, mut fx)
+        assert std.bytes.eq(
+            c_auth.write_buf.view_of(),
+            b"+OK\r\n+PONG\r\n-LOADING Admin state recovering\r\n",
+        )
+
+        // 3. R6-P1-1 + R7-P2-2: Inbound `.ProxyReq` `__SOLEN_PWATCH` & `__SOLEN_PEXEC` return `-LOADING` while
+        //    recovering (and `__SOLEN_PEXEC` clears any existing watch on `vcid` so watches never leak!),
+        //    whereas `__SOLEN_PUNWATCH` remains allowed (`+OK`)!
+        st.limits.cluster_secret = "test-cluster-secret"
+        let inb_pw = rx_inbound_peer_new(301u64, -1i32, true)
+        inb_pw.peer_node_id = .Some(1u16)
+        st.inbound_peers.insert(301u64, move inb_pw)
+        let vcid = RX_PROXY_WATCH_BIT | (1u64 << 48u64) | 7u64
+        let vcid_s: str = ""
+        std.text.push_u64(mut vcid_s, vcid)
+        let w_buf = std.bytes.Bytes.new()
+        let _ = st.node.exec_command(vcid, false, RespCommand { args: [std.bytes.of_str("WATCH"), std.bytes.of_str("secret")] }, 1_068u64, mut w_buf, mut fx)
+        assert st.node.has_watch_for_conn(vcid)
+        let pw_raw = std.bytes.Bytes.new()
+        pw_raw.push_bytes(rx_r6_encode_raw_cmd(["__SOLEN_PWATCH", vcid_s.clone()]).view_of())
+        pw_raw.push_bytes(rx_r6_encode_raw_cmd(["WATCH", "secret"]).view_of())
+        let pe_raw = std.bytes.Bytes.new()
+        pe_raw.push_bytes(rx_r6_encode_raw_cmd(["__SOLEN_PEXEC", vcid_s.clone()]).view_of())
+        pe_raw.push_bytes(rx_r6_encode_raw_cmd(["MULTI"]).view_of())
+        pe_raw.push_bytes(rx_r6_encode_raw_cmd(["GET", "secret"]).view_of())
+        pe_raw.push_bytes(rx_r6_encode_raw_cmd(["EXEC"]).view_of())
+        let pu_raw = rx_r6_encode_raw_cmd(["__SOLEN_PUNWATCH", move vcid_s])
+        let sw = wal_sync_watch_new()
+        defer wal_sync_watch_release(move sw)
+        let comp: Vec<CompletedReply> = []
+        rx_cluster_handle_bus_frames(
+            mut st, mut poll, opt_ring, -1i32, .Some(301u64), .None,
+            [
+                BusFrame.ProxyReq { req_id: 71u64, resp3: false, raw_cmd: std.bytes.Bytes.into_vec(move pw_raw) },
+                BusFrame.ProxyReq { req_id: 72u64, resp3: false, raw_cmd: std.bytes.Bytes.into_vec(move pe_raw) },
+            ],
+            1_070u64, mut fx, mut comp, sw,
+        )
+        // R7-P2-2 / R8-P2-1: MUST be cleared by `__SOLEN_PEXEC` itself BEFORE `__SOLEN_PUNWATCH` arrives!
+        assert !st.node.has_watch_for_conn(vcid)
+        rx_cluster_handle_bus_frames(
+            mut st, mut poll, opt_ring, -1i32, .Some(301u64), .None,
+            [BusFrame.ProxyReq { req_id: 73u64, resp3: false, raw_cmd: move pu_raw }],
+            1_071u64, mut fx, mut comp, sw,
+        )
+        let pw_frames: Vec<BusFrame> = []
+        if st.inbound_peers.get_view(301u64) is .Some(iv) {
+            assert (try decode_bus_frames(iv.write_buf.view_of(), mut pw_frames)).is_ok()
+        }
+        assert pw_frames.len() == 3u64
+        match pw_frames[0u64] {
+            .ProxyResp { req_id: 71u64, raw_reply } => assert std.bytes.eq(raw_reply.view_of(), b"-LOADING Admin state recovering\r\n"),
+            _ => assert false,
+        }
+        match pw_frames[1u64] {
+            .ProxyResp { req_id: 72u64, raw_reply } => assert std.bytes.eq(raw_reply.view_of(), b"-LOADING Admin state recovering\r\n"),
+            _ => assert false,
+        }
+        match pw_frames[2u64] {
+            .ProxyResp { req_id: 73u64, raw_reply } => assert std.bytes.eq(raw_reply.view_of(), b"+OK\r\n"),
+            _ => assert false,
+        }
+        let _ = st.inbound_peers.remove(301u64)
+
+        // 4. Gap 6 (R5-P2-3): VSR admin op on Core 0 (`num_cores == 2`) emits ONLY `AdminOp` (NO redundant `AdminSyncBlob`).
+        st.peer_max_admin_epoch = 0u64
+        st.extra_core_msgs.clear()
+        let mm_args: Vec<Vec<u8>> = [std.bytes.of_str("maxmemory"), std.bytes.of_str("104857600")]
+        let op_mm = eng_ext_encode_admin_cmd(ENG_ADMIN_CONFIG_SET, mm_args.view_of())
+        eng_apply_replicated_op(mut st.node, 0u16, op_mm.view_of(), 1_100u64, false, false, mut dummy)
+        assert st.node.admin_epoch == 1u64
+        rx_cluster_drain_admin_sync(mut st, mut poll, opt_ring, 1_100u64)
+        assert st.extra_core_msgs.len() == 1u64
+        assert st.extra_core_msgs[0u64].0 == 1u64 && (st.extra_core_msgs[0u64].1 is .AdminOp { .. })
+        st.extra_core_msgs.clear()
+
+        // 5. R6-P1-5 + R6-P1-4 + Gaps 3 & 5: Partial `in_mask` rewind (FUNCTION LOAD without REPLACE +
+        //    CLUSTER UPGRADE FINALIZE) AND zero-epoch Group 0 checkpoint rewind across `install_disk_snapshot`,
+        //    `install_group_checkpoint`, and `restore_group_from_disk`!
+        // Epoch-0 checkpoint (no `eng_admin_meta_key()`).
+        let cp_ep0 = n_prim.encode_group_checkpoint(0u16, 1_200u64)
+        // Epoch-1 checkpoint: ONLY `ADMIN_OVR_MAXMEM`.
+        eng_apply_replicated_op(mut n_prim, 0u16, op_mm.view_of(), 1_210u64, false, false, mut dummy)
+        assert n_prim.admin_epoch == 1u64 && n_prim.admin_override_mask == ADMIN_OVR_MAXMEM
+        let cp_ep1 = n_prim.encode_group_checkpoint(0u16, 1_210u64)
+        let blob_ep1 = n_prim.encode_admin_state()
+        // Post-checkpoint ops: `FUNCTION LOAD mylib` (no REPLACE) + `ACL SETUSER alice` + `CLUSTER UPGRADE FINALIZE`.
+        let fn_code = "#!lua name=mylib\nredis.register_function('f1', function() return 42 end)"
+        let fn_args: Vec<Vec<u8>> = [[0u8], std.bytes.of_str("mylib"), std.bytes.of_str(fn_code)]
+        let op_fn = eng_ext_encode_admin_cmd(ENG_ADMIN_FUNC_LOAD, fn_args.view_of())
+        let acl_args: Vec<Vec<u8>> = [std.bytes.of_str("alice"), std.bytes.of_str("on"), std.bytes.of_str(">apw"), std.bytes.of_str("+get")]
+        let op_acl = eng_ext_encode_admin_cmd(ENG_ADMIN_ACL_SETUSER, acl_args.view_of())
+        let empty_u: Vec<Vec<u8>> = []
+        let op_upg = eng_ext_encode_admin_cmd(ENG_ADMIN_UPGRADE_FINALIZE, empty_u.view_of())
+        eng_apply_replicated_op(mut n_prim, 0u16, op_fn.view_of(), 1_220u64, false, false, mut dummy)
+        eng_apply_replicated_op(mut n_prim, 0u16, op_acl.view_of(), 1_230u64, false, false, mut dummy)
+        eng_apply_replicated_op(mut n_prim, 0u16, op_upg.view_of(), 1_240u64, false, false, mut dummy)
+        assert n_prim.admin_epoch == 4u64 && n_prim.cluster_version == 2u32
+        let blob_ep4 = n_prim.encode_admin_state()
+
+        // (5a) Partial `in_mask` rewind via REAL `install_disk_snapshot` (Gap 3 + Gap 5 + R6-P1-5):
+        assert n_l1.apply_admin_state(blob_ep4.view_of())
+        assert n_l1.admin_epoch == 4u64 && !n_l1.functions.is_empty() && n_l1.cluster_version == 2u32
+        assert n_l1.install_disk_snapshot(0u16, cp_ep1.view_of(), 1_250u64)
+        assert n_l1.admin_epoch == 1u64
+        assert n_l1.admin_override_mask == ADMIN_OVR_MAXMEM
+        assert n_l1.functions.is_empty()
+        assert n_l1.cluster_version == SOLEN_CLUSTER_VERSION_MIN
+        assert !n_l1.acl_authenticate(b"alice", b"apw")
+        // Replay post-checkpoint FUNCTION LOAD (without REPLACE) + ACL + UPGRADE -> ZERO wedge, lands at exact epoch=4!
+        eng_apply_replicated_op(mut n_l1, 0u16, op_fn.view_of(), 1_251u64, false, false, mut dummy)
+        eng_apply_replicated_op(mut n_l1, 0u16, op_acl.view_of(), 1_252u64, false, false, mut dummy)
+        eng_apply_replicated_op(mut n_l1, 0u16, op_upg.view_of(), 1_253u64, false, false, mut dummy)
+        assert n_l1.admin_epoch == 4u64 && n_l1.functions.len() == 1u64 && n_l1.cluster_version == 2u32
+
+        // (5b) Zero-epoch Group 0 checkpoint rewind via REAL `install_disk_snapshot` AND `install_group_checkpoint` (R6-P1-4 + R7-P2-1):
+        let ev_args: Vec<Vec<u8>> = [std.bytes.of_str("maxmemory-policy"), std.bytes.of_str("noeviction")]
+        let op_ev = eng_ext_encode_admin_cmd(ENG_ADMIN_CONFIG_SET, ev_args.view_of())
+        eng_apply_replicated_op(mut n_l1, 0u16, op_ev.view_of(), 1_255u64, false, false, mut dummy)
+        assert n_l1.config.eviction == EvictionPolicy.NoEviction
+        assert n_l1.install_disk_snapshot(0u16, cp_ep0.view_of(), 1_260u64)
+        assert n_l1.admin_epoch == 0u64 && n_l1.admin_override_mask == 0u32
+        assert n_l1.functions.is_empty() && n_l1.cluster_version == SOLEN_CLUSTER_VERSION_MIN
+        assert n_l1.config.maxmemory_bytes == 67_108_864u64
+        assert n_l1.config.eviction == EvictionPolicy.Sieve
+        assert n_l1.acl_authenticate(b"default", b"bootpw") && !n_l1.acl_authenticate(b"alice", b"apw")
+        // Replay all 4 ops -> lands at exact epoch=4!
+        eng_apply_replicated_op(mut n_l1, 0u16, op_mm.view_of(), 1_261u64, false, false, mut dummy)
+        eng_apply_replicated_op(mut n_l1, 0u16, op_fn.view_of(), 1_262u64, false, false, mut dummy)
+        eng_apply_replicated_op(mut n_l1, 0u16, op_acl.view_of(), 1_263u64, false, false, mut dummy)
+        eng_apply_replicated_op(mut n_l1, 0u16, op_upg.view_of(), 1_264u64, false, false, mut dummy)
+        assert n_l1.admin_epoch == 4u64
+
+        // Same zero-epoch rewind via `install_group_checkpoint`:
+        let cp_fx0: Vec<vsr.Effect> = []
+        assert n_l1.install_group_checkpoint(0u16, cp_ep0.view_of(), 10u64, 0u64, 99u64, 1_270u64, mut cp_fx0)
+        assert n_l1.admin_epoch == 0u64 && n_l1.functions.is_empty() && n_l1.config.maxmemory_bytes == 67_108_864u64
+
+        // Boot `--acl-file` capture + zero-epoch rewind restores boot ACL file users cleanly:
+        assert n_acl.acl_reload_file("user default on >filepw ~* +@all\nuser ops on >opspw ~* +@read\n").is_ok()
+        assert n_acl.apply_admin_state(blob_ep4.view_of())
+        assert n_acl.acl_authenticate(b"alice", b"apw") && !n_acl.acl_authenticate(b"ops", b"opspw")
+        assert n_acl.install_disk_snapshot(0u16, cp_ep0.view_of(), 1_275u64)
+        assert n_acl.admin_epoch == 0u64 && n_acl.acl_authenticate(b"ops", b"opspw") && !n_acl.acl_authenticate(b"alice", b"apw")
+
+        // (5c) Gap 3: `restore_group_from_disk` sentinel rewind from epoch=4 -> epoch=1!
+        assert n_l1.apply_admin_state(blob_ep4.view_of())
+        assert n_l1.admin_epoch == 4u64
+        let skey = eng_admin_meta_key()
+        let sval = CompactVal.from_string_bytes(blob_ep1.clone())
+        let svb = sval.approx_bytes()
+        let sh = eng_table_hash(n_l1.stores[0u64], skey.view_of())
+        let _ = n_l1.stores[0u64].table.put(skey, sh, EntryMeta { expire_at_ms: NO_EXPIRE, slot: 0u16, val_type: ValueType.String }, move sval, svb)
+        n_l1.restore_group_from_disk(0u16, 0u64, 0u64, [], 10u64, 0u64, 0u64, 10u64, [], 1_280u64)
+        assert n_l1.admin_epoch == 1u64 && n_l1.admin_override_mask == ADMIN_OVR_MAXMEM && n_l1.functions.is_empty()
+
+        // 6. R6-P1-3 + Gap 4 + R6-P1-2: Full learner checkpoint lifecycle (`cp_reassembly` -> `received_snap_in_flight` ->
+        //    `rx_cluster_complete_received_snap` -> `g0_learner_sync_active` -> `AdminSync` dropped -> 30s timeout ->
+        //    `GroupConfig` clear) AND multi-core `AdminSyncAuthoritative` sync to Core 1 in BOTH learner & lagged-voter paths!
+        assert n_p3_c0.vsr_node.groups[0u64].retired
+        assert n_p3_c0.apply_admin_state(blob_ep4.view_of())
+        assert n_p3_c1.apply_admin_state(blob_ep4.view_of())
+        let st_p3 = rx_r6_make_state(3u16, 0u64, 2u64, move n_p3_c0)
+        st_p3.node.core_id = 0u64
+        st_p3.node.shard_cores = 2u64
+        st_p3.peer_max_admin_epoch = 4u64
+        assert !rx_cluster_is_active_group0_voter(st_p3)
+        // Gap 4: `cp_reassembly.contains(0u16)` alone suppresses AdminSync.
+        st_p3.cp_reassembly.insert(0u16, RxCpReassembly {
+            group_id: 0u16, cp_op: 10u64, cp_view: 0u64, cp_checksum: 1u64, total_chunks: 2u32,
+            total_bytes: 16u64, received_count: 1u32, contiguous_idx: 1u32,
+            received_flags: [true, false], chunks: [[], []], buf: [], updated_ms: 1_300u64,
+        })
+        assert rx_cluster_is_active_group0_voter(st_p3)
+        let _ = st_p3.cp_reassembly.remove(0u16)
+        assert !rx_cluster_is_active_group0_voter(st_p3)
+        // R6-P1-3 WAL learner enqueue (`rx_cluster_install_received_checkpoint`) sets `g0_learner_sync_active`
+        // AND failed `WriteReceivedSnap` (`ok == false`) clears `g0_learner_sync_active` cleanly!
+        st_p3.wal_client.enabled = true
+        let _ = rx_cluster_install_received_checkpoint(
+            mut st_p3, mut poll, opt_ring, -1i32, .None, 0u16, 10u64, 0u64, 77u64, false,
+            cp_ep1.view_of(), 1_305u64, mut fx,
+        )
+        assert st_p3.g0_learner_sync_active && rx_vec_u16_contains(st_p3.received_snap_in_flight.view_of(), 0u16)
+        assert rx_cluster_is_active_group0_voter(st_p3)
+        st_p3.pending_disk_jobs.clear()
+        rx_cluster_complete_received_snap(
+            mut st_p3, mut poll, opt_ring, -1i32, false, 0u16, 10u64, 0u64, 77u64, true, false, .None,
+            [], [], true, .Some("simulated disk err"), 1_308u64, mut fx, mut comp,
+        )
+        assert !st_p3.g0_learner_sync_active && !rx_vec_u16_contains(st_p3.received_snap_in_flight.view_of(), 0u16)
+        st_p3.wal_client.enabled = false
+        st_p3.wal_client.io_failed = false
+        st_p3.wal_io_failed = false
+        // R7-P2-1: `ok == true` with corrupt learner snapshot payload ALSO clears `g0_learner_sync_active`!
+        st_p3.g0_learner_sync_active = true
+        st_p3.g0_learner_sync_since_ms = 1_309u64
+        rx_cluster_complete_received_snap(
+            mut st_p3, mut poll, opt_ring, -1i32, true, 0u16, 10u64, 0u64, 77u64, true, false, .None,
+            [1u8, 2u8, 3u8], [], false, .None, 1_309u64, mut fx, mut comp,
+        )
+        assert !st_p3.g0_learner_sync_active
+        // R6-P1-3 fsync window: `received_snap_in_flight` holding 0u16 suppresses AdminSync.
+        st_p3.received_snap_in_flight.push(0u16)
+        assert rx_cluster_is_active_group0_voter(st_p3)
+        // Complete learner snapshot via REAL `rx_cluster_complete_received_snap` (removes 0 from in_flight, sets g0_learner_sync_active!).
+        rx_cluster_complete_received_snap(
+            mut st_p3, mut poll, opt_ring, -1i32, true, 0u16, 10u64, 0u64, 77u64, true, false, .None,
+            cp_ep1.clone(), [], false, .None, 1_310u64, mut fx, mut comp,
+        )
+        assert st_p3.node.admin_epoch == 1u64 && st_p3.g0_learner_sync_active && rx_cluster_is_active_group0_voter(st_p3)
+        // Incoming `BusFrame.AdminSync(epoch=4)` during `LearnerReady -> GroupConfig` RTT MUST be dropped!
+        let inb_f = rx_inbound_peer_new(401u64, -1i32, true)
+        inb_f.peer_node_id = .Some(1u16)
+        st_p3.inbound_peers.insert(401u64, move inb_f)
+        assert rx_inbound_frame_allowed(st_p3, .Some(401u64))
+        rx_cluster_handle_bus_frames(
+            mut st_p3, mut poll, opt_ring, -1i32, .Some(401u64), .None,
+            [BusFrame.AdminSync { admin_epoch: 4u64, payload: blob_ep4.clone() }],
+            1_320u64, mut fx, mut comp, sw,
+        )
+        assert st_p3.node.admin_epoch == 1u64
+        // Deliver Core 0's `AdminSyncAuthoritative` message to Core 1 via REAL `rx_cluster_drain_inbox` (R6-P1-2)!
+        assert st_p3.extra_core_msgs.len() == 1u64
+        assert st_p3.extra_core_msgs[0u64].0 == 1u64
+        let st_p3_c1 = rx_r6_make_state(3u16, 1u64, 2u64, move n_p3_c1)
+        st_p3_c1.node.core_id = 1u64
+        st_p3_c1.node.shard_cores = 2u64
+        st_p3_c1.wal_client.enabled = true
+        st_p3_c1.pending_disk_jobs.clear()
+        let chs: Vec<std.sync.Channel<RxCoreMsg>> = [
+            std.sync.Channel.new<RxCoreMsg>(16u64),
+            std.sync.Channel.new<RxCoreMsg>(16u64),
+        ]
+        let wakers: Vec<RxWake> = [RxWake.None, RxWake.None]
+        let lua_ch = std.sync.Channel.new<Vec<u8>>(16u64)
+        let msg_auth = std.mem.replace(mut st_p3.extra_core_msgs[0u64].1, RxCoreMsg.Empty)
+        fx.clear()
+        assert std.sync.Channel.try_send(chs.view_linear()[1u64], move msg_auth).is_ok()
+        let rqs: Vec<std.VecDeque<RxCoreMsg>> = [std.VecDeque.new<RxCoreMsg>(), std.VecDeque.new<RxCoreMsg>()]
+        let ibuf: Vec<RxCoreMsg> = []
+        rx_cluster_drain_inbox(
+            mut st_p3_c1, mut poll, opt_ring, -1i32, chs, wakers,
+            lua_ch, mut rqs, mut ibuf, 1_325u64, mut fx, mut comp, sw,
+        )
+        assert st_p3_c1.node.admin_epoch == 1u64 && st_p3_c1.node.functions.is_empty()
+        assert st_p3_c1.node.cluster_version == SOLEN_CLUSTER_VERSION_MIN
+        // R8-P2-1 #3: `.Some(raw)` on Core 1 with `wal_client.enabled == true` MUST NOT write `core-1/admin-state.bin`!
+        assert st_p3_c1.pending_disk_jobs.is_empty()
+
+        // R8-P1-1: Rolling-upgrade `BusFrame.AdminSync` arriving on Core 1 MUST be dropped (no apply,
+        // no `core-1/admin-state.bin`, no `AdminSyncBlob` forwarded to Core 0)!
+        let inb_c1 = rx_inbound_peer_new(501u64, -1i32, true)
+        inb_c1.peer_node_id = .Some(1u16)
+        st_p3_c1.inbound_peers.insert(501u64, move inb_c1)
+        assert rx_inbound_frame_allowed(st_p3_c1, .Some(501u64))
+        st_p3_c1.extra_core_msgs.clear()
+        st_p3_c1.pending_disk_jobs.clear()
+        rx_cluster_handle_bus_frames(
+            mut st_p3_c1, mut poll, opt_ring, -1i32, .Some(501u64), .None,
+            [BusFrame.AdminSync { admin_epoch: 4u64, payload: blob_ep4.clone() }],
+            1_326u64, mut fx, mut comp, sw,
+        )
+        assert st_p3_c1.node.admin_epoch == 1u64
+        assert st_p3_c1.pending_disk_jobs.is_empty() && st_p3_c1.extra_core_msgs.is_empty()
+        let _ = st_p3_c1.inbound_peers.remove(501u64)
+
+        // R8-P1-1 (Core 0 inbox): Core 0 ignores any inbound `RxCoreMsg.AdminSyncBlob`!
+        fx.clear()
+        assert std.sync.Channel.try_send(chs.view_linear()[0u64], RxCoreMsg.AdminSyncBlob { payload: blob_ep4.clone() }).is_ok()
+        rx_cluster_drain_inbox(
+            mut st_p3, mut poll, opt_ring, -1i32, chs, wakers,
+            lua_ch, mut rqs, mut ibuf, 1_327u64, mut fx, mut comp, sw,
+        )
+        assert st_p3.node.admin_epoch == 1u64
+
+        // Timeout check: stays active at +1s, clears at +31s so an aborted swap never permanently blocks AdminSync.
+        rx_cluster_gossip_tick(mut st_p3, mut poll, opt_ring, 2_310u64)
+        assert st_p3.g0_learner_sync_active
+        rx_cluster_gossip_tick(mut st_p3, mut poll, opt_ring, 32_310u64)
+        assert !st_p3.g0_learner_sync_active && !rx_cluster_is_active_group0_voter(st_p3)
+
+        // R8-P1-2 + R9-P2-2: Reboot between `LearnerReady` and `GroupConfig` (`wal_enabled && core_id == 0 && !has_boot_admin_file && retired && cp_op > 0`)
+        // re-arms `g0_learner_sync_active` so stale peers cannot re-inject `AdminSync` before `GroupConfig` arrives!
+        st_p3.g0_learner_sync_active = false
+        rx_cluster_init_boot_learner_sync(mut st_p3, false, false, 32_315u64)
+        assert !st_p3.g0_learner_sync_active
+        st_p3.core_id = 1u64
+        rx_cluster_init_boot_learner_sync(mut st_p3, true, false, 32_315u64)
+        assert !st_p3.g0_learner_sync_active
+        st_p3.core_id = 0u64
+        rx_cluster_init_boot_learner_sync(mut st_p3, true, true, 32_315u64)
+        assert !st_p3.g0_learner_sync_active
+        let saved_cp_op = st_p3.node.vsr_node.groups[0u64].checkpoint_op
+        st_p3.node.vsr_node.groups[0u64].checkpoint_op = 0u64
+        rx_cluster_init_boot_learner_sync(mut st_p3, true, false, 32_315u64)
+        assert !st_p3.g0_learner_sync_active
+        st_p3.node.vsr_node.groups[0u64].checkpoint_op = saved_cp_op
+        rx_cluster_init_boot_learner_sync(mut st_p3, true, false, 32_315u64)
+        assert st_p3.g0_learner_sync_active && rx_cluster_is_active_group0_voter(st_p3)
+        let inb_f2 = rx_inbound_peer_new(405u64, -1i32, true)
+        inb_f2.peer_node_id = .Some(1u16)
+        st_p3.inbound_peers.insert(405u64, move inb_f2)
+        assert rx_inbound_frame_allowed(st_p3, .Some(405u64))
+        rx_cluster_handle_bus_frames(
+            mut st_p3, mut poll, opt_ring, -1i32, .Some(405u64), .None,
+            [BusFrame.AdminSync { admin_epoch: 4u64, payload: blob_ep4.clone() }],
+            32_316u64, mut fx, mut comp, sw,
+        )
+        assert st_p3.node.admin_epoch == 1u64
+
+        // R8-P2-1 #4: Non-Group-0 Core 0 receiving `BusFrame.AdminSync` emits BOTH `PeerMaxAdminEpoch` & `AdminSyncBlob` to Core 1!
+        st_p3.g0_learner_sync_active = false
+        st_p3.peer_max_admin_epoch = 0u64
+        st_p3.extra_core_msgs.clear()
+        assert rx_inbound_frame_allowed(st_p3, .Some(405u64))
+        rx_cluster_handle_bus_frames(
+            mut st_p3, mut poll, opt_ring, -1i32, .Some(405u64), .None,
+            [BusFrame.AdminSync { admin_epoch: 4u64, payload: blob_ep4.clone() }],
+            32_318u64, mut fx, mut comp, sw,
+        )
+        assert st_p3.node.admin_epoch == 4u64 && st_p3.peer_max_admin_epoch == 4u64
+        assert st_p3.extra_core_msgs.len() == 2u64
+        assert st_p3.extra_core_msgs[0u64].1 is .PeerMaxAdminEpoch { epoch: 4u64 }
+        assert st_p3.extra_core_msgs[1u64].1 is .AdminSyncBlob { .. }
+        st_p3.extra_core_msgs.clear()
+
+        // GroupConfig un-retiring Group 0 clears `g0_learner_sync_active` while keeping Pod 3 an active voter!
+        st_p3.g0_learner_sync_active = true
+        st_p3.g0_learner_sync_since_ms = 32_320u64
+        rx_cluster_handle_bus_frames(
+            mut st_p3, mut poll, opt_ring, -1i32, .Some(405u64), .None,
+            [BusFrame.GroupConfig { group_id: 0u16, config_epoch: 1u64, view: 0u64, commit_op: 10u64, cp_checksum: 77u64, voters: [0u16, 1u16, 3u16] }],
+            32_330u64, mut fx, mut comp, sw,
+        )
+        assert !st_p3.node.vsr_node.groups[0u64].retired
+        assert !st_p3.g0_learner_sync_active
+        assert rx_cluster_is_active_group0_voter(st_p3)
+        let _ = st_p3.inbound_peers.remove(405u64)
+        let _ = st_p3.inbound_peers.remove(401u64)
+
+        // R6-P1-2 + R7-P0-1 + R7-P1-1 + R8-P2-1 #2: active lagged `.Normal` voter path installing Group 0
+        // epoch-0 checkpoint with `st_p3.peer_max_admin_epoch == 0` BEFORE rewind proves `pre_admin_ep` (4)
+        // alone captures & broadcasts `AdminSyncAuthoritative { payload: .None, peer_max_admin_epoch: 4 }`!
+        st_p3.extra_core_msgs.clear()
+        st_p3.peer_max_admin_epoch = 0u64
+        st_p3.node.out_admin_ops.push(op_mm.clone())
+        st_p3.node.vsr_node.groups[0u64].commit_op = 0u64
+        st_p3.node.vsr_node.groups[0u64].checkpoint_op = 0u64
+        rx_cluster_complete_received_snap(
+            mut st_p3, mut poll, opt_ring, -1i32, true, 0u16, 15u64, 0u64, 88u64, false, false, .None,
+            cp_ep0.clone(), [], false, .None, 32_340u64, mut fx, mut comp,
+        )
+        assert st_p3.node.admin_epoch == 0u64 && st_p3.peer_max_admin_epoch == 4u64
+        assert st_p3.node.drain_replicated_admin_ops().is_empty()
+        assert st_p3.extra_core_msgs.len() == 1u64
+        let msg_none = std.mem.replace(mut st_p3.extra_core_msgs[0u64].1, RxCoreMsg.Empty)
+        assert msg_none is .AdminSyncAuthoritative { payload: .None, peer_max_admin_epoch: 4u64 }
+        // Reset Core 1 `peer_max_admin_epoch = 0` first to prove `AdminSyncAuthoritative` itself restores the fence!
+        st_p3_c1.peer_max_admin_epoch = 0u64
+        st_p3_c1.wal_client.enabled = true
+        st_p3_c1.pending_disk_jobs.clear()
+        fx.clear()
+        assert std.sync.Channel.try_send(chs.view_linear()[1u64], move msg_none).is_ok()
+        rx_cluster_drain_inbox(
+            mut st_p3_c1, mut poll, opt_ring, -1i32, chs, wakers,
+            lua_ch, mut rqs, mut ibuf, 32_345u64, mut fx, mut comp, sw,
+        )
+        assert st_p3_c1.node.admin_epoch == 0u64 && st_p3_c1.node.admin_override_mask == 0u32
+        assert st_p3_c1.peer_max_admin_epoch == 4u64
+        assert rx_cluster_admin_state_recovering(st_p3_c1)
+        assert st_p3_c1.pending_disk_jobs.is_empty()
+        let c1_fp = rx_cluster_client_new(-1i32, 202u64, 32_346u64)
+        c1_fp.read_buf.push_bytes(b"*2\r\n$3\r\nGET\r\n$6\r\nsecret\r\n")
+        assert rx_cluster_ingest_read_buf(mut st_p3_c1, mut poll, opt_ring, -1i32, mut c1_fp, 32_346u64, mut scmds, mut sargs, mut fx)
+        assert std.bytes.eq(c1_fp.write_buf.view_of(), b"-LOADING Admin state recovering\r\n")
+
+        // R7-P1-1 + R7-P0-1 + R8-P2-1 #4: Core 1 receiving `AdminSyncBlob` then `AdminOp` separately each raises `peer_max_admin_epoch`!
+        st_p3_c1.peer_max_admin_epoch = 0u64
+        fx.clear()
+        assert std.sync.Channel.try_send(chs.view_linear()[1u64], RxCoreMsg.AdminSyncBlob { payload: blob_ep1.clone() }).is_ok()
+        rx_cluster_drain_inbox(
+            mut st_p3_c1, mut poll, opt_ring, -1i32, chs, wakers,
+            lua_ch, mut rqs, mut ibuf, 32_347u64, mut fx, mut comp, sw,
+        )
+        assert st_p3_c1.node.admin_epoch == 1u64 && st_p3_c1.peer_max_admin_epoch == 1u64
+        assert st_p3_c1.pending_disk_jobs.is_empty()
+        fx.clear()
+        assert std.sync.Channel.try_send(chs.view_linear()[1u64], RxCoreMsg.AdminOp { payload: op_fn.clone() }).is_ok()
+        rx_cluster_drain_inbox(
+            mut st_p3_c1, mut poll, opt_ring, -1i32, chs, wakers,
+            lua_ch, mut rqs, mut ibuf, 32_348u64, mut fx, mut comp, sw,
+        )
+        assert st_p3_c1.node.admin_epoch == 2u64 && st_p3_c1.peer_max_admin_epoch == 2u64
+        assert st_p3_c1.pending_disk_jobs.is_empty()
+
+        // R7-P0-1: Core 0 receiving `StatusReply { max_admin_epoch: 7 }` emits `PeerMaxAdminEpoch { epoch: 7 }` to Core 1!
+        st_p3.extra_core_msgs.clear()
+        let inb_sr = rx_inbound_peer_new(402u64, -1i32, true)
+        inb_sr.peer_node_id = .Some(1u16)
+        st_p3.inbound_peers.insert(402u64, move inb_sr)
+        rx_cluster_handle_bus_frames(
+            mut st_p3, mut poll, opt_ring, -1i32, .Some(402u64), .None,
+            [BusFrame.StatusReply { probe_id: 1u64, max_commit_op: 0u64, recovering_groups: 0u32, max_admin_epoch: 7u64, group_commit_ops: [] }],
+            32_350u64, mut fx, mut comp, sw,
+        )
+        let _ = st_p3.inbound_peers.remove(402u64)
+        assert st_p3.peer_max_admin_epoch == 7u64 && st_p3.extra_core_msgs.len() == 1u64
+        let msg_pme = std.mem.replace(mut st_p3.extra_core_msgs[0u64].1, RxCoreMsg.Empty)
+        assert msg_pme is .PeerMaxAdminEpoch { epoch: 7u64 }
+        assert std.sync.Channel.try_send(chs.view_linear()[1u64], move msg_pme).is_ok()
+        rx_cluster_drain_inbox(
+            mut st_p3_c1, mut poll, opt_ring, -1i32, chs, wakers,
+            lua_ch, mut rqs, mut ibuf, 32_352u64, mut fx, mut comp, sw,
+        )
+        assert st_p3_c1.peer_max_admin_epoch == 7u64 && rx_cluster_admin_state_recovering(st_p3_c1)
+
+        for w in move wakers {
+            rx_wake_release(move w)
+        }
+        for ch in move chs {
+            std.sync.Channel.release(move ch)
+        }
+        std.sync.Channel.release(move lua_ch)
+        rx_r6_free_state(move st_p3_c1)
+        rx_r6_free_state(move st_p3)
+        rx_r6_free_state(move st)
+        std.sys.Poll.close(mut poll) ?? ()
+    }
+}
+
+test "reactor_r7_cow_and_v3_g0_snapshot_admin_meta_point_in_time" {
+    provide { std.sys.Host, OpenSslTls } {
+        let peers3: Vec<PeerSpec> = [
+            PeerSpec { node_id: 0u16, host: "127.0.0.1", client_port: 17220u16, cluster_port: 18220u16 },
+            PeerSpec { node_id: 1u16, host: "127.0.0.1", client_port: 17221u16, cluster_port: 18221u16 },
+            PeerSpec { node_id: 2u16, host: "127.0.0.1", client_port: 17222u16, cluster_port: 18222u16 },
+        ]
+        let dummy = std.bytes.Bytes.new()
+        let fn_code = "#!lua name=mylib\nredis.register_function('f1', function() return 42 end)"
+        let fn_args: Vec<Vec<u8>> = [[0u8], std.bytes.of_str("mylib"), std.bytes.of_str(fn_code)]
+        let op_fn = eng_ext_encode_admin_cmd(ENG_ADMIN_FUNC_LOAD, fn_args.view_of())
+        let acl_args: Vec<Vec<u8>> = [std.bytes.of_str("alice"), std.bytes.of_str("on"), std.bytes.of_str(">apw"), std.bytes.of_str("+get")]
+        let op_acl = eng_ext_encode_admin_cmd(ENG_ADMIN_ACL_SETUSER, acl_args.view_of())
+        let empty_u: Vec<Vec<u8>> = []
+        let op_upg = eng_ext_encode_admin_cmd(ENG_ADMIN_UPGRADE_FINALIZE, empty_u.view_of())
+
+        // 1. Incremental CoW v3 snapshot (`rx_snap_mgr_tick`) captures Group 0 admin state AT SNAPSHOT START
+        //    even when a post-start admin mutation (`CLUSTER UPGRADE FINALIZE`) commits mid-snapshot!
+        let dir1 = "/tmp/solen-r7-cow-g0-${std.sys.Process.pid()}"
+        if (try std.sys.Fs.remove_tree(dir1)) is .Err(_) {}
+        let n1 = SolenNode.new(ServerConfig {
+            node_id: 0u16, role: NodeRole.Cluster, num_groups: 1u16, replication_factor: 3u8,
+            peers: peers3.clone(), durability: DurabilityMode.QuorumDurable,
+        })?
+        eng_apply_replicated_op(mut n1, 0u16, op_fn.view_of(), 1_000u64, false, false, mut dummy)
+        eng_apply_replicated_op(mut n1, 0u16, op_acl.view_of(), 1_010u64, false, false, mut dummy)
+        assert n1.admin_epoch == 2u64
+        n1.vsr_node.groups[0u64].commit_op = 2u64
+        n1.vsr_node.groups[0u64].op = 2u64
+        let wal1 = WalStore.open(dir1, 0u16, DurabilityMode.QuorumDurable, 1u16)?
+        let wc1 = rx_wal_client_from_store(wal1, n1, 1_020u64)
+        let mgr = rx_snap_mgr_new()
+        let jobs: Vec<RxDiskJob> = []
+        rx_snap_mgr_enqueue(mut mgr, 0u16, false, false)
+        // Tick 1: starts CoW snapshot (writes point-in-time admin_epoch=2) and runs phase 0.
+        rx_snap_mgr_tick(mut mgr, mut wc1, mut n1, mut jobs, 1_020u64)
+        assert mgr.active.is_some()
+        // Mutate admin state MID-SNAPSHOT (epoch 2 -> 3, cluster_version 1 -> 2)!
+        eng_apply_replicated_op(mut n1, 0u16, op_upg.view_of(), 1_025u64, false, false, mut dummy)
+        assert n1.admin_epoch == 3u64 && n1.cluster_version == 2u32
+        // Finish phases 1 & 2 to produce `RxDiskJob.CommitSnap`.
+        for ti in 0u64..8u64 {
+            if !jobs.is_empty() {
+                break
+            }
+            rx_snap_mgr_tick(mut mgr, mut wc1, mut n1, mut jobs, 1_030u64 + ti)
+        }
+        assert jobs.len() == 1u64
+        let j0 = jobs.pop()?
+        match move j0 {
+            RxDiskJob.CommitSnap { tmp_path, final_path, .. } => {
+                std.sys.Fs.rename(tmp_path, final_path)?
+            },
+            _ => assert false,
+        }
+        wal1.close()
+
+        let n1_rec = SolenNode.new(ServerConfig {
+            node_id: 0u16, role: NodeRole.Cluster, num_groups: 1u16, replication_factor: 3u8,
+            peers: peers3.clone(), durability: DurabilityMode.QuorumDurable,
+        })?
+        let wal1_rec = WalStore.open(dir1, 0u16, DurabilityMode.QuorumDurable, 1u16)?
+        let _ = wal1_rec.recover_into_node_detailed(mut n1_rec, 1_100u64)?
+        assert n1_rec.admin_epoch == 2u64
+        assert n1_rec.acl_authenticate(b"alice", b"apw")
+        assert n1_rec.functions.len() == 1u64
+        assert n1_rec.cluster_version == SOLEN_CLUSTER_VERSION_MIN
+        wal1_rec.close()
+        if (try std.sys.Fs.remove_tree(dir1)) is .Err(_) {}
+
+        // 2. Direct `wal_persist_group_snapshot` also embeds Group 0 admin state cleanly!
+        let dir2 = "/tmp/solen-r7-v3-g0-${std.sys.Process.pid()}"
+        if (try std.sys.Fs.remove_tree(dir2)) is .Err(_) {}
+        let n2 = SolenNode.new(ServerConfig {
+            node_id: 0u16, role: NodeRole.Cluster, num_groups: 1u16, replication_factor: 3u8,
+            peers: peers3.clone(), durability: DurabilityMode.QuorumDurable,
+        })?
+        eng_apply_replicated_op(mut n2, 0u16, op_fn.view_of(), 2_000u64, false, false, mut dummy)
+        eng_apply_replicated_op(mut n2, 0u16, op_acl.view_of(), 2_010u64, false, false, mut dummy)
+        n2.vsr_node.groups[0u64].commit_op = 2u64
+        n2.vsr_node.groups[0u64].op = 2u64
+        let wal2 = WalStore.open(dir2, 0u16, DurabilityMode.QuorumDurable, 1u16)?
+        wal_persist_group_snapshot(mut wal2, mut n2, 0u16, 2_020u64)?
+        wal2.close()
+
+        let n2_rec = SolenNode.new(ServerConfig {
+            node_id: 0u16, role: NodeRole.Cluster, num_groups: 1u16, replication_factor: 3u8,
+            peers: peers3.clone(), durability: DurabilityMode.QuorumDurable,
+        })?
+        let wal2_rec = WalStore.open(dir2, 0u16, DurabilityMode.QuorumDurable, 1u16)?
+        let _ = wal2_rec.recover_into_node_detailed(mut n2_rec, 2_100u64)?
+        assert n2_rec.admin_epoch == 2u64
+        assert n2_rec.acl_authenticate(b"alice", b"apw")
+        assert n2_rec.functions.len() == 1u64
+        wal2_rec.close()
+        if (try std.sys.Fs.remove_tree(dir2)) is .Err(_) {}
+
+        // 3. R7-P1-2: `WalStore.persist_received_snapshot_bg` for Group 0 unlinks stale `<wal_dir>/admin-state.bin`
+        //    so a crash between `LearnerReady` and `GroupConfig` cannot reload stale ahead-of-checkpoint admin state!
+        //    Meanwhile `group_id == 1` preserves `admin-state.bin` intact!
+        let dir3 = "/tmp/solen-r7-p1-2-unlink-${std.sys.Process.pid()}"
+        if (try std.sys.Fs.remove_tree(dir3)) is .Err(_) {}
+        let n3_p = SolenNode.new(ServerConfig {
+            node_id: 0u16, role: NodeRole.Cluster, num_groups: 2u16, replication_factor: 3u8,
+            peers: peers3.clone(), durability: DurabilityMode.QuorumDurable,
+        })?
+        let mm_args3: Vec<Vec<u8>> = [std.bytes.of_str("maxmemory"), std.bytes.of_str("104857600")]
+        let op_mm3 = eng_ext_encode_admin_cmd(ENG_ADMIN_CONFIG_SET, mm_args3.view_of())
+        eng_apply_replicated_op(mut n3_p, 0u16, op_mm3.view_of(), 3_000u64, false, false, mut dummy)
+        let cp3_ep1 = n3_p.encode_group_checkpoint(0u16, 3_000u64)
+        let cp3_g1 = n3_p.encode_group_checkpoint(1u16, 3_000u64)
+        eng_apply_replicated_op(mut n3_p, 0u16, op_fn.view_of(), 3_010u64, false, false, mut dummy)
+        let blob3_ep2 = n3_p.encode_admin_state()
+
+        let wal3 = WalStore.open(dir3, 2u16, DurabilityMode.QuorumDurable, 2u16)?
+        assert wal_persist_admin_state(wal3.wal_dir, blob3_ep2.view_of()).is_ok()
+        assert wal_load_admin_state(wal3.wal_dir).is_some()
+        let sw3 = wal_sync_watch_new()
+        defer wal_sync_watch_release(move sw3)
+        let ms3a = wal_capture_meta_snapshot(n3_p)
+        // Group 1 received snapshot MUST NOT delete `admin-state.bin`.
+        assert wal3.persist_received_snapshot_bg(1u16, 5u64, 0u64, 11u64, true, cp3_g1.view_of(), ms3a, [], sw3)?
+        assert wal_load_admin_state(wal3.wal_dir).is_some()
+        // Group 0 received snapshot MUST unlink stale `admin-state.bin` atomically with `snap-g0.bin`.
+        let ms3b = wal_capture_meta_snapshot(n3_p)
+        assert wal3.persist_received_snapshot_bg(0u16, 10u64, 0u64, 22u64, true, cp3_ep1.view_of(), ms3b, [], sw3)?
+        assert wal_load_admin_state(wal3.wal_dir).is_none()
+
+        // R9-P2-2: `wal_remove_ignore_missing` ignores ENOENT but propagates real I/O errors (non-empty dir)!
+        wal_remove_ignore_missing(wal_admin_state_path(wal3.wal_dir))?
+        let dir_as_file = wal_admin_state_path(wal3.wal_dir)
+        std.sys.Fs.make_dir_all(dir_as_file)?
+        std.sys.Fs.write("${dir_as_file}/child", b"x")?
+        assert (try wal_remove_ignore_missing(dir_as_file)).is_err()
+        std.sys.Fs.remove_tree(dir_as_file)?
+        wal3.close()
+
+        // R9-P1-1: Real `--join` boot recovery sequence (`join_cluster = true`, all owned groups retired):
+        // (a) Learner crash between `LearnerReady` and `GroupConfig` (`has_boot_admin_file == false`):
+        //     `rx_sanitize_retired_join_node` preserves Group 0 `checkpoint_op == 10` & `stores[0]` while
+        //     wiping Group 1, and `rx_cluster_init_boot_learner_sync` arms `g0_learner_sync_active == true`!
+        let peers4_j: Vec<PeerSpec> = [
+            PeerSpec { node_id: 0u16, host: "127.0.0.1", client_port: 17230u16, cluster_port: 18230u16 },
+            PeerSpec { node_id: 1u16, host: "127.0.0.1", client_port: 17231u16, cluster_port: 18231u16 },
+            PeerSpec { node_id: 2u16, host: "127.0.0.1", client_port: 17232u16, cluster_port: 18232u16 },
+            PeerSpec { node_id: 3u16, host: "127.0.0.1", client_port: 17233u16, cluster_port: 18233u16 },
+        ]
+        let n_join = SolenNode.new(ServerConfig {
+            node_id: 3u16, role: NodeRole.Cluster, num_groups: 2u16, replication_factor: 3u8,
+            peers: peers4_j, durability: DurabilityMode.QuorumDurable, join_cluster: true,
+        })?
+        let wal3_re = WalStore.open(dir3, 2u16, DurabilityMode.QuorumDurable, 2u16)?
+        let _ = wal3_re.recover_into_node_detailed(mut n_join, 3_100u64)?
+        assert n_join.vsr_node.groups[0u64].retired && n_join.vsr_node.groups[0u64].checkpoint_op == 10u64
+        assert n_join.vsr_node.groups[1u64].retired && n_join.vsr_node.groups[1u64].checkpoint_op == 5u64
+        let has_adm = wal_load_admin_state(wal3_re.wal_dir).is_some()
+        assert !has_adm
+        let pres_g0 = rx_is_boot_g0_learner_sync(n_join, wal3_re.enabled, 0u64, has_adm)
+        assert pres_g0
+        rx_sanitize_retired_join_node(mut n_join, pres_g0)
+        assert n_join.vsr_node.groups[0u64].checkpoint_op == 10u64 && n_join.admin_epoch == 1u64
+        assert n_join.vsr_node.groups[1u64].checkpoint_op == 0u64
+        let poll_j = std.sys.Poll.open()?
+        let opt_ring_j: Option<std.sys.Uring> = .None
+        defer rx_close_opt_uring(move opt_ring_j)
+        let st_j = rx_r6_make_state(3u16, 0u64, 1u64, move n_join)
+        rx_cluster_init_boot_learner_sync(mut st_j, true, has_adm, 3_100u64)
+        assert st_j.g0_learner_sync_active && rx_cluster_is_active_group0_voter(st_j)
+        // Incoming stale `BusFrame.AdminSync(epoch=2)` on reboot is dropped!
+        let inb_j = rx_inbound_peer_new(601u64, -1i32, true)
+        inb_j.peer_node_id = .Some(1u16)
+        st_j.inbound_peers.insert(601u64, move inb_j)
+        assert rx_inbound_frame_allowed(st_j, .Some(601u64))
+        let fx_j: Vec<vsr.Effect> = []
+        let comp_j: Vec<CompletedReply> = []
+        rx_cluster_handle_bus_frames(
+            mut st_j, mut poll_j, opt_ring_j, -1i32, .Some(601u64), .None,
+            [BusFrame.AdminSync { admin_epoch: 2u64, payload: blob3_ep2.clone() }],
+            3_105u64, mut fx_j, mut comp_j, sw3,
+        )
+        assert st_j.node.admin_epoch == 1u64
+        let _ = st_j.inbound_peers.remove(601u64)
+        // (b) Retired ex-voter with `admin-state.bin` present (`has_boot_admin_file == true`):
+        //     `preserve_g0_learner == false` -> `rx_sanitize_retired_join_node` DOES wipe Group 0!
+        assert !rx_is_boot_g0_learner_sync(st_j.node, true, 0u64, true)
+        rx_sanitize_retired_join_node(mut st_j.node, false)
+        assert st_j.node.vsr_node.groups[0u64].checkpoint_op == 0u64
+        rx_r6_free_state(move st_j)
+        std.sys.Poll.close(mut poll_j) ?? ()
+        wal3_re.close()
+        if (try std.sys.Fs.remove_tree(dir3)) is .Err(_) {}
+    }
+}

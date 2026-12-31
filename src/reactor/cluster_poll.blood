@@ -129,11 +129,24 @@ priv fn rx_run_cluster_poll(
             return 1u8
         },
     }
+    let has_boot_admin_file: bool = false
     if wal.enabled {
-        if wal_load_admin_state(wal.wal_dir) is .Some(admin_blob) {
-            let _ = node.apply_admin_state(admin_blob.view_of())
+        let is_g0_voter = !node.vsr_node.groups.is_empty()
+            && !node.vsr_node.groups[0u64].retired
+            && !node.placement.groups.is_empty()
+            && rx_vec_contains_u16(node.placement.groups[0u64].voters.view_of(), cfg.node_id)
+        if !is_g0_voter {
+            if wal_load_admin_state(wal.wal_dir) is .Some(admin_blob) {
+                has_boot_admin_file = true
+                let _ = node.apply_admin_state(admin_blob.view_of())
+            }
         }
     }
+    let preserve_g0_learner = rx_is_boot_g0_learner_sync(node, wal.enabled, 0u64, has_boot_admin_file)
+    if wal.enabled && cfg.join_cluster {
+        rx_sanitize_retired_join_node(mut node, preserve_g0_learner)
+    }
+    node.clear_boot_admin_dirty()
     for qi in 0u64..final_report.quarantined_files.len() {
         std.sys.Stdio.eprintln("solen: WARNING quarantined corrupt storage file '${final_report.quarantined_files[qi]}'")
     }
@@ -200,9 +213,6 @@ priv fn rx_run_cluster_poll(
             return 1u8
         },
     }
-    if wal.enabled && cfg.join_cluster {
-        rx_sanitize_retired_join_node(mut node)
-    }
     let boot_fx: Vec<vsr.Effect> = []
     for ni in 0u64..final_report.needs_recovery_groups.len() {
         let rgid = final_report.needs_recovery_groups[ni]
@@ -257,7 +267,7 @@ priv fn rx_run_cluster_poll(
     let disk_done_ch = std.sync.Channel.new<RxDiskDone>(256u64)
     let dns_req_ch = std.sync.Channel.new<RxDnsReq>(64u64)
     let dns_res_ch = std.sync.Channel.new<RxDnsRes>(64u64)
-    let disk_free_bytes = Shared.new_atomic(0u64)
+    let disk_free_bytes = Shared.new_atomic(std.u64.MAX)
     let sig_watcher = rx_open_signals()
     defer rx_close_signal_opt(move sig_watcher)
     rx_register_signal_fd(mut poll, sig_watcher)
@@ -303,6 +313,12 @@ priv fn rx_run_cluster_poll(
 
     let last_tick_ms = init_ms
     let last_cgroup_ms: u64 = init_ms
+    let accept_paused: bool = false
+    let accept_resume_at_ms: u64 = 0u64
+    let cluster_accept_paused: bool = false
+    let cluster_accept_resume_at_ms: u64 = 0u64
+    let metrics_accept_paused: bool = false
+    let metrics_accept_resume_at_ms: u64 = 0u64
     let cg_tracker = RxCgroupTrimTracker { limit: limits.cgroup_memory_limit_bytes }
     let n_groups = node.vsr_node.groups.len()
     let init_snap_ops: Vec<u64> = Vec.with_capacity<u64>(n_groups)
@@ -404,6 +420,7 @@ priv fn rx_run_cluster_poll(
         last_leader_rebalance_ms: 0u64,
         last_gossip_ms: 0u64,
     }
+    rx_cluster_init_boot_learner_sync(mut st, st.wal_client.enabled, has_boot_admin_file, init_ms)
 
     // Initiate lazy non-blocking outbound connections to all configured peers.
     let init_pids = st.peers.keys()
@@ -557,7 +574,7 @@ priv fn rx_run_cluster_poll(
                 }
             } else if tok == RX_TOK_METRICS_LISTEN {
                 if !st.draining {
-                    rx_metrics_poll_accept(
+                    if rx_metrics_poll_accept(
                         mut poll,
                         metrics_listen_raw,
                         mut st.metrics_conns,
@@ -573,7 +590,11 @@ priv fn rx_run_cluster_poll(
                         cg_tracker.working_set,
                         st.limits.cgroup_memory_limit_bytes,
                         now_ms,
-                    )
+                    ) {
+                        std.sys.Poll.deregister(mut poll, metrics_listen_raw) ?? ()
+                        metrics_accept_paused = true
+                        metrics_accept_resume_at_ms = now_ms + RX_ACCEPT_BACKOFF_MS
+                    }
                 }
             } else if (tok & RX_TOK_MASK) == RX_TOK_METRICS_CONN {
                 let mid = tok & RX_TOK_ID_MASK
@@ -596,8 +617,19 @@ priv fn rx_run_cluster_poll(
                 )
             } else if tok == RX_TOK_CLIENT_LISTEN {
                 if !st.draining {
-                    loop {
-                        let .Some(cfd) = rx_accept_one(client_listen_raw) else { break }
+                    let accepted: u64 = 0u64
+                    while accepted < RX_MAX_ACCEPTS_PER_TICK {
+                        let cfd: i32 = match rx_accept_one(client_listen_raw) {
+                            .Accepted { fd } => fd,
+                            .WouldBlock => break,
+                            .Exhausted => {
+                                std.sys.Poll.deregister(mut poll, client_listen_raw) ?? ()
+                                accept_paused = true
+                                accept_resume_at_ms = now_ms + RX_ACCEPT_BACKOFF_MS
+                                break
+                            },
+                        }
+                        accepted += 1u64
                         if st.clients.len() >= st.limits.maxclients {
                             rx_reject_maxclients_fd(cfd)
                             continue
@@ -631,8 +663,19 @@ priv fn rx_run_cluster_poll(
                     }
                 }
             } else if tok == RX_TOK_CLUSTER_LISTEN {
-                loop {
-                    let .Some(pfd) = rx_accept_one(cluster_listen_raw) else { break }
+                let p_accepted: u64 = 0u64
+                while p_accepted < RX_MAX_ACCEPTS_PER_TICK {
+                    let pfd: i32 = match rx_accept_one(cluster_listen_raw) {
+                        .Accepted { fd } => fd,
+                        .WouldBlock => break,
+                        .Exhausted => {
+                            std.sys.Poll.deregister(mut poll, cluster_listen_raw) ?? ()
+                            cluster_accept_paused = true
+                            cluster_accept_resume_at_ms = now_ms + RX_ACCEPT_BACKOFF_MS
+                            break
+                        },
+                    }
+                    p_accepted += 1u64
                     if st.inbound_peers.len() >= RX_MAX_INBOUND_PEERS {
                         rx_close_fd(pfd)
                         continue
@@ -1294,6 +1337,22 @@ priv fn rx_run_cluster_poll(
 
             rx_cluster_flush_all_peers(mut st, mut poll, opt_tune_ring, client_listen_raw, now_ms, mut vsr_effects)
 
+            if !st.draining && accept_paused && now_ms >= accept_resume_at_ms {
+                if rx_watch_fd(mut poll, client_listen_raw, RX_TOK_CLIENT_LISTEN, std.sys.Interest.of(.Readable)) {
+                    accept_paused = false
+                }
+            }
+            if cluster_accept_paused && now_ms >= cluster_accept_resume_at_ms {
+                if rx_watch_fd(mut poll, cluster_listen_raw, RX_TOK_CLUSTER_LISTEN, std.sys.Interest.of(.Readable)) {
+                    cluster_accept_paused = false
+                }
+            }
+            if !st.draining && metrics_listen_raw >= 0i32 && metrics_accept_paused && now_ms >= metrics_accept_resume_at_ms {
+                if rx_watch_fd(mut poll, metrics_listen_raw, RX_TOK_METRICS_LISTEN, std.sys.Interest.of(.Readable)) {
+                    metrics_accept_paused = false
+                }
+            }
+
             if !st.draining && rx_poll_signal(sig_watcher) {
                 rx_cluster_start_drain(
                     mut st,
@@ -1316,9 +1375,8 @@ priv fn rx_run_cluster_poll(
         }
 
         if st.draining {
-            let pending_work: u64 = st.local_vsr_waiters.len()
+            let pending_work: u64 = rx_cluster_count_active_waiters(st)
                 + st.local_proxy_waiters.len()
-                + st.remote_proxy_waiters.len()
                 + st.s3_pending_explicit.len()
                 + st.rdb_waiters.len()
                 + st.save_waiters.len()
@@ -1327,7 +1385,7 @@ priv fn rx_run_cluster_poll(
             for ci in 0u64..cids.len() {
                 if st.clients.get_view(cids[ci]) is .Some(cv) {
                     pending_work += rx_cluster_client_pending_write(cv)
-                    if !cv.pending_slots.is_empty() {
+                    if !cv.is_blocked && !cv.pending_slots.is_empty() {
                         pending_work += 1u64
                     }
                 }
@@ -1533,6 +1591,7 @@ priv fn rx_cluster_drain_inbox(
                         req.part_idx,
                         req.resp3,
                         req.force_proxy,
+                        req.acl_user,
                         req.cmd,
                         now_ms,
                         mut vsr_effects,
@@ -1607,22 +1666,37 @@ priv fn rx_cluster_drain_inbox(
             },
             .AdminOp { payload } => {
                 st.node.apply_replicated_admin_op_local(payload.view_of())
+                if st.core_id != 0u64 && st.node.admin_epoch > st.peer_max_admin_epoch {
+                    st.peer_max_admin_epoch = st.node.admin_epoch
+                }
             },
             .AdminSyncBlob { payload } => {
-                if st.node.apply_admin_state(payload.view_of()) {
-                    if st.wal_client.enabled {
-                        let req_id = st.next_disk_req_id
-                        st.next_disk_req_id += 1u64
-                        st.pending_disk_jobs.push(RxDiskJob.AdminStateWrite {
-                            req_id,
-                            ack_inbound_id: .None,
-                            ack_peer_node: .None,
-                            admin_epoch: st.node.admin_epoch,
-                            wal_dir: st.wal_client.wal_dir.clone(),
-                            bytes: move payload,
-                        })
+                if st.core_id != 0u64 && st.node.apply_admin_state(payload.view_of()) {
+                    if st.node.admin_epoch > st.peer_max_admin_epoch {
+                        st.peer_max_admin_epoch = st.node.admin_epoch
                     }
                 }
+            },
+            .AdminSyncAuthoritative { payload, peer_max_admin_epoch } => {
+                if peer_max_admin_epoch > st.peer_max_admin_epoch {
+                    st.peer_max_admin_epoch = peer_max_admin_epoch
+                }
+                match move payload {
+                    .Some(raw) => {
+                        let _ = st.node.apply_admin_state_authoritative(raw.view_of())
+                    },
+                    .None => {
+                        st.node.reset_runtime_admin_state()
+                    },
+                }
+            },
+            .PeerMaxAdminEpoch { epoch } => {
+                if epoch > st.peer_max_admin_epoch {
+                    st.peer_max_admin_epoch = epoch
+                }
+            },
+            .G0Recovering { recovering } => {
+                st.g0_recovering_mirror = recovering
             },
             .RdbDumpReq { from_core, conn_id, seq, part_idx } => {
                 let (cnt, raw) = rx_encode_node_rdb_entries(st.node, now_ms)
@@ -1705,6 +1779,9 @@ priv fn rx_cluster_drain_inbox(
                 st.node.tracking.set_conn_resp3(conn_id, resp3)
                 st.node.kse.set_conn_resp3(conn_id, resp3)
             },
+            .ClientUser { conn_id, user } => {
+                eng_set_client_user(mut st.node, conn_id, move user, now_ms)
+            },
             .SyncExec { cmd, resp3 } => {
                 if rx_cluster_unprotected_bus_blocks_auth(st, cmd) {
                     st.sync_lua_ready_replies.push(
@@ -1737,13 +1814,8 @@ priv fn rx_cluster_drain_inbox(
                         })
                     },
                     .Blocked => {
-                        st.local_vsr_waiters.insert(wid, RxClusterWaiter {
-                            reply_core: st.core_id,
-                            conn_id: RX_SYNC_LUA_WAIT_BIT,
-                            seq: 0u64,
-                            part_idx: 0u64,
-                            group_id: .None,
-                        })
+                        st.node.on_client_disconnect(wid)
+                        st.sync_lua_ready_replies.push(rx_vec_copy(b"*-1\r\n"))
                     },
                     .ProxyTo { node_id, .. } => {
                         let raw_buf = std.bytes.Bytes.new()
@@ -1787,7 +1859,7 @@ priv fn rx_cluster_drain_inbox(
                     mut dirty_clients,
                 )
             },
-            .ClusterExecReq { from_core, conn_id, seq, resp3, peer_node_id, gid, vcid, queue } => {
+            .ClusterExecReq { from_core, conn_id, seq, resp3, peer_node_id, gid, vcid, acl_user, queue } => {
                 rx_cluster_exec_tx_req(
                     mut st,
                     mut poll,
@@ -1800,6 +1872,7 @@ priv fn rx_cluster_drain_inbox(
                     peer_node_id,
                     gid,
                     vcid,
+                    acl_user,
                     queue,
                     now_ms,
                     mut vsr_effects,

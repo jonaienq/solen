@@ -684,11 +684,11 @@ test "resilience_storage guards PVC Resizing/FileSystemResizePending conditions 
         }
         let r5 = tracker.reconcile_storage(cluster, pods3.view_of(), 730_000u64)
         assert r5.len() == 1u64
-        assert r5[0u64] is StorageOutcome.Expanded { pvc_name: "data-demo-2", from_size: "45Gi", to_size: "69120Mi", .. }
+        assert r5[0u64] is StorageOutcome.Expanded { pvc_name: "data-demo-2", from_size: "45Gi", to_size: "68Gi", .. }
     }
 }
 
-test "resilience_storage treats solen_disk_free_bytes=0 or omitted as unknown and never emergency-expands on wal_disk_stalled" {
+test "resilience_storage treats omitted solen_disk_free_bytes as unknown, treats scraped free==0 as 100% full, and never emergency-expands on wal_disk_stalled" {
     // 1. Verify parse_pod_disk_metrics captures solen_wal_disk_stalled accurately.
     let m_stalled = parse_pod_disk_metrics(
         "solen_disk_free_bytes 0\nsolen_wal_io_failed 1\nsolen_wal_disk_stalled 1\n",
@@ -736,12 +736,12 @@ test "resilience_storage treats solen_disk_free_bytes=0 or omitted as unknown an
     provide { K8sApi.Mock(move k8s_h), SolenAdmin.Mock(move solen_h) } {
         let tracker = StorageTracker.new()
 
-        // (a) Real Solen /metrics with `solen_disk_free_bytes 0` (pod 0) or omitted (pod 1) and `wal_io_failed 0`
+        // (a) Omitted `solen_disk_free_bytes` (pod 0 & pod 1) and `wal_io_failed 0`
         //     MUST treat free space as unknown -> ZERO PVC patches!
         solen_state.with_mutex { s =>
             s.pod_metrics.insert(
                 cluster_pod_fqdn(cluster, 0u32),
-                "# TYPE solen_disk_free_bytes gauge\nsolen_disk_free_bytes 0\nsolen_wal_io_failed 0\nsolen_wal_disk_stalled 0\n",
+                "# TYPE solen_disk_free_bytes gauge\nsolen_wal_io_failed 0\nsolen_wal_disk_stalled 0\n",
             )
             s.pod_metrics.insert(
                 cluster_pod_fqdn(cluster, 1u32),
@@ -766,6 +766,33 @@ test "resilience_storage treats solen_disk_free_bytes=0 or omitted as unknown an
         let r_stalled = tracker.reconcile_storage(cluster, pods3.view_of(), 2_000u64)
         assert r_stalled == [StorageOutcome.Healthy]
         assert k8s_state.with_mutex { s => s.pvc_patches.is_empty() }
+
+        // (b2) Scraped `solen_disk_free_bytes 0` with `wal_disk_stalled 0` -> 100% full -> expands proactively!
+        solen_state.with_mutex { s =>
+            s.pod_metrics.insert(
+                cluster_pod_fqdn(cluster, 1u32),
+                "solen_disk_free_bytes 0\nsolen_wal_io_failed 0\nsolen_wal_disk_stalled 0\n",
+            )
+        }
+        let r_zero_free = tracker.reconcile_storage(cluster, pods3.view_of(), 3_000u64)
+        assert r_zero_free.len() == 1u64
+            && r_zero_free[0u64] is StorageOutcome.Expanded { pvc_name: "data-demo-1", from_size: "20Gi", to_size: "30Gi", reason }
+            && reason.contains("100%")
+        // Complete resize on data-demo-1 and clear its pressure before testing pod 0 cooldown below.
+        k8s_state.with_mutex { s =>
+            s.pvc_patches.clear()
+            s.pvcs.insert("data-demo-1", PersistentVolumeClaim {
+                metadata: ObjectMeta { name: "data-demo-1", r#namespace: "prod" },
+                spec: PvcSpecView { resources: PvcResourcesView { requests: PvcStorageMap { storage: "30Gi" } } },
+                status: PvcStatusView { phase: "Bound", capacity: PvcStorageMap { storage: "30Gi" } },
+            })
+        }
+        solen_state.with_mutex { s =>
+            s.pod_metrics.insert(
+                cluster_pod_fqdn(cluster, 1u32),
+                "solen_disk_free_bytes 20000000000\nsolen_wal_io_failed 0\nsolen_wal_disk_stalled 0\n",
+            )
+        }
 
         // (c) Establish cooldown on data-demo-0 via proactive 85% expansion (20Gi -> 30Gi at t=10_000),
         //     then verify `wal_io_failed 1` + `wal_disk_stalled 1` still respects cooldown while
@@ -965,4 +992,126 @@ test "resilience_upgrader prefers NotReady stale lower ordinal over Ready stale 
 
     assert k8s_state.with_mutex { s => s.deleted_pods == ["demo-1"] }
     assert solen_state.with_mutex { s => s.drain_hosts.is_empty() }
+}
+
+test "resilience_healer_uses_max_spec_sts_replicas_and_recovers_multi_evicted_rf3" {
+    // 1. Scale-down 6 -> 3 (`spec.replicas = 3`, `sts_replicas = 6`, `RF = 3`):
+    //    quorum floor MUST remain 5 (max(3, 6) - 1 = 5), NOT prematurely drop to 2!
+    let cluster_sd = mock_make_cluster("demo", "prod", 3u32, 3u32)
+    assert healer_quorum_floor(cluster_sd, 3u32) == 2u32
+    assert healer_quorum_floor(cluster_sd, 6u32) == 5u32
+
+    let k8s_state = Shared.new_mutex(mock_k8s_state_new())
+    let solen_state = Shared.new_mutex(mock_solen_state_new(6u32, "demo", "prod"))
+    let k8s_h = k8s_state.share()
+    let solen_h = solen_state.share()
+    defer Shared.release_mutex(move k8s_state)
+    defer Shared.release_mutex(move solen_state)
+
+    provide { K8sApi.Mock(move k8s_h), SolenAdmin.Mock(move solen_h) } {
+        // 4 of 6 pods Ready, 2 Running+NotReady: with sts_replicas=6 (floor=5), 4 < 5 -> MUST NOT delete!
+        let pods_sd: Vec<Pod> = [
+            mock_make_pod("demo", "prod", 0u32, "rev-1", "True", .None),
+            mock_make_pod("demo", "prod", 1u32, "rev-1", "True", .None),
+            mock_make_pod("demo", "prod", 2u32, "rev-1", "True", .None),
+            mock_make_pod("demo", "prod", 3u32, "rev-1", "True", .None),
+            mock_make_pod("demo", "prod", 4u32, "rev-1", "False", .None),
+            mock_make_pod("demo", "prod", 5u32, "rev-1", "False", .None),
+        ]
+        let t_sd = HealerTracker.new()
+        let _ = t_sd.reconcile_health(cluster_sd, pods_sd.view_of(), 0u64, "", .None, .None, .None, 6u32)
+        let r_sd = t_sd.reconcile_health(cluster_sd, pods_sd.view_of(), 60_000u64, "", .None, .None, .None, 6u32)
+        assert r_sd == [
+            HealOutcome.GraceExceededWarning { pod_name: "demo-4", elapsed_sec: 60u64 },
+            HealOutcome.GraceExceededWarning { pod_name: "demo-5", elapsed_sec: 60u64 },
+        ]
+        assert k8s_state.with_mutex { s => s.deleted_pods.is_empty() }
+
+        // 2. Multi-eviction RF=3 cluster (2 of 3 pods Evicted, only 1 Ready < quorum_floor=2):
+        //    Already-dead Evicted pods MUST be deleted 1 per tick to break permanent deadlock!
+        let pods_multi_ev: Vec<Pod> = [
+            mock_make_pod("demo", "prod", 0u32, "rev-1", "True", .None),
+            Pod {
+                metadata: ObjectMeta { name: "demo-1", r#namespace: "prod" },
+                status: PodStatusView { phase: "Failed", reason: "Evicted" },
+            },
+            Pod {
+                metadata: ObjectMeta { name: "demo-2", r#namespace: "prod" },
+                status: PodStatusView { phase: "Failed", reason: "Evicted" },
+            },
+        ]
+        let t_ev = HealerTracker.new()
+        let _ = t_ev.reconcile_health(cluster_sd, pods_multi_ev.view_of(), 100_000u64, "", .None, .None, .None, 3u32)
+        let r_ev = t_ev.reconcile_health(cluster_sd, pods_multi_ev.view_of(), 140_000u64, "", .None, .None, .None, 3u32)
+        assert r_ev == [
+            HealOutcome.StuckPodRecreated { pod_name: "demo-1", reason: "Evicted", elapsed_sec: 40u64 },
+            HealOutcome.GraceExceededWarning { pod_name: "demo-2", elapsed_sec: 40u64 },
+        ]
+        assert k8s_state.with_mutex { s => s.deleted_pods == ["demo-1"] }
+    }
+}
+
+test "resilience_storage_handles_http_422_expansion_unsupported_with_backoff_and_event" {
+    let cluster = mock_make_cluster("demo", "prod", 3u32, 3u32)
+    cluster.spec.storage = SolenStorageSpec {
+        enabled: true,
+        size: "20Gi",
+        autoExpand: SolenStorageAutoExpandSpec {
+            enabled: true,
+            thresholdPercent: 80u32,
+            incrementPercent: 50u32,
+            maxSize: "100Gi",
+        },
+    }
+    let pods3 = mock_make_ready_pods("demo", "prod", 3u32, "rev-1")
+
+    let k8s_state = Shared.new_mutex(mock_k8s_state_new())
+    let solen_state = Shared.new_mutex(mock_solen_state_new(3u32, "demo", "prod"))
+    k8s_state.with_mutex { s =>
+        s.inject_pvc_patch_error = .Some(K8sError {
+            status_code: 422u16,
+            reason: "Invalid",
+            message: "only dynamically provisioned pvc can be resized and the storageclass must support resize",
+        })
+        for ord in 0u32..3u32 {
+            let pname = "data-demo-$ord"
+            s.pvcs.insert(pname.clone(), PersistentVolumeClaim {
+                metadata: ObjectMeta { name: pname, r#namespace: "prod" },
+                spec: PvcSpecView { resources: PvcResourcesView { requests: PvcStorageMap { storage: "20Gi" } } },
+                status: PvcStatusView { phase: "Bound", capacity: PvcStorageMap { storage: "20Gi" } },
+            })
+        }
+    }
+    solen_state.with_mutex { s =>
+        s.pod_metrics.insert(cluster_pod_fqdn(cluster, 0u32), "solen_disk_free_bytes 2147483648\nsolen_wal_io_failed 0\n")
+        s.pod_metrics.insert(cluster_pod_fqdn(cluster, 1u32), "solen_disk_free_bytes 15000000000\nsolen_wal_io_failed 0\n")
+        s.pod_metrics.insert(cluster_pod_fqdn(cluster, 2u32), "solen_disk_free_bytes 15000000000\nsolen_wal_io_failed 0\n")
+    }
+
+    let k8s_h = k8s_state.share()
+    let solen_h = solen_state.share()
+    defer Shared.release_mutex(move k8s_state)
+    defer Shared.release_mutex(move solen_state)
+
+    provide { K8sApi.Mock(move k8s_h), SolenAdmin.Mock(move solen_h) } {
+        let tracker = StorageTracker.new()
+
+        // Tick 1: HTTP 422 -> ExpansionUnsupported + 1 Warning event + backoff recorded.
+        let r1 = tracker.reconcile_storage(cluster, pods3.view_of(), 1_000u64, 3u32)
+        assert r1.len() == 1u64
+            && r1[0u64] is StorageOutcome.ExpansionUnsupported { pvc_name: "data-demo-0", detail }
+            && detail.contains("422")
+        assert k8s_state.with_mutex { s => s.events.len() == 1u64 && s.events[0u64].reason == "PvcExpansionUnsupported" }
+
+        // Tick 2 (2s later, inside 30m backoff): returns ExpansionUnsupported WITHOUT re-emitting event or patching!
+        k8s_state.with_mutex { s => s.inject_pvc_patch_error = .None }
+        let r2 = tracker.reconcile_storage(cluster, pods3.view_of(), 3_000u64, 3u32)
+        assert r2.len() == 1u64 && r2[0u64] is StorageOutcome.ExpansionUnsupported { pvc_name: "data-demo-0", .. }
+        assert k8s_state.with_mutex { s => s.pvc_patches.is_empty() && s.events.len() == 1u64 }
+
+        // Tick 3 (past 30m backoff): retries cleanly and expands 20Gi -> 30Gi!
+        let r3 = tracker.reconcile_storage(cluster, pods3.view_of(), 1_802_000u64, 3u32)
+        assert r3.len() == 1u64
+            && r3[0u64] is StorageOutcome.Expanded { pvc_name: "data-demo-0", from_size: "20Gi", to_size: "30Gi", .. }
+    }
 }

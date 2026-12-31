@@ -3524,29 +3524,37 @@ def test_scenario_7_corrupt_snapshot_quarantine(bin_path: str) -> None:
         wait_port(cl7c.cports[2], timeout=15.0, proc=cl7c.procs[2])
 
         # Verify: (1) wal-000001.log quarantined, (2) recovering-g0.flag created, (3) recovering-g1.flag NOT created,
-        # (4) healthy sibling group 1 preserved ALL 10 pre-corruption WAL records locally (DBSIZE == 10)!
+        # (4) healthy sibling group 1 durably snapshotted (`snap-g1.bin`, P1-8), and (5) while Group 0 is `.Recovering`
+        # client data commands fail closed with `-LOADING Admin state recovering` (R5-P1-2) while PING stays responsive!
         q_wals = glob.glob(os.path.join(node2_dir, "wal-000001.log.corrupt.*"))
         assert len(q_wals) == 1, f"expected quarantined wal-000001.log.corrupt.*, found {q_wals}"
         flag_g0 = os.path.join(node2_dir, "recovering-g0.flag")
         flag_g1 = os.path.join(node2_dir, "recovering-g1.flag")
+        snap_g1 = os.path.join(node2_dir, "snap-g1.bin")
         assert os.path.isfile(flag_g0), f"missing persistent {flag_g0} after interior gid=0 WAL corruption!"
         assert not os.path.exists(flag_g1), f"healthy sibling group 1 wrongly marked recovering ({flag_g1})!"
+        assert os.path.isfile(snap_g1), f"P1-8 REGRESSION: missing durable sibling snapshot {snap_g1}!"
         with RespClient("127.0.0.1", cl7c.cports[2], timeout=4.0) as c2:
-            assert c2.cmd("DBSIZE") == 10, (
-                f"pod 2 DBSIZE during mid-recovery={c2.cmd('DBSIZE')}, expected 10 (group 1 preserved, group 0 recovering)"
+            assert c2.cmd("PING") == "PONG", f"PING failed while Group 0 recovering: {c2.cmd('PING')!r}"
+            r_db1 = c2.cmd("DBSIZE")
+            assert is_err(r_db1) and "LOADING" in str(r_db1), (
+                f"R5-P1-2 REGRESSION: pod 2 DBSIZE during Group 0 recovery={r_db1!r}, expected -LOADING"
             )
             assert is_err(c2.cmd("CLUSTER", "READY")), "pod 2 reported CLUSTER READY while group 0 is still Recovering!"
 
         # SECOND CRASH mid-recovery: SIGKILL pod 2 and restart pod 2 STILL alone first -> verify BOTH
-        # recovering-g0.flag AND healthy sibling group 1's 10 keys survive the second crash!
+        # recovering-g0.flag AND healthy sibling group 1's snap-g1.bin + -LOADING fence survive the second crash!
         cl7c.kill_pod(2, signal.SIGKILL)
         assert os.path.isfile(flag_g0), "recovering-g0.flag disappeared after SIGKILL!"
+        assert os.path.isfile(snap_g1), "P1-8 REGRESSION: sibling snap-g1.bin disappeared after SIGKILL!"
         cl7c.spawn_pod(2, truncate_log=True)
         wait_port(cl7c.cports[2], timeout=15.0, proc=cl7c.procs[2])
         assert os.path.isfile(flag_g0), "recovering-g0.flag lost across second boot while peers offline!"
         with RespClient("127.0.0.1", cl7c.cports[2], timeout=4.0) as c2:
-            assert c2.cmd("DBSIZE") == 10, (
-                f"P1-8 REGRESSION: healthy sibling group 1 lost keys across second crash! DBSIZE={c2.cmd('DBSIZE')}"
+            assert c2.cmd("PING") == "PONG", "PING failed after second boot while Group 0 recovering!"
+            r_db2 = c2.cmd("DBSIZE")
+            assert is_err(r_db2) and "LOADING" in str(r_db2), (
+                f"R5-P1-2 REGRESSION: pod 2 DBSIZE after second boot={r_db2!r}, expected -LOADING"
             )
             assert is_err(c2.cmd("CLUSTER", "READY")), (
                 "P0-2/P1-8 REGRESSION: pod 2 forgot recovering-g0.flag after second crash and became READY!"
@@ -3687,7 +3695,10 @@ def test_scenario_7_corrupt_snapshot_quarantine(bin_path: str) -> None:
             f"P0-1 REGRESSION: corrupt RF=3 pod 1 did not log 'keeping Recovering fence'!\n{log1[-2500:]}"
         )
         with RespClient("127.0.0.1", cl7d.cports[1], timeout=3.0) as c1:
-            assert c1.cmd("DBSIZE") == 0, f"P0-1 REGRESSION: pod 1 DBSIZE={c1.cmd('DBSIZE')} != 0 while Recovering!"
+            r_db7d = c1.cmd("DBSIZE")
+            assert is_err(r_db7d) and "LOADING" in str(r_db7d), (
+                f"P0-1/R5-P1-2 REGRESSION: pod 1 DBSIZE={r_db7d!r}, expected -LOADING while Group 0 Recovering!"
+            )
             assert is_err(c1.cmd("CLUSTER", "READY")), "P0-1 REGRESSION: pod 1 reported CLUSTER READY while pod 0 offline!"
         with RespClient("127.0.0.1", cl7d.cports[2], timeout=3.0) as c2:
             assert is_err(c2.cmd("CLUSTER", "READY")), (

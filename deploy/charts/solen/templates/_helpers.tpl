@@ -171,8 +171,9 @@ Fail-closed validation of critical cluster invariants at render time
 {{- $rf := int .Values.rf -}}
 {{- $cores := int .Values.cores -}}
 {{- $groups := int .Values.groups -}}
-{{- if lt $rf 1 }}
-{{- fail (printf "rf (%d) must be >= 1" $rf) }}
+{{- $validRf := list 1 3 5 -}}
+{{- if not (has $rf $validRf) }}
+{{- fail (printf "rf (%d) must be 1, 3, or 5 to preserve Multi-VSR+ quorum" $rf) }}
 {{- end }}
 {{- if lt $replicas $rf }}
 {{- fail (printf "replicas (%d) must be >= rf (%d) to satisfy Multi-VSR+ quorum" $replicas $rf) }}
@@ -186,6 +187,9 @@ Fail-closed validation of critical cluster invariants at render time
 {{- $validDur := list "quorum-ram" "quorum-ram-wal" "quorum-durable" -}}
 {{- if not (has .Values.durability $validDur) }}
 {{- fail (printf "durability %q must be one of: quorum-ram, quorum-ram-wal, quorum-durable" .Values.durability) }}
+{{- end }}
+{{- if and (ne .Values.durability "quorum-ram") (not .Values.persistence.enabled) }}
+{{- fail (printf "persistence.enabled must be true when durability is %q (refusing ephemeral emptyDir storage)" .Values.durability) }}
 {{- end }}
 {{- $validEviction := list "noeviction" "sieve" "s3fifo" "volatile-ttl" "allkeys-lru" "volatile-lru" "allkeys-lfu" "volatile-lfu" "allkeys-random" "volatile-random" -}}
 {{- if not (has .Values.eviction $validEviction) }}

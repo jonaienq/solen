@@ -1,0 +1,2399 @@
+namespace solen
+
+// ---------------------------------------------------------------------------
+// RDB path validation & disk-stall watchdog wrappers (P1-7i)
+// ---------------------------------------------------------------------------
+
+/// Rejects empty paths, embedded NUL bytes, and any `..` path traversal segment
+/// (delimited by `/` or `\`) while allowing normal filenames and absolute/relative paths.
+priv fn rx_is_safe_rdb_path(path: str) -> bool {
+    if path.is_empty() {
+        return false
+    }
+    let bytes = std.bytes.of_str(path)
+    let n = bytes.len()
+    let seg_start: u64 = 0u64
+    for i in 0u64..n {
+        let b = bytes[i]
+        if b == 0u8 {
+            return false
+        }
+        if b == '/' || b == '\\' {
+            let seg_len = i - seg_start
+            if seg_len == 2u64 && bytes[seg_start] == '.' && bytes[seg_start + 1u64] == '.' {
+                return false
+            }
+            seg_start = i + 1u64
+        }
+    }
+    let tail_len = n - seg_start
+    if tail_len == 2u64 && bytes[seg_start] == '.' && bytes[seg_start + 1u64] == '.' {
+        return false
+    }
+    true
+}
+
+/// Durably writes an RDB file on the background disk worker while updating the
+/// disk-stall watchdog (`wal_sync_watch_enter` / `wal_sync_watch_exit`).
+priv fn rx_disk_write_rdb_watched(
+    rdb_path: str,
+    bytes: [u8],
+    sync_watch: Shared<Atomic<u64>>,
+) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    if !rx_is_safe_rdb_path(rdb_path) {
+        return false
+    }
+    wal_sync_watch_enter(sync_watch, std.sys.Clock.now())
+    let ok = try {
+        std.sys.Fs.write_durable(rdb_path, bytes, std.os.SyncMode.Stable)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    wal_sync_watch_exit(sync_watch)
+    ok
+}
+
+/// Durably writes `admin-state.bin` on the background disk worker while updating
+/// the disk-stall watchdog (`wal_sync_watch_enter` / `wal_sync_watch_exit`).
+priv fn rx_disk_write_admin_watched(
+    wal_dir: str,
+    bytes: [u8],
+    sync_watch: Shared<Atomic<u64>>,
+) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    wal_sync_watch_enter(sync_watch, std.sys.Clock.now())
+    let ok = wal_persist_admin_state(wal_dir, bytes).is_ok()
+    wal_sync_watch_exit(sync_watch)
+    ok
+}
+
+// ---------------------------------------------------------------------------
+// Single-chokepoint ACL helpers, AUTH user sync & MULTI/EXEC re-validation (P0-2/P0-8)
+// ---------------------------------------------------------------------------
+
+/// Returns `true` when `GEORADIUS` or `GEORADIUSBYMEMBER` carries a `STORE` or `STOREDIST` modifier.
+priv fn rx_georadius_has_store(cmd: RespCommand) -> bool {
+    let argc = cmd.args.len()
+    if argc < 6u64 {
+        return false
+    }
+    let op = cmd.args[0u64].view_of()
+    let is_geo = cmd_eq_ascii(op, "GEORADIUS")
+    let is_geo_m = !is_geo && cmd_eq_ascii(op, "GEORADIUSBYMEMBER")
+    if !is_geo && !is_geo_m {
+        return false
+    }
+    let i: u64 = if is_geo { 5u64 } else { 4u64 }
+    while i + 1u64 < argc {
+        let tok = cmd.args[i].view_of()
+        if cmd_eq_ascii(tok, "STORE") || cmd_eq_ascii(tok, "STOREDIST") {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Enforces `AclRegistry.can_exec` + `GEORADIUS STORE` write escalation + `SORT` external-key
+/// guard + `OBSERVE PREFIX` all-keys guard in one choke point for direct, `MULTI`, `EXEC`, and Lua paths.
+priv fn rx_acl_can_exec_cmd(node: SolenNode, user: str, cmd: RespCommand) -> Result<(), str> {
+    if cmd.args.is_empty() {
+        return .Ok(())
+    }
+    let op = cmd.args[0u64].view_of()
+    let cmd_upper = arg_to_upper_ascii(op)
+    let keys = rx_extract_acl_keys(cmd)
+    if !node.acl_can_exec(user, cmd_upper, keys.view_of()) {
+        return .Err("NOPERM this user has no permissions to run the '$cmd_upper' command or access the requested keys")
+    }
+    if (cmd_eq_ascii(op, "GEORADIUS") || cmd_eq_ascii(op, "GEORADIUSBYMEMBER")) && rx_georadius_has_store(cmd) {
+        if !node.acl_can_exec(user, "GEOSEARCHSTORE", keys.view_of()) {
+            return .Err("NOPERM this user has no permissions to run the '$cmd_upper' command with STORE/STOREDIST")
+        }
+    }
+    if cmd_eq_ascii(op, "SORT") || cmd_eq_ascii(op, "SORT_RO") {
+        let (has_ext, _, _) = compat_inspect_sort_cmd(cmd)
+        if has_ext && !node.acl.user_allows_all_keys(user) {
+            return .Err("NOPERM this user has no permissions to access one of the keys used as arguments")
+        }
+    }
+    if cmd_eq_ascii(op, "OBSERVE") && cmd.args.len() >= 2u64 && cmd_eq_ascii(cmd.args[1u64].view_of(), "PREFIX") {
+        if !node.acl.user_allows_all_keys(user) {
+            return .Err("NOPERM this user has no permissions to access all keys for OBSERVE PREFIX")
+        }
+    }
+    if !eng_acl_check_pubsub_cmd(node.acl, user, cmd) {
+        return .Err("NOPERM this user has no permissions to access one of the channels used as arguments")
+    }
+    .Ok(())
+}
+
+/// Calls `rx_check_auth_cmd` and mirrors any `AUTH`/`HELLO`/`RESET` username change into
+/// `node.client_meta` via `eng_set_client_user` so Lua and `EXEC` always know the caller's ACL user.
+priv fn rx_check_auth_cmd_sync(
+    mut node: SolenNode,
+    conn_id: u64,
+    now_ms: u64,
+    mut authed: bool,
+    mut authed_user: str,
+    mut acl_epoch: u64,
+    mut resp3: bool,
+    cmd: RespCommand,
+    mut reply_out: std.bytes.Bytes,
+) -> RxAuthAction {
+    let prev_user = authed_user.clone()
+    let is_identity_op = !cmd.args.is_empty()
+        && (cmd_eq_ascii(cmd.args[0u64].view_of(), "AUTH")
+            || cmd_eq_ascii(cmd.args[0u64].view_of(), "HELLO")
+            || cmd_eq_ascii(cmd.args[0u64].view_of(), "RESET"))
+    let act = rx_check_auth_cmd(
+        mut node,
+        mut authed,
+        mut authed_user,
+        mut acl_epoch,
+        mut resp3,
+        cmd,
+        mut reply_out,
+    )
+    if is_identity_op || authed_user != prev_user {
+        eng_set_client_user(mut node, conn_id, authed_user.clone(), now_ms)
+    }
+    act
+}
+
+/// Slice variant of `rx_check_auth_cmd_sync` preserving zero-allocation fast-path bypass.
+priv fn rx_check_auth_slice_sync(
+    mut node: SolenNode,
+    conn_id: u64,
+    now_ms: u64,
+    mut authed: bool,
+    mut authed_user: str,
+    mut acl_epoch: u64,
+    mut resp3: bool,
+    raw_buf: [u8],
+    spans: [RespSpan],
+    sc: RespSliceCmd,
+    mut reply_out: std.bytes.Bytes,
+) -> RxAuthAction {
+    let prev_user = authed_user.clone()
+    let is_identity_op: bool = match resp_span_cmd_arg(spans, sc, 0u64) {
+        .Some(s0) => {
+            let op = raw_buf[s0.start..s0.end]
+            !op.is_empty()
+                && ((op.len() == 4u64 && (op[0u64] | 32u8) == 'a' && cmd_eq_ascii(op, "AUTH"))
+                    || (op.len() == 5u64
+                        && (((op[0u64] | 32u8) == 'r' && cmd_eq_ascii(op, "RESET"))
+                            || ((op[0u64] | 32u8) == 'h' && cmd_eq_ascii(op, "HELLO")))))
+        },
+        .None => false,
+    }
+    let act = rx_check_auth_slice(
+        mut node,
+        mut authed,
+        mut authed_user,
+        mut acl_epoch,
+        mut resp3,
+        raw_buf,
+        spans,
+        sc,
+        mut reply_out,
+    )
+    if is_identity_op || authed_user != prev_user {
+        eng_set_client_user(mut node, conn_id, authed_user.clone(), now_ms)
+    }
+    act
+}
+
+/// Permission-only ACL check for commands queued inside `MULTI` (never mutates auth state).
+/// Returns `true` if the command is denied (writing `-NOAUTH` or `-NOPERM` into `reply_out`).
+priv fn rx_check_multi_queue_acl(
+    node: SolenNode,
+    authed: bool,
+    authed_user: str,
+    cmd: RespCommand,
+    mut reply_out: std.bytes.Bytes,
+) -> bool {
+    if cmd.args.is_empty() {
+        return false
+    }
+    let op = cmd.args[0u64].view_of()
+    let req_auth = node.acl_is_auth_required()
+    if req_auth && !authed {
+        if auth_is_unauthed_exempt(op) {
+            return false
+        }
+        resp_write_error(mut reply_out, "NOAUTH Authentication required.")
+        return true
+    }
+    let cur_ep = node.acl_epoch()
+    if cur_ep <= 1u64 && !req_auth && authed_user == "default" {
+        return false
+    }
+    if !auth_is_unauthed_exempt(op) && !authed_user.is_empty() {
+        if rx_acl_can_exec_cmd(node, authed_user, cmd) is .Err(msg) {
+            resp_write_error(mut reply_out, msg)
+            return true
+        }
+    }
+    false
+}
+
+/// Re-validates every queued command in a `MULTI` transaction against current ACL rules at `EXEC` time.
+/// Returns `true` when any command (or `EXEC` itself) is denied, writing the `-NOAUTH`/`-NOPERM` error into `reply_out`.
+priv fn rx_check_exec_queue_acl(
+    node: SolenNode,
+    authed: bool,
+    authed_user: str,
+    queue: [RespCommand],
+    mut reply_out: std.bytes.Bytes,
+) -> bool {
+    let exec_cmd = RespCommand { args: [rx_vec_copy(b"EXEC")] }
+    if rx_check_multi_queue_acl(node, authed, authed_user, exec_cmd, mut reply_out) {
+        return true
+    }
+    for i in 0u64..queue.len() {
+        if rx_check_multi_queue_acl(node, authed, authed_user, queue[i], mut reply_out) {
+            return true
+        }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Cluster bus ProxyReq admin & write validation (P1-7h)
+// ---------------------------------------------------------------------------
+
+/// Returns `true` when `op` is a privileged admin/scripting/persistence command blocked on
+/// unauthenticated inbound `ProxyReq` frames.
+priv fn rx_proxy_req_is_admin_op(op: [u8]) -> bool {
+    cmd_eq_ascii(op, "FLUSHALL")
+        || cmd_eq_ascii(op, "FLUSHDB")
+        || cmd_eq_ascii(op, "CLUSTER")
+        || cmd_eq_ascii(op, "SHUTDOWN")
+        || cmd_eq_ascii(op, "DEBUG")
+        || cmd_eq_ascii(op, "MODULE")
+        || cmd_eq_ascii(op, "EVAL")
+        || cmd_eq_ascii(op, "EVALSHA")
+        || cmd_eq_ascii(op, "EVAL_RO")
+        || cmd_eq_ascii(op, "EVALSHA_RO")
+        || cmd_eq_ascii(op, "SCRIPT")
+        || cmd_eq_ascii(op, "ACL")
+        || cmd_eq_ascii(op, "FUNCTION")
+        || cmd_eq_ascii(op, "FCALL")
+        || cmd_eq_ascii(op, "FCALL_RO")
+        || cmd_eq_ascii(op, "RDBLOAD")
+        || cmd_eq_ascii(op, "SAVE")
+        || cmd_eq_ascii(op, "BGSAVE")
+        || cmd_eq_ascii(op, "RESTORE")
+        || cmd_eq_ascii(op, "__SOLEN_PAUTH")
+}
+
+/// Validates EVERY command inside an unauthenticated inbound `ProxyReq` payload (including
+/// commands wrapped inside `MULTI ... EXEC`), returning `.Some(error_reply)` if any is disallowed.
+priv fn rx_proxy_req_check_unauthed_cmds(cmds: [RespCommand], auth_required: bool) -> Option<Vec<u8>> {
+    for ci in 0u64..cmds.len() {
+        if cmds[ci].args.is_empty() {
+            continue
+        }
+        let cop = cmds[ci].args[0u64].view_of()
+        if cmd_eq_ascii(cop, "CONFIG") {
+            return .Some(rx_vec_copy(b"-ERR command not allowed over cluster bus\r\n"))
+        }
+        if rx_proxy_req_is_admin_op(cop) || auth_required {
+            return .Some(rx_vec_copy(b"-NOAUTH Authentication required.\r\n"))
+        }
+    }
+    .None
+}
+
+/// Returns `true` if any command in a `ProxyReq` batch (single command or `MULTI` tx) is a write.
+priv fn rx_proxy_req_has_write_cmd(node: SolenNode, cmds: [RespCommand]) -> bool {
+    for ci in 0u64..cmds.len() {
+        if node.is_write_command(cmds[ci]) {
+            return true
+        }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Cluster FLUSHALL / FLUSHDB active-peer availability check (P1-7f)
+// ---------------------------------------------------------------------------
+
+/// Verifies every peer owning at least one primary group is `Connected`, returning the list of
+/// connected peer IDs to fan out `FLUSHALL`/`FLUSHDB` to, or `-TRYAGAIN` if any active group owner is down.
+priv fn rx_cluster_collect_flush_peers(st: RxClusterState) -> Result<Vec<u16>, Vec<u8>> {
+    for gi in 0u64..st.node.placement.groups.len() {
+        let gid = st.node.placement.groups[gi].group_id
+        let prim = rx_cluster_primary_for_group(st, gid)
+        if prim != st.self_node_id {
+            let connected = match st.peers.get_view(prim) {
+                .Some(pv) => pv.state == RxPeerState.Connected,
+                .None => false,
+            }
+            if !connected {
+                return .Err(rx_vec_copy(b"-TRYAGAIN peer unavailable during FLUSHALL\r\n"))
+            }
+        }
+    }
+    let conn_pids: Vec<u16> = []
+    let all_pids = st.peers.keys()
+    for pi in 0u64..all_pids.len() {
+        let pid = all_pids[pi]
+        if st.peers.get_view(pid) is .Some(pv) {
+            if pv.state == RxPeerState.Connected {
+                conn_pids.push(pid)
+            }
+        }
+    }
+    .Ok(move conn_pids)
+}
+
+// ---------------------------------------------------------------------------
+// io_uring SQ-full retry & accept backoff helpers (P0-11 & P0-12)
+// ---------------------------------------------------------------------------
+
+/// Returns `true` when a negative `io_uring` accept CQE indicates resource exhaustion or a
+/// persistent error (anything other than transient `EAGAIN`/`ECONNABORTED`/`EINTR`).
+priv fn rx_uring_accept_is_exhausted(cqe_res: i32) -> bool {
+    if cqe_res >= 0i32 || cqe_res == -125i32 {
+        return false
+    }
+    let err = 0i32 - cqe_res
+    err != std.os.EAGAIN && err != std.os.ECONNABORTED && err != std.os.EINTR
+}
+
+priv fn rx_uring_push_cancel_accept_flush(mut ring: std.sys.Uring, accept_ud: u64) -> bool {
+    if ring.push_cancel_accept(accept_ud, RX_UD_CANCEL) {
+        return true
+    }
+    let _ = ring.submit_and_wait(0u32)
+    ring.push_cancel_accept(accept_ud, RX_UD_CANCEL)
+}
+
+priv fn rx_uring_push_timeout_flush(mut ring: std.sys.Uring, delay_ns: u64, ud: u64) -> bool {
+    if ring.push_timeout(delay_ns, ud) {
+        return true
+    }
+    let _ = ring.submit_and_wait(0u32)
+    ring.push_timeout(delay_ns, ud)
+}
+
+priv fn rx_uring_push_accept_flush(
+    mut ring: std.sys.Uring,
+    listen_raw: i32,
+    ud: u64,
+) -> bool needs { std.sys.Net } {
+    if rx_uring_push_accept(mut ring, listen_raw, ud) {
+        return true
+    }
+    let _ = ring.submit_and_wait(0u32)
+    rx_uring_push_accept(mut ring, listen_raw, ud)
+}
+
+priv fn rx_uring_push_recv_flush(
+    mut ring: std.sys.Uring,
+    raw_fd: i32,
+    ud: u64,
+) -> bool needs { std.sys.Net } {
+    if rx_uring_push_recv(mut ring, raw_fd, ud) {
+        return true
+    }
+    let _ = ring.submit_and_wait(0u32)
+    rx_uring_push_recv(mut ring, raw_fd, ud)
+}
+
+priv fn rx_uring_push_wake_flush(mut ring: std.sys.Uring, uw: std.sys.UringWake, ud: u64) -> bool {
+    if ring.push_poll_wake(uw, ud) {
+        return true
+    }
+    let _ = ring.submit_and_wait(0u32)
+    ring.push_poll_wake(uw, ud)
+}
+
+priv fn rx_uring_cancel_fd_ops_submit(
+    mut ring: std.sys.Uring,
+    cid: u64,
+    recv_armed: bool,
+    send_inflight: bool,
+) {
+    let pushed: bool = false
+    if recv_armed {
+        if ring.push_cancel_recv(RX_UD_RECV | cid, RX_UD_CANCEL) {
+            pushed = true
+        } else {
+            let _ = ring.submit_and_wait(0u32)
+            if ring.push_cancel_recv(RX_UD_RECV | cid, RX_UD_CANCEL) {
+                pushed = true
+            }
+        }
+    }
+    if send_inflight {
+        if ring.push_cancel_send(RX_UD_SEND | cid, RX_UD_CANCEL) {
+            pushed = true
+        } else {
+            let _ = ring.submit_and_wait(0u32)
+            if ring.push_cancel_send(RX_UD_SEND | cid, RX_UD_CANCEL) {
+                pushed = true
+            }
+        }
+    }
+    if pushed {
+        let _ = ring.submit_and_wait(0u32)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Cross-core XREAD `$` stream ID resolution & multi-stream RESP merge (P1-7b)
+// ---------------------------------------------------------------------------
+
+/// If `cmd` is a single-key `XREAD ... STREAMS <key> $` probe, resolves `$` to the stream's
+/// current `last_id` (`"<ms>-<seq>"` or `"0-0"` if missing/expired).
+/// Returns `.None` if `cmd` is not a `$` probe OR if `<key>` holds a non-Stream type (so the
+/// caller falls through to `node.exec_command` to emit `-WRONGTYPE`).
+priv fn rx_mc_resolve_xread_dollar_probe(
+    node: SolenNode,
+    cmd: RespCommand,
+    now_ms: u64,
+) -> Option<Vec<u8>> {
+    let argc = cmd.args.len()
+    if argc < 4u64 || !cmd_eq_ascii(cmd.args[0u64].view_of(), "XREAD") {
+        return .None
+    }
+    let last_arg = cmd.args[argc - 1u64].view_of()
+    if last_arg.len() != 1u64 || last_arg[0u64] != '$' {
+        return .None
+    }
+    if !cmd_eq_ascii(cmd.args[argc - 3u64].view_of(), "STREAMS") {
+        return .None
+    }
+    let key = cmd.args[argc - 2u64].view_of()
+    let gidx = node.placement.group_for_slot(vsr.redis_hash_slot(key)).to_u64()
+    if gidx >= node.stores.len() {
+        return .Some(rx_vec_copy(b"0-0"))
+    }
+    let h = hash_key(key)
+    let lid = STREAM_ID_ZERO
+    if node.stores[gidx].table.locate(key, h) is .Some(loc) {
+        let meta = node.stores[gidx].table.get_at_meta(loc.0, loc.1, loc.2)
+        if !eng_is_expired(meta, now_ms) {
+            if meta.val_type != ValueType.Stream {
+                return .None
+            }
+            lid = match node.stores[gidx].table.get_at_val(loc.0, loc.1, loc.2) {
+                .Some(v) => match v {
+                    .Stream { val } => val.last_id,
+                    _ => STREAM_ID_ZERO,
+                },
+                .None => STREAM_ID_ZERO,
+            }
+        }
+    }
+    let s: str = ""
+    std.text.push_u64(mut s, lid.ms)
+    s.push("-")
+    std.text.push_u64(mut s, lid.seq)
+    .Some(std.bytes.of_str(s))
+}
+
+/// Strips the outer 1-element RESP2 array (`*1\r\n`) or RESP3 map (`%1\r\n`) prefix from a
+/// single-stream `XREAD` reply so multiple streams can be merged into one response.
+priv fn rx_mc_extract_xread_single_entry(reply_bytes: [u8], resp3: bool) -> Option<Vec<u8>> {
+    if reply_bytes.len() <= 4u64 {
+        return .None
+    }
+    let expected_prefix = if resp3 { b"%1\r\n" } else { b"*1\r\n" }
+    if !std.bytes.eq(reply_bytes[0u64..4u64], expected_prefix) {
+        return .None
+    }
+    .Some(rx_vec_copy(reply_bytes[4u64..reply_bytes.len()]))
+}
+
+/// Merges per-stream `XREAD` fragments into one RESP2 array or RESP3 map response.
+priv fn rx_mc_merge_xread_entries(parts: [Vec<u8>], resp3: bool) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    if parts.is_empty() {
+        resp_write_null_array(mut out, resp3)
+        return std.bytes.Bytes.into_vec(move out)
+    }
+    if resp3 {
+        resp_write_map_header(mut out, parts.len(), true)
+    } else {
+        resp_write_array_header(mut out, parts.len())
+    }
+    for i in 0u64..parts.len() {
+        out.push_bytes(parts[i].view_of())
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// ---------------------------------------------------------------------------
+// Multi-core standalone Core-0 Lua coordinator (P0-10: never skips Core-0 keys!)
+// ---------------------------------------------------------------------------
+
+/// Runs one subcommand directly on Core 0's local `SolenNode` during multi-core Lua execution.
+priv fn rx_mc_lua_exec_core0_local(
+    mut node: SolenNode,
+    conn_id: u64,
+    cmd: RespCommand,
+    now_ms: u64,
+) -> Vec<u8> {
+    let rep = std.bytes.Bytes.new()
+    let dummy_fx: Vec<vsr.Effect> = []
+    let _ = eng_exec_single(mut node, conn_id, false, cmd, now_ms, mut rep, mut dummy_fx)
+    std.bytes.Bytes.into_vec(move rep)
+}
+
+/// Executes a cross-core / broadcast / multi-key `redis.call(...)` subcommand from Core 0's
+/// multi-core Lua script, executing Core 0's own share locally AND fanning out to cores `1..num_cores`.
+priv fn rx_mc_lua_remote_exec(
+    mut node: SolenNode,
+    conn_id: u64,
+    rcmd: RespCommand,
+    now_ms: u64,
+    num_groups: u16,
+    num_cores: u64,
+    channels: Vec<std.sync.Channel<RxCoreMsg>>,
+    peer_wakers: Vec<RxWake>,
+    sync_lua_resp_ch: std.sync.Channel<Vec<u8>>,
+    stop_flag: Shared<Atomic<u32>>,
+) -> Vec<u8> {
+    if rcmd.args.is_empty() || num_cores <= 1u64 {
+        return rx_vec_copy(b"-ERR empty lua command\r\n")
+    }
+    let op = rcmd.args[0u64].view_of()
+    let nc16 = num_cores.to_u16()
+
+    // Non-blocking pop wrappers inside multi-core Lua (checks Core 0 locally + remote cores in key order).
+    if cmd_eq_ascii(op, "BLPOP") || cmd_eq_ascii(op, "BRPOP") {
+        if rcmd.args.len() < 3u64 {
+            let eb = std.bytes.Bytes.new()
+            eng_write_arity_err(mut eb, eng_cmd_lower_ascii(op))
+            return std.bytes.Bytes.into_vec(move eb)
+        }
+        if ext_parse_timeout_ms(rcmd.args[rcmd.args.len() - 1u64].view_of()) is .Err(msg) {
+            let eb = std.bytes.Bytes.new()
+            resp_write_error(mut eb, msg)
+            return std.bytes.Bytes.into_vec(move eb)
+        }
+        let pop_op = if cmd_eq_ascii(op, "BLPOP") { b"LPOP" } else { b"RPOP" }
+        let nkeys = rcmd.args.len() - 2u64
+        for ki in 0u64..nkeys {
+            let k = rcmd.args[1u64 + ki].view_of()
+            let target = rx_key_owner(k, num_groups, nc16)
+            let pop_cmd = RespCommand { args: [rx_vec_copy(pop_op), rcmd.args[1u64 + ki].clone()] }
+            let rbytes = if target == 0u64 {
+                rx_mc_lua_exec_core0_local(mut node, conn_id, pop_cmd, now_ms)
+            } else {
+                rx_mc_sync_exec_one(target, move pop_cmd, channels, peer_wakers, sync_lua_resp_ch, stop_flag)
+            }
+            if !rbytes.is_empty() && rbytes[0u64] == '-' {
+                return rbytes
+            }
+            if rbytes.len() >= 4u64 && rbytes[0u64] == '$' && rbytes[1u64] != '-' {
+                let out = std.bytes.Bytes.new()
+                resp_write_array_header(mut out, 2u64)
+                resp_write_bulk(mut out, k)
+                out.push_bytes(rbytes.view_of())
+                return std.bytes.Bytes.into_vec(move out)
+            }
+        }
+        return rx_vec_copy(b"*-1\r\n")
+    }
+    if cmd_eq_ascii(op, "BZPOPMIN") || cmd_eq_ascii(op, "BZPOPMAX") {
+        if rcmd.args.len() < 3u64 {
+            let eb = std.bytes.Bytes.new()
+            eng_write_arity_err(mut eb, eng_cmd_lower_ascii(op))
+            return std.bytes.Bytes.into_vec(move eb)
+        }
+        if ext_parse_timeout_ms(rcmd.args[rcmd.args.len() - 1u64].view_of()) is .Err(msg) {
+            let eb = std.bytes.Bytes.new()
+            resp_write_error(mut eb, msg)
+            return std.bytes.Bytes.into_vec(move eb)
+        }
+        let pop_op = if cmd_eq_ascii(op, "BZPOPMAX") { b"ZPOPMAX" } else { b"ZPOPMIN" }
+        let nkeys = rcmd.args.len() - 2u64
+        for ki in 0u64..nkeys {
+            let k = rcmd.args[1u64 + ki].view_of()
+            let target = rx_key_owner(k, num_groups, nc16)
+            let pop_cmd = RespCommand {
+                args: [rx_vec_copy(pop_op), rcmd.args[1u64 + ki].clone(), rx_vec_copy(b"1")],
+            }
+            let rbytes = if target == 0u64 {
+                rx_mc_lua_exec_core0_local(mut node, conn_id, pop_cmd, now_ms)
+            } else {
+                rx_mc_sync_exec_one(target, move pop_cmd, channels, peer_wakers, sync_lua_resp_ch, stop_flag)
+            }
+            if !rbytes.is_empty() && rbytes[0u64] == '-' {
+                return rbytes
+            }
+            if rbytes.len() > 4u64 && std.bytes.eq(rbytes.view_of()[0u64..4u64], b"*2\r\n") {
+                let out = std.bytes.Bytes.new()
+                resp_write_array_header(mut out, 3u64)
+                resp_write_bulk(mut out, k)
+                out.push_bytes(rbytes.view_of()[4u64..rbytes.len()])
+                return std.bytes.Bytes.into_vec(move out)
+            }
+        }
+        return rx_vec_copy(b"*-1\r\n")
+    }
+
+    let route = rx_route_mc_cmd(rcmd, num_groups, nc16)
+    match route {
+        .Single { core: target } => {
+            if target == 0u64 {
+                return rx_mc_lua_exec_core0_local(mut node, conn_id, rcmd, now_ms)
+            }
+            if target < num_cores {
+                return rx_mc_sync_exec_one(target, rcmd.clone(), channels, peer_wakers, sync_lua_resp_ch, stop_flag)
+            }
+            rx_vec_copy(b"-ERR internal cross-core lua target\r\n")
+        },
+        .Broadcast { kind } => {
+            let sum: i64 = 0i64
+            let all_bulks: Vec<Vec<u8>> = []
+            let first_err: Option<Vec<u8>> = .None
+            let first_ok: Option<Vec<u8>> = .None
+            for t in 0u64..num_cores {
+                let rep = if t == 0u64 {
+                    rx_mc_lua_exec_core0_local(mut node, conn_id, rcmd, now_ms)
+                } else {
+                    rx_mc_sync_exec_one(t, rcmd.clone(), channels, peer_wakers, sync_lua_resp_ch, stop_flag)
+                }
+                if !rep.is_empty() && rep[0u64] == '-' {
+                    if first_err.is_none() {
+                        first_err = .Some(move rep)
+                    }
+                } else if kind == RxFanOutKind.IntSum {
+                    if rx_parse_resp_int_reply(rep.view_of()) is .Some(v) {
+                        sum += v
+                    }
+                } else if kind == RxFanOutKind.ConcatBulkArray {
+                    if rx_parse_resp_bulk_array(rep.view_of()) is .Some(items) {
+                        for it in move items {
+                            all_bulks.push(move it)
+                        }
+                    }
+                } else if kind == RxFanOutKind.FirstReply && first_ok.is_none() {
+                    first_ok = .Some(move rep)
+                }
+            }
+            if first_err is .Some(err_b) {
+                return err_b
+            }
+            if kind == RxFanOutKind.IntSum {
+                let out = std.bytes.Bytes.new()
+                resp_write_int(mut out, sum)
+                return std.bytes.Bytes.into_vec(move out)
+            }
+            if kind == RxFanOutKind.ConcatBulkArray {
+                let out = std.bytes.Bytes.new()
+                resp_write_array_header(mut out, all_bulks.len())
+                for i in 0u64..all_bulks.len() {
+                    resp_write_bulk(mut out, all_bulks[i].view_of())
+                }
+                return std.bytes.Bytes.into_vec(move out)
+            }
+            if kind == RxFanOutKind.FirstReply {
+                if first_ok is .Some(ok_b) {
+                    return ok_b
+                }
+            }
+            rx_vec_copy(b"+OK\r\n")
+        },
+        .SplitKeys { kind } => {
+            let key_count = rcmd.args.len() - 1u64
+            if kind == RxFanOutKind.MGet {
+                let out = std.bytes.Bytes.new()
+                resp_write_array_header(mut out, key_count)
+                for ki in 0u64..key_count {
+                    let k = rcmd.args[1u64 + ki].view_of()
+                    let target = rx_key_owner(k, num_groups, nc16)
+                    let sub = RespCommand { args: [rx_vec_copy(b"GET"), rcmd.args[1u64 + ki].clone()] }
+                    let rep = if target == 0u64 {
+                        rx_mc_lua_exec_core0_local(mut node, conn_id, sub, now_ms)
+                    } else if target < num_cores {
+                        rx_mc_sync_exec_one(target, move sub, channels, peer_wakers, sync_lua_resp_ch, stop_flag)
+                    } else {
+                        rx_vec_copy(b"$-1\r\n")
+                    }
+                    out.push_bytes(rep.view_of())
+                }
+                return std.bytes.Bytes.into_vec(move out)
+            }
+            let sum: i64 = 0i64
+            for ki in 0u64..key_count {
+                let k = rcmd.args[1u64 + ki].view_of()
+                let target = rx_key_owner(k, num_groups, nc16)
+                let sub = RespCommand { args: [rx_vec_copy(op), rcmd.args[1u64 + ki].clone()] }
+                let rep = if target == 0u64 {
+                    rx_mc_lua_exec_core0_local(mut node, conn_id, sub, now_ms)
+                } else if target < num_cores {
+                    rx_mc_sync_exec_one(target, move sub, channels, peer_wakers, sync_lua_resp_ch, stop_flag)
+                } else {
+                    rx_vec_copy(b":0\r\n")
+                }
+                if !rep.is_empty() && rep[0u64] == '-' {
+                    return rep
+                }
+                if rx_parse_resp_int_reply(rep.view_of()) is .Some(v) {
+                    sum += v
+                }
+            }
+            let out = std.bytes.Bytes.new()
+            resp_write_int(mut out, sum)
+            std.bytes.Bytes.into_vec(move out)
+        },
+        .SplitPairs { .. } => {
+            let i: u64 = 1u64
+            while i + 1u64 < rcmd.args.len() {
+                let k = rcmd.args[i].view_of()
+                let target = rx_key_owner(k, num_groups, nc16)
+                let sub = RespCommand {
+                    args: [rx_vec_copy(b"SET"), rcmd.args[i].clone(), rcmd.args[i + 1u64].clone()],
+                }
+                let rep = if target == 0u64 {
+                    rx_mc_lua_exec_core0_local(mut node, conn_id, sub, now_ms)
+                } else if target < num_cores {
+                    rx_mc_sync_exec_one(target, move sub, channels, peer_wakers, sync_lua_resp_ch, stop_flag)
+                } else {
+                    rx_vec_copy(b"-ERR internal cross-core lua target\r\n")
+                }
+                if !rep.is_empty() && rep[0u64] == '-' {
+                    return rep
+                }
+                i += 2u64
+            }
+            rx_vec_copy(b"+OK\r\n")
+        },
+        .Local => {
+            if rcmd.args.len() >= 2u64 {
+                let target = rx_key_owner(rcmd.args[1u64].view_of(), num_groups, nc16)
+                if target == 0u64 {
+                    return rx_mc_lua_exec_core0_local(mut node, conn_id, rcmd, now_ms)
+                }
+                if target < num_cores {
+                    return rx_mc_sync_exec_one(target, rcmd.clone(), channels, peer_wakers, sync_lua_resp_ch, stop_flag)
+                }
+            }
+            rx_vec_copy(b"-ERR unsupported cross-core lua subcommand\r\n")
+        },
+    }
+}
+
+/// Core-0 multi-core Lua executor that compiles/loads `EVAL*`/`FCALL*` and runs `lua_eval_program`
+/// directly so cross-core `redis.call` subcommands have mutable access to Core 0's `node` AND can
+/// fan out to worker cores `1..num_cores` without skipping Core 0's keys.
+priv fn rx_mc_exec_lua_core0(
+    num_cores: u64,
+    num_groups: u16,
+    mut node: SolenNode,
+    conn_id: u64,
+    resp3: bool,
+    cmd: RespCommand,
+    now_ms: u64,
+    mut reply_buf: std.bytes.Bytes,
+    mut vsr_effects: Vec<vsr.Effect>,
+    channels: Vec<std.sync.Channel<RxCoreMsg>>,
+    peer_wakers: Vec<RxWake>,
+    sync_lua_resp_ch: std.sync.Channel<Vec<u8>>,
+    stop_flag: Shared<Atomic<u32>>,
+) -> ExecOutcome {
+    if cmd.args.is_empty() {
+        return ExecOutcome.Replied
+    }
+    if node.boot_ms == 0u64 && now_ms > 0u64 {
+        node.boot_ms = now_ms
+    }
+    node.total_commands += 1u64
+    let name = cmd.args[0u64].view_of()
+    if conn_id != 0u64 {
+        eng_touch_client_meta(mut node, conn_id, eng_cmd_lower_ascii(name), now_ms)
+    }
+    if node.metrics.slowlog_threshold_us == 0u64 || !node.metrics.record_hot_name(name) {
+        node.metrics.record_command(arg_to_upper_ascii(name), 0u64, now_ms, cmd.args.view_of())
+    }
+    if cmd.args.len() < 3u64 {
+        eng_write_arity_err(mut reply_buf, eng_cmd_lower_ascii(name))
+        return ExecOutcome.Replied
+    }
+    let .Ok(numkeys_i) = try parse_i64_bytes(cmd.args[2u64].view_of()) else {
+        eng_write_kv_err(mut reply_buf, KvError.NotInteger)
+        return ExecOutcome.Replied
+    }
+    if numkeys_i < 0i64 {
+        resp_write_error(mut reply_buf, "ERR Number of keys can't be negative")
+        return ExecOutcome.Replied
+    }
+    let numkeys = numkeys_i.to_u64()
+    if numkeys > cmd.args.len() - 3u64 {
+        resp_write_error(mut reply_buf, "ERR Number of keys can't be greater than number of args")
+        return ExecOutcome.Replied
+    }
+
+    let is_fcall = cmd_eq_ascii(name, "FCALL") || cmd_eq_ascii(name, "FCALL_RO")
+    let is_sha = cmd_eq_ascii(name, "EVALSHA") || cmd_eq_ascii(name, "EVALSHA_RO")
+    let read_only = cmd_eq_ascii(name, "EVAL_RO") || cmd_eq_ascii(name, "EVALSHA_RO") || cmd_eq_ascii(name, "FCALL_RO")
+
+    let keys: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(numkeys)
+    for i in 0u64..numkeys {
+        keys.push(cmd.args[3u64 + i].clone())
+    }
+    let argc_rem = cmd.args.len() - (3u64 + numkeys)
+    let argv: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(argc_rem + if is_fcall { 1u64 } else { 0u64 })
+    if is_fcall {
+        argv.push(cmd.args[1u64].clone())
+    }
+    for i in (3u64 + numkeys)..cmd.args.len() {
+        argv.push(cmd.args[i].clone())
+    }
+
+    let prog: LuaProgram = if is_fcall {
+        let func_name = ext_bytes_to_str_lossy(cmd.args[1u64].view_of())
+        let (lib_name, fn_no_writes): (str, bool) = match node.func_index.get_view(func_name) {
+            .Some(entry) => (entry.0.clone(), entry.1),
+            .None => {
+                resp_write_error(mut reply_buf, "ERR Function not found")
+                return ExecOutcome.Replied
+            },
+        }
+        if fn_no_writes {
+            read_only = true
+        }
+        let lib_code: Vec<u8> = match node.functions.get_view(lib_name) {
+            .Some(c) => std.slice.to_vec(c.view_of()),
+            .None => {
+                resp_write_error(mut reply_buf, "ERR Function not found")
+                return ExecOutcome.Replied
+            },
+        }
+        match rx_compile_fcall_wrapper(lib_code.view_of()) {
+            .Ok(p) => move p,
+            .Err(msg) => {
+                resp_write_error(mut reply_buf, eng_sanitize_resp_line(msg))
+                return ExecOutcome.Replied
+            },
+        }
+    } else if is_sha {
+        let sha_str = ext_bytes_to_str_lossy(cmd.args[1u64].view_of())
+        match node.scripts.get_program(sha_str) {
+            .Some(p) => move p,
+            .None => {
+                resp_write_error(mut reply_buf, "NOSCRIPT No matching script. Please use EVAL.")
+                return ExecOutcome.Replied
+            },
+        }
+    } else {
+        match node.scripts.load_and_get_program(cmd.args[1u64].view_of()) {
+            .Ok(p) => move p,
+            .Err(msg) => {
+                resp_write_error(mut reply_buf, eng_sanitize_resp_line(msg))
+                return ExecOutcome.Replied
+            },
+        }
+    }
+
+    if node.in_lua {
+        resp_write_error(mut reply_buf, "ERR This Redis command is not allowed from script")
+        return ExecOutcome.Replied
+    }
+    let _ = vsr_effects
+    let has_lua_gid = false
+    let lua_gid: u16 = 0u16
+    let lua_ops: Vec<BatchedWriteOp> = []
+    let caller_user = eng_get_client_user(node, conn_id)
+    node.in_lua = true
+    let eval_res = lua_eval_program(move prog, keys.view_of(), argv.view_of()) { sub_cmd =>
+        if sub_cmd.args.is_empty() {
+            rx_vec_copy(b"-ERR Please specify at least one argument for this redis lib call\r\n")
+        } else {
+            let sname = sub_cmd.args[0u64].view_of()
+            let sub_is_ro_write = if read_only {
+                !eng_ext_is_readonly_cmd(sname)
+                    || eng_georadius_is_write(sub_cmd)
+                    || rx_sort_has_store_opt(sub_cmd)
+            } else {
+                false
+            }
+            if ext_is_lua_disallowed_cmd(sname)
+                || cmd_eq_ascii(sname, "FUNCTION")
+                || cmd_eq_ascii(sname, "FCALL")
+                || cmd_eq_ascii(sname, "FCALL_RO")
+                || cmd_eq_ascii(sname, "RDBLOAD")
+            {
+                rx_vec_copy(b"-ERR This Redis command is not allowed from script\r\n")
+            } else if sub_is_ro_write {
+                rx_vec_copy(b"-ERR Write commands are not allowed from read-only scripts.\r\n")
+            } else {
+                let acl_denied: Option<Vec<u8>> = if node.acl_epoch() > 1u64 || node.acl_is_auth_required() || caller_user != "default" {
+                    match rx_acl_can_exec_cmd(node, caller_user, sub_cmd) {
+                        .Ok(_) => .None,
+                        .Err(msg) => {
+                            let eb = std.bytes.Bytes.new()
+                            resp_write_error(mut eb, msg)
+                            .Some(std.bytes.Bytes.into_vec(move eb))
+                        },
+                    }
+                } else {
+                    .None
+                }
+                if move acl_denied is .Some(err_b) {
+                    err_b
+                } else {
+                    let (always_remote, sub_keys) = ext_cmd_extract_keys_and_broadcast(sub_cmd)
+                    let needs_cross = if always_remote {
+                        true
+                    } else {
+                        for ki in 0u64..sub_keys.len() {
+                            let gidx = node.placement.group_for_slot(vsr.redis_hash_slot(sub_keys[ki].view_of())).to_u64()
+                            if !node.owns_group(gidx) {
+                                break true
+                            }
+                        } else {
+                            false
+                        }
+                    }
+                    if needs_cross {
+                        rx_mc_lua_remote_exec(
+                            mut node,
+                            conn_id,
+                            sub_cmd,
+                            now_ms,
+                            num_groups,
+                            num_cores,
+                            channels,
+                            peer_wakers,
+                            sync_lua_resp_ch,
+                            stop_flag,
+                        )
+                    } else {
+                        ext_exec_lua_subcmd_routed(
+                            mut node,
+                            conn_id,
+                            read_only,
+                            LuaRouting.LocalOnly,
+                            sub_cmd,
+                            now_ms,
+                            mut has_lua_gid,
+                            mut lua_gid,
+                            mut lua_ops,
+                        ) { _ => rx_vec_copy(b"-ERR internal local lua callback\r\n") }
+                    }
+                }
+            }
+        }
+    }
+
+    node.in_lua = false
+    match move eval_res {
+        .Ok(val) => lua_val_to_resp(val, resp3, mut reply_buf),
+        .Err(msg) => resp_write_error(mut reply_buf, eng_sanitize_resp_line(msg)),
+    }
+    ExecOutcome.Replied
+}
+
+priv fn rx_sort_has_store_opt(cmd: RespCommand) -> bool {
+    if cmd.args.len() < 3u64 || !cmd_eq_ascii(cmd.args[0u64].view_of(), "SORT") {
+        return false
+    }
+    let (_, store_dst, dup_store) = compat_inspect_sort_cmd(cmd)
+    store_dst.is_some() || dup_store
+}
+
+/// Compiles a Redis Function library into a lexically-isolated wrapper program (`__solen_run`)
+/// so library code cannot observe or hijack internal registration locals or bypass registration,
+/// while preserving top-level local helper capture (`GetTopLocal`/`SetTopLocal`) when used.
+priv fn rx_compile_fcall_wrapper(lib_code: [u8]) -> Result<LuaProgram, str> {
+    let body = eng_ext_strip_func_shebang(lib_code)
+    if body.len() > MAX_LUA_SCRIPT_BYTES - 1024u64 {
+        return .Err("ERR Function library exceeds maximum script size")
+    }
+    let body_prog = match compile_lua(body) {
+        .Ok(p) => move p,
+        .Err(msg) => return .Err(move msg),
+    }
+    let has_top_capture = false
+    if body_prog.chunks.len() > 1u64 {
+        for ci in 1u64..body_prog.chunks.len() {
+            let ops = body_prog.chunks[ci].ops.view_of()
+            for oi in 0u64..ops.len() {
+                if (ops[oi] is Op.GetTopLocal { .. }) || (ops[oi] is Op.SetTopLocal { .. }) {
+                    has_top_capture = true
+                    break
+                }
+            }
+            if has_top_capture {
+                break
+            }
+        }
+    }
+    let wrapper = std.bytes.Bytes.with_capacity(body.len() + 1024u64)
+    if !has_top_capture {
+        wrapper.push_str("local __solen_run = function(redis)\n")
+        wrapper.push_bytes(body)
+        wrapper.push_str(
+            "\nend\nlocal __real_redis = redis\nlocal __solen_fn = nil\nlocal __solen_target = ARGV[1]\nlocal __solen_argv = {}\nfor __i = 2, #ARGV do __solen_argv[__i - 1] = ARGV[__i] end\nlocal __reg_redis = setmetatable({\n  register_function = function(a, b)\n    if type(a) == 'table' then\n      if a.function_name == __solen_target then __solen_fn = a.callback end\n    else\n      if a == __solen_target then __solen_fn = b end\n    end\n  end\n}, { __index = __real_redis })\n__solen_run(__reg_redis)\nif __solen_fn == nil then return __real_redis.error_reply('ERR Function not found') end\nreturn __solen_fn(KEYS, __solen_argv)\n",
+        )
+    } else {
+        let top_ops = body_prog.chunks[0u64].ops.view_of()
+        if top_ops.len() > 1u64 {
+            for oi in 0u64..(top_ops.len() - 1u64) {
+                if top_ops[oi] is Op.Return { .. } {
+                    return .Err("ERR Function library top-level return not allowed")
+                }
+            }
+        }
+        for ci in 0u64..body_prog.chunks.len() {
+            let ops = body_prog.chunks[ci].ops.view_of()
+            let pool = body_prog.chunks[ci].str_pool.view_of()
+            for oi in 0u64..ops.len() {
+                let gidx_opt: Option<u64> = match ops[oi] {
+                    Op.GetGlobal { name_idx } => .Some(name_idx),
+                    Op.SetGlobal { name_idx } => .Some(name_idx),
+                    _ => .None,
+                }
+                if gidx_opt is .Some(gi) && gi < pool.len() {
+                    let gn = pool[gi].view_of()
+                    if (gn.len() >= 8u64 && std.bytes.eq(gn[0u64..8u64], b"__solen_"))
+                        || std.bytes.eq(gn, b"__real_redis")
+                    {
+                        return .Err("ERR Function library references reserved internal identifier")
+                    }
+                }
+            }
+        }
+        wrapper.push_str(
+            "local __real_redis = redis\nlocal __solen_fn = nil\nlocal __solen_target = ARGV[1]\nlocal __solen_argv = {}\nfor __i = 2, #ARGV do __solen_argv[__i - 1] = ARGV[__i] end\nlocal redis = setmetatable({\n  register_function = function(a, b)\n    if type(a) == 'table' then\n      if a.function_name == __solen_target then __solen_fn = a.callback end\n    else\n      if a == __solen_target then __solen_fn = b end\n    end\n  end\n}, { __index = __real_redis })\ndo\n",
+        )
+        wrapper.push_bytes(body)
+        wrapper.push_str(
+            "\nend\nif __solen_fn == nil then return __real_redis.error_reply('ERR Function not found') end\nreturn __solen_fn(KEYS, __solen_argv)\n",
+        )
+    }
+    compile_lua(wrapper.view_of())
+}
+
+/// Synchronizes a cross-core request's captured `acl_user` onto `node.client_meta[conn_id]`
+/// right before executing the request, avoiding out-of-band `AUTH`/`RESET` ordering races
+/// without polluting `client_meta` for unauthenticated `"default"` traffic.
+priv fn rx_sync_cross_acl_user(mut node: SolenNode, conn_id: u64, acl_user: str, now_ms: u64) {
+    if conn_id == 0u64 || acl_user.is_empty() {
+        return
+    }
+    if acl_user != "default" || node.client_meta.index_of_opt(conn_id).is_some() {
+        eng_set_client_user(mut node, conn_id, acl_user.clone(), now_ms)
+    }
+}
+
+/// Constructs an `RxCrossReq` carrying the caller's captured `acl_user`.
+priv fn rx_cross_req(
+    conn_id: u64,
+    seq: u64,
+    part_idx: u64,
+    resp3: bool,
+    acl_user: str,
+    move cmd: RespCommand,
+) -> RxCrossReq {
+    RxCrossReq {
+        conn_id,
+        seq,
+        part_idx,
+        resp3,
+        cmd: move cmd,
+        force_proxy: false,
+        acl_user: acl_user.clone(),
+    }
+}
+
+/// Returns `true` when cluster bus traffic is cryptographically authenticated via `--cluster-secret`
+/// or cluster mutual TLS (`--cluster-tls-require-client-cert`).
+priv fn rx_cluster_bus_is_authenticated(st: RxClusterState) -> bool {
+    !st.limits.cluster_secret.is_empty() || rx_cluster_has_mtls_inbound(st)
+}
+
+/// Returns `true` when `cmd` is `EVAL`, `EVALSHA`, `EVAL_RO`, `EVALSHA_RO`, `FCALL`, or `FCALL_RO`.
+priv fn rx_cmd_is_lua(cmd: RespCommand) -> bool {
+    if cmd.args.is_empty() {
+        return false
+    }
+    let op = cmd.args[0u64].view_of()
+    cmd_eq_ascii(op, "EVAL")
+        || cmd_eq_ascii(op, "EVALSHA")
+        || cmd_eq_ascii(op, "EVAL_RO")
+        || cmd_eq_ascii(op, "EVALSHA_RO")
+        || cmd_eq_ascii(op, "FCALL")
+        || cmd_eq_ascii(op, "FCALL_RO")
+}
+
+/// Returns `true` when any command in `cmds` is a Lua/Function script invocation.
+priv fn rx_cmds_contain_lua(cmds: [RespCommand]) -> bool {
+    for i in 0u64..cmds.len() {
+        if rx_cmd_is_lua(cmds[i]) {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns `true` when ACL rules or non-default caller identity require propagation over `ProxyReq`.
+priv fn rx_cluster_acl_needs_proxy_user(st: RxClusterState, acl_user: str) -> bool {
+    st.node.acl_epoch() > 1u64
+        || st.node.acl_is_auth_required()
+        || (!acl_user.is_empty() && acl_user != "default")
+}
+
+/// Prepends `__SOLEN_PAUTH <acl_user>` into a `ProxyReq` payload when ACL is active and the cluster
+/// bus is authenticated.
+priv fn rx_encode_proxy_pauth_if_needed(st: RxClusterState, acl_user: str, mut raw_buf: std.bytes.Bytes) {
+    if rx_cluster_acl_needs_proxy_user(st, acl_user) && rx_cluster_bus_is_authenticated(st) {
+        let user_str: str = if acl_user.is_empty() { "default" } else { acl_user }
+        encode_resp_command_raw(
+            RespCommand { args: [std.bytes.of_str("__SOLEN_PAUTH"), std.bytes.of_str(user_str)] },
+            mut raw_buf,
+        )
+    }
+}
+
+/// Strips an authenticated-bus-only leading `__SOLEN_PAUTH <username>` prefix from a decoded
+/// `ProxyReq` command list. Always rejects `__SOLEN_PAUTH` on unauthenticated bus connections.
+priv fn rx_strip_proxy_pauth(mut cmds: Vec<RespCommand>, is_auth_bus: bool) -> Result<Option<str>, Vec<u8>> {
+    if cmds.is_empty() || cmds[0u64].args.is_empty() || !cmd_eq_ascii(cmds[0u64].args[0u64].view_of(), "__SOLEN_PAUTH") {
+        return .Ok(.None)
+    }
+    if !is_auth_bus {
+        return .Err(rx_vec_copy(b"-NOAUTH Authentication required.\r\n"))
+    }
+    if cmds[0u64].args.len() != 2u64 || cmds.len() < 2u64 || cmds[1u64].args.is_empty() {
+        return .Err(rx_vec_copy(b"-ERR invalid proxy auth prefix\r\n"))
+    }
+    let user = match try std.text.from_utf8_slice(cmds[0u64].args[1u64].view_of()) {
+        .Ok(u) => move u,
+        .Err(_) => return .Err(rx_vec_copy(b"-ERR invalid proxy auth user\r\n")),
+    }
+    let old = std.mem.take(mut cmds)
+    let tail: Vec<RespCommand> = Vec.with_capacity<RespCommand>(old.len() - 1u64)
+    let idx: u64 = 0u64
+    for item in move old {
+        if idx > 0u64 {
+            tail.push(move item)
+        }
+        idx += 1u64
+    }
+    cmds = move tail
+    .Ok(.Some(move user))
+}
+
+/// Counts only active VSR replication waiters (`group_id.is_some()`) in `local_vsr_waiters` and
+/// `remote_proxy_waiters` so blocked `BLPOP`/`BRPOP`/`XREAD BLOCK` (`group_id: .None`) never stall `SIGTERM` drain.
+priv fn rx_cluster_count_active_waiters(st: RxClusterState) -> u64 {
+    let active: u64 = 0u64
+    let lvs = st.local_vsr_waiters.values_view()
+    for i in 0u64..lvs.len() {
+        if lvs[i].group_id.is_some() {
+            active += 1u64
+        }
+    }
+    let rps = st.remote_proxy_waiters.values_view()
+    for i in 0u64..rps.len() {
+        if rps[i].group_id.is_some() {
+            active += 1u64
+        }
+    }
+    active
+}
+
+/// Decodes a compact `SetVal` and prunes expired per-member TTLs at `now_ms`.
+priv fn rx_decode_pruned_set(enc: [u8], now_ms: u64) -> Option<SetVal> {
+    match try decode_compact_val(enc) {
+        .Ok((CompactVal.Set { val: sv_raw }, _)) => {
+            let sv = move sv_raw
+            let _ = set_val_prune_expired(mut sv, now_ms)
+            .Some(move sv)
+        },
+        _ => .None,
+    }
+}
+
+/// Decodes a compact `ZSetVal` (or coerces a `SetVal` with score 1.0) and prunes expired per-member TTLs at `now_ms`.
+priv fn rx_decode_pruned_zset_or_set(enc: [u8], now_ms: u64) -> Option<ZSetVal> {
+    match try decode_compact_val(enc) {
+        .Ok((CompactVal.ZSet { val: zv_raw }, _)) => {
+            let zv = move zv_raw
+            let _ = zset_val_prune_expired(mut zv, now_ms)
+            .Some(move zv)
+        },
+        .Ok((CompactVal.Set { val: sv_raw }, _)) => {
+            let sv = move sv_raw
+            let _ = set_val_prune_expired(mut sv, now_ms)
+            let zv = ZSetVal.new()
+            let ms = sv.members()
+            for m in move ms {
+                let _ = zv.add(1.0f64, move m)
+            }
+            .Some(move zv)
+        },
+        _ => .None,
+    }
+}
+
+/// Broadcasts `RxCoreMsg.ClientUser` to every sibling worker core (`k != core_id`) so
+/// cross-core forwarded `EVAL*`/`FCALL*` scripts ALWAYS enforce the caller's exact ACL user.
+priv fn rx_push_client_user_all_cores(
+    core_id: u64,
+    num_cores: u64,
+    conn_id: u64,
+    user: str,
+    mut extra_core_msgs: Vec<(u64, RxCoreMsg)>,
+) {
+    if num_cores <= 1u64 {
+        return
+    }
+    for k in 0u64..num_cores {
+        if k != core_id {
+            extra_core_msgs.push((k, RxCoreMsg.ClientUser { conn_id, user: user.clone() }))
+        }
+    }
+}
+
+/// Returns `true` when a single-shard remote `EVAL*`/`FCALL*` under `--proxy-redirects` must
+/// execute locally through `rx_cluster_exec_multislot_lua_routed` so the caller's ACL user is
+/// enforced on every `redis.call` instead of proxying raw Lua to a remote pod as `"default"`.
+/// When the cluster bus is authenticated (`--cluster-secret` or cluster mTLS), returns `false`
+/// so `.ProxyTo` proxies the script directly in 1 hop with `__SOLEN_PAUTH <authed_user>`.
+priv fn rx_cluster_lua_needs_local_acl_exec(
+    st: RxClusterState,
+    cmd: RespCommand,
+    authed_user: str,
+) -> bool {
+    if !(st.node.config.routing is .TransparentProxy) || cmd.args.len() < 4u64 {
+        return false
+    }
+    if rx_cluster_bus_is_authenticated(st) {
+        return false
+    }
+    if !rx_cluster_acl_needs_proxy_user(st, authed_user) || !rx_cmd_is_lua(cmd) {
+        return false
+    }
+    let .Ok(nk_i) = try parse_i64_bytes(cmd.args[2u64].view_of()) else {
+        return false
+    }
+    if nk_i <= 0i64 {
+        return false
+    }
+    let nk = nk_i.to_u64()
+    if nk > cmd.args.len() - 3u64 {
+        return false
+    }
+    let g0 = st.node.placement.group_for_slot(vsr.redis_hash_slot(cmd.args[3u64].view_of()))
+    let p0 = rx_cluster_primary_for_group(st, g0)
+    p0 != st.self_node_id
+}
+
+/// Returns `true` when `cmd` is a write command whose target key list includes the reserved
+/// internal admin sentinel key (`\x00\xff__solen_admin_meta__`). Fast O(argc) prefilter avoids
+/// key extraction unless an exact 22-byte sentinel arg is present.
+priv fn rx_cmd_writes_reserved_sentinel(cmd: RespCommand) -> bool {
+    let any_hit = for i in 1u64..cmd.args.len() {
+        let a = cmd.args[i].view_of()
+        if a.len() == 22u64 && a[0u64] == 0u8 && eng_is_reserved_admin_key(a) {
+            break true
+        }
+    } else {
+        false
+    }
+    if !any_hit || !eng_is_write_command(cmd) {
+        return false
+    }
+    let keys = rx_extract_acl_keys(cmd)
+    for ki in 0u64..keys.len() {
+        if eng_is_reserved_admin_key(keys[ki].view_of()) {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns `true` when `target_node_id` is an active voting replica of Group 0 OR is currently
+/// being promoted into Group 0 as a learner (`group_swaps[0].add_node == target_node_id`), so
+/// out-of-band `AdminSync` never races Group 0 VSR or learner checkpoint installation (R5-P1-3).
+priv fn rx_cluster_peer_is_group0_voter(st: RxClusterState, target_node_id: u16) -> bool {
+    if !st.node.placement.groups.is_empty()
+        && rx_vec_contains_u16(st.node.placement.groups[0u64].voters.view_of(), target_node_id)
+    {
+        return true
+    }
+    match st.group_swaps.get_view(0u16) {
+        .Some(sw) => sw.add_node == target_node_id,
+        .None => false,
+    }
+}
+
+/// Builds a Group 0 `vsr.Message.Commit` bus frame when this core owns Group 0 and is its active
+/// primary so Group 0 replicas apply committed admin ops (`ACL SETUSER`, `FUNCTION LOAD`,
+/// `CONFIG SET`, `CLUSTER UPGRADE FINALIZE`) immediately in FIFO order ahead of subsequent
+/// `ProxyReq`s without racing out-of-band `AdminSync`.
+priv fn rx_cluster_group0_commit_frame(st: RxClusterState, now_ms: u64) -> Option<BusFrame> {
+    if st.node.vsr_node.groups.is_empty() || !st.node.owns_group(0u64) {
+        return .None
+    }
+    let grp = st.node.vsr_node.groups[0u64]
+    if !grp.is_primary() || grp.commit_op == 0u64 {
+        return .None
+    }
+    .Some(BusFrame.VsrEnv {
+        env: vsr.Envelope {
+            config_epoch: grp.config_epoch,
+            msg: vsr.Message.Commit {
+                group_id: 0u16,
+                view: grp.view,
+                commit_op: grp.commit_op,
+                from: grp.config.replica_id,
+                alive_mask: grp.alive_mask(now_ms),
+                sent_at_ms: now_ms,
+            },
+        },
+    })
+}
+
+/// Returns `true` when THIS pod is an active (non-retired) voting replica of Group 0 OR is
+/// actively syncing a Group 0 learner checkpoint (`cp_reassembly`, `received_snap_in_flight`,
+/// or `g0_learner_sync_active` across `LearnerReady -> GroupConfig`, R6-P1-3).
+priv fn rx_cluster_is_active_group0_voter(st: RxClusterState) -> bool {
+    if st.node.vsr_node.groups.is_empty() {
+        return false
+    }
+    (!st.node.vsr_node.groups[0u64].retired && rx_cluster_peer_is_group0_voter(st, st.self_node_id))
+        || st.cp_reassembly.contains(0u16)
+        || rx_vec_u16_contains(st.received_snap_in_flight.view_of(), 0u16)
+        || st.g0_learner_sync_active
+}
+
+priv const RX_G0_LEARNER_SYNC_TIMEOUT_MS: u64 = 30_000u64
+
+priv fn rx_cluster_on_g0_snap_failed(mut st: RxClusterState, group_id: u16, is_learner: bool) {
+    if group_id == 0u16 && is_learner {
+        st.g0_learner_sync_active = false
+        st.g0_learner_sync_since_ms = 0u64
+    }
+}
+
+priv fn rx_cluster_raise_peer_max_admin_epoch(mut st: RxClusterState, epoch: u64) {
+    if epoch <= st.peer_max_admin_epoch {
+        return
+    }
+    st.peer_max_admin_epoch = epoch
+    if st.core_id == 0u64 && st.num_cores > 1u64 {
+        for tc in 1u64..st.num_cores {
+            st.extra_core_msgs.push((tc, RxCoreMsg.PeerMaxAdminEpoch { epoch }))
+        }
+    }
+}
+
+priv fn rx_cluster_on_g0_snap_installed(
+    mut st: RxClusterState,
+    group_id: u16,
+    is_learner: bool,
+    pre_admin_ep: u64,
+    now_ms: u64,
+) {
+    if group_id != 0u16 {
+        return
+    }
+    if is_learner {
+        st.g0_learner_sync_active = true
+        st.g0_learner_sync_since_ms = if now_ms == 0u64 { 1u64 } else { now_ms }
+    } else if !st.node.vsr_node.groups.is_empty() && !st.node.vsr_node.groups[0u64].retired {
+        st.g0_learner_sync_active = false
+        st.g0_learner_sync_since_ms = 0u64
+    }
+    let eff_max_ep = if pre_admin_ep > st.peer_max_admin_epoch { pre_admin_ep } else { st.peer_max_admin_epoch }
+    if eff_max_ep > st.peer_max_admin_epoch {
+        st.peer_max_admin_epoch = eff_max_ep
+    }
+    if st.core_id != 0u64 || st.num_cores <= 1u64 {
+        return
+    }
+    let _ = st.node.drain_replicated_admin_ops()
+    let payload_opt: Option<Vec<u8>> = if st.node.admin_epoch > 0u64 {
+        .Some(st.node.encode_admin_state())
+    } else {
+        .None
+    }
+    for tc in 1u64..st.num_cores {
+        let p_clone: Option<Vec<u8>> = match payload_opt {
+            .Some(b) => .Some(b.clone()),
+            .None => .None,
+        }
+        st.extra_core_msgs.push((tc, RxCoreMsg.AdminSyncAuthoritative {
+            payload: move p_clone,
+            peer_max_admin_epoch: eff_max_ep,
+        }))
+    }
+}
+
+/// Embeds Group 0 admin state into a streaming v3 snapshot at snapshot start time so point-in-time
+/// `(admin_state, admin_epoch)` matches `(cp_op, cp_view, cp_ck)` even if later CoW ticks mutate admin state.
+priv fn rx_snap_write_g0_admin_meta(
+    mut writer: WalSnapWriter,
+    mut wc: RxWalClient,
+    node: SolenNode,
+    group_id: u16,
+) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    if group_id != 0u16 || node.admin_epoch == 0u64 {
+        return true
+    }
+    let admin_blob = node.encode_admin_state()
+    let admin_val = CompactVal.from_string_bytes(move admin_blob)
+    let meta_key = eng_admin_meta_key()
+    let val_scratch = std.bytes.Bytes.with_capacity(256u64)
+    encode_compact_val(admin_val, mut val_scratch)
+    match try writer.write_entry(NO_EXPIRE, 0u16, meta_key.view_of(), val_scratch.view_of()) {
+        .Ok(_) => true,
+        .Err(e) => {
+            let msg = "incremental v3 snapshot admin meta write failed: $e"
+            std.sys.Stdio.eprintln("solen: $msg")
+            wc.io_failed = true
+            wc.last_io_err = .Some(move msg)
+            false
+        },
+    }
+}
+
+/// Returns `true` when Core 0 booted with a durable Group 0 learner snapshot (`snap-g0.bin`
+/// recovered with `retired == true && checkpoint_op > 0` and `admin-state.bin` unlinked by R7-P1-2),
+/// meaning the pod crashed between `LearnerReady` and `GroupConfig` (R8-P1-2 / R9-P1-1).
+priv fn rx_is_boot_g0_learner_sync(
+    node: SolenNode,
+    wal_enabled: bool,
+    core_id: u64,
+    has_boot_admin_file: bool,
+) -> bool {
+    wal_enabled
+        && core_id == 0u64
+        && !has_boot_admin_file
+        && !node.vsr_node.groups.is_empty()
+        && node.vsr_node.groups[0u64].retired
+        && node.vsr_node.groups[0u64].checkpoint_op > 0u64
+}
+
+/// Re-arms `g0_learner_sync_active` on Core 0 boot after a crash between `LearnerReady` and `GroupConfig`.
+priv fn rx_cluster_init_boot_learner_sync(
+    mut st: RxClusterState,
+    wal_enabled: bool,
+    has_boot_admin_file: bool,
+    init_ms: u64,
+) {
+    if rx_is_boot_g0_learner_sync(st.node, wal_enabled, st.core_id, has_boot_admin_file) {
+        st.g0_learner_sync_active = true
+        st.g0_learner_sync_since_ms = if init_ms == 0u64 { 1u64 } else { init_ms }
+    }
+}
+
+priv fn rx_cluster_tick_learner_sync_timeout(mut st: RxClusterState, now_ms: u64) {
+    if !st.g0_learner_sync_active {
+        return
+    }
+    let unretired = !st.node.vsr_node.groups.is_empty() && !st.node.vsr_node.groups[0u64].retired
+    let timed_out = !st.cp_reassembly.contains(0u16)
+        && !rx_vec_u16_contains(st.received_snap_in_flight.view_of(), 0u16)
+        && now_ms >= st.g0_learner_sync_since_ms + RX_G0_LEARNER_SYNC_TIMEOUT_MS
+    if unretired || timed_out {
+        st.g0_learner_sync_active = false
+        st.g0_learner_sync_since_ms = 0u64
+    }
+}
+
+/// Returns `true` when `cmd` MUST route to Core 0 for Group 0 admin state ownership:
+/// - `CLUSTER UPGRADE FINALIZE` ALWAYS routes to Core 0 (both RF=1 and RF>1 multi-core clusters, R5-P1-5).
+/// - `CONFIG SET`, `ACL SETUSER/DELUSER`, `FUNCTION LOAD/DELETE/FLUSH` route to Core 0 on RF>1 clusters.
+priv fn rx_cluster_routes_to_core0_admin(num_nodes: u8, cmd: RespCommand) -> bool {
+    if cmd.args.len() < 2u64 {
+        return false
+    }
+    let op = cmd.args[0u64].view_of()
+    let sub = cmd.args[1u64].view_of()
+    if cmd_eq_ascii(op, "CLUSTER")
+        && cmd.args.len() >= 3u64
+        && cmd_eq_ascii(sub, "UPGRADE")
+        && cmd_eq_ascii(cmd.args[2u64].view_of(), "FINALIZE")
+    {
+        return true
+    }
+    if num_nodes <= 1u8 {
+        return false
+    }
+    (cmd_eq_ascii(op, "CONFIG") && cmd_eq_ascii(sub, "SET"))
+        || (cmd_eq_ascii(op, "ACL")
+            && (cmd_eq_ascii(sub, "SETUSER") || cmd_eq_ascii(sub, "DELUSER")))
+        || (cmd_eq_ascii(op, "FUNCTION")
+            && (cmd_eq_ascii(sub, "LOAD") || cmd_eq_ascii(sub, "DELETE") || cmd_eq_ascii(sub, "FLUSH")))
+}
+
+/// Returns `true` when cluster-wide admin state (ACL/requirepass/upgrade) is still recovering on
+/// this pod (Group 0 `Recovering` after quarantine/wipe OR `admin_epoch < peer_max_admin_epoch`),
+/// failing closed with `-LOADING` on data/admin commands across all cores (R5-P1-2).
+priv fn rx_cluster_admin_state_recovering(st: RxClusterState) -> bool {
+    if st.node.vsr_node.router.num_nodes <= 1u8 {
+        return false
+    }
+    let g0_rec = (rx_cluster_is_active_group0_voter(st)
+        && (st.node.vsr_node.groups[0u64].status is .Recovering))
+        || st.g0_recovering_mirror
+    let admin_lag = st.peer_max_admin_epoch > 0u64 && st.node.admin_epoch < st.peer_max_admin_epoch
+    g0_rec || admin_lag
+}
+
+/// Commands allowed to run while `rx_cluster_admin_state_recovering(st)` is true (probes & session control).
+priv fn rx_cmd_allowed_during_admin_recovery(cmd: RespCommand) -> bool {
+    if cmd.args.is_empty() {
+        return false
+    }
+    let op = cmd.args[0u64].view_of()
+    if cmd_eq_ascii(op, "PING")
+        || cmd_eq_ascii(op, "AUTH")
+        || cmd_eq_ascii(op, "HELLO")
+        || cmd_eq_ascii(op, "QUIT")
+    {
+        return true
+    }
+    if cmd_eq_ascii(op, "CLUSTER") && cmd.args.len() >= 2u64 {
+        let sub = cmd.args[1u64].view_of()
+        return cmd_eq_ascii(sub, "READY")
+            || cmd_eq_ascii(sub, "INFO")
+            || cmd_eq_ascii(sub, "NODES")
+    }
+    false
+}
+
+/// Mirrors Core 0's Group 0 `.Recovering` status (and post-recovery `AdminSyncBlob`) to Cores `1..N-1`.
+priv fn rx_cluster_sync_g0_recovering(mut st: RxClusterState) {
+    if st.core_id != 0u64 {
+        return
+    }
+    let cur = rx_cluster_is_active_group0_voter(st)
+        && (st.node.vsr_node.groups[0u64].status is .Recovering)
+    if cur == st.g0_recovering_mirror {
+        return
+    }
+    st.g0_recovering_mirror = cur
+    if st.num_cores > 1u64 {
+        let post_blob: Option<Vec<u8>> = if !cur && st.node.admin_epoch > 0u64 {
+            .Some(st.node.encode_admin_state())
+        } else {
+            .None
+        }
+        for tc in 1u64..st.num_cores {
+            if post_blob is .Some(b) {
+                st.extra_core_msgs.push((tc, RxCoreMsg.AdminSyncBlob { payload: b.clone() }))
+            }
+            st.extra_core_msgs.push((tc, RxCoreMsg.G0Recovering { recovering: cur }))
+        }
+    }
+}
+
+/// Drains committed cluster-wide `ENG_OP_ADMIN_CMD` ops and admin state syncs on Core 0.
+/// Because 100% of cluster admin mutations (including `CLUSTER UPGRADE FINALIZE`) replicate
+/// through Group 0 VSR:
+/// - Group 0 voters receive ONLY Group 0 `VsrEnv(Commit)` from Group 0 primary on Core 0
+///   (followers and Core `1..N-1` emit nothing to Group 0 voters).
+/// - Non-Group-0 peers (e.g., pods 3..N and `--join` learners) receive `BusFrame.AdminSync` from Core 0.
+priv fn rx_cluster_drain_admin_sync(
+    mut st: RxClusterState,
+    mut poll: std.sys.Poller,
+    opt_tune_ring: Option<std.sys.Uring>,
+    now_ms: u64,
+) needs { std.sys.Poll, std.sys.Net, std.sys.Dns, OpenSslTls } {
+    rx_cluster_sync_g0_recovering(mut st)
+    let admin_ops = st.node.drain_replicated_admin_ops()
+    let had_admin_ops = !admin_ops.is_empty()
+    if had_admin_ops && st.num_cores > 1u64 {
+        for op_bytes in move admin_ops {
+            for tc in 0u64..st.num_cores {
+                if tc != st.core_id {
+                    st.extra_core_msgs.push((tc, RxCoreMsg.AdminOp { payload: op_bytes.clone() }))
+                }
+            }
+        }
+    }
+
+    if st.node.take_admin_sync_payload() is .Some(apair) {
+        let (a_epoch, a_payload) = move apair
+        if st.core_id == 0u64 {
+            if st.wal_client.enabled {
+                let req_id = st.next_disk_req_id
+                st.next_disk_req_id += 1u64
+                st.pending_disk_jobs.push(RxDiskJob.AdminStateWrite {
+                    req_id,
+                    ack_inbound_id: .None,
+                    ack_peer_node: .None,
+                    admin_epoch: a_epoch,
+                    wal_dir: st.wal_client.wal_dir.clone(),
+                    bytes: a_payload.clone(),
+                })
+            }
+            let pids = st.peers.keys()
+            for pi in 0u64..pids.len() {
+                let pid = pids[pi]
+                if rx_cluster_peer_is_group0_voter(st, pid) {
+                    if rx_cluster_group0_commit_frame(st, now_ms) is .Some(cf) {
+                        let _ = rx_enqueue_peer_vsr_frame(mut st, mut poll, opt_tune_ring, pid, cf, now_ms)
+                    }
+                } else if rx_enqueue_peer_vsr_frame(
+                    mut st,
+                    mut poll,
+                    opt_tune_ring,
+                    pid,
+                    BusFrame.AdminSync { admin_epoch: a_epoch, payload: a_payload.clone() },
+                    now_ms,
+                ) {
+                    if st.peers.index_of_opt(pid) is .Some(pidx) {
+                        st.peers.with_value_mut(pidx) { mut pv =>
+                            pv.last_admin_sync_ms = now_ms
+                            pv.last_sent_admin_epoch = a_epoch
+                        }
+                    }
+                }
+            }
+            // R5-P2-3: Skip redundant AdminSyncBlob when AdminOp already delivered the exact ops.
+            if !had_admin_ops && st.num_cores > 1u64 {
+                for tc in 0u64..st.num_cores {
+                    if tc != st.core_id {
+                        st.extra_core_msgs.push((tc, RxCoreMsg.AdminSyncBlob { payload: a_payload.clone() }))
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Returns `true` when periodic `BusFrame.AdminSync` MUST be suppressed for `target_node_id`:
+/// always on multi-core workers (`st.core_id != 0`) and always for Group 0 voters (which converge
+/// strictly via Group 0 VSR `Prepare`/`Commit`/`Checkpoint`/WAL).
+priv fn rx_cluster_should_skip_admin_sync_for_voter(
+    st: RxClusterState,
+    target_node_id: u16,
+) -> bool {
+    st.core_id != 0u64 || rx_cluster_peer_is_group0_voter(st, target_node_id)
+}
+
+/// FIFO-piggybacks Group 0 `Commit` (for Group 0 voters) or throttled `BusFrame.AdminSync`
+/// (for non-Group-0 peers with unacked `admin_epoch`) ahead of an outbound `ProxyReq` on Core 0.
+priv fn rx_cluster_piggyback_proxy_sync(
+    st: RxClusterState,
+    target_node_id: u16,
+    mut p: RxPeerConn,
+    now_ms: u64,
+) {
+    if st.core_id != 0u64 || st.node.admin_epoch == 0u64 || !rx_cluster_bus_is_authenticated(st) {
+        return
+    }
+    if rx_cluster_peer_is_group0_voter(st, target_node_id) {
+        if rx_cluster_group0_commit_frame(st, now_ms) is .Some(cf) {
+            let _ = rx_peer_enqueue_frame_tiered(mut p, cf)
+        }
+    } else if p.synced_admin_epoch < st.node.admin_epoch
+        && (p.last_sent_admin_epoch < st.node.admin_epoch
+            || p.last_admin_sync_ms == 0u64
+            || now_ms >= p.last_admin_sync_ms + 1_000u64)
+    {
+        let _ = rx_peer_enqueue_frame_tiered(
+            mut p,
+            BusFrame.AdminSync { admin_epoch: st.node.admin_epoch, payload: st.node.encode_admin_state() },
+        )
+        p.last_admin_sync_ms = now_ms
+        p.last_sent_admin_epoch = st.node.admin_epoch
+    }
+}
+
+priv fn rx_test_read_bus_frames(fd: i32, want_min: u64, wait_ms: u64) -> Vec<BusFrame> needs { std.sys.Net, std.sys.Poll } {
+    let raw = std.bytes.Bytes.new()
+    let frames: Vec<BusFrame> = []
+    if (try std.sys.Poll.open()) is .Ok(p_raw) {
+        let p = move p_raw
+        let (ok_w, _) = rx_update_watch(mut p, fd, 1u64, RX_WATCH_NONE, RX_WATCH_READ)
+        let evs: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(4u64)
+        for _ in 0u64..16u64 {
+            let _ = rx_read_some(fd, mut raw, 65536u64)
+            frames.clear()
+            if (try decode_bus_frames(raw.view_of(), mut frames)) is .Ok(_) && want_min > 0u64 && frames.len() >= want_min {
+                break
+            }
+            if !ok_w {
+                break
+            }
+            evs.clear()
+            if (try std.sys.Poll.wait(mut p, mut evs, .Some(wait_ms * 1_000_000u64))) is .Ok(_) && evs.is_empty() {
+                break
+            }
+        }
+        std.sys.Poll.close(mut p) ?? ()
+    }
+    frames
+}
+
+test "reactor_r2_p1_1_upgrade_finalize_sends_admin_sync_while_vsr_admin_sends_commit" {
+    provide { std.sys.Host, OpenSslTls } {
+        let ln = std.sys.Net.listen(std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0u16 }, std.sys.ListenOptions { reuse_addr: true, backlog: 8i32 })?
+        defer std.sys.Net.close_quiet(move ln)
+        let lport = std.sys.Net.local_port(ln)?
+        let cli1_raw: i32 = {
+            let cli = std.sys.Net.connect(std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: lport }, .Some(std.os.Timespec { sec: 5i64, nsec: 0i64 }))?
+            errdefer std.sys.Net.close_quiet(move cli)
+            std.sys.Net.set_nonblocking(cli, true)?
+            std.os.into_raw(move cli)
+        }
+        let srv1_raw: i32 = {
+            let srv = std.sys.Net.accept(ln)?
+            errdefer std.sys.Net.close_quiet(move srv)
+            std.sys.Net.set_nonblocking(srv, true)?
+            std.os.into_raw(move srv)
+        }
+        defer rx_close_fd(srv1_raw)
+        let cli3_raw: i32 = {
+            let cli = std.sys.Net.connect(std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: lport }, .Some(std.os.Timespec { sec: 5i64, nsec: 0i64 }))?
+            errdefer std.sys.Net.close_quiet(move cli)
+            std.sys.Net.set_nonblocking(cli, true)?
+            std.os.into_raw(move cli)
+        }
+        let srv3_raw: i32 = {
+            let srv = std.sys.Net.accept(ln)?
+            errdefer std.sys.Net.close_quiet(move srv)
+            std.sys.Net.set_nonblocking(srv, true)?
+            std.os.into_raw(move srv)
+        }
+        defer rx_close_fd(srv3_raw)
+        let cli3b_raw: i32 = {
+            let cli = std.sys.Net.connect(std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: lport }, .Some(std.os.Timespec { sec: 5i64, nsec: 0i64 }))?
+            errdefer std.sys.Net.close_quiet(move cli)
+            std.sys.Net.set_nonblocking(cli, true)?
+            std.os.into_raw(move cli)
+        }
+        let srv3b_raw: i32 = {
+            let srv = std.sys.Net.accept(ln)?
+            errdefer std.sys.Net.close_quiet(move srv)
+            std.sys.Net.set_nonblocking(srv, true)?
+            std.os.into_raw(move srv)
+        }
+        defer rx_close_fd(srv3b_raw)
+        let peers: Vec<PeerSpec> = [
+            PeerSpec { node_id: 0u16, host: "127.0.0.1", client_port: 17000u16, cluster_port: 18000u16 },
+            PeerSpec { node_id: 1u16, host: "127.0.0.1", client_port: 17001u16, cluster_port: lport },
+            PeerSpec { node_id: 2u16, host: "127.0.0.1", client_port: 17002u16, cluster_port: 18002u16 },
+            PeerSpec { node_id: 3u16, host: "127.0.0.1", client_port: 17003u16, cluster_port: lport },
+        ]
+        let node = SolenNode.new(ServerConfig {
+            node_id: 0u16, role: NodeRole.Cluster, num_groups: 1u16, replication_factor: 3u8,
+            peers: peers.clone(), durability: DurabilityMode.QuorumRam,
+        })?
+        let voter_node = SolenNode.new(ServerConfig {
+            node_id: 1u16, role: NodeRole.Cluster, num_groups: 1u16, replication_factor: 3u8,
+            peers: peers.clone(), durability: DurabilityMode.QuorumRam,
+        })?
+        let non_voter_node = SolenNode.new(ServerConfig {
+            node_id: 3u16, role: NodeRole.Cluster, num_groups: 1u16, replication_factor: 3u8,
+            peers: peers.clone(), durability: DurabilityMode.QuorumRam,
+        })?
+        node.vsr_node.groups[0u64].commit_op = 5u64
+        let wal = WalStore.disabled()
+        let wc = rx_wal_client_from_store(wal, node, 1_000u64)
+        let poll = std.sys.Poll.open()?
+        let opt_ring: Option<std.sys.Uring> = .None
+        defer rx_close_opt_uring(move opt_ring)
+        let p1 = rx_peer_conn_new(peers[1u64])
+        p1.fd = cli1_raw
+        p1.state = RxPeerState.Connected
+        let p3 = rx_peer_conn_new(peers[3u64])
+        p3.fd = cli3_raw
+        p3.state = RxPeerState.Connected
+        let peer_map: Map<u16, RxPeerConn> = Map.new()
+        peer_map.insert(1u16, move p1)
+        peer_map.insert(3u16, move p3)
+        let st = RxClusterState {
+            self_node_id: 0u16, core_id: 0u64, num_cores: 1u64, boot_ms: 1_000u64, booted_blank: false,
+            reached_quorum_once: true, metrics_listen_raw: -1i32, limits: ReactorLimits.default(),
+            reads_paused: false, closed_clients: 0u64, bus_auth_boot_salt: 1u64, bus_auth_nonce_seq: 0u64,
+            seen_bus_auth_nonces: Map.new<u16, Vec<u64>>(), peer_max_admin_epoch: 0u64, s3_periodic_in_flight: false,
+            next_s3_job_id: 1u64, s3_pending_explicit: Map.new<u64, RxS3ExplicitWaiter>(), s3_queued_jobs: [],
+            vsr_msgs_rx: 0u64, peer_known_commit: [0u64], group_peer_seen: [true], last_snap_op: [0u64],
+            last_s3_snap_op: [0u64], s3_last_backup_ts: 0u64, s3_backup_errors: 0u64, last_periodic_snap_ms: 1_000u64,
+            last_s3_backup_ms: 1_000u64, last_wal_recovery_ms: 1_000u64, node: move node, wal_client: move wc,
+            snap_mgr: rx_snap_mgr_new(), dns: rx_dns_client_new(), pending_disk_jobs: [], pending_dns_reqs: [],
+            disk_free_bytes: Shared.new_atomic(std.u64.MAX), next_disk_req_id: 1u64, rdb_waiters: Map.new(),
+            save_waiters: [], released_vsr: [], received_snap_in_flight: [], write_batcher: GroupWriteBatcher.new(1u16),
+            clients: Map.new(), metrics_conns: Map.new(), peers: move peer_map, inbound_peers: Map.new(),
+            pending_cp: Map.new(), cp_reassembly: Map.new(), outbound_cp_transfers: Map.new(),
+            pod_cp_tx_active: Shared.new_atomic(0u64), pod_cp_rx_active: Shared.new_atomic(0u64),
+            group_swaps: Map.new(), core_reconfiguring_counts: [0u64], last_local_reconf_count: 0u64,
+            rebalance_target_nodes: [], local_vsr_waiters: Map.new(), local_proxy_waiters: Map.new(),
+            remote_proxy_waiters: Map.new(), cross_fanouts: Map.new(), out_reqs: [], out_resps: [],
+            extra_core_msgs: [], pending_unwatches: [], sync_lua_ready_replies: [], pending_multislot_lua: [],
+            next_conn_id: 1u64, next_metrics_id: 1u64, next_wait_id: 1u64, next_inbound_id: 1u64,
+            next_proxy_req_id: 1u64, next_proxy_conn_seq: 1u64, next_cross_fanout_id: 1u64,
+            draining: false, drain_start_ms: 0u64, drain_deadline_ms: 0u64, client_tls_cfg: .None,
+            client_tls_ctx: .None, cluster_tls_srv_cfg: .None, cluster_tls_srv_ctx: .None,
+            cluster_tls_cli_cfg: .None, cluster_tls_cli_ctx: .None, acl_file_fp: [0u8; 32],
+            requirepass_file_fp: [0u8; 32], tls_reload_ticks: 0u64, wal_io_failed: false,
+            last_drain_reconcile_ms: 0u64, last_leader_rebalance_ms: 0u64, last_gossip_ms: 0u64,
+        }
+        let sw = wal_sync_watch_new()
+        defer wal_sync_watch_release(move sw)
+
+        // 1. Single-core VSR `ENG_OP_ADMIN_CMD` (`ACL SETUSER` + `CLUSTER UPGRADE FINALIZE`):
+        //    Group 0 voter `pid=1` gets ONLY `VsrEnv(Commit)` (never `AdminSync`), while
+        //    non-Group-0 peer `pid=3` gets `AdminSync` carrying `cluster_version == 2`.
+        let acl_grant_args: Vec<Vec<u8>> = [
+            std.bytes.of_str("app"), std.bytes.of_str("on"), std.bytes.of_str(">pw1"), std.bytes.of_str("+get"),
+        ]
+        let op_grant = eng_ext_encode_admin_cmd(ENG_ADMIN_ACL_SETUSER, acl_grant_args.view_of())
+        let acl_revoke_args: Vec<Vec<u8>> = [std.bytes.of_str("app"), std.bytes.of_str("-get")]
+        let op_revoke = eng_ext_encode_admin_cmd(ENG_ADMIN_ACL_SETUSER, acl_revoke_args.view_of())
+        let empty_args: Vec<Vec<u8>> = []
+        let op_upgrade = eng_ext_encode_admin_cmd(ENG_ADMIN_UPGRADE_FINALIZE, empty_args.view_of())
+        let dummy1 = std.bytes.Bytes.new()
+        eng_apply_replicated_op(mut st.node, 0u16, op_grant.view_of(), 1_100u64, false, false, mut dummy1)
+        eng_apply_replicated_op(mut st.node, 0u16, op_revoke.view_of(), 1_100u64, false, false, mut dummy1)
+        eng_apply_replicated_op(mut st.node, 0u16, op_upgrade.view_of(), 1_100u64, false, false, mut dummy1)
+        assert st.node.out_admin_ops.is_empty()
+        assert st.node.admin_epoch == 3u64 && st.node.cluster_version == 2u32
+        let fx1: Vec<vsr.Effect> = []
+        let c1: Vec<CompletedReply> = []
+        rx_cluster_drain_outputs(mut st, mut poll, opt_ring, -1i32, 1_100u64, mut fx1, mut c1, sw)
+        let frames1 = rx_test_read_bus_frames(srv1_raw, 1u64, 50u64)
+        assert frames1.len() == 1u64 && (frames1[0u64] is .VsrEnv { .. })
+        let frames1_p3 = rx_test_read_bus_frames(srv3_raw, 1u64, 50u64)
+        assert frames1_p3.len() == 1u64 && (frames1_p3[0u64] is .AdminSync { admin_epoch: 3u64, .. })
+
+        // 2. Group 0 follower applying VSR `ENG_OP_ADMIN_CMD` sends 0 frames to Group 0 voter `pid=1`,
+        //    and still sends `AdminSync` to non-Group-0 peer `pid=3`.
+        st.node.vsr_node.groups[0u64].view = 1u64
+        assert !st.node.vsr_node.groups[0u64].is_primary()
+        eng_apply_replicated_op(mut st.node, 0u16, op_revoke.view_of(), 1_150u64, false, false, mut dummy1)
+        let fx2: Vec<vsr.Effect> = []
+        let c2: Vec<CompletedReply> = []
+        rx_cluster_drain_outputs(mut st, mut poll, opt_ring, -1i32, 1_150u64, mut fx2, mut c2, sw)
+        let frames_f1 = rx_test_read_bus_frames(srv1_raw, 0u64, 15u64)
+        assert frames_f1.is_empty()
+        let frames2_p3 = rx_test_read_bus_frames(srv3_raw, 1u64, 50u64)
+        assert frames2_p3.len() == 1u64 && (frames2_p3[0u64] is .AdminSync { .. })
+        st.node.vsr_node.groups[0u64].view = 0u64
+
+        // 3. Multi-core Core 1 with DIRTY `admin_state_dirty = true` (mutation-sensitive for `if st.core_id == 0`)
+        //    emits 0 frames on `rx_cluster_drain_outputs` AND 0 frames on `rx_cluster_maybe_send_admin_sync_to_peer`!
+        st.core_id = 1u64
+        st.num_cores = 2u64
+        st.node.core_id = 1u64
+        st.node.shard_cores = 2u64
+        st.node.admin_state_dirty = true
+        let fx_mc: Vec<vsr.Effect> = []
+        let c_mc: Vec<CompletedReply> = []
+        rx_cluster_drain_outputs(mut st, mut poll, opt_ring, -1i32, 2_500u64, mut fx_mc, mut c_mc, sw)
+        assert rx_test_read_bus_frames(srv1_raw, 0u64, 15u64).is_empty()
+        assert rx_test_read_bus_frames(srv3_raw, 0u64, 15u64).is_empty()
+        // `apply_replicated_admin_op_local` also clears `admin_state_dirty` on Core 1.
+        st.node.apply_replicated_admin_op_local(op_grant.view_of())
+        assert st.node.take_admin_sync_payload().is_none()
+        // Periodic sync on Core 1 sends nothing even to non-Group-0 peer `pid=3`.
+        rx_cluster_maybe_send_admin_sync_to_peer(mut st, mut poll, opt_ring, 3u16, 3_600u64)
+        rx_cluster_flush_all_peers(mut st, mut poll, opt_ring, -1i32, 3_600u64, mut fx_mc)
+        assert rx_test_read_bus_frames(srv3_raw, 0u64, 15u64).is_empty()
+        st.core_id = 0u64
+        st.num_cores = 1u64
+        st.node.core_id = 0u64
+        st.node.shard_cores = 1u64
+
+        // 4. Real `rx_cluster_maybe_send_admin_sync_to_peer` call site: skips Group 0 voter `pid=1`,
+        //    sends `AdminSync` to non-Group-0 peer `pid=3`.
+        let fx_per: Vec<vsr.Effect> = []
+        rx_cluster_maybe_send_admin_sync_to_peer(mut st, mut poll, opt_ring, 1u16, 5_000u64)
+        rx_cluster_maybe_send_admin_sync_to_peer(mut st, mut poll, opt_ring, 3u16, 5_000u64)
+        rx_cluster_flush_all_peers(mut st, mut poll, opt_ring, -1i32, 5_000u64, mut fx_per)
+        assert rx_test_read_bus_frames(srv1_raw, 0u64, 15u64).is_empty()
+        let frames_per3 = rx_test_read_bus_frames(srv3_raw, 1u64, 50u64)
+        assert frames_per3.len() == 1u64 && (frames_per3[0u64] is .AdminSync { .. })
+
+        // 5. Real `rx_enqueue_peer_proxy_frame` wiring + R4-P2-3 piggyback throttle on authenticated bus:
+        //    - Group 0 voter `pid=1` gets `VsrEnv(Commit)` + `ProxyReq` (NO `AdminSync`!).
+        //    - Non-Group-0 `pid=3` gets `AdminSync` + `ProxyReq` on new epoch, then ONLY `ProxyReq` on pipelined 2nd call!
+        st.limits.cluster_secret = "test-bus-secret"
+        if st.peers.index_of_opt(3u16) is .Some(p3i) {
+            st.peers.with_value_mut(p3i) { mut pv =>
+                pv.synced_admin_epoch = 0u64
+                pv.last_sent_admin_epoch = 0u64
+                pv.last_admin_sync_ms = 0u64
+            }
+        }
+        let pr1 = BusFrame.ProxyReq { req_id: 77u64, resp3: false, raw_cmd: rx_vec_copy(b"*1\r\n$4\r\nPING\r\n") }
+        let pr3a = BusFrame.ProxyReq { req_id: 78u64, resp3: false, raw_cmd: rx_vec_copy(b"*1\r\n$4\r\nPING\r\n") }
+        let pr3b = BusFrame.ProxyReq { req_id: 79u64, resp3: false, raw_cmd: rx_vec_copy(b"*1\r\n$4\r\nPING\r\n") }
+        assert rx_enqueue_peer_proxy_frame(mut st, mut poll, opt_ring, 1u16, pr1, 5_100u64)
+        assert rx_enqueue_peer_proxy_frame(mut st, mut poll, opt_ring, 3u16, pr3a, 5_100u64)
+        assert rx_enqueue_peer_proxy_frame(mut st, mut poll, opt_ring, 3u16, pr3b, 5_105u64)
+        rx_cluster_flush_all_peers(mut st, mut poll, opt_ring, -1i32, 5_105u64, mut fx_per)
+        let f_pr1 = rx_test_read_bus_frames(srv1_raw, 2u64, 50u64)
+        assert f_pr1.len() == 2u64 && (f_pr1[0u64] is .VsrEnv { .. }) && (f_pr1[1u64] is .ProxyReq { .. })
+        let f_pr3 = rx_test_read_bus_frames(srv3_raw, 3u64, 50u64)
+        assert f_pr3.len() == 3u64
+            && (f_pr3[0u64] is .AdminSync { .. })
+            && (f_pr3[1u64] is .ProxyReq { .. })
+            && (f_pr3[2u64] is .ProxyReq { .. })
+        // Gap 6: `rx_peer_disconnect` MUST reset `last_sent_admin_epoch` so reconnect re-piggybacks AdminSync!
+        if st.peers.remove(3u16) is .Some(p3_raw) {
+            let p3_d = move p3_raw
+            assert p3_d.last_sent_admin_epoch == st.node.admin_epoch
+            let _ = rx_peer_disconnect(mut poll, mut p3_d, 5_110u64)
+            assert p3_d.last_sent_admin_epoch == 0u64 && p3_d.synced_admin_epoch == 0u64 && p3_d.last_admin_sync_ms == 0u64
+            // Re-attach fresh socket pair for peer 3 and verify reconnect piggybacks AdminSync again.
+            p3_d.fd = cli3b_raw
+            p3_d.state = RxPeerState.Connected
+            st.peers.insert(3u16, move p3_d)
+            let pr3c = BusFrame.ProxyReq { req_id: 80u64, resp3: false, raw_cmd: rx_vec_copy(b"*1\r\n$4\r\nPING\r\n") }
+            assert rx_enqueue_peer_proxy_frame(mut st, mut poll, opt_ring, 3u16, pr3c, 5_115u64)
+            rx_cluster_flush_all_peers(mut st, mut poll, opt_ring, -1i32, 5_115u64, mut fx_per)
+            let f_pr3c = rx_test_read_bus_frames(srv3b_raw, 2u64, 50u64)
+            assert f_pr3c.len() == 2u64 && (f_pr3c[0u64] is .AdminSync { .. }) && (f_pr3c[1u64] is .ProxyReq { .. })
+            // Keep peer 3 connected on `cli3b_raw`/`srv3b_raw` for subsequent checks.
+            let old_s3 = srv3_raw
+            srv3_raw = srv3b_raw
+            srv3b_raw = old_s3
+        }
+        st.limits.cluster_secret = ""
+
+        // 6. Real `PeerAdd` (`R4-P1-4` + `R5-P2-1`) + `StatusProbe` (`R4-P1-1`) via `rx_cluster_handle_bus_frames`:
+        //    - Group 0 voter `peer_node_id = 1` sending `PeerAdd(spec=3)` + `StatusProbe` -> ZERO `AdminSync`!
+        //    - Unidentified socket `peer_node_id = .None` sending `PeerAdd(spec=3)` -> ZERO `AdminSync` (`R5-P2-1`)!
+        //    - Non-Group-0 peer `peer_node_id = 3` sending `PeerAdd(spec=1)` -> DOES send `AdminSync` (positive path)!
+        //    - Non-Group-0 peer `peer_node_id = 3` sending `StatusProbe` -> `StatusReply` + `AdminSync` (Core 0),
+        //      and Core 1 sending `PeerAdd`/`StatusProbe` -> ZERO `AdminSync`!
+        let inb_g0 = rx_inbound_peer_new(101u64, -1i32, true)
+        inb_g0.peer_node_id = .Some(1u16)
+        st.inbound_peers.insert(101u64, move inb_g0)
+        let inb_ng0 = rx_inbound_peer_new(102u64, -1i32, true)
+        inb_ng0.peer_node_id = .Some(3u16)
+        st.inbound_peers.insert(102u64, move inb_ng0)
+        let inb_anon = rx_inbound_peer_new(106u64, -1i32, true)
+        st.inbound_peers.insert(106u64, move inb_anon)
+        let fx_h: Vec<vsr.Effect> = []
+        let c_h: Vec<CompletedReply> = []
+        rx_cluster_handle_bus_frames(
+            mut st, mut poll, opt_ring, -1i32, .Some(101u64), .None,
+            [
+                BusFrame.PeerAdd { spec: peers[3u64].clone(), locality: "" },
+                BusFrame.StatusProbe { probe_id: 9u64 },
+            ],
+            5_200u64, mut fx_h, mut c_h, sw,
+        )
+        let g0_inb_frames: Vec<BusFrame> = []
+        if st.inbound_peers.get_view(101u64) is .Some(iv) {
+            assert (try decode_bus_frames(iv.write_buf.view_of(), mut g0_inb_frames)).is_ok()
+        }
+        let g0_saw_admin_sync = for fi in 0u64..g0_inb_frames.len() {
+            if g0_inb_frames[fi] is .AdminSync { .. } { break true }
+        } else { false }
+        let g0_saw_status_reply = for fi in 0u64..g0_inb_frames.len() {
+            if g0_inb_frames[fi] is .StatusReply { .. } { break true }
+        } else { false }
+        assert !g0_saw_admin_sync && g0_saw_status_reply
+
+        // Unidentified socket (`peer_node_id = .None`) fails closed on `PeerAdd` reverse-gossip (R5-P2-1).
+        rx_cluster_gossip_mesh_to_inbound(mut st, 106u64)
+        let anon_inb_frames: Vec<BusFrame> = []
+        if st.inbound_peers.get_view(106u64) is .Some(iv) {
+            assert (try decode_bus_frames(iv.write_buf.view_of(), mut anon_inb_frames)).is_ok()
+        }
+        let anon_saw_admin_sync = for fi in 0u64..anon_inb_frames.len() {
+            if anon_inb_frames[fi] is .AdminSync { .. } { break true }
+        } else { false }
+        assert !anon_saw_admin_sync
+        let _ = st.inbound_peers.remove(106u64)
+
+        // Positive path: non-Group-0 peer `peer_node_id = 3` sending `PeerAdd(spec=1)` DOES receive AdminSync!
+        let inb_ng0_pa = rx_inbound_peer_new(107u64, -1i32, true)
+        inb_ng0_pa.peer_node_id = .Some(3u16)
+        st.inbound_peers.insert(107u64, move inb_ng0_pa)
+        rx_cluster_handle_bus_frames(
+            mut st, mut poll, opt_ring, -1i32, .Some(107u64), .None,
+            [BusFrame.PeerAdd { spec: peers[1u64].clone(), locality: "" }],
+            5_200u64, mut fx_h, mut c_h, sw,
+        )
+        let ng0_pa_frames: Vec<BusFrame> = []
+        if st.inbound_peers.get_view(107u64) is .Some(iv) {
+            assert (try decode_bus_frames(iv.write_buf.view_of(), mut ng0_pa_frames)).is_ok()
+        }
+        let ng0_pa_saw_admin = for fi in 0u64..ng0_pa_frames.len() {
+            if ng0_pa_frames[fi] is .AdminSync { .. } { break true }
+        } else { false }
+        assert ng0_pa_saw_admin
+        let _ = st.inbound_peers.remove(107u64)
+
+        rx_cluster_handle_bus_frames(
+            mut st, mut poll, opt_ring, -1i32, .Some(102u64), .None,
+            [BusFrame.StatusProbe { probe_id: 10u64 }],
+            5_200u64, mut fx_h, mut c_h, sw,
+        )
+        let ng0_inb_frames: Vec<BusFrame> = []
+        if st.inbound_peers.get_view(102u64) is .Some(iv) {
+            assert (try decode_bus_frames(iv.write_buf.view_of(), mut ng0_inb_frames)).is_ok()
+        }
+        assert ng0_inb_frames.len() == 2u64
+            && (ng0_inb_frames[0u64] is .StatusReply { .. })
+            && (ng0_inb_frames[1u64] is .AdminSync { .. })
+        // Core 1 must never piggyback AdminSync on PeerAdd or StatusProbe even for non-Group-0 peer `pid=3`.
+        let inb_ng0_c1 = rx_inbound_peer_new(103u64, -1i32, true)
+        inb_ng0_c1.peer_node_id = .Some(3u16)
+        st.inbound_peers.insert(103u64, move inb_ng0_c1)
+        st.core_id = 1u64
+        rx_cluster_handle_bus_frames(
+            mut st, mut poll, opt_ring, -1i32, .Some(103u64), .None,
+            [
+                BusFrame.PeerAdd { spec: peers[3u64].clone(), locality: "" },
+                BusFrame.StatusProbe { probe_id: 11u64 },
+            ],
+            5_200u64, mut fx_h, mut c_h, sw,
+        )
+        let c1_sp_frames: Vec<BusFrame> = []
+        if st.inbound_peers.get_view(103u64) is .Some(iv) {
+            assert (try decode_bus_frames(iv.write_buf.view_of(), mut c1_sp_frames)).is_ok()
+        }
+        let c1_saw_admin = for fi in 0u64..c1_sp_frames.len() {
+            if c1_sp_frames[fi] is .AdminSync { .. } { break true }
+        } else { false }
+        let c1_saw_sr = for fi in 0u64..c1_sp_frames.len() {
+            if c1_sp_frames[fi] is .StatusReply { .. } { break true }
+        } else { false }
+        assert !c1_saw_admin && c1_saw_sr
+        let _ = st.inbound_peers.remove(103u64)
+        st.core_id = 0u64
+
+        // 7. Receiver-side defense-in-depth (`R4-P0-1`, `R4-P1-1` incl. `rx_cluster_gossip_tick`, `R4-P2-1`):
+        let forged_blob = st.node.encode_admin_state()
+        let forged_ep = st.node.admin_epoch
+        st.self_node_id = 1u16
+        st.node = move voter_node
+        st.peer_max_admin_epoch = forged_ep
+        assert rx_cluster_is_active_group0_voter(st)
+        // Active Group 0 voter must NOT send StatusProbe admin pull on gossip connect OR `rx_cluster_gossip_tick`.
+        rx_cluster_gossip_mesh_to_peer(mut st, mut poll, opt_ring, 3u16, 5_250u64)
+        rx_cluster_gossip_tick(mut st, mut poll, opt_ring, 5_600u64)
+        rx_cluster_flush_all_peers(mut st, mut poll, opt_ring, -1i32, 5_600u64, mut fx_h)
+        let pull_g0 = rx_test_read_bus_frames(srv3_raw, 0u64, 15u64)
+        let g0_sent_sp = for fi in 0u64..pull_g0.len() {
+            if pull_g0[fi] is .StatusProbe { .. } { break true }
+        } else { false }
+        assert !g0_sent_sp
+        let inb_from_0a = rx_inbound_peer_new(104u64, -1i32, true)
+        inb_from_0a.peer_node_id = .Some(0u16)
+        st.inbound_peers.insert(104u64, move inb_from_0a)
+        assert rx_inbound_frame_allowed(st, .Some(104u64))
+        rx_cluster_handle_bus_frames(
+            mut st, mut poll, opt_ring, -1i32, .Some(104u64), .None,
+            [BusFrame.AdminSync { admin_epoch: forged_ep, payload: forged_blob.clone() }],
+            5_300u64, mut fx_h, mut c_h, sw,
+        )
+        assert st.node.admin_epoch == 0u64 && st.node.cluster_version == 1u32
+        eng_apply_replicated_op(mut st.node, 0u16, op_grant.view_of(), 5_310u64, false, false, mut dummy1)
+        eng_apply_replicated_op(mut st.node, 0u16, op_revoke.view_of(), 5_310u64, false, false, mut dummy1)
+        eng_apply_replicated_op(mut st.node, 0u16, op_upgrade.view_of(), 5_310u64, false, false, mut dummy1)
+        assert st.node.admin_epoch == 3u64 && st.node.cluster_version == 2u32
+        let get_k_cmd = RespCommand { args: [std.bytes.of_str("GET"), std.bytes.of_str("k")] }
+        assert rx_acl_can_exec_cmd(st.node, "app", get_k_cmd).is_err()
+        // R4-P2-1: `clear_boot_admin_dirty` wipes WAL-recovered `out_admin_ops` and `admin_state_dirty`.
+        st.node.out_admin_ops.push(op_grant.clone())
+        st.node.clear_boot_admin_dirty()
+        assert st.node.out_admin_ops.is_empty() && st.node.take_admin_sync_payload().is_none()
+
+        // Non-Group-0 pod (`node_id = 3`, Group 0 retired):
+        // - Core 1 `rx_cluster_gossip_tick` MUST NOT send StatusProbe.
+        // - Core 0 `rx_cluster_gossip_tick` AND `rx_cluster_gossip_mesh_to_peer` DO send StatusProbe.
+        // - Inbound `AdminSync` applies cleanly (`cluster_version == 2`, `app` DENIED `GET`).
+        st.self_node_id = 3u16
+        st.node = move non_voter_node
+        st.node.vsr_node.groups[0u64].retired = true
+        assert !rx_cluster_is_active_group0_voter(st)
+        st.core_id = 1u64
+        st.last_admin_pull_ms = 0u64
+        rx_cluster_gossip_tick(mut st, mut poll, opt_ring, 6_000u64)
+        rx_cluster_flush_all_peers(mut st, mut poll, opt_ring, -1i32, 6_000u64, mut fx_h)
+        let pull_c1 = rx_test_read_bus_frames(srv1_raw, 0u64, 15u64)
+        let c1_sent_sp = for fi in 0u64..pull_c1.len() {
+            if (pull_c1[fi] is .StatusProbe { .. }) || (pull_c1[fi] is .AdminSync { .. }) { break true }
+        } else { false }
+        assert !c1_sent_sp
+        st.core_id = 0u64
+        rx_cluster_gossip_tick(mut st, mut poll, opt_ring, 6_300u64)
+        rx_cluster_flush_all_peers(mut st, mut poll, opt_ring, -1i32, 6_300u64, mut fx_h)
+        let pull_tick_ng0 = rx_test_read_bus_frames(srv1_raw, 1u64, 50u64)
+        let c0_tick_sent_sp = for fi in 0u64..pull_tick_ng0.len() {
+            if pull_tick_ng0[fi] is .StatusProbe { .. } { break true }
+        } else { false }
+        assert c0_tick_sent_sp
+        rx_cluster_gossip_mesh_to_peer(mut st, mut poll, opt_ring, 1u16, 6_350u64)
+        rx_cluster_flush_all_peers(mut st, mut poll, opt_ring, -1i32, 6_350u64, mut fx_h)
+        let pull_ng0 = rx_test_read_bus_frames(srv1_raw, 1u64, 50u64)
+        assert !pull_ng0.is_empty() && (pull_ng0[0u64] is .StatusProbe { .. })
+        let inb_from_0b = rx_inbound_peer_new(105u64, -1i32, true)
+        inb_from_0b.peer_node_id = .Some(0u16)
+        st.inbound_peers.insert(105u64, move inb_from_0b)
+        assert rx_inbound_frame_allowed(st, .Some(105u64))
+        rx_cluster_handle_bus_frames(
+            mut st, mut poll, opt_ring, -1i32, .Some(105u64), .None,
+            [BusFrame.AdminSync { admin_epoch: forged_ep, payload: forged_blob }],
+            6_400u64, mut fx_h, mut c_h, sw,
+        )
+        assert st.node.admin_epoch == forged_ep && st.node.cluster_version == 2u32
+        assert rx_acl_can_exec_cmd(st.node, "app", get_k_cmd).is_err()
+
+        let _ = st.inbound_peers.remove(101u64)
+        let _ = st.inbound_peers.remove(102u64)
+        let _ = st.inbound_peers.remove(104u64)
+        let _ = st.inbound_peers.remove(105u64)
+        if st.peers.remove(1u16) is .Some(pc1) {
+            rx_close_fd(pc1.fd)
+        }
+        if st.peers.remove(3u16) is .Some(pc3) {
+            rx_close_fd(pc3.fd)
+        }
+        Shared.release_atomic(move st.disk_free_bytes)
+        Shared.release_atomic(move st.pod_cp_tx_active)
+        Shared.release_atomic(move st.pod_cp_rx_active)
+        std.sys.Poll.close(mut poll) ?? ()
+        wal.close()
+    }
+}
+
+test "reactor_r5_p1_upgrade_routing_loading_fence_learner_rewind_and_wal_boot" {
+    provide { std.sys.Host, OpenSslTls } {
+        // 1. Gap 4: `eng_is_write_command` marks `CLUSTER UPGRADE FINALIZE` as a write, not STATUS.
+        let cmd_fin = RespCommand {
+            args: [std.bytes.of_str("CLUSTER"), std.bytes.of_str("UPGRADE"), std.bytes.of_str("FINALIZE")],
+        }
+        let cmd_st = RespCommand {
+            args: [std.bytes.of_str("CLUSTER"), std.bytes.of_str("UPGRADE"), std.bytes.of_str("STATUS")],
+        }
+        assert eng_is_write_command(cmd_fin)
+        assert !eng_is_write_command(cmd_st)
+        // Gap 1 + R5-P1-5: `rx_cluster_routes_to_core0_admin` routes CLUSTER UPGRADE FINALIZE to Core 0
+        // for BOTH RF=1 (`num_nodes == 1`) AND RF>1 (`num_nodes == 3`) multi-core clusters!
+        assert rx_cluster_routes_to_core0_admin(1u8, cmd_fin)
+        assert rx_cluster_routes_to_core0_admin(3u8, cmd_fin)
+        assert !rx_cluster_routes_to_core0_admin(1u8, cmd_st)
+
+        // 2. Drive real `rx_cluster_drive_client` on Core 1 (`num_cores == 2`) for BOTH RF=1 and RF=3:
+        //    CLUSTER UPGRADE FINALIZE must enqueue onto `st.out_reqs[0]` (Core 0), never drop locally!
+        let peers3: Vec<PeerSpec> = [
+            PeerSpec { node_id: 0u16, host: "127.0.0.1", client_port: 17100u16, cluster_port: 18100u16 },
+            PeerSpec { node_id: 1u16, host: "127.0.0.1", client_port: 17101u16, cluster_port: 18101u16 },
+            PeerSpec { node_id: 2u16, host: "127.0.0.1", client_port: 17102u16, cluster_port: 18102u16 },
+            PeerSpec { node_id: 3u16, host: "127.0.0.1", client_port: 17103u16, cluster_port: 18103u16 },
+        ]
+        // 1b. Gap 5: Real WAL persistence & recovery of `ENG_ADMIN_ACL_SETUSER` + `ENG_ADMIN_UPGRADE_FINALIZE`
+        //     on a Group 0 voter WITHOUT `wal_load_admin_state`, plus `clear_boot_admin_dirty()`.
+        let tmp_wal = "/tmp/solen-r5-wal-boot-test-${std.sys.Process.pid()}"
+        if (try std.sys.Fs.remove_tree(tmp_wal)) is .Err(_) {}
+        let w_seed = SolenNode.new(ServerConfig {
+            node_id: 0u16, role: NodeRole.Cluster, num_groups: 1u16, replication_factor: 3u8,
+            peers: peers3.clone(), durability: DurabilityMode.QuorumDurable,
+        })?
+        let w_open = WalStore.open(tmp_wal, 0u16, DurabilityMode.QuorumDurable, 1u16)?
+        let auth_def_args: Vec<Vec<u8>> = [std.bytes.of_str("default"), std.bytes.of_str(">bootpw")]
+        let op_auth_def = eng_ext_encode_admin_cmd(ENG_ADMIN_ACL_SETUSER, auth_def_args.view_of())
+        let empty_u: Vec<Vec<u8>> = []
+        let op_upg = eng_ext_encode_admin_cmd(ENG_ADMIN_UPGRADE_FINALIZE, empty_u.view_of())
+        let ck1 = vsr.compute_entry_checksum(0u16, 1u64, 0u64, 0u64, 1_300u64, 1u64, 1u64, op_auth_def.view_of())
+        let ck2 = vsr.compute_entry_checksum(0u16, 2u64, 0u64, ck1, 1_310u64, 1u64, 2u64, op_upg.view_of())
+        w_open.record_entry(0u16, vsr.LogEntry {
+            op: 1u64, view: 0u64, parent_checksum: 0u64, checksum: ck1,
+            leader_ts_ms: 1_300u64, client_id: 1u64, client_req_id: 1u64, payload: move op_auth_def,
+        })
+        w_open.record_entry(0u16, vsr.LogEntry {
+            op: 2u64, view: 0u64, parent_checksum: ck1, checksum: ck2,
+            leader_ts_ms: 1_310u64, client_id: 1u64, client_req_id: 2u64, payload: move op_upg,
+        })
+        let _ = w_open.flush_sync()?
+        w_seed.vsr_node.groups[0u64].commit_op = 2u64
+        w_seed.vsr_node.groups[0u64].op = 2u64
+        w_open.persist_meta(w_seed)?
+        w_open.close()
+
+        let rec_node = SolenNode.new(ServerConfig {
+            node_id: 0u16, role: NodeRole.Cluster, num_groups: 1u16, replication_factor: 3u8,
+            peers: peers3.clone(), durability: DurabilityMode.QuorumDurable,
+        })?
+        rec_node.shard_cores = 2u64
+        let w_rec = WalStore.open(tmp_wal, 0u16, DurabilityMode.QuorumDurable, 1u16)?
+        let _ = w_rec.recover_into_node_detailed(mut rec_node, 1_400u64)?
+        assert rec_node.cluster_version == 2u32
+        assert rec_node.preserve_downgrade_version == 2u32
+        assert rec_node.admin_epoch == 2u64
+        assert rec_node.acl_is_auth_required()
+        assert !rec_node.out_admin_ops.is_empty()
+        rec_node.clear_boot_admin_dirty()
+        assert rec_node.out_admin_ops.is_empty() && rec_node.take_admin_sync_payload().is_none()
+        w_rec.close()
+        if (try std.sys.Fs.remove_tree(tmp_wal)) is .Err(_) {}
+        let peers1: Vec<PeerSpec> = [
+            PeerSpec { node_id: 0u16, host: "127.0.0.1", client_port: 17110u16, cluster_port: 18110u16 },
+        ]
+        let n_rf1 = SolenNode.new(ServerConfig {
+            node_id: 0u16, role: NodeRole.Cluster, num_groups: 2u16, replication_factor: 1u8,
+            peers: peers1, durability: DurabilityMode.QuorumRam,
+        })?
+        let n_rf3 = SolenNode.new(ServerConfig {
+            node_id: 0u16, role: NodeRole.Cluster, num_groups: 2u16, replication_factor: 3u8,
+            peers: peers3.clone(), durability: DurabilityMode.QuorumRam,
+        })?
+        let n_learner = SolenNode.new(ServerConfig {
+            node_id: 3u16, role: NodeRole.Cluster, num_groups: 2u16, replication_factor: 3u8,
+            peers: peers3.clone(), durability: DurabilityMode.QuorumRam,
+        })?
+        let wal = WalStore.disabled()
+        let wc = rx_wal_client_from_store(wal, n_rf1, 1_000u64)
+        let poll = std.sys.Poll.open()?
+        let opt_ring: Option<std.sys.Uring> = .None
+        defer rx_close_opt_uring(move opt_ring)
+        let st = RxClusterState {
+            self_node_id: 0u16, core_id: 1u64, num_cores: 2u64, boot_ms: 1_000u64, booted_blank: false,
+            reached_quorum_once: true, metrics_listen_raw: -1i32, limits: ReactorLimits.default(),
+            reads_paused: false, closed_clients: 0u64, bus_auth_boot_salt: 1u64, bus_auth_nonce_seq: 0u64,
+            seen_bus_auth_nonces: Map.new<u16, Vec<u64>>(), peer_max_admin_epoch: 0u64, s3_periodic_in_flight: false,
+            next_s3_job_id: 1u64, s3_pending_explicit: Map.new<u64, RxS3ExplicitWaiter>(), s3_queued_jobs: [],
+            vsr_msgs_rx: 0u64, peer_known_commit: [0u64, 0u64], group_peer_seen: [true, true],
+            last_snap_op: [0u64, 0u64], last_s3_snap_op: [0u64, 0u64], s3_last_backup_ts: 0u64, s3_backup_errors: 0u64,
+            last_periodic_snap_ms: 1_000u64, last_s3_backup_ms: 1_000u64, last_wal_recovery_ms: 1_000u64,
+            node: move n_rf1, wal_client: move wc, snap_mgr: rx_snap_mgr_new(), dns: rx_dns_client_new(),
+            pending_disk_jobs: [], pending_dns_reqs: [], disk_free_bytes: Shared.new_atomic(std.u64.MAX),
+            next_disk_req_id: 1u64, rdb_waiters: Map.new(), save_waiters: [], released_vsr: [],
+            received_snap_in_flight: [], write_batcher: GroupWriteBatcher.new(2u16), clients: Map.new(),
+            metrics_conns: Map.new(), peers: Map.new(), inbound_peers: Map.new(), pending_cp: Map.new(),
+            cp_reassembly: Map.new(), outbound_cp_transfers: Map.new(),
+            pod_cp_tx_active: Shared.new_atomic(0u64), pod_cp_rx_active: Shared.new_atomic(0u64),
+            group_swaps: Map.new(), core_reconfiguring_counts: [0u64, 0u64], last_local_reconf_count: 0u64,
+            rebalance_target_nodes: [], local_vsr_waiters: Map.new(), local_proxy_waiters: Map.new(),
+            remote_proxy_waiters: Map.new(), cross_fanouts: Map.new(), out_reqs: [[], []], out_resps: [[], []],
+            extra_core_msgs: [], pending_unwatches: [], sync_lua_ready_replies: [], pending_multislot_lua: [],
+            next_conn_id: 1u64, next_metrics_id: 1u64, next_wait_id: 1u64, next_inbound_id: 1u64,
+            next_proxy_req_id: 1u64, next_proxy_conn_seq: 1u64, next_cross_fanout_id: 1u64,
+            draining: false, drain_start_ms: 0u64, drain_deadline_ms: 0u64, client_tls_cfg: .None,
+            client_tls_ctx: .None, cluster_tls_srv_cfg: .None, cluster_tls_srv_ctx: .None,
+            cluster_tls_cli_cfg: .None, cluster_tls_cli_ctx: .None, acl_file_fp: [0u8; 32],
+            requirepass_file_fp: [0u8; 32], tls_reload_ticks: 0u64, wal_io_failed: false,
+            last_drain_reconcile_ms: 0u64, last_leader_rebalance_ms: 0u64, last_gossip_ms: 0u64,
+        }
+        st.node.core_id = 1u64
+        st.node.shard_cores = 2u64
+        let c_rf1 = rx_cluster_client_new(-1i32, 10u64, 1_000u64)
+        c_rf1.pending_cmds.push_back(cmd_fin.clone())
+        let fx: Vec<vsr.Effect> = []
+        let _ = rx_cluster_drive_client(mut st, mut poll, opt_ring, -1i32, mut c_rf1, 1_050u64, mut fx)
+        assert st.out_reqs[0u64].len() == 1u64 && st.node.cluster_version == 1u32
+        st.out_reqs[0u64].clear()
+
+        // Same on RF=3 multi-core Core 1!
+        st.node = move n_rf3
+        st.node.core_id = 1u64
+        st.node.shard_cores = 2u64
+        let c_rf3 = rx_cluster_client_new(-1i32, 11u64, 1_000u64)
+        c_rf3.pending_cmds.push_back(cmd_fin.clone())
+        let _ = rx_cluster_drive_client(mut st, mut poll, opt_ring, -1i32, mut c_rf3, 1_060u64, mut fx)
+        assert st.out_reqs[0u64].len() == 1u64 && st.node.cluster_version == 1u32
+        st.out_reqs[0u64].clear()
+
+        // 3. R5-P1-2: Admin recovery `-LOADING` fence blocks GET/SET/MULTI across direct client & ProxyReq
+        //    on Core 1 (`g0_recovering_mirror == true`) AND Core 0 (Group 0 `.Recovering` or `admin_epoch < peer_max`),
+        //    while keeping PING & CLUSTER INFO working, and `rx_cluster_sync_g0_recovering` clears Core 1!
+        st.g0_recovering_mirror = true
+        let c_rec = rx_cluster_client_new(-1i32, 12u64, 1_100u64)
+        c_rec.pending_cmds.push_back(RespCommand { args: [std.bytes.of_str("GET"), std.bytes.of_str("secret")] })
+        c_rec.pending_cmds.push_back(RespCommand { args: [std.bytes.of_str("MULTI")] })
+        c_rec.pending_cmds.push_back(RespCommand { args: [std.bytes.of_str("PING")] })
+        let _ = rx_cluster_drive_client(mut st, mut poll, opt_ring, -1i32, mut c_rec, 1_100u64, mut fx)
+        assert std.bytes.eq(
+            c_rec.write_buf.view_of(),
+            b"-LOADING Admin state recovering\r\n-LOADING Admin state recovering\r\n+PONG\r\n",
+        )
+
+        // Proxied GET over bus while recovering also returns -LOADING!
+        let inb_pr = rx_inbound_peer_new(201u64, -1i32, true)
+        inb_pr.peer_node_id = .Some(1u16)
+        st.inbound_peers.insert(201u64, move inb_pr)
+        let sw = wal_sync_watch_new()
+        defer wal_sync_watch_release(move sw)
+        let comp_rec: Vec<CompletedReply> = []
+        rx_cluster_handle_bus_frames(
+            mut st, mut poll, opt_ring, -1i32, .Some(201u64), .None,
+            [BusFrame.ProxyReq { req_id: 55u64, resp3: false, raw_cmd: rx_vec_copy(b"*2\r\n$3\r\nGET\r\n$6\r\nsecret\r\n") }],
+            1_110u64, mut fx, mut comp_rec, sw,
+        )
+        let pr_frames: Vec<BusFrame> = []
+        if st.inbound_peers.get_view(201u64) is .Some(iv) {
+            assert (try decode_bus_frames(iv.write_buf.view_of(), mut pr_frames)).is_ok()
+        }
+        assert pr_frames.len() == 1u64
+        match pr_frames[0u64] {
+            .ProxyResp { raw_reply, .. } => assert std.bytes.eq(raw_reply.view_of(), b"-LOADING Admin state recovering\r\n"),
+            _ => assert false,
+        }
+        let _ = st.inbound_peers.remove(201u64)
+
+        // Core 0 transitions Group 0 from Recovering -> Normal: `rx_cluster_sync_g0_recovering` emits
+        // AdminSyncBlob + G0Recovering { recovering: false } to Core 1!
+        st.core_id = 0u64
+        st.node.core_id = 0u64
+        st.node.admin_epoch = 1u64
+        st.g0_recovering_mirror = true
+        st.extra_core_msgs.clear()
+        rx_cluster_sync_g0_recovering(mut st)
+        assert !st.g0_recovering_mirror
+        assert st.extra_core_msgs.len() == 2u64
+        assert st.extra_core_msgs[0u64].1 is .AdminSyncBlob { .. }
+        assert st.extra_core_msgs[1u64].1 is .G0Recovering { recovering: false }
+        // With recovery cleared & peer_max_admin_epoch == 0, GET is allowed again.
+        assert !rx_cluster_admin_state_recovering(st)
+        // With `peer_max_admin_epoch > admin_epoch`, admin_lag still fences!
+        st.peer_max_admin_epoch = 2u64
+        assert rx_cluster_admin_state_recovering(st)
+        st.peer_max_admin_epoch = 0u64
+
+        // 4. R5-P1-3: Group 0 learner swap suppression + authoritative Group 0 checkpoint rewind:
+        //    - Active swap adding Pod 3 into Group 0 causes `rx_cluster_peer_is_group0_voter(st, 3) == true`.
+        //    - Pod 3 (`retired = true`) applies ahead-of-checkpoint `AdminSync(epoch=2)`, then installs
+        //      Group 0 checkpoint at `op=10` (`epoch=1`) via `install_group_checkpoint` -> rewinds to
+        //      `admin_epoch == 1` -> replays VSR `op=11` -> ends at exact `admin_epoch == 2` (NOT 3)!
+        st.group_swaps.insert(0u16, RxGroupSwap {
+            group_id: 0u16, add_node: 3u16, remove_node: 0u16, stage: RxSwapStage.SyncingLearner,
+            stage_since_ms: 1_200u64, last_action_ms: 1_200u64, queued_swaps: std.VecDeque.new<(u16, u16)>(),
+        })
+        assert rx_cluster_peer_is_group0_voter(st, 3u16)
+        let _ = st.group_swaps.remove(0u16)
+        assert !rx_cluster_peer_is_group0_voter(st, 3u16)
+
+        let acl1_args: Vec<Vec<u8>> = [std.bytes.of_str("u1"), std.bytes.of_str("on"), std.bytes.of_str(">p1"), std.bytes.of_str("+get")]
+        let op1 = eng_ext_encode_admin_cmd(ENG_ADMIN_ACL_SETUSER, acl1_args.view_of())
+        let acl2_args: Vec<Vec<u8>> = [std.bytes.of_str("u1"), std.bytes.of_str("-get")]
+        let op2 = eng_ext_encode_admin_cmd(ENG_ADMIN_ACL_SETUSER, acl2_args.view_of())
+        let dummy = std.bytes.Bytes.new()
+        // Build Group 0 checkpoint at epoch=1 (after op1 only).
+        st.node.admin_epoch = 0u64
+        eng_apply_replicated_op(mut st.node, 0u16, op1.view_of(), 1_250u64, false, false, mut dummy)
+        assert st.node.admin_epoch == 1u64
+        let cp_g0_ep1 = st.node.encode_group_checkpoint(0u16, 1_250u64)
+        // Advance primary to epoch=2 (op2) and encode AdminSync(epoch=2).
+        eng_apply_replicated_op(mut st.node, 0u16, op2.view_of(), 1_260u64, false, false, mut dummy)
+        assert st.node.admin_epoch == 2u64
+        let blob_ep2 = st.node.encode_admin_state()
+        // Learner Pod 3 receives AdminSync(epoch=2) while retired, then installs cp_g0_ep1 at op=10, then replays op2!
+        assert n_learner.apply_admin_state(blob_ep2.view_of())
+        assert n_learner.admin_epoch == 2u64
+        let cp_fx: Vec<vsr.Effect> = []
+        assert n_learner.install_group_checkpoint(0u16, cp_g0_ep1.view_of(), 10u64, 0u64, 42u64, 1_270u64, mut cp_fx)
+        assert n_learner.admin_epoch == 1u64
+        eng_apply_replicated_op(mut n_learner, 0u16, op2.view_of(), 1_280u64, false, false, mut dummy)
+        assert n_learner.admin_epoch == 2u64
+        assert rx_acl_can_exec_cmd(n_learner, "u1", RespCommand { args: [std.bytes.of_str("GET"), std.bytes.of_str("k")] }).is_err()
+
+        Shared.release_atomic(move st.disk_free_bytes)
+        Shared.release_atomic(move st.pod_cp_tx_active)
+        Shared.release_atomic(move st.pod_cp_rx_active)
+        std.sys.Poll.close(mut poll) ?? ()
+        wal.close()
+    }
+}

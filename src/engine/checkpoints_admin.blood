@@ -224,9 +224,14 @@ pub fn SolenNode.install_group_checkpoint(
     // Atomically swap the verified shadow store into `stores[group_id]`.
     let _ = std.mem.replace(mut node.stores[gidx], move shadow)
 
-    // Restore Group 0 admin state BEFORE replaying post-checkpoint delta commits so newer ops win.
-    if admin_meta_blob is .Some(blob) {
-        let _ = node.apply_admin_state(blob.view_of())
+    // Restore Group 0 admin state authoritatively BEFORE replaying post-checkpoint delta commits
+    // so learner/recovering pods start from the checkpoint's exact `(admin_state, admin_epoch)`.
+    if group_id == 0u16 {
+        if admin_meta_blob is .Some(blob) {
+            let _ = node.apply_admin_state_authoritative(blob.view_of())
+        } else if node.admin_epoch > 0u64 {
+            node.reset_runtime_admin_state()
+        }
     }
 
     // Advance VSR replica checkpoint anchor and apply any post-checkpoint delta commits.
@@ -339,8 +344,12 @@ pub fn SolenNode.install_disk_snapshot(
     if gidx < node.unverified_suffix_since_ms.len() {
         node.unverified_suffix_since_ms[gidx] = 0u64
     }
-    if admin_meta_blob is .Some(blob) {
-        let _ = node.apply_admin_state(blob.view_of())
+    if group_id == 0u16 {
+        if admin_meta_blob is .Some(blob) {
+            let _ = node.apply_admin_state_authoritative(blob.view_of())
+        } else if node.admin_epoch > 0u64 {
+            node.reset_runtime_admin_state()
+        }
     }
     eng_rebuild_field_ttl_for_group(mut node, group_id)
     true
@@ -376,7 +385,7 @@ pub fn SolenNode.restore_group_from_disk(
                 let old_b = rm.2.approx_bytes()
                 node.stores[0u64].table.sub_bytes(old_b)
                 if (try rm.2.as_string_bytes()) is .Ok(raw_admin) {
-                    let _ = node.apply_admin_state(raw_admin.view_of())
+                    let _ = node.apply_admin_state_authoritative(raw_admin.view_of())
                 }
             }
         }
@@ -563,6 +572,14 @@ pub fn SolenNode.drain_replicated_admin_ops(mut node: SolenNode) -> Vec<Vec<u8>>
 pub fn SolenNode.apply_replicated_admin_op_local(mut node: SolenNode, payload: [u8]) {
     let dummy = std.bytes.Bytes.new()
     eng_ext_apply_admin_op(mut node, payload, false, mut dummy)
+    node.admin_state_dirty = false
+}
+
+/// Clears boot-recovered admin dirty state and queued sibling ops after WAL/S3 boot recovery so
+/// tick 1 does not replay WAL-reconstructed `out_admin_ops` on top of boot `AdminSyncBlob`.
+pub fn SolenNode.clear_boot_admin_dirty(mut node: SolenNode) {
+    node.admin_state_dirty = false
+    node.out_admin_ops.clear()
 }
 
 /// Returns `true` when `cmd` mutates KV or replicated admin state (used to fail-closed on WAL I/O errors).
@@ -582,6 +599,11 @@ pub fn eng_is_write_command(cmd: RespCommand) -> bool {
             && (cmd_eq_ascii(cmd.args[1u64].view_of(), "SETUSER")
                 || cmd_eq_ascii(cmd.args[1u64].view_of(), "DELUSER"))
     }
+    if cmd_eq_ascii(name, "CLUSTER") {
+        return cmd.args.len() >= 3u64
+            && cmd_eq_ascii(cmd.args[1u64].view_of(), "UPGRADE")
+            && cmd_eq_ascii(cmd.args[2u64].view_of(), "FINALIZE")
+    }
     if cmd_eq_ascii(name, "FCALL") || cmd_eq_ascii(name, "RDBLOAD") {
         return true
     }
@@ -595,13 +617,7 @@ pub fn eng_is_write_command(cmd: RespCommand) -> bool {
                 || cmd_eq_ascii(cmd.args[1u64].view_of(), "FLUSH"))
     }
     if cmd_eq_ascii(name, "GEORADIUS") || cmd_eq_ascii(name, "GEORADIUSBYMEMBER") {
-        for i in 1u64..cmd.args.len() {
-            let tok = cmd.args[i].view_of()
-            if cmd_eq_ascii(tok, "STORE") || cmd_eq_ascii(tok, "STOREDIST") {
-                return true
-            }
-        }
-        return false
+        return eng_georadius_is_write(cmd)
     }
     let specs = eng_ext_cmd_specs()
     for i in 0u64..specs.len() {
@@ -997,6 +1013,11 @@ pub fn SolenNode.encode_admin_state(node: SolenNode) -> Vec<u8> {
         for pi in 0u64..u.key_patterns.len() {
             eng_push_len_bytes(mut out, u.key_patterns[pi].view_of())
         }
+        out.push_byte(if u.allow_all_channels { 1u8 } else { 0u8 })
+        out.push_u32_le(u.channel_patterns.len().to_u32())
+        for pi in 0u64..u.channel_patterns.len() {
+            eng_push_len_bytes(mut out, u.channel_patterns[pi].view_of())
+        }
         out.push_byte(if u.allow_all_cmds { 1u8 } else { 0u8 })
         out.push_u32_le(u.allowed_cats)
         out.push_u32_le(u.denied_cats)
@@ -1075,10 +1096,21 @@ pub fn SolenNode.encode_admin_state(node: SolenNode) -> Vec<u8> {
 }
 
 /// Validates and atomically restores cluster-wide admin state from `data` (produced by `encode_admin_state`).
-/// Supports both v1 (`in_mask = 0x7f`) and v2 (selective `admin_override_mask`) blobs.
+/// Supports v1 (`in_mask = 0x7f`), v2 (selective `admin_override_mask`), and v3 (`&channel` ACL patterns).
 /// Fails closed (returns `false` without mutating `node`) on bad magic/version, CRC mismatch, truncation,
 /// epoch 0 (`in_epoch == 0`), or stale `admin_epoch` (`in_epoch <= node.admin_epoch`).
 pub fn SolenNode.apply_admin_state(mut node: SolenNode, data: [u8]) -> bool {
+    eng_apply_admin_state_inner(mut node, data, false)
+}
+
+/// Authoritatively installs Group 0 VSR checkpoint admin state at `cp_op`, allowing `admin_epoch`
+/// rewind on learner/recovering pods that previously received ahead-of-checkpoint `AdminSync` so
+/// subsequent Group 0 VSR replay of ops `> cp_op` starts from the exact checkpoint epoch (R5-P1-3).
+pub fn SolenNode.apply_admin_state_authoritative(mut node: SolenNode, data: [u8]) -> bool {
+    eng_apply_admin_state_inner(mut node, data, true)
+}
+
+priv fn eng_apply_admin_state_inner(mut node: SolenNode, data: [u8], allow_rewind: bool) -> bool {
     if data.len() < 18u64 {
         return false
     }
@@ -1093,12 +1125,12 @@ pub fn SolenNode.apply_admin_state(mut node: SolenNode, data: [u8]) -> bool {
         return false
     }
     let .Some(ver) = r.u8() else { return false }
-    if ver != 1u8 && ver != ENG_ADMIN_STATE_VERSION {
+    if ver != 1u8 && ver != 2u8 && ver != ENG_ADMIN_STATE_VERSION {
         return false
     }
     let .Some(_) = r.u8() else { return false }
     let .Some(in_epoch) = r.u64_le() else { return false }
-    if in_epoch == 0u64 || in_epoch <= node.admin_epoch {
+    if in_epoch == 0u64 || (!allow_rewind && in_epoch <= node.admin_epoch) {
         return false
     }
     let in_mask: u32 = if ver >= 2u8 {
@@ -1146,6 +1178,22 @@ pub fn SolenNode.apply_admin_state(mut node: SolenNode, data: [u8]) -> bool {
             let .Some(pv) = eng_read_len_vec(mut r) else { return false }
             pats.push(move pv)
         }
+        let in_allow_all_chans = true
+        let chan_pats: Vec<Vec<u8>> = []
+        if ver >= 3u8 {
+            let .Some(aach_b) = r.u8() else { return false }
+            let .Some(ccnt_u32) = r.u32_le() else { return false }
+            let ccnt = ccnt_u32.to_u64()
+            if ccnt > 4096u64 {
+                return false
+            }
+            in_allow_all_chans = aach_b != 0u8
+            chan_pats = Vec.with_capacity<Vec<u8>>(ccnt)
+            for _ in 0u64..ccnt {
+                let .Some(cpv) = eng_read_len_vec(mut r) else { return false }
+                chan_pats.push(move cpv)
+            }
+        }
         let .Some(aac_b) = r.u8() else { return false }
         let .Some(acats) = r.u32_le() else { return false }
         let .Some(dcats) = r.u32_le() else { return false }
@@ -1178,6 +1226,8 @@ pub fn SolenNode.apply_admin_state(mut node: SolenNode, data: [u8]) -> bool {
                 password_hashes: move hashes,
                 allow_all_keys: aak_b != 0u8,
                 key_patterns: move pats,
+                allow_all_channels: in_allow_all_chans,
+                channel_patterns: move chan_pats,
                 allow_all_cmds: aac_b != 0u8,
                 allowed_cats: acats,
                 denied_cats: dcats,
@@ -1240,10 +1290,14 @@ pub fn SolenNode.apply_admin_state(mut node: SolenNode, data: [u8]) -> bool {
         return false
     }
 
-    // All validation passed: commit atomically into `node`, applying ONLY overridden subsystems.
+    // All validation passed: commit atomically into `node`, applying ONLY overridden subsystems
+    // (or, when `allow_rewind == true`, also restoring any subsystem in `prev_mask & ~in_mask`
+    // that ahead-of-checkpoint `AdminSync` dirtied so subsequent VSR replay never wedges).
+    let prev_mask = node.admin_override_mask
+    let eff_mask = if allow_rewind { in_mask | prev_mask } else { in_mask }
     node.admin_epoch = in_epoch
-    node.admin_override_mask = node.admin_override_mask | in_mask
-    if (in_mask & ADMIN_OVR_AUTH) != 0u32 {
+    node.admin_override_mask = if allow_rewind { in_mask } else { prev_mask | in_mask }
+    if (eff_mask & ADMIN_OVR_AUTH) != 0u32 {
         node.auth.requirepass = move in_requirepass
         node.auth.acl_enabled = in_acl_enabled
         node.acl.users = move shadow_users
@@ -1252,7 +1306,7 @@ pub fn SolenNode.apply_admin_state(mut node: SolenNode, data: [u8]) -> bool {
         node.acl.epoch_num = if in_acl_epoch > next_acl_ep { in_acl_epoch } else { next_acl_ep }
         node.acl.failed_by_user.clear()
     }
-    if (in_mask & ADMIN_OVR_MAXMEM) != 0u32 {
+    if (eff_mask & ADMIN_OVR_MAXMEM) != 0u32 {
         let cores = if node.shard_cores == 0u64 { 1u64 } else { node.shard_cores }
         node.config.maxmemory_bytes = if in_maxmem == 0u64 {
             0u64
@@ -1261,24 +1315,32 @@ pub fn SolenNode.apply_admin_state(mut node: SolenNode, data: [u8]) -> bool {
             if slice_mem == 0u64 { 1u64 } else { slice_mem }
         }
     }
-    if (in_mask & ADMIN_OVR_EVICTION) != 0u32 {
+    if (eff_mask & ADMIN_OVR_EVICTION) != 0u32 {
         node.config.eviction = in_eviction
     }
-    if (in_mask & ADMIN_OVR_KSE) != 0u32 {
+    if (eff_mask & ADMIN_OVR_KSE) != 0u32 {
         node.kse.flags = in_kse_mask
     }
-    if (in_mask & ADMIN_OVR_SLOWLOG) != 0u32 {
+    if (eff_mask & ADMIN_OVR_SLOWLOG) != 0u32 {
         node.metrics.slowlog_threshold_us = in_sl_thresh
         node.metrics.slowlog_max_len = if in_sl_max > MAX_SLOWLOG_ENTRIES { MAX_SLOWLOG_ENTRIES } else { in_sl_max }
     }
-    if (in_mask & ADMIN_OVR_TUNING) != 0u32 {
+    if (eff_mask & ADMIN_OVR_TUNING) != 0u32 {
         node.tuning_config = move shadow_tuning
     }
-    if (in_mask & ADMIN_OVR_FUNCS) != 0u32 {
+    if (eff_mask & ADMIN_OVR_FUNCS) != 0u32 {
         node.functions = move shadow_funcs
         eng_ext_rebuild_func_index(mut node)
     }
-    if has_upgrade_tail && (in_mask & ADMIN_OVR_UPGRADE) != 0u32 {
+    if allow_rewind {
+        if has_upgrade_tail && (in_mask & ADMIN_OVR_UPGRADE) != 0u32 {
+            node.cluster_version = in_cluster_version
+            node.preserve_downgrade_version = in_preserve_downgrade
+        } else if (prev_mask & ADMIN_OVR_UPGRADE) != 0u32 {
+            node.cluster_version = SOLEN_CLUSTER_VERSION_MIN
+            node.preserve_downgrade_version = SOLEN_CLUSTER_VERSION_MIN
+        }
+    } else if has_upgrade_tail && (in_mask & ADMIN_OVR_UPGRADE) != 0u32 {
         if in_cluster_version > node.cluster_version {
             node.cluster_version = in_cluster_version
         }
@@ -1287,6 +1349,66 @@ pub fn SolenNode.apply_admin_state(mut node: SolenNode, data: [u8]) -> bool {
         }
     }
     true
+}
+
+/// Resets runtime-overridden admin state back to boot defaults (`admin_epoch = 0`, `admin_override_mask = 0`)
+/// when installing a Group 0 checkpoint taken at `admin_epoch == 0` (`admin_meta_blob is .None`) on a node
+/// that previously applied ahead-of-checkpoint `AdminSync` (`R6-P1-4`).
+pub fn SolenNode.reset_runtime_admin_state(mut node: SolenNode) {
+    let prev_mask = node.admin_override_mask
+    node.admin_epoch = 0u64
+    node.admin_override_mask = 0u32
+    node.admin_state_dirty = false
+    if (prev_mask & ADMIN_OVR_AUTH) != 0u32 {
+        let prev_acl_ep = node.acl.epoch_num
+        if node.boot_acl_file_content is .Some(doc) {
+            let _ = node.acl.reload_from_acl_file(doc)
+            node.auth.requirepass = node.boot_requirepass.clone()
+            node.auth.acl_enabled = node.acl.is_auth_required()
+        } else {
+            let boot_auth = if node.boot_requirepass.is_empty() {
+                AuthConfig.none()
+            } else {
+                AuthConfig {
+                    requirepass: node.boot_requirepass.clone(),
+                    acl_enabled: true,
+                }
+            }
+            node.auth = boot_auth
+            node.acl = AclRegistry.from_auth_config(node.auth)
+        }
+        if node.acl.epoch_num <= prev_acl_ep {
+            node.acl.epoch_num = prev_acl_ep + 1u64
+        }
+        node.acl.failed_by_user.clear()
+    }
+    if (prev_mask & ADMIN_OVR_MAXMEM) != 0u32 {
+        node.config.maxmemory_bytes = node.boot_maxmemory_bytes
+    }
+    if (prev_mask & ADMIN_OVR_EVICTION) != 0u32 {
+        node.config.eviction = node.boot_eviction
+    }
+    if (prev_mask & ADMIN_OVR_KSE) != 0u32 {
+        node.kse.flags = 0u32
+    }
+    if (prev_mask & ADMIN_OVR_SLOWLOG) != 0u32 {
+        node.metrics.slowlog_threshold_us = DEFAULT_SLOWLOG_THRESHOLD_US
+        node.metrics.slowlog_max_len = MAX_SLOWLOG_ENTRIES
+    }
+    if (prev_mask & ADMIN_OVR_TUNING) != 0u32 {
+        node.tuning_config.clear()
+    }
+    if (prev_mask & ADMIN_OVR_FUNCS) != 0u32 {
+        node.functions.clear()
+        node.func_index.clear()
+    }
+    if (prev_mask & ADMIN_OVR_UPGRADE) != 0u32
+        || node.cluster_version != SOLEN_CLUSTER_VERSION_MIN
+        || node.preserve_downgrade_version != SOLEN_CLUSTER_VERSION_MIN
+    {
+        node.cluster_version = SOLEN_CLUSTER_VERSION_MIN
+        node.preserve_downgrade_version = SOLEN_CLUSTER_VERSION_MIN
+    }
 }
 
 /// Returns `.Some((admin_epoch, encoded_admin_state))` and clears the dirty flag whenever an admin
@@ -1308,6 +1430,11 @@ pub fn SolenNode.propose_rdb_entries(
     now_ms: u64,
     mut vsr_effects: Vec<vsr.Effect>,
 ) -> Result<u64, str> {
+    for i in 0u64..entries.len() {
+        if eng_is_reserved_admin_key(entries[i].0.view_of()) {
+            return .Err("ERR key name is reserved for internal metadata")
+        }
+    }
     let is_ephem = eng_is_rf1_ephemeral(node)
     let is_cluster = node.vsr_node.router.num_nodes > 1u8
     let loaded: u64 = 0u64
@@ -1469,19 +1596,6 @@ pub fn SolenNode.collect_prefix_stats(node: SolenNode, limit: u64) -> Vec<Prefix
 /// Collects this core's Top-K big-key stats for cross-core `MEMORY BIGKEYS` aggregation.
 pub fn SolenNode.collect_bigkey_stats(node: SolenNode, limit: u64) -> Vec<BigKeyEntry> {
     node.bigkey_tracker.top_k(limit)
-}
-
-/// Collects all loaded Lua function libraries sorted by name for cross-core `FUNCTION LIST` / sync.
-pub fn SolenNode.collect_function_libs(node: SolenNode) -> Vec<(str, Vec<u8>)> {
-    let keys = node.functions.keys()
-    keys.sort()
-    let out: Vec<(str, Vec<u8>)> = Vec.with_capacity<(str, Vec<u8>)>(keys.len())
-    for i in 0u64..keys.len() {
-        if node.functions.get_view(keys[i]) is .Some(code) {
-            out.push((keys[i].clone(), std.slice.to_vec(code.view_of())))
-        }
-    }
-    out
 }
 
 /// Merges per-core HeavyKeeper hot-key vectors (summing counts for identical keys), sorted descending.

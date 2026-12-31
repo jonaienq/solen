@@ -12,6 +12,7 @@ pub struct OperatorRuntimeConfig {
     pub lease_name: str = "solen-operator-leader"
     pub lease_duration_sec: u32 = 15u32
     pub renew_deadline_sec: u32 = 10u32
+    pub retry_period_sec: u32 = LEASE_DEFAULT_RETRY_PERIOD_SEC
     pub metrics_addr: str = "0.0.0.0:8080"
     pub sync_interval_sec: u64 = 15u64
     pub resp_timeout_ms: u64 = 2_000u64
@@ -70,8 +71,16 @@ pub fn OperatorRuntimeConfig.from_env() -> OperatorRuntimeConfig needs { std.sys
     let default_id = env_str_or("HOSTNAME", "solen-operator-0")
     let identity = env_str_or("SOLEN_OPERATOR_IDENTITY", default_id)
     let lease_name = env_str_or("SOLEN_OPERATOR_LEASE_NAME", "solen-operator-leader")
-    let lease_dur = env_u64_or("SOLEN_OPERATOR_LEASE_DURATION_SECS", 15u64)
+    let raw_lease_dur = env_u64_or("SOLEN_OPERATOR_LEASE_DURATION_SECS", 15u64)
+    let lease_dur = if raw_lease_dur < 5u64 {
+        5u64
+    } else if raw_lease_dur > 3600u64 {
+        3600u64
+    } else {
+        raw_lease_dur
+    }
     let renew_dl = env_u64_or("SOLEN_OPERATOR_RENEW_DEADLINE_SECS", 10u64)
+    let retry_sec = env_u64_or("SOLEN_OPERATOR_RETRY_PERIOD_SECS", LEASE_DEFAULT_RETRY_PERIOD_SEC.to_u64())
     let metrics_addr = env_str_or("SOLEN_OPERATOR_METRICS_ADDR", "0.0.0.0:8080")
     let sync_sec = env_u64_or("SOLEN_OPERATOR_SYNC_SECS", 15u64)
     let resp_ms = env_u64_or("SOLEN_OPERATOR_RESP_TIMEOUT_MS", 2_000u64)
@@ -84,8 +93,9 @@ pub fn OperatorRuntimeConfig.from_env() -> OperatorRuntimeConfig needs { std.sys
         watch_namespace: watch_ns,
         identity,
         lease_name,
-        lease_duration_sec: if lease_dur < 5u64 { 5u32 } else if lease_dur > 3600u64 { 3600u32 } else { lease_dur.to_u32() },
+        lease_duration_sec: lease_dur.to_u32(),
         renew_deadline_sec: if renew_dl < 3u64 { 3u32 } else if renew_dl >= lease_dur { (lease_dur - 1u64).to_u32() } else { renew_dl.to_u32() },
+        retry_period_sec: if retry_sec < 1u64 { 1u32 } else if retry_sec > 60u64 { 60u32 } else { retry_sec.to_u32() },
         metrics_addr,
         sync_interval_sec: if sync_sec < 1u64 { 1u64 } else { sync_sec },
         resp_timeout_ms: if resp_ms < 250u64 { 250u64 } else { resp_ms },
@@ -200,6 +210,28 @@ pub fn watch_event_should_trigger(ev: WatchEvent, observed_gens: Map<str, u64>) 
     }
 }
 
+/// Caps main-loop error backoff sleeps strictly below `renew_deadline_sec / 3` (and `<= 3_000 ms`)
+/// so transient API or watch errors never stall reconciliation across Lease renewal windows.
+pub fn operator_max_backoff_ms(renew_deadline_sec: u32) -> u64 {
+    let third_ms = (renew_deadline_sec.to_u64() * 1_000u64) / 3u64
+    let capped = if third_ms > 3_000u64 { 3_000u64 } else { third_ms }
+    if capped < 250u64 { 250u64 } else { capped }
+}
+
+priv fn operator_clamp_backoff_sleep_ms(delay_ns: u64, max_backoff_ms: u64) -> i64 {
+    let raw_ms = delay_ns / 1_000_000u64
+    let bounded = if raw_ms > max_backoff_ms { max_backoff_ms } else { raw_ms }
+    if bounded < 50u64 { 50i64 } else { bounded.to_i64() }
+}
+
+priv fn operator_take_stepped_down(flag: Shared<Atomic<u32>>) -> bool {
+    flag.with { a => a.swap(0u32, std.sync.Ordering.AcqRel) } != 0u32
+}
+
+priv fn operator_set_lease_stop(flag: Shared<Atomic<u32>>) {
+    flag.with { a => a.store(1u32, std.sync.Ordering.Release) }
+}
+
 priv fn run_operator_loop(
     rcfg: OperatorRuntimeConfig,
     k8s_cfg: K8sClientConfig,
@@ -242,6 +274,9 @@ priv fn run_operator_loop(
     let op_metrics = OperatorMetrics.new()
     let flags = Shared.new_mutex(HttpServerFlags { ready: false, stop: false })
     let cancel_src = std.tasks.CancelSource.new()
+    let lease_valid_until_ms = lease_validity_new(0u64)
+    let lease_stop = Shared.new_atomic(0u32)
+    let lease_stepped_down = Shared.new_atomic(0u32)
 
     let tls_cache_dir = "/tmp/solen-op-tls"
     let _ = k8s_tls_cache_cleanup_all(tls_cache_dir)
@@ -255,17 +290,19 @@ priv fn run_operator_loop(
         pod_tls_cert_path: rcfg.pod_tls_cert_path.clone(),
         pod_tls_key_path: rcfg.pod_tls_key_path.clone(),
         tls_cache_dir: tls_cache_dir.clone(),
+        use_live_lease_clock: true,
     }
-    let engine = ControllerEngine.new(ctrl_cfg, move op_metrics)
+    let engine = ControllerEngine.new(ctrl_cfg, move op_metrics, lease_valid_until_ms.share())
     let lease_cfg = LeaseConfig {
         r#namespace: rcfg.operator_namespace.clone(),
         name: rcfg.lease_name.clone(),
         identity: rcfg.identity.clone(),
         lease_duration_sec: rcfg.lease_duration_sec,
         renew_deadline_sec: rcfg.renew_deadline_sec,
+        retry_period_sec: rcfg.retry_period_sec,
     }
-    let elector = LeaseElector.new(lease_cfg)
-    let backoff = WatchBackoff.new(500u64, 30_000u64, 0x501E_0001u64)
+    let max_error_backoff_ms = operator_max_backoff_ms(rcfg.renew_deadline_sec)
+    let backoff = WatchBackoff.new(500u64, max_error_backoff_ms, 0x501E_0001u64)
 
     std.sys.Stdio.eprintln(
         "solen-operator v$OPERATOR_VERSION starting (identity=${rcfg.identity}, ns=${rcfg.operator_namespace}, metrics=${rcfg.metrics_addr})",
@@ -276,7 +313,6 @@ priv fn run_operator_loop(
     let sync_interval_ms = rcfg.sync_interval_sec * 1_000u64
     let last_sync_ms: u64 = 0u64
     let fast_requeue = false
-    let api_ready = false
     let max_watch_sec: u64 = if rcfg.renew_deadline_sec > 4u32 {
         (rcfg.renew_deadline_sec / 2u32).to_u64()
     } else {
@@ -289,6 +325,23 @@ priv fn run_operator_loop(
             serve_operator_http(listener_raw_fd, srv_reg.share(), flags.share())
         }
         defer srv_reg.close()
+
+        // Dedicated background Lease renewal thread: renews every `retry_period_sec` independently
+        // of slow reconcile sweeps and immediately zeros `lease_valid_until_ms` on 409 / expiry.
+        let lease_k8s_cfg = k8s_cfg.clone()
+        let lease_retry_ms = lease_retry_period_ms(lease_cfg)
+        let lease_task = fork {
+            provide { K8sApi.Live(lease_k8s_cfg.clone()) } {
+                run_lease_renewer_loop(
+                    lease_cfg.clone(),
+                    lease_retry_ms,
+                    lease_valid_until_ms.share(),
+                    lease_stop.share(),
+                    lease_stepped_down.share(),
+                    flags.share(),
+                )
+            }
+        }
 
         provide {
             K8sApi.Live(k8s_cfg.clone()),
@@ -305,118 +358,109 @@ priv fn run_operator_loop(
                     if got_sig.is_some() {
                         std.sys.Stdio.eprintln("solen-operator: shutdown signal received")
                         Shared.with_mutex<HttpServerFlags, ()>(flags, { mut f => f.stop = true })
+                        operator_set_lease_stop(lease_stop)
                         cancel_src.cancel()
                         break
                     }
                 }
 
+                if operator_take_stepped_down(lease_stepped_down) {
+                    engine.metrics.leader_active.set(0i64)
+                    let _ = k8s_tls_cache_cleanup_all(engine.config.tls_cache_dir)
+                    last_sync_ms = 0u64
+                }
+
                 let now_mono_ms = std.sys.Clock.now() / 1_000_000u64
-                let wall = std.sys.Clock.wall()
-                let now_rfc3339 = format_k8s_rfc3339_sec(wall)
-                let now_micro_rfc3339 = format_k8s_microtime(wall)
-                let now_epoch_sec = if wall.ns > 0i64 { (wall.ns / 1_000_000_000i64).to_u64() } else { 0u64 }
+                if lease_handle_is_valid(lease_valid_until_ms, now_mono_ms) {
+                    engine.metrics.leader_active.set(1i64)
+                    let wall = std.sys.Clock.wall()
+                    let now_rfc3339 = format_k8s_rfc3339_sec(wall)
+                    let now_epoch_sec = if wall.ns > 0i64 { (wall.ns / 1_000_000_000i64).to_u64() } else { 0u64 }
 
-                let lease_state = elector.step(now_mono_ms, now_micro_rfc3339)
-                if !api_ready && (lease_state is .Leader || !elector.observed_rv.is_empty()) {
-                    api_ready = true
-                    Shared.with_mutex<HttpServerFlags, ()>(flags, { mut f => f.ready = true })
-                }
-
-                match lease_state {
-                    .Leader => {
-                        engine.metrics.leader_active.set(1i64)
-                        let effective_sync_ms = if fast_requeue { 2_000u64 } else { sync_interval_ms }
-                        if last_sync_ms == 0u64 || (now_mono_ms - last_sync_ms) >= effective_sync_ms {
-                            match engine.reconcile_all(now_mono_ms, now_epoch_sec, now_rfc3339) {
-                                .Ok(sweep) => {
-                                    if !sweep.resource_version.is_empty() {
-                                        last_rv = sweep.resource_version
-                                    }
-                                    observed_gens = sweep.observed_generations
-                                    for ei in 0u64..sweep.error_messages.len() {
-                                        std.sys.Stdio.eprintln("solen-operator: reconcile error: ${sweep.error_messages[ei]}")
-                                    }
-                                    fast_requeue = sweep.transitioning > 0u64 || sweep.errors > 0u64
-                                    backoff.reset()
-                                    last_sync_ms = now_mono_ms
-                                },
-                                .Err(err) => {
-                                    engine.metrics.reconcile_errors_total.inc()
-                                    if err.is_gone() {
-                                        last_rv = ""
-                                    }
-                                    let delay_ns = backoff.next_delay_ns(std.sys.Clock.now())
-                                    let attempt = backoff.attempts()
-                                    std.sys.Stdio.eprintln(
-                                        "solen-operator: resync failed (attempt=$attempt, ${err.status_code} ${err.reason}): ${err.message}",
-                                    )
-                                    let sleep_ms = delay_ns / 1_000_000u64
-                                    std.sys.Clock.sleep(std.time.millis(if sleep_ms < 50u64 { 50i64 } else { sleep_ms.to_i64() }))
-                                    continue
-                                },
-                            }
-                        }
-
-                        // Run bounded streaming watch window (< renew_deadline/2 so Lease stays fresh);
-                        // trigger immediate resync only on Added/Deleted or generation/deletionTimestamp changes.
-                        let watch_timeout_sec = if fast_requeue { 2u64 } else { max_watch_sec }
-                        let watch_exit = watch_clusters_once(
-                            k8s_cfg,
-                            rcfg.watch_namespace,
-                            mut last_rv,
-                            cancel_src.token(),
-                            { ev =>
-                                if watch_event_should_trigger(ev, observed_gens) {
-                                    false
-                                } else {
-                                    !Shared.with_mutex<HttpServerFlags, bool>(flags, { f => f.stop })
+                    let effective_sync_ms = if fast_requeue { 2_000u64 } else { sync_interval_ms }
+                    if last_sync_ms == 0u64 || (now_mono_ms - last_sync_ms) >= effective_sync_ms {
+                        match engine.reconcile_all(now_mono_ms, now_epoch_sec, now_rfc3339) {
+                            .Ok(sweep) => {
+                                if !sweep.resource_version.is_empty() {
+                                    last_rv = sweep.resource_version
                                 }
+                                observed_gens = sweep.observed_generations
+                                for ei in 0u64..sweep.error_messages.len() {
+                                    std.sys.Stdio.eprintln("solen-operator: reconcile error: ${sweep.error_messages[ei]}")
+                                }
+                                fast_requeue = sweep.transitioning > 0u64 || sweep.errors > 0u64
+                                backoff.reset()
+                                last_sync_ms = now_mono_ms
                             },
-                            watch_timeout_sec,
-                        )
-                        match watch_exit {
-                            .StoppedByCallback => {
-                                last_sync_ms = 0u64
-                            },
-                            .GoneRelistRequired => {
-                                last_rv = ""
-                                last_sync_ms = 0u64
+                            .Err(err) => {
+                                if err.reason == "LeaseLost" {
+                                    engine.metrics.leader_active.set(0i64)
+                                    last_sync_ms = 0u64
+                                    std.sys.Clock.sleep(std.time.millis(250i64))
+                                    continue
+                                }
+                                engine.metrics.reconcile_errors_total.inc()
+                                if err.is_gone() {
+                                    last_rv = ""
+                                }
                                 let delay_ns = backoff.next_delay_ns(std.sys.Clock.now())
-                                let sleep_ms = delay_ns / 1_000_000u64
-                                std.sys.Clock.sleep(std.time.millis(if sleep_ms < 50u64 { 50i64 } else { sleep_ms.to_i64() }))
-                            },
-                            .Cancelled => break,
-                            .TransportError { .. } => {
-                                let delay_ns = backoff.next_delay_ns(std.sys.Clock.now())
-                                let sleep_ms = delay_ns / 1_000_000u64
-                                std.sys.Clock.sleep(std.time.millis(if sleep_ms < 50u64 { 50i64 } else { sleep_ms.to_i64() }))
-                            },
-                            _ => {
-                                std.sys.Clock.sleep(std.time.millis(250i64))
+                                let attempt = backoff.attempts()
+                                std.sys.Stdio.eprintln(
+                                    "solen-operator: resync failed (attempt=$attempt, ${err.status_code} ${err.reason}): ${err.message}",
+                                )
+                                let sleep_ms = operator_clamp_backoff_sleep_ms(delay_ns, max_error_backoff_ms)
+                                std.sys.Clock.sleep(std.time.millis(sleep_ms))
+                                continue
                             },
                         }
-                    },
-                    .Standby { holder } => {
-                        engine.metrics.leader_active.set(if elector.is_leader() { 1i64 } else { 0i64 })
-                        let cur_holder = if holder.is_empty() { elector.holder() } else { holder }
-                        let _ = cur_holder
-                        std.sys.Clock.sleep(std.time.millis(2_000i64))
-                    },
-                    .SteppedDown { reason } => {
-                        engine.metrics.leader_active.set(0i64)
-                        let _ = k8s_tls_cache_cleanup_all(engine.config.tls_cache_dir)
-                        std.sys.Stdio.eprintln("solen-operator: stepped down from leadership: $reason")
-                        last_sync_ms = 0u64
-                        std.sys.Clock.sleep(std.time.millis(2_000i64))
-                    },
-                }
-            }
+                    }
 
-            // Gracefully vacate leader Lease on shutdown so standby replicas can take over immediately.
-            if elector.is_leader() {
-                let release_ts = format_k8s_microtime(std.sys.Clock.wall())
-                elector.release(release_ts)
-                engine.metrics.leader_active.set(0i64)
+                    // Run bounded streaming watch window; abort immediately if Lease becomes invalid.
+                    let watch_timeout_sec = if fast_requeue { 2u64 } else { max_watch_sec }
+                    let watch_exit = watch_clusters_once(
+                        k8s_cfg,
+                        rcfg.watch_namespace,
+                        mut last_rv,
+                        cancel_src.token(),
+                        { ev =>
+                            let still_leader = lease_handle_is_valid(
+                                lease_valid_until_ms,
+                                std.sys.Clock.now() / 1_000_000u64,
+                            )
+                            if !still_leader || watch_event_should_trigger(ev, observed_gens) {
+                                false
+                            } else {
+                                !Shared.with_mutex<HttpServerFlags, bool>(flags, { f => f.stop })
+                            }
+                        },
+                        watch_timeout_sec,
+                    )
+                    match watch_exit {
+                        .StoppedByCallback => {
+                            last_sync_ms = 0u64
+                        },
+                        .GoneRelistRequired => {
+                            last_rv = ""
+                            last_sync_ms = 0u64
+                            let delay_ns = backoff.next_delay_ns(std.sys.Clock.now())
+                            let sleep_ms = operator_clamp_backoff_sleep_ms(delay_ns, max_error_backoff_ms)
+                            std.sys.Clock.sleep(std.time.millis(sleep_ms))
+                        },
+                        .Cancelled => break,
+                        .TransportError { .. } => {
+                            let delay_ns = backoff.next_delay_ns(std.sys.Clock.now())
+                            let sleep_ms = operator_clamp_backoff_sleep_ms(delay_ns, max_error_backoff_ms)
+                            std.sys.Clock.sleep(std.time.millis(sleep_ms))
+                        },
+                        _ => {
+                            std.sys.Clock.sleep(std.time.millis(250i64))
+                        },
+                    }
+                } else {
+                    engine.metrics.leader_active.set(0i64)
+                    last_sync_ms = 0u64
+                    std.sys.Clock.sleep(std.time.millis(250i64))
+                }
             }
         }
 
@@ -424,7 +468,9 @@ priv fn run_operator_loop(
             f.ready = false
             f.stop = true
         })
+        operator_set_lease_stop(lease_stop)
         cancel_src.cancel()
+        lease_task.join_ok()
         http_task.join_ok()
     }
 
@@ -440,7 +486,10 @@ priv fn run_operator_loop(
         },
         .None => {},
     }
-    engine.metrics.close()
+    engine.close()
+    lease_validity_release(move lease_valid_until_ms)
+    Shared.release_atomic(move lease_stop)
+    Shared.release_atomic(move lease_stepped_down)
     cancel_src.close()
     Shared.release_mutex(move flags)
     0u8

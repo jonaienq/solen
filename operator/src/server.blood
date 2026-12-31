@@ -3,8 +3,43 @@ namespace solen_operator
 /// Hard cap on inbound HTTP probe/metrics request bytes (8 KiB, Never-OOM).
 priv const HTTP_SRV_MAX_REQ_BYTES: u64 = 8_192u64
 
+/// Hard cap on concurrent multiplexed HTTP probe/metrics connections (bounds FDs and memory; <= 256 for 8-bit slot index).
+pub const HTTP_SRV_MAX_CONNS: u64 = 64u64
+
+/// Per-connection idle timeout (2 seconds) so stalled Slowloris clients are evicted promptly.
+priv const HTTP_SRV_IDLE_TIMEOUT_NS: u64 = 2_000_000_000u64
+
 /// Poll token for the operational HTTP listener socket.
 priv const HTTP_SRV_LISTEN_TOKEN: u64 = 1u64
+
+/// First poll token reserved for multiplexed client connection slots (`base + ((gen << 8) | slot_idx)`).
+priv const HTTP_SRV_CONN_TOKEN_BASE: u64 = 2u64
+
+/// Packs `(slot_idx, gen)` into a generation-tagged poll token (`>= HTTP_SRV_CONN_TOKEN_BASE`).
+/// Requires `slot_idx < 256` (guaranteed by `HTTP_SRV_MAX_CONNS <= 256`).
+pub fn http_srv_pack_conn_token(slot_idx: u64, gen: u64) -> u64 {
+    HTTP_SRV_CONN_TOKEN_BASE + ((gen << 8u64) | (slot_idx & 0xffu64))
+}
+
+/// Decodes a generation-tagged connection poll token into `(slot_idx, gen)`, or `None` if not a connection token.
+pub fn http_srv_unpack_conn_token(token_raw: u64) -> Option<(u64, u64)> {
+    if token_raw < HTTP_SRV_CONN_TOKEN_BASE {
+        return .None
+    }
+    let raw_tok = token_raw - HTTP_SRV_CONN_TOKEN_BASE
+    .Some((raw_tok & 0xffu64, raw_tok >> 8u64))
+}
+
+/// Returns `true` iff a poll event `(ev_slot, ev_gen)` matches an active connection slot without ABA staleness.
+pub fn http_srv_event_matches_slot(
+    slot_count: u64,
+    slot_raw_fd: i32,
+    slot_gen: u64,
+    ev_slot: u64,
+    ev_gen: u64,
+) -> bool {
+    ev_slot < slot_count && slot_raw_fd >= 0i32 && slot_gen == ev_gen
+}
 
 /// Parses a `host:port`, `:port`, or `[ipv6]:port` listen address into a `std.sys.SocketAddr`.
 pub fn parse_listen_addr(addr: str) -> Result<std.sys.SocketAddr, str> {
@@ -142,31 +177,6 @@ pub fn format_operator_http_response(
     http_srv_format_response("404 Not Found", "text/plain; charset=utf-8", "not found\n")
 }
 
-priv fn http_srv_write_all(fd: std.os.Fd, data: std.bytes.Bytes) needs { std.sys.Net, std.sys.Clock } {
-    let off: u64 = 0u64
-    let deadline = std.sys.Clock.now() + 2_000_000_000u64
-    while off < data.len() {
-        match try std.sys.Net.send_from(fd, data, off) {
-            .Ok(wrote) => {
-                if wrote == 0u64 {
-                    break
-                }
-                off += wrote
-            },
-            .Err(err) => {
-                if err.kind is .WouldBlock {
-                    if std.sys.Clock.now() >= deadline {
-                        break
-                    }
-                    std.sys.Clock.sleep(std.time.millis(1i64))
-                    continue
-                }
-                break
-            },
-        }
-    }
-}
-
 priv fn http_srv_set_nonblocking(fd: std.os.Fd) -> bool needs { std.sys.Net } {
     try {
         std.sys.Net.set_nonblocking(fd, true)?
@@ -174,45 +184,6 @@ priv fn http_srv_set_nonblocking(fd: std.os.Fd) -> bool needs { std.sys.Net } {
     } catch {
         std.sys.IoError { .. } => false,
     }
-}
-
-priv fn http_srv_handle_conn(
-    move conn: std.os.Fd,
-    registry: metrics.Registry,
-    is_ready: bool,
-) needs { std.sys.Net, std.sys.Clock } {
-    let _ = http_srv_set_nonblocking(conn)
-    let req_buf = std.bytes.Bytes.with_capacity(512u64)
-    let deadline = std.sys.Clock.now() + 2_000_000_000u64
-    while req_buf.len() < HTTP_SRV_MAX_REQ_BYTES {
-        let rem = HTTP_SRV_MAX_REQ_BYTES - req_buf.len()
-        let chunk = if rem > 1024u64 { 1024u64 } else { rem }
-        match try std.sys.Net.recv_upto(conn, mut req_buf, chunk) {
-            .Ok(n) => {
-                if n == 0u64 {
-                    break
-                }
-                if http_srv_has_headers_end(req_buf.view_of()) {
-                    break
-                }
-            },
-            .Err(err) => {
-                if err.kind is .WouldBlock {
-                    if std.sys.Clock.now() >= deadline {
-                        break
-                    }
-                    std.sys.Clock.sleep(std.time.millis(1i64))
-                    continue
-                }
-                break
-            },
-        }
-    }
-    let readiness = if is_ready { ReadyState.Ready } else { ReadyState.NotReady }
-    let resp = format_operator_http_response(req_buf.view_of(), registry, readiness)
-    let resp_bytes = std.bytes.Bytes.from_vec(move resp)
-    http_srv_write_all(conn, resp_bytes)
-    std.sys.Net.close_quiet(move conn)
 }
 
 priv fn http_srv_has_headers_end(buf: [u8]) -> bool {
@@ -227,6 +198,244 @@ priv fn http_srv_has_headers_end(buf: [u8]) -> bool {
     false
 }
 
+@derive(Copy, Eq)
+priv enum HttpConnPhase {
+    Reading,
+    Writing,
+}
+
+priv struct HttpConnSlot {
+    raw_fd: i32
+    gen: u64
+    phase: HttpConnPhase
+    req_buf: std.bytes.Bytes
+    resp_buf: std.bytes.Bytes
+    resp_off: u64
+    last_active_ns: u64
+}
+
+priv fn http_srv_slot_empty() -> HttpConnSlot {
+    HttpConnSlot {
+        raw_fd: -1i32,
+        gen: 0u64,
+        phase: HttpConnPhase.Reading,
+        req_buf: std.bytes.Bytes.new(),
+        resp_buf: std.bytes.Bytes.new(),
+        resp_off: 0u64,
+        last_active_ns: 0u64,
+    }
+}
+
+priv fn http_srv_recv_raw(
+    raw_fd: i32,
+    mut buf: std.bytes.Bytes,
+    max_bytes: u64,
+) -> Result<u64, std.sys.IoError> needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw_fd)
+    let res: Result<u64, std.sys.IoError> = try {
+        .Ok(std.sys.Net.recv_upto(fd, mut buf, max_bytes)?)
+    } catch {
+        err => .Err(err),
+    }
+    let _ = std.os.into_raw(move fd)
+    res
+}
+
+priv fn http_srv_send_raw(
+    raw_fd: i32,
+    buf: std.bytes.Bytes,
+    off: u64,
+) -> Result<u64, std.sys.IoError> needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw_fd)
+    let res: Result<u64, std.sys.IoError> = try {
+        .Ok(std.sys.Net.send_from(fd, buf, off)?)
+    } catch {
+        err => .Err(err),
+    }
+    let _ = std.os.into_raw(move fd)
+    res
+}
+
+priv fn http_srv_close_slot(
+    mut poller: std.sys.Poller,
+    mut slot: HttpConnSlot,
+) needs { std.sys.Net, std.sys.Poll } {
+    if slot.raw_fd >= 0i32 {
+        let fd_num = slot.raw_fd
+        slot.raw_fd = -1i32
+        let dereg_ok: bool = try {
+            std.sys.Poll.deregister(mut poller, fd_num)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        let _ = dereg_ok
+        std.sys.Net.close_quiet(std.os.from_raw(fd_num))
+    }
+    slot.gen = 0u64
+    slot.phase = HttpConnPhase.Reading
+    slot.req_buf.clear()
+    slot.resp_buf.clear()
+    slot.resp_off = 0u64
+    slot.last_active_ns = 0u64
+}
+
+priv fn http_srv_try_write_slot(
+    mut poller: std.sys.Poller,
+    mut slot: HttpConnSlot,
+    now_ns: u64,
+) needs { std.sys.Net, std.sys.Poll } {
+    while slot.raw_fd >= 0i32 && slot.resp_off < slot.resp_buf.len() {
+        match http_srv_send_raw(slot.raw_fd, slot.resp_buf, slot.resp_off) {
+            .Ok(wrote) => {
+                if wrote == 0u64 {
+                    http_srv_close_slot(mut poller, mut slot)
+                    return
+                }
+                slot.resp_off += wrote
+                slot.last_active_ns = now_ns
+            },
+            .Err(err) => {
+                if err.kind is .WouldBlock {
+                    return
+                }
+                http_srv_close_slot(mut poller, mut slot)
+                return
+            },
+        }
+    }
+    if slot.raw_fd >= 0i32 && slot.resp_off >= slot.resp_buf.len() {
+        http_srv_close_slot(mut poller, mut slot)
+    }
+}
+
+priv fn http_srv_handle_slot_read(
+    mut poller: std.sys.Poller,
+    mut slot: HttpConnSlot,
+    slot_idx: u64,
+    registry: metrics.Registry,
+    is_ready: bool,
+    now_ns: u64,
+) needs { std.sys.Net, std.sys.Poll } {
+    let done_reading = false
+    while slot.raw_fd >= 0i32 && slot.req_buf.len() < HTTP_SRV_MAX_REQ_BYTES {
+        let rem = HTTP_SRV_MAX_REQ_BYTES - slot.req_buf.len()
+        let chunk = if rem > 1_024u64 { 1_024u64 } else { rem }
+        match http_srv_recv_raw(slot.raw_fd, mut slot.req_buf, chunk) {
+            .Ok(n) => {
+                if n == 0u64 {
+                    done_reading = true
+                    break
+                }
+                slot.last_active_ns = now_ns
+                if http_srv_has_headers_end(slot.req_buf.view_of()) {
+                    done_reading = true
+                    break
+                }
+            },
+            .Err(err) => {
+                if err.kind is .WouldBlock {
+                    break
+                }
+                http_srv_close_slot(mut poller, mut slot)
+                return
+            },
+        }
+    }
+    if slot.raw_fd < 0i32 {
+        return
+    }
+    if !done_reading && slot.req_buf.len() < HTTP_SRV_MAX_REQ_BYTES {
+        return
+    }
+    if slot.req_buf.is_empty() {
+        http_srv_close_slot(mut poller, mut slot)
+        return
+    }
+    let readiness = if is_ready { ReadyState.Ready } else { ReadyState.NotReady }
+    let resp = format_operator_http_response(slot.req_buf.view_of(), registry, readiness)
+    slot.resp_buf = std.bytes.Bytes.from_vec(move resp)
+    slot.resp_off = 0u64
+    slot.phase = HttpConnPhase.Writing
+    slot.last_active_ns = now_ns
+
+    // Flush response immediately if socket buffer accepts it; otherwise wait for Writable.
+    http_srv_try_write_slot(mut poller, mut slot, now_ns)
+    if slot.raw_fd >= 0i32 {
+        let mod_ok: bool = try {
+            std.sys.Poll.modify(
+                mut poller,
+                slot.raw_fd,
+                std.sys.Token { raw: http_srv_pack_conn_token(slot_idx, slot.gen) },
+                std.sys.Interest.of(.Writable),
+            )?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !mod_ok {
+            http_srv_close_slot(mut poller, mut slot)
+        }
+    }
+}
+
+priv fn http_srv_evict_idle(
+    mut poller: std.sys.Poller,
+    mut slots: Vec<HttpConnSlot>,
+    now_ns: u64,
+    idle_timeout_ns: u64,
+) needs { std.sys.Net, std.sys.Poll } {
+    for i in 0u64..slots.len() {
+        if slots[i].raw_fd >= 0i32
+            && now_ns >= slots[i].last_active_ns
+            && (now_ns - slots[i].last_active_ns) >= idle_timeout_ns
+        {
+            let slot = std.mem.replace(mut slots[i], http_srv_slot_empty())
+            http_srv_close_slot(mut poller, mut slot)
+            slots[i] = move slot
+        }
+    }
+}
+
+priv fn http_srv_alloc_slot(
+    mut poller: std.sys.Poller,
+    mut slots: Vec<HttpConnSlot>,
+    now_ns: u64,
+    idle_timeout_ns: u64,
+) -> Option<u64> needs { std.sys.Net, std.sys.Poll } {
+    for i in 0u64..slots.len() {
+        if slots[i].raw_fd < 0i32 {
+            return .Some(i)
+        }
+    }
+    // Table saturated: evict expired idle sockets first.
+    http_srv_evict_idle(mut poller, mut slots, now_ns, idle_timeout_ns)
+    for i in 0u64..slots.len() {
+        if slots[i].raw_fd < 0i32 {
+            return .Some(i)
+        }
+    }
+    // Anti-Slowloris defense: if every slot is still busy, evict the oldest incomplete Reading slot.
+    let victim: Option<u64> = .None
+    let oldest_ns: u64 = std.u64.MAX
+    for i in 0u64..slots.len() {
+        if slots[i].raw_fd >= 0i32
+            && slots[i].phase == HttpConnPhase.Reading
+            && slots[i].last_active_ns < oldest_ns
+        {
+            oldest_ns = slots[i].last_active_ns
+            victim = .Some(i)
+        }
+    }
+    if victim is .Some(vi) {
+        let slot = std.mem.replace(mut slots[vi], http_srv_slot_empty())
+        http_srv_close_slot(mut poller, mut slot)
+        slots[vi] = move slot
+        return .Some(vi)
+    }
+    .None
+}
+
 /// Shared readiness & shutdown flags between controller loop and operational HTTP server.
 @derive(Copy, Eq)
 pub struct HttpServerFlags {
@@ -234,11 +443,13 @@ pub struct HttpServerFlags {
     pub stop: bool = false
 }
 
-/// Runs the operational `/healthz`, `/readyz`, and `/metrics` HTTP server until `flags.stop` becomes `true`.
+/// Runs the non-blocking, `std.sys.Poll`-multiplexed operational `/healthz`, `/readyz`, and `/metrics`
+/// HTTP server with bounded connection slots and short idle timeouts until `flags.stop` becomes `true`.
 pub fn serve_operator_http(
     listener_raw_fd: i32,
     move registry: metrics.Registry,
     move flags: Shared<Mutex<HttpServerFlags>>,
+    idle_timeout_ns: u64 = HTTP_SRV_IDLE_TIMEOUT_NS,
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let listener = std.os.from_raw(listener_raw_fd)
     defer Shared.release_mutex(move flags)
@@ -270,7 +481,14 @@ pub fn serve_operator_http(
     }
     let _ = reg_ok
 
-    let events: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(8u64)
+    let eff_idle_ns = if idle_timeout_ns == 0u64 { HTTP_SRV_IDLE_TIMEOUT_NS } else { idle_timeout_ns }
+    let slots: Vec<HttpConnSlot> = Vec.with_capacity<HttpConnSlot>(HTTP_SRV_MAX_CONNS)
+    for _ in 0u64..HTTP_SRV_MAX_CONNS {
+        slots.push(http_srv_slot_empty())
+    }
+    let next_gen: u64 = 0u64
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(64u64)
+
     loop () {
         let should_stop = Shared.with_mutex<HttpServerFlags, bool>(flags, { f => f.stop })
         if should_stop {
@@ -278,27 +496,98 @@ pub fn serve_operator_http(
         }
         events.clear()
         let polled: u64 = try {
-            std.sys.Poll.wait(mut poller, mut events, .Some(100_000_000u64))?
+            std.sys.Poll.wait(mut poller, mut events, .Some(50_000_000u64))?
         } catch {
             std.sys.IoError { .. } => 0u64,
         }
         let _ = polled
-        loop () {
-            let accepted: Option<std.os.Fd> = try {
-                Option.Some(std.sys.Net.accept(listener)?)
-            } catch {
-                std.sys.IoError { .. } => Option.None,
+        let now_ns = std.sys.Clock.now()
+
+        for ei in 0u64..events.len() {
+            let ev = events[ei]
+            if ev.token.raw == HTTP_SRV_LISTEN_TOKEN {
+                loop () {
+                    let accepted: Option<std.os.Fd> = try {
+                        Option.Some(std.sys.Net.accept(listener)?)
+                    } catch {
+                        std.sys.IoError { .. } => Option.None,
+                    }
+                    let .Some(peer_fd) = move accepted else {
+                        break
+                    }
+                    if !http_srv_set_nonblocking(peer_fd) {
+                        std.sys.Net.close_quiet(move peer_fd)
+                        continue()
+                    }
+                    let .Some(slot_idx) = http_srv_alloc_slot(mut poller, mut slots, now_ns, eff_idle_ns) else {
+                        std.sys.Net.close_quiet(move peer_fd)
+                        continue()
+                    }
+                    next_gen += 1u64
+                    let conn_gen = next_gen
+                    let peer_raw = std.os.into_raw(move peer_fd)
+                    let peer_reg: bool = try {
+                        std.sys.Poll.register(
+                            mut poller,
+                            peer_raw,
+                            std.sys.Token { raw: http_srv_pack_conn_token(slot_idx, conn_gen) },
+                            std.sys.Interest.of(.Readable),
+                        )?
+                        true
+                    } catch {
+                        std.sys.IoError { .. } => false,
+                    }
+                    if !peer_reg {
+                        std.sys.Net.close_quiet(std.os.from_raw(peer_raw))
+                        continue()
+                    }
+                    let slot = std.mem.replace(mut slots[slot_idx], http_srv_slot_empty())
+                    slot.raw_fd = peer_raw
+                    slot.gen = conn_gen
+                    slot.phase = HttpConnPhase.Reading
+                    slot.req_buf.clear()
+                    slot.resp_buf.clear()
+                    slot.resp_off = 0u64
+                    slot.last_active_ns = now_ns
+                    // Immediately attempt non-blocking read in case request arrived with SYN/ACK.
+                    let is_ready = Shared.with_mutex<HttpServerFlags, bool>(flags, { f => f.ready })
+                    http_srv_handle_slot_read(mut poller, mut slot, slot_idx, registry, is_ready, now_ns)
+                    slots[slot_idx] = move slot
+                    continue()
+                }
+            } else if http_srv_unpack_conn_token(ev.token.raw) is .Some((ev_slot, ev_gen)) {
+                if ev_slot >= slots.len()
+                    || !http_srv_event_matches_slot(slots.len(), slots[ev_slot].raw_fd, slots[ev_slot].gen, ev_slot, ev_gen)
+                {
+                    continue
+                }
+                let slot = std.mem.replace(mut slots[ev_slot], http_srv_slot_empty())
+                if ev.error {
+                    http_srv_close_slot(mut poller, mut slot)
+                } else if slot.phase == HttpConnPhase.Reading {
+                    if ev.readable || ev.hangup {
+                        let is_ready = Shared.with_mutex<HttpServerFlags, bool>(flags, { f => f.ready })
+                        http_srv_handle_slot_read(mut poller, mut slot, ev_slot, registry, is_ready, now_ns)
+                    }
+                } else if ev.writable || ev.hangup {
+                    http_srv_try_write_slot(mut poller, mut slot, now_ns)
+                }
+                slots[ev_slot] = move slot
             }
-            let .Some(peer_fd) = move accepted else {
-                break
-            }
-            let is_ready = Shared.with_mutex<HttpServerFlags, bool>(flags, { f => f.ready })
-            http_srv_handle_conn(move peer_fd, registry, is_ready)
-            continue()
         }
+
+        http_srv_evict_idle(mut poller, mut slots, now_ns, eff_idle_ns)
         continue()
     }
 
+    // Close all active client sockets cleanly on shutdown.
+    for i in 0u64..slots.len() {
+        if slots[i].raw_fd >= 0i32 {
+            let slot = std.mem.replace(mut slots[i], http_srv_slot_empty())
+            http_srv_close_slot(mut poller, mut slot)
+            slots[i] = move slot
+        }
+    }
     let dereg_ok: bool = try {
         std.sys.Poll.deregister(mut poller, listen_raw_fd)?
         true

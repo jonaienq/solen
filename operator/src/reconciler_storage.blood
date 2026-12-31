@@ -20,15 +20,23 @@ pub const STORAGE_EXPAND_COOLDOWN_MS: u64 = 600_000u64
 /// preventing back-to-back double expansions during the server's 5s WAL recovery probe window.
 pub const STORAGE_EMERGENCY_COOLDOWN_MS: u64 = 30_000u64
 
-/// Per-cluster PVC auto-expansion cooldown tracker.
+/// Backoff window (30 minutes) after Kubernetes rejects PVC resize with HTTP 422 (`allowVolumeExpansion: false`)
+/// so the operator surfaces a clear condition instead of hammering the API server every 2s.
+pub const STORAGE_UNSUPPORTED_BACKOFF_MS: u64 = 1_800_000u64
+
+/// Per-cluster PVC auto-expansion cooldown and unsupported-expansion backoff tracker.
 pub struct StorageTracker {
     priv last_expanded_ms: Map<str, u64>
+    priv unsupported_until_ms: Map<str, u64>
+    priv unsupported_detail: Map<str, str>
 }
 
 /// Creates an empty `StorageTracker`.
 pub fn StorageTracker.new() -> StorageTracker {
     StorageTracker {
         last_expanded_ms: Map.new<str, u64>(),
+        unsupported_until_ms: Map.new<str, u64>(),
+        unsupported_detail: Map.new<str, str>(),
     }
 }
 
@@ -51,6 +59,7 @@ pub enum StorageOutcome {
     Expanded { pvc_name: str, from_size: str, to_size: str, reason: str },
     AtMaxSize { pvc_name: str, current_size: str },
     SkippedQuorumGuard { pvc_name: str, ready_replicas: u32, quorum_floor: u32 },
+    ExpansionUnsupported { pvc_name: str, detail: str },
     Error { pvc_name: str, detail: str },
 }
 
@@ -181,7 +190,22 @@ pub fn format_k8s_storage_bytes(bytes: u64) -> str {
     }
 }
 
-/// Computes `min(max_bytes, ceil(current_bytes * (100 + increment_percent) / 100))` without overflow.
+priv fn storage_round_up_unit(bytes: u64, unit: u64, max_bytes: u64) -> u64 {
+    let rem = bytes % unit
+    if rem == 0u64 {
+        return bytes
+    }
+    let add = unit - rem
+    if bytes > std.u64.MAX - add {
+        max_bytes
+    } else {
+        bytes + add
+    }
+}
+
+/// Computes `min(max_bytes, round_up_unit(ceil(current_bytes * (100 + increment_percent) / 100)))`
+/// without overflow, rounding up to whole `GiB` when `>= 1 GiB` (or whole `MiB` below `1 GiB`) so
+/// cloud CSI drivers (EBS, PD, Azure Disk) never reject fractional-GiB resize requests.
 /// Returns `.None` if already at/above `max_bytes` or if expansion would not strictly grow the PVC.
 pub fn compute_next_pvc_bytes(
     current_bytes: u64,
@@ -202,7 +226,9 @@ pub fn compute_next_pvc_bytes(
     } else {
         q * factor + ceil_rem
     }
-    let capped = if scaled > max_bytes { max_bytes } else { scaled }
+    let unit = if scaled >= STORAGE_GIB { STORAGE_GIB } else { STORAGE_MIB }
+    let aligned = storage_round_up_unit(scaled, unit, max_bytes)
+    let capped = if aligned > max_bytes { max_bytes } else { aligned }
     if capped <= current_bytes {
         .None
     } else {
@@ -359,8 +385,9 @@ pub fn StorageTracker.reconcile_storage(
     cluster: SolenCluster,
     pods: [Pod],
     now_ms: u64,
+    sts_replicas: u32 = 0u32,
 ) -> Vec<StorageOutcome> needs { K8sApi, SolenAdmin } {
-    // Prune expired cooldown entries to keep tracker memory bounded.
+    // Prune expired cooldown and unsupported-expansion backoff entries to keep tracker memory bounded.
     let expired_pvcs: Vec<str> = []
     let tracked_keys = tracker.last_expanded_ms.keys_view()
     for i in 0u64..tracked_keys.len() {
@@ -374,6 +401,18 @@ pub fn StorageTracker.reconcile_storage(
     }
     for i in 0u64..expired_pvcs.len() {
         let _ = tracker.last_expanded_ms.remove(expired_pvcs[i])
+    }
+    let expired_unsup: Vec<str> = []
+    let unsup_keys = tracker.unsupported_until_ms.keys_view()
+    for i in 0u64..unsup_keys.len() {
+        let k = unsup_keys[i]
+        if tracker.unsupported_until_ms.lookup(k) is .Some(until_ms) && now_ms >= until_ms {
+            expired_unsup.push(k.clone())
+        }
+    }
+    for i in 0u64..expired_unsup.len() {
+        let _ = tracker.unsupported_until_ms.remove(expired_unsup[i])
+        let _ = tracker.unsupported_detail.remove(expired_unsup[i])
     }
 
     if !cluster.spec.storage.enabled || !cluster.spec.storage.autoExpand.enabled {
@@ -413,7 +452,7 @@ pub fn StorageTracker.reconcile_storage(
     let cname = cluster.metadata.name
     let uid = cluster.metadata.uid
     let rf = if cluster.spec.replicationFactor == 0u32 { 1u32 } else { cluster.spec.replicationFactor }
-    let quorum_floor = healer_quorum_floor(cluster)
+    let quorum_floor = healer_quorum_floor(cluster, sts_replicas)
 
     // Collect ordinals sorted ascending and count Ready non-terminating replicas.
     let ord_list: Vec<u32> = []
@@ -498,11 +537,13 @@ pub fn StorageTracker.reconcile_storage(
             .Some(mt) if mt > 0u64 => mt,
             _ => if cand.capacity_bytes > 0u64 { cand.capacity_bytes } else { current_bytes },
         }
-        // Treat omitted OR `0` `solen_disk_free_bytes` as unknown when not in emergency ENOSPC
-        // (Solen emits `0` when statvfs is unavailable or unpopulated, so `0` must NOT expand healthy PVCs).
+        // When `solen_disk_free_bytes` was actually scraped from `/metrics` (including `0` bytes free),
+        // compute exact usage (`free == 0` => 100% used). Omitted metrics (`.None`) remain unknown,
+        // and `wal_disk_stalled && free == 0` (hung disk, not ENOSPC) does not trigger false expansion.
         let known_free_bytes: Option<u64> = match m.disk_free_bytes {
-            .Some(free_b) if free_b > 0u64 => .Some(free_b),
-            _ => .None,
+            .Some(0u64) if m.wal_disk_stalled => .None,
+            .Some(free_b) => .Some(free_b),
+            .None => .None,
         }
         let used_pct: u32 = match known_free_bytes {
             .Some(free_b) => storage_used_percent(total_bytes, free_b),
@@ -510,6 +551,17 @@ pub fn StorageTracker.reconcile_storage(
         }
         let threshold_hit = known_free_bytes.is_some() && used_pct >= threshold_pct
         if !emergency_enospc && !threshold_hit {
+            continue
+        }
+
+        // Honor backoff if this PVC's StorageClass previously rejected expansion with HTTP 422.
+        if tracker.unsupported_until_ms.lookup(cand.pvc_name) is .Some(until_ms) && now_ms < until_ms {
+            let cached_detail = tracker.unsupported_detail.lookup(cand.pvc_name)
+                ?? "PVC ${cand.pvc_name} expansion unsupported by StorageClass"
+            outcomes.push(StorageOutcome.ExpansionUnsupported {
+                pvc_name: cand.pvc_name.clone(),
+                detail: cached_detail,
+            })
             continue
         }
 
@@ -591,10 +643,34 @@ pub fn StorageTracker.reconcile_storage(
                 })
             },
             .Err(err) => {
-                outcomes.push(StorageOutcome.Error {
-                    pvc_name: cand.pvc_name.clone(),
-                    detail: "failed to patch PVC ${cand.pvc_name}: ${err.message}",
-                })
+                if err.status_code == 422u16 {
+                    let detail = "PVC ${cand.pvc_name} expansion not supported (HTTP 422 ${err.reason}): ${err.message}"
+                    let backoff_until = if now_ms <= std.u64.MAX - STORAGE_UNSUPPORTED_BACKOFF_MS {
+                        now_ms + STORAGE_UNSUPPORTED_BACKOFF_MS
+                    } else {
+                        std.u64.MAX
+                    }
+                    tracker.unsupported_until_ms.insert(cand.pvc_name.clone(), backoff_until)
+                    tracker.unsupported_detail.insert(cand.pvc_name.clone(), detail.clone())
+                    resp_emit_k8s_event(K8sEvent {
+                        r#namespace: ns.clone(),
+                        involvedKind: "SolenCluster",
+                        involvedName: cname.clone(),
+                        involvedUid: uid.clone(),
+                        r#type: "Warning",
+                        reason: "PvcExpansionUnsupported",
+                        message: detail.clone(),
+                    })
+                    outcomes.push(StorageOutcome.ExpansionUnsupported {
+                        pvc_name: cand.pvc_name.clone(),
+                        detail,
+                    })
+                } else {
+                    outcomes.push(StorageOutcome.Error {
+                        pvc_name: cand.pvc_name.clone(),
+                        detail: "failed to patch PVC ${cand.pvc_name}: ${err.message}",
+                    })
+                }
             },
         }
     }

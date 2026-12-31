@@ -181,14 +181,18 @@ test "reconcile_storage computes exact PVC sizes, enforces quorum-safe 1-at-a-ti
     assert format_k8s_storage_bytes(30u64 * gi) == "30Gi"
     assert format_k8s_storage_bytes(69_120u64 * 1_048_576u64) == "69120Mi"
 
-    // Exact formula: min(maxSize, ceil(current * (100 + incrementPercent) / 100))
+    // Whole-GiB rounding (>= 1 GiB) and whole-MiB rounding (< 1 GiB) capped at max_bytes:
     assert compute_next_pvc_bytes(20u64 * gi, 50u32, 100u64 * gi) == .Some(30u64 * gi)
     assert compute_next_pvc_bytes(30u64 * gi, 50u32, 100u64 * gi) == .Some(45u64 * gi)
+    assert compute_next_pvc_bytes(45u64 * gi, 50u32, 100u64 * gi) == .Some(68u64 * gi)
     assert compute_next_pvc_bytes(70u64 * gi, 50u32, 100u64 * gi) == .Some(100u64 * gi)
     assert compute_next_pvc_bytes(100u64 * gi, 50u32, 100u64 * gi) == .None
     assert compute_next_pvc_bytes(120u64 * gi, 50u32, 100u64 * gi) == .None
-    // Ceiling check on non-divisible integer: ceil(101 * 150 / 100) = 152
-    assert compute_next_pvc_bytes(101u64, 50u32, 1_000u64) == .Some(152u64)
+    // Sub-GiB rounds up to whole MiB; crossing 1 GiB rounds up to whole GiB; always capped at max_bytes:
+    let mi: u64 = 1_048_576u64
+    assert compute_next_pvc_bytes(513u64 * mi, 50u32, 10u64 * gi) == .Some(770u64 * mi)
+    assert compute_next_pvc_bytes(800u64 * mi, 50u32, 10u64 * gi) == .Some(2u64 * gi)
+    assert compute_next_pvc_bytes(101u64, 50u32, 1_000u64) == .Some(1_000u64)
 
     // 2. Prometheus disk/WAL metrics parser (comments, labels, scientific notation).
     let sample_prom = "# TYPE solen_disk_free_bytes gauge\nsolen_disk_free_bytes{mount=\"/var/lib/solen\"} 2.147483648e+09\nsolen_wal_io_failed 1\n"
@@ -402,8 +406,16 @@ test "reconcile_health remediates CrashLoopBackOff, Evicted, Failed pods with qu
         let r_ev = tracker.reconcile_health(cluster3, pods_evicted.view_of(), 85_000u64, "", .None, .None, .None)
         assert r_ev == [HealOutcome.StuckPodRecreated { pod_name: "demo-2", reason: "Evicted", elapsed_sec: 35u64 }]
 
-        // 4. RF=1 sole Failed pod -> NEVER deleted (quorum_floor=1, ready=0 < 1)!
+        // 4a. RF=1 sole Running+NotReady (non-terminal) pod -> NEVER deleted (quorum_floor=1, ready=0 < 1)!
         let cluster1 = mock_make_cluster("solo", "prod", 1u32, 1u32)
+        let not_ready_solo = mock_make_pod("solo", "prod", 0u32, "rev-1", "False", .None)
+        let solo_nr_tracker = HealerTracker.new()
+        let _ = solo_nr_tracker.reconcile_health(cluster1, [not_ready_solo.clone()], 0u64, "", .None, .None, .None)
+        let r_solo_nr = solo_nr_tracker.reconcile_health(cluster1, [not_ready_solo], 60_000u64, "", .None, .None, .None)
+        assert r_solo_nr == [HealOutcome.GraceExceededWarning { pod_name: "solo-0", elapsed_sec: 60u64 }]
+        assert k8s_state.with_mutex { s => s.deleted_pods == ["demo-1", "demo-2"] }
+
+        // 4b. RF=1 sole terminal Failed/Evicted pod -> deleted after grace to break permanent deadlock!
         let failed_solo = Pod {
             metadata: ObjectMeta { name: "solo-0", r#namespace: "prod" },
             status: PodStatusView { phase: "Failed" },
@@ -411,8 +423,20 @@ test "reconcile_health remediates CrashLoopBackOff, Evicted, Failed pods with qu
         let solo_tracker = HealerTracker.new()
         let _ = solo_tracker.reconcile_health(cluster1, [failed_solo.clone()], 0u64, "", .None, .None, .None)
         let r_solo = solo_tracker.reconcile_health(cluster1, [failed_solo], 60_000u64, "", .None, .None, .None)
-        assert r_solo == [HealOutcome.GraceExceededWarning { pod_name: "solo-0", elapsed_sec: 60u64 }]
-        assert k8s_state.with_mutex { s => s.deleted_pods == ["demo-1", "demo-2"] }
+        assert r_solo == [HealOutcome.StuckPodRecreated { pod_name: "solo-0", reason: "Failed", elapsed_sec: 60u64 }]
+        assert k8s_state.with_mutex { s => s.deleted_pods == ["demo-1", "demo-2", "solo-0"] }
+        assert k8s_state.with_mutex { s =>
+            for i in 0u64..s.events.len() {
+                let ev = s.events[i]
+                if ev.reason == "HealerRecreatedStuckPod" && ev.message.contains("solo-0") {
+                    break ev.message.contains("terminal pod solo-0")
+                        && ev.message.contains("ready=0, quorum=1")
+                        && !ev.message.contains(">=")
+                }
+            } else {
+                false
+            }
+        }
 
         // 5. RF=5 cluster with 2 Failed pods (3 ready >= quorum 3) -> deletes AT MOST 1 stuck pod per tick!
         let cluster5 = mock_make_cluster("ha5", "prod", 5u32, 5u32)
@@ -1230,6 +1254,14 @@ test "reconcile_topology mounts custom spec.auth.clusterSecretName without creat
 
 test "reconcile_topology preserves existing unannotated RF=1 and RF=3 StatefulSets with client auth untouched" {
     let k8s_state = Shared.new_mutex(mock_k8s_state_new())
+    let legacy_auth_data: Map<str, str> = Map.new()
+    legacy_auth_data.insert("password", "c2VjcmV0")
+    k8s_state.with_mutex { s =>
+        s.secrets.insert("legacy-auth", Secret {
+            metadata: ObjectMeta { name: "legacy-auth", r#namespace: "prod", resourceVersion: "1" },
+            data: move legacy_auth_data,
+        })
+    }
     let k8s_h = k8s_state.share()
     defer Shared.release_mutex(move k8s_state)
 
@@ -1361,5 +1393,289 @@ test "reconcile_topology requires cluster mTLS for clusterSecretTransition when 
         assert body_ok.contains("--tls-client-auth required")
         assert body_ok.contains("--cluster-secret-file '/etc/solen/bus-secret/cluster-secret' --cluster-secret-transition")
         assert body_ok.contains("\"name\":\"bus-secret\",\"mountPath\":\"/etc/solen/bus-secret\",\"readOnly\":true")
+    }
+}
+
+test "SolenAdmin.Live supports 2-arg ACL AUTH, 300s BGSAVE timeout, and narrows SAVE fallback to unknown command only" {
+    // 1. Dedicated 300s BGSAVE timeout, bounded TCP connect timeout, and unknown-command matcher.
+    assert resp_bgsave_effective_timeout_ms(2_000u64) == 300_000u64
+    assert resp_bgsave_effective_timeout_ms(0u64) == 300_000u64
+    assert resp_bgsave_effective_timeout_ms(600_000u64) == 600_000u64
+    assert resp_connect_timeout_ms(300_000u64) == RESP_DEFAULT_TIMEOUT_MS
+    assert resp_connect_timeout_ms(1_000u64) == 1_000u64
+    assert resp_connect_timeout_ms(0u64) == RESP_DEFAULT_TIMEOUT_MS
+    assert resp_connect_timeout_ms(RESP_DEFAULT_TIMEOUT_MS) == RESP_DEFAULT_TIMEOUT_MS
+    assert resp_is_unknown_command_error("ERR unknown command 'BGSAVE'")
+    assert resp_is_unknown_command_error("ERR Unknown Command `bgsave`")
+    assert !resp_is_unknown_command_error("ERR Background save already in progress")
+    assert !resp_is_unknown_command_error("ERR disk full")
+
+    // 2. Live loopback TCP: 2-arg ACL AUTH succeeds, bad user fails, and non-unknown BGSAVE error
+    //    fails closed WITHOUT falling back to blocking SAVE!
+    provide { std.sys.Host, std.tasks.PoolTasks, OpenSslTls } {
+        let (lraw, port) = mock_open_loopback_listener()?
+        let save_called = Shared.new_atomic(0u32)
+        defer Shared.release_atomic(move save_called)
+
+        scope {
+            let srv = fork {
+                let save_h = save_called.share()
+                defer Shared.release_atomic(move save_h)
+                let lfd = std.os.from_raw(lraw)
+                for _ in 0u64..3u64 {
+                    let conn = match try std.sys.Net.accept(lfd) {
+                        .Ok(c) => c,
+                        .Err(std.sys.IoError { .. }) => break,
+                    }
+                    let rx = std.bytes.Bytes.with_capacity(1_024u64)
+                    let off: u64 = 0u64
+                    let authed = false
+                    for _ in 0u64..4u64 {
+                        let parsed_val: Option<RespValue> = loop () {
+                            let try_off = off
+                            if resp_parse_value(rx.view_of(), mut try_off, 0u64) is .Ok(v) {
+                                off = try_off
+                                break .Some(v)
+                            }
+                            match try std.sys.Net.recv_upto(conn, mut rx, 1_024u64) {
+                                .Ok(n) if n > 0u64 => continue(),
+                                _ => break .None,
+                            }
+                        }
+                        let .Some(val) = parsed_val else { break }
+                        let RespValue.Array(.Some(items)) = val else { break }
+                        let op = mock_resp_arg_str(items.view_of(), 0u64)
+                        let a1 = mock_resp_arg_str(items.view_of(), 1u64)
+                        let a2 = mock_resp_arg_str(items.view_of(), 2u64)
+                        if std.text.eq_ignore_ascii_case(op, "AUTH") {
+                            if items.len() == 3u64 && a1 == "op-admin" && a2 == "acl-pass" {
+                                authed = true
+                                mock_resp_send_all(conn, b"+OK\r\n")
+                            } else {
+                                mock_resp_send_all(conn, b"-WRONGPASS invalid username-password pair\r\n")
+                                break
+                            }
+                        } else if !authed {
+                            mock_resp_send_all(conn, b"-NOAUTH Authentication required\r\n")
+                            break
+                        } else if std.text.eq_ignore_ascii_case(op, "PING") {
+                            mock_resp_send_all(conn, b"+PONG\r\n")
+                            break
+                        } else if std.text.eq_ignore_ascii_case(op, "BGSAVE") {
+                            mock_resp_send_all(conn, b"-ERR Background save already in progress\r\n")
+                            break
+                        } else if std.text.eq_ignore_ascii_case(op, "SAVE") {
+                            save_h.with { a => a.store(1u32, std.sync.Ordering.Release) }
+                            mock_resp_send_all(conn, b"+OK\r\n")
+                            break
+                        } else {
+                            mock_resp_send_all(conn, b"-ERR unknown\r\n")
+                            break
+                        }
+                    }
+                    std.sys.Net.close_quiet(move conn)
+                }
+                std.sys.Net.close_quiet(move lfd)
+            }
+
+            let acl_ep = SolenEndpoint { host: "127.0.0.1", port, username: "op-admin", password: "acl-pass" }
+            let wrong_ep = SolenEndpoint { host: "127.0.0.1", port, username: "wrong", password: "acl-pass" }
+            let res = try {
+                provide { SolenAdmin.Live(2_000u64) } {
+                    assert SolenAdmin.ping(acl_ep)?
+                    assert (try SolenAdmin.ping(wrong_ep)).is_err()
+                    let bg_res = try SolenAdmin.bgsave(acl_ep)
+                    assert bg_res is .Err(e) && e.message.contains("already in progress")
+                }
+            }
+            let _ = srv.join()
+            res?
+            // Blocking SAVE MUST NEVER be called for non-unknown-command errors!
+            assert save_called.with { a => a.load(std.sync.Ordering.Acquire) } == 0u32
+        }
+    }
+}
+
+test "reconcile_backup enforces exponential backoff and retry cap for failed on-demand backups" {
+    assert backup_retry_backoff_sec(1u32) == 15u64
+    assert backup_retry_backoff_sec(2u32) == 30u64
+    assert backup_retry_backoff_sec(3u32) == 60u64
+    assert backup_retry_backoff_sec(4u32) == 120u64
+    assert backup_retry_backoff_sec(5u32) == 240u64
+    assert backup_retry_backoff_sec(6u32) == 300u64
+
+    let cluster = mock_make_cluster("demo", "prod", 3u32, 3u32)
+    cluster.spec.storage = SolenStorageSpec { enabled: true, size: "20Gi" }
+    cluster.spec.durability = "quorum-ram-wal"
+    let pods3 = mock_make_ready_pods("demo", "prod", 3u32, "rev-1")
+
+    let k8s_state = Shared.new_mutex(mock_k8s_state_new())
+    let solen_state = Shared.new_mutex(mock_solen_state_new(3u32, "demo", "prod"))
+    solen_state.with_mutex { s =>
+        let _ = s.fail_bgsave_hosts.insert(cluster_pod_fqdn(cluster, 0u32))
+    }
+
+    let k8s_h = k8s_state.share()
+    let solen_h = solen_state.share()
+    defer Shared.release_mutex(move k8s_state)
+    defer Shared.release_mutex(move solen_state)
+
+    provide { K8sApi.Mock(move k8s_h), SolenAdmin.Mock(move solen_h) } {
+        let bk = SolenBackup {
+            metadata: ObjectMeta { name: "retry-bk", r#namespace: "prod", uid: "uid-retry-1" },
+            spec: SolenBackupSpec { clusterName: "demo", schedule: "", retentionCount: 3u32 },
+        }
+
+        // Attempt 1 fails at t=1000 -> failedAttempts=1, nextScheduledTimeSec=1015.
+        let r1 = reconcile_backup(bk, cluster, pods3.view_of(), 1_000u64, "", .None, .None, .None)
+        assert r1 is BackupOutcome.Failed { .. }
+        let st1 = k8s_state.with_mutex { s => s.backup_statuses.lookup("retry-bk") } ?? SolenBackupStatus {}
+        assert st1.failedAttempts == 1u32 && st1.lastFailureTimeSec == 1_000u64 && st1.nextScheduledTimeSec == 1_015u64
+        bk.status = st1
+
+        // 2 seconds later (t=1002): backoff active -> NotDue, ZERO BGSAVE attempts!
+        solen_state.with_mutex { s => s.bgsave_hosts.clear() }
+        let r_wait = reconcile_backup(bk, cluster, pods3.view_of(), 1_002u64, "", .None, .None, .None)
+        assert r_wait == BackupOutcome.NotDue { next_sec: 1_015u64 }
+        assert solen_state.with_mutex { s => s.bgsave_hosts.is_empty() }
+
+        // Drive attempts 2..5 at backoff deadlines.
+        let t: u64 = 1_015u64
+        for attempt in 2u32..=BACKUP_ON_DEMAND_MAX_RETRIES {
+            let r = reconcile_backup(bk, cluster, pods3.view_of(), t, "", .None, .None, .None)
+            assert r is BackupOutcome.Failed { .. }
+            let st = k8s_state.with_mutex { s => s.backup_statuses.lookup("retry-bk") } ?? SolenBackupStatus {}
+            assert st.failedAttempts == attempt
+            bk.status = st
+            t += backup_retry_backoff_sec(attempt)
+        }
+
+        // After attempt 5 (retry cap reached): permanently Skipped even far in the future!
+        solen_state.with_mutex { s => s.bgsave_hosts.clear() }
+        let r_cap = reconcile_backup(bk, cluster, pods3.view_of(), 999_999u64, "", .None, .None, .None)
+        assert r_cap == BackupOutcome.Skipped
+        assert solen_state.with_mutex { s => s.bgsave_hosts.is_empty() }
+    }
+}
+
+test "s3_disabled_suppresses_topology_flags_env_vars_and_backup_s3_upload" {
+    let cluster = mock_make_cluster("nos3", "prod", 3u32, 3u32)
+    cluster.spec.durability = "quorum-ram-wal"
+    cluster.spec.storage = SolenStorageSpec { enabled: true, size: "20Gi" }
+    cluster.spec.backup = SolenBackupConfigSpec {
+        s3: SolenS3BackupSpec {
+            enabled: false,
+            endpoint: "http://minio:9000",
+            bucket: "disabled-bucket",
+            prefix: "prod/disabled",
+            r#region: "us-east-1",
+            credentialsSecretRef: "disabled-s3-creds",
+            intervalSeconds: 600u64,
+            autoRestoreOnColdStart: true,
+            forcePathStyle: true,
+        },
+    }
+
+    let sts_json = build_statefulset_json(cluster, 3u32, false)
+    assert (try std.json.format_pretty(sts_json)).is_ok()
+    assert !sts_json.contains("--s3-bucket")
+    assert !sts_json.contains("--s3-endpoint")
+    assert !sts_json.contains("--s3-auto-restore")
+    assert !sts_json.contains("SOLEN_S3_ACCESS_KEY")
+    assert !sts_json.contains("SOLEN_S3_SECRET_KEY")
+
+    // Backup with s3.enabled=false (even with stale bucket populated) MUST NOT trigger BGSAVE S3!
+    let bk_disabled = SolenBackup {
+        metadata: ObjectMeta { name: "local-only", r#namespace: "prod", uid: "uid-nos3" },
+        spec: SolenBackupSpec {
+            clusterName: "nos3",
+            s3: SolenS3BackupSpec { enabled: false, bucket: "also-disabled" },
+        },
+    }
+    assert backup_effective_s3(bk_disabled, cluster).is_none()
+
+    let pods3 = mock_make_ready_pods("nos3", "prod", 3u32, "rev-1")
+    let k8s_state = Shared.new_mutex(mock_k8s_state_new())
+    let solen_state = Shared.new_mutex(mock_solen_state_new(3u32, "nos3", "prod"))
+    let k8s_h = k8s_state.share()
+    let solen_h = solen_state.share()
+    defer Shared.release_mutex(move k8s_state)
+    defer Shared.release_mutex(move solen_state)
+
+    provide { K8sApi.Mock(move k8s_h), SolenAdmin.Mock(move solen_h) } {
+        let out = reconcile_backup(bk_disabled, cluster, pods3.view_of(), 1_700_000_000u64, "", .None, .None, .None)
+        assert out is BackupOutcome.Completed { .. }
+        assert solen_state.with_mutex { s => s.bgsave_hosts.len() == 1u64 }
+        assert solen_state.with_mutex { s => s.bgsave_s3_calls.is_empty() }
+    }
+}
+
+test "reconcile_backup applies exponential backoff to failed cron-scheduled backups without stopping retries" {
+    let cluster = mock_make_cluster("demo", "prod", 3u32, 3u32)
+    cluster.spec.storage = SolenStorageSpec { enabled: true, size: "20Gi" }
+    cluster.spec.durability = "quorum-ram-wal"
+    let pods3 = mock_make_ready_pods("demo", "prod", 3u32, "rev-1")
+
+    let k8s_state = Shared.new_mutex(mock_k8s_state_new())
+    let solen_state = Shared.new_mutex(mock_solen_state_new(3u32, "demo", "prod"))
+    solen_state.with_mutex { s =>
+        let _ = s.fail_bgsave_hosts.insert(cluster_pod_fqdn(cluster, 0u32))
+    }
+
+    let k8s_h = k8s_state.share()
+    let solen_h = solen_state.share()
+    defer Shared.release_mutex(move k8s_state)
+    defer Shared.release_mutex(move solen_state)
+
+    provide { K8sApi.Mock(move k8s_h), SolenAdmin.Mock(move solen_h) } {
+        let bk = SolenBackup {
+            metadata: ObjectMeta { name: "cron-bk", r#namespace: "prod", uid: "uid-cron-retry" },
+            spec: SolenBackupSpec { clusterName: "demo", schedule: "* * * * *", retentionCount: 3u32 },
+        }
+
+        // Minute boundary t=1_700_000_040 (matches "* * * * *") fails on BGSAVE -> failedAttempts=1.
+        let t0: u64 = 1_700_000_040u64
+        let r1 = reconcile_backup(bk, cluster, pods3.view_of(), t0, "", .None, .None, .None)
+        assert r1 is BackupOutcome.Failed { .. }
+        let st1 = k8s_state.with_mutex { s => s.backup_statuses.lookup("cron-bk") } ?? SolenBackupStatus {}
+        assert st1.phase == "Failed" && st1.failedAttempts == 1u32 && st1.lastFailureTimeSec == t0
+        assert k8s_state.with_mutex { s => s.backup_status_patch_count } == 1u64
+        bk.status = st1
+
+        // 2s later (t0+2) and 14s later (t0+14): inside 15s backoff window -> NotDue, ZERO /status patches, ZERO BGSAVE calls!
+        solen_state.with_mutex { s => s.bgsave_hosts.clear() }
+        let r_wait1 = reconcile_backup(bk, cluster, pods3.view_of(), t0 + 2u64, "", .None, .None, .None)
+        assert r_wait1 == BackupOutcome.NotDue { next_sec: t0 + 15u64 }
+        let r_wait2 = reconcile_backup(bk, cluster, pods3.view_of(), t0 + 14u64, "", .None, .None, .None)
+        assert r_wait2 == BackupOutcome.NotDue { next_sec: t0 + 15u64 }
+        assert solen_state.with_mutex { s => s.bgsave_hosts.is_empty() }
+        assert k8s_state.with_mutex { s => s.backup_status_patch_count } == 1u64
+
+        // Drive attempts 2..6 at exact backoff deadlines (15, 30, 60, 120, 240 -> 300s cap).
+        let t = t0 + 15u64
+        for attempt in 2u32..=6u32 {
+            let r = reconcile_backup(bk, cluster, pods3.view_of(), t, "", .None, .None, .None)
+            assert r is BackupOutcome.Failed { .. }
+            let st = k8s_state.with_mutex { s => s.backup_statuses.lookup("cron-bk") } ?? SolenBackupStatus {}
+            assert st.failedAttempts == attempt && st.lastFailureTimeSec == t
+            bk.status = st
+            t += backup_retry_backoff_sec(attempt)
+        }
+        let patches_at_6 = k8s_state.with_mutex { s => s.backup_status_patch_count }
+        assert patches_at_6 == 6u64
+
+        // Inside 300s capped backoff window after attempt 6: still NotDue, zero BGSAVE, zero status patches.
+        solen_state.with_mutex { s => s.bgsave_hosts.clear() }
+        let r_cap_wait = reconcile_backup(bk, cluster, pods3.view_of(), t - 1u64, "", .None, .None, .None)
+        assert r_cap_wait == BackupOutcome.NotDue { next_sec: t }
+        assert solen_state.with_mutex { s => s.bgsave_hosts.is_empty() }
+        assert k8s_state.with_mutex { s => s.backup_status_patch_count } == patches_at_6
+
+        // Once 300s backoff expires, cron backup STILL retries (unlike on-demand cap) and recovers when BGSAVE heals!
+        solen_state.with_mutex { s => s.fail_bgsave_hosts.clear() }
+        let r_recover = reconcile_backup(bk, cluster, pods3.view_of(), t, "", .None, .None, .None)
+        assert r_recover is BackupOutcome.Completed { .. }
+        let st_ok = k8s_state.with_mutex { s => s.backup_statuses.lookup("cron-bk") } ?? SolenBackupStatus {}
+        assert st_ok.phase == "Completed" && st_ok.failedAttempts == 0u32 && st_ok.lastFailureTimeSec == 0u64
     }
 }

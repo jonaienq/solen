@@ -1,5 +1,12 @@
 namespace solen_operator
 
+/// Safety margin (milliseconds) required before Lease expiry for any mutating K8s/RESP action.
+/// Every mutation aborts fail-closed unless `now_mono_ms + LEASE_SAFETY_MARGIN_MS < valid_until_ms`.
+pub const LEASE_SAFETY_MARGIN_MS: u64 = 3_000u64
+
+/// Default background Lease renewal interval in seconds.
+pub const LEASE_DEFAULT_RETRY_PERIOD_SEC: u32 = 2u32
+
 /// Configuration for `coordination.k8s.io/v1` Lease-based leader election.
 @derive(Eq, Show)
 pub struct LeaseConfig {
@@ -8,6 +15,7 @@ pub struct LeaseConfig {
     pub identity: str = ""
     pub lease_duration_sec: u32 = 15u32
     pub renew_deadline_sec: u32 = 10u32
+    pub retry_period_sec: u32 = LEASE_DEFAULT_RETRY_PERIOD_SEC
 }
 
 /// Result of a single leader-election tick (`LeaseElector.step`).
@@ -53,6 +61,87 @@ pub fn LeaseElector.is_leader(e: LeaseElector) -> bool {
 /// Returns the most recently observed holder identity (or `""` if none observed yet).
 pub fn LeaseElector.holder(e: LeaseElector) -> str {
     e.observed_holder.clone()
+}
+
+/// Computes the monotonic expiry timestamp (`renew_mono_ms + lease_duration_sec * 1000`),
+/// clamped below `std.u64.MAX` (which is reserved for the unfenced unit-test sentinel).
+pub fn lease_compute_valid_until_ms(renew_mono_ms: u64, lease_duration_sec: u32) -> u64 {
+    let dur_ms = lease_duration_sec.to_u64() * 1_000u64
+    let max_real = std.u64.MAX - 1u64
+    if renew_mono_ms > max_real - dur_ms {
+        max_real
+    } else {
+        renew_mono_ms + dur_ms
+    }
+}
+
+/// Returns the monotonic millisecond deadline until which this replica's leader lease is valid,
+/// or `0` if this replica is not currently leader.
+pub fn LeaseElector.valid_until_ms(e: LeaseElector) -> u64 {
+    if !e.is_leader {
+        return 0u64
+    }
+    lease_compute_valid_until_ms(e.last_renew_mono_ms, e.config.lease_duration_sec)
+}
+
+/// Allocates a shared atomic lease-validity handle (`0` = not leader / lost lease;
+/// `std.u64.MAX` = unfenced test sentinel; otherwise monotonic expiry timestamp in ms).
+pub fn lease_validity_new(initial_until_ms: u64 = 0u64) -> Shared<Atomic<u64>> {
+    Shared.new_atomic(initial_until_ms)
+}
+
+/// Releases one reference to a shared atomic lease-validity handle.
+pub fn lease_validity_release(move handle: Shared<Atomic<u64>>) {
+    Shared.release_atomic(move handle)
+}
+
+/// Atomically loads the current monotonic lease-validity timestamp (`0` = not leader).
+pub fn lease_validity_load(handle: Shared<Atomic<u64>>) -> u64 {
+    handle.with { a => a.load(std.sync.Ordering.Acquire) }
+}
+
+/// Atomically updates the monotonic lease-validity timestamp.
+pub fn lease_validity_store(handle: Shared<Atomic<u64>>, valid_until_ms: u64) {
+    handle.with { a => a.store(valid_until_ms, std.sync.Ordering.Release) }
+}
+
+/// Atomically clears lease validity to `0` (immediately fencing all mutating K8s/RESP actions).
+pub fn lease_validity_clear(handle: Shared<Atomic<u64>>) {
+    lease_validity_store(handle, 0u64)
+}
+
+/// Returns `true` iff `valid_until_ms` is active and strictly exceeds `now_mono_ms + 3_000 ms`.
+pub fn lease_is_valid_at(valid_until_ms: u64, now_mono_ms: u64) -> bool {
+    if valid_until_ms == 0u64 {
+        return false
+    }
+    if valid_until_ms == std.u64.MAX {
+        return true
+    }
+    now_mono_ms <= std.u64.MAX - LEASE_SAFETY_MARGIN_MS
+        && (now_mono_ms + LEASE_SAFETY_MARGIN_MS) < valid_until_ms
+}
+
+/// Checks whether the atomic lease handle is currently valid with the 3-second safety margin.
+pub fn lease_handle_is_valid(handle: Shared<Atomic<u64>>, now_mono_ms: u64) -> bool {
+    lease_is_valid_at(lease_validity_load(handle), now_mono_ms)
+}
+
+/// Computes the background lease renewal interval in milliseconds, capped strictly below
+/// `renew_deadline_sec / 3` so renewal attempts occur well before deadline expiry.
+pub fn lease_retry_period_ms(cfg: LeaseConfig) -> u64 {
+    let raw_ms = if cfg.retry_period_sec == 0u32 {
+        LEASE_DEFAULT_RETRY_PERIOD_SEC.to_u64() * 1_000u64
+    } else {
+        cfg.retry_period_sec.to_u64() * 1_000u64
+    }
+    let third_deadline_ms = (cfg.renew_deadline_sec.to_u64() * 1_000u64) / 3u64
+    let capped = if third_deadline_ms > 0u64 && raw_ms > third_deadline_ms {
+        third_deadline_ms
+    } else {
+        raw_ms
+    }
+    if capped < 250u64 { 250u64 } else { capped }
 }
 
 priv fn lease_deadline_elapsed(now_mono_ms: u64, since_mono_ms: u64, budget_ms: u64) -> bool {
@@ -305,4 +394,276 @@ pub fn LeaseElector.release(
     }
     e.is_leader = false
     e.observed_holder = ""
+}
+
+/// Clock source used by `K8sApi.LeaseFenced` and `SolenAdmin.LeaseFenced`.
+@derive(Copy, Eq, Show)
+pub enum LeaseClockMode {
+    /// Reads live monotonic time from `std.sys.Clock.now() / 1_000_000` (production loop).
+    LiveClock,
+    /// Uses caller-supplied deterministic monotonic milliseconds (unit tests).
+    FixedMonoMs { now_mono_ms: u64 },
+}
+
+priv fn lease_effective_now_ms(mode: LeaseClockMode) -> u64 needs { std.sys.Clock } {
+    match mode {
+        .LiveClock => std.sys.Clock.now() / 1_000_000u64,
+        .FixedMonoMs { now_mono_ms } => now_mono_ms,
+    }
+}
+
+priv fn lease_check_k8s_mutation(
+    lease_valid_until_ms: Shared<Atomic<u64>>,
+    clock_mode: LeaseClockMode,
+    op_name: str,
+) needs { std.sys.Clock } fails { K8sError } {
+    let now_ms = lease_effective_now_ms(clock_mode)
+    let valid_until = lease_validity_load(lease_valid_until_ms)
+    if !lease_is_valid_at(valid_until, now_ms) {
+        fail K8sError {
+            status_code: 409u16,
+            reason: "LeaseLost",
+            message: "aborted K8s mutation '$op_name': leader lease expired or within ${LEASE_SAFETY_MARGIN_MS}ms safety margin (now=$now_ms, valid_until=$valid_until)",
+        }
+    }
+}
+
+priv fn lease_check_admin_mutation(
+    lease_valid_until_ms: Shared<Atomic<u64>>,
+    clock_mode: LeaseClockMode,
+    op_name: str,
+) needs { std.sys.Clock } fails { AdminError } {
+    let now_ms = lease_effective_now_ms(clock_mode)
+    let valid_until = lease_validity_load(lease_valid_until_ms)
+    if !lease_is_valid_at(valid_until, now_ms) {
+        fail AdminError {
+            message: "LeaseLost: aborted Solen mutation '$op_name': leader lease expired or within ${LEASE_SAFETY_MARGIN_MS}ms safety margin (now=$now_ms, valid_until=$valid_until)",
+        }
+    }
+}
+
+/// Wrapping `K8sApi` layer that fences EVERY mutating Kubernetes API call behind the atomic
+/// `lease_valid_until_ms` handle with a 3-second safety margin (`now_ms + 3_000 < valid_until`).
+pub layer K8sApi.LeaseFenced(
+    move lease_valid_until_ms: Shared<Atomic<u64>>,
+    clock_mode: LeaseClockMode,
+): K8sApi needs { K8sApi, std.sys.Clock } {
+    defer lease_validity_release(move lease_valid_until_ms)
+
+    fn get_cluster(ns: str, name: str) -> SolenCluster fails { K8sError } {
+        K8sApi.get_cluster(ns, name)?
+    }
+    fn list_clusters(ns: str) -> SolenClusterList fails { K8sError } {
+        K8sApi.list_clusters(ns)?
+    }
+    fn patch_cluster_status(ns: str, name: str, status: SolenClusterStatus) fails { K8sError } {
+        lease_check_k8s_mutation(lease_valid_until_ms, clock_mode, "patch_cluster_status")?
+        K8sApi.patch_cluster_status(ns, name, status)?
+    }
+    fn get_statefulset(ns: str, name: str) -> Option<StatefulSet> fails { K8sError } {
+        K8sApi.get_statefulset(ns, name)?
+    }
+    fn apply_statefulset_init(ns: str, name: str, body_json: str) fails { K8sError } {
+        lease_check_k8s_mutation(lease_valid_until_ms, clock_mode, "apply_statefulset_init")?
+        K8sApi.apply_statefulset_init(ns, name, body_json)?
+    }
+    fn apply_statefulset(ns: str, name: str, body_json: str) fails { K8sError } {
+        lease_check_k8s_mutation(lease_valid_until_ms, clock_mode, "apply_statefulset")?
+        K8sApi.apply_statefulset(ns, name, body_json)?
+    }
+    fn patch_statefulset_replicas(ns: str, name: str, replicas: u32) fails { K8sError } {
+        lease_check_k8s_mutation(lease_valid_until_ms, clock_mode, "patch_statefulset_replicas")?
+        K8sApi.patch_statefulset_replicas(ns, name, replicas)?
+    }
+    fn list_pods(ns: str, label_selector: str) -> Vec<Pod> fails { K8sError } {
+        K8sApi.list_pods(ns, label_selector)?
+    }
+    fn delete_pod(ns: str, name: str) fails { K8sError } {
+        lease_check_k8s_mutation(lease_valid_until_ms, clock_mode, "delete_pod")?
+        K8sApi.delete_pod(ns, name)?
+    }
+    fn get_pvc(ns: str, name: str) -> Option<PersistentVolumeClaim> fails { K8sError } {
+        K8sApi.get_pvc(ns, name)?
+    }
+    fn patch_pvc_storage(ns: str, name: str, size: str) fails { K8sError } {
+        lease_check_k8s_mutation(lease_valid_until_ms, clock_mode, "patch_pvc_storage")?
+        K8sApi.patch_pvc_storage(ns, name, size)?
+    }
+    fn apply_service(ns: str, name: str, body_json: str) fails { K8sError } {
+        lease_check_k8s_mutation(lease_valid_until_ms, clock_mode, "apply_service")?
+        K8sApi.apply_service(ns, name, body_json)?
+    }
+    fn apply_pdb(ns: str, name: str, body_json: str) fails { K8sError } {
+        lease_check_k8s_mutation(lease_valid_until_ms, clock_mode, "apply_pdb")?
+        K8sApi.apply_pdb(ns, name, body_json)?
+    }
+    fn apply_servicemonitor(ns: str, name: str, body_json: str) fails { K8sError } {
+        lease_check_k8s_mutation(lease_valid_until_ms, clock_mode, "apply_servicemonitor")?
+        K8sApi.apply_servicemonitor(ns, name, body_json)?
+    }
+    fn get_secret(ns: str, name: str) -> Option<Secret> fails { K8sError } {
+        K8sApi.get_secret(ns, name)?
+    }
+    fn create_secret(ns: str, body_json: str) fails { K8sError } {
+        lease_check_k8s_mutation(lease_valid_until_ms, clock_mode, "create_secret")?
+        K8sApi.create_secret(ns, body_json)?
+    }
+    fn get_lease(ns: str, name: str) -> Option<Lease> fails { K8sError } {
+        K8sApi.get_lease(ns, name)?
+    }
+    fn create_lease(ns: str, lease: Lease) -> Lease fails { K8sError } {
+        K8sApi.create_lease(ns, lease)?
+    }
+    fn update_lease(ns: str, lease: Lease) -> Lease fails { K8sError } {
+        K8sApi.update_lease(ns, lease)?
+    }
+    fn list_backups(ns: str) -> SolenBackupList fails { K8sError } {
+        K8sApi.list_backups(ns)?
+    }
+    fn patch_backup_status(ns: str, name: str, status: SolenBackupStatus) fails { K8sError } {
+        lease_check_k8s_mutation(lease_valid_until_ms, clock_mode, "patch_backup_status")?
+        K8sApi.patch_backup_status(ns, name, status)?
+    }
+    fn emit_event(ev: K8sEvent) fails { K8sError } {
+        lease_check_k8s_mutation(lease_valid_until_ms, clock_mode, "emit_event")?
+        K8sApi.emit_event(ev)?
+    }
+}
+
+/// Wrapping `SolenAdmin` layer that fences EVERY mutating RESP admin action behind the atomic
+/// `lease_valid_until_ms` handle with a 3-second safety margin (`now_ms + 3_000 < valid_until`).
+pub layer SolenAdmin.LeaseFenced(
+    move lease_valid_until_ms: Shared<Atomic<u64>>,
+    clock_mode: LeaseClockMode,
+): SolenAdmin needs { SolenAdmin, std.sys.Clock } {
+    defer lease_validity_release(move lease_valid_until_ms)
+
+    fn ping(ep: SolenEndpoint) -> bool fails { AdminError } {
+        SolenAdmin.ping(ep)?
+    }
+    fn cluster_ready(ep: SolenEndpoint) -> bool fails { AdminError } {
+        SolenAdmin.cluster_ready(ep)?
+    }
+    fn cluster_info(ep: SolenEndpoint) -> ClusterInfoState fails { AdminError } {
+        SolenAdmin.cluster_info(ep)?
+    }
+    fn cluster_upgrade_finalize(ep: SolenEndpoint) fails { AdminError } {
+        lease_check_admin_mutation(lease_valid_until_ms, clock_mode, "cluster_upgrade_finalize")?
+        SolenAdmin.cluster_upgrade_finalize(ep)?
+    }
+    fn cluster_nodes(ep: SolenEndpoint) -> Vec<ClusterNodeInfo> fails { AdminError } {
+        SolenAdmin.cluster_nodes(ep)?
+    }
+    fn cluster_slots(ep: SolenEndpoint) -> Vec<SlotGroupInfo> fails { AdminError } {
+        SolenAdmin.cluster_slots(ep)?
+    }
+    fn cluster_scaleup(ep: SolenEndpoint, peers_csv: str) fails { AdminError } {
+        lease_check_admin_mutation(lease_valid_until_ms, clock_mode, "cluster_scaleup")?
+        SolenAdmin.cluster_scaleup(ep, peers_csv)?
+    }
+    fn cluster_drainnode(ep: SolenEndpoint, node_ids_csv: str) fails { AdminError } {
+        lease_check_admin_mutation(lease_valid_until_ms, clock_mode, "cluster_drainnode")?
+        SolenAdmin.cluster_drainnode(ep, node_ids_csv)?
+    }
+    fn cluster_safetoexit(ep: SolenEndpoint, node_id: u32) -> bool fails { AdminError } {
+        SolenAdmin.cluster_safetoexit(ep, node_id)?
+    }
+    fn cluster_drain(ep: SolenEndpoint) fails { AdminError } {
+        lease_check_admin_mutation(lease_valid_until_ms, clock_mode, "cluster_drain")?
+        SolenAdmin.cluster_drain(ep)?
+    }
+    fn acl_load(ep: SolenEndpoint) fails { AdminError } {
+        lease_check_admin_mutation(lease_valid_until_ms, clock_mode, "acl_load")?
+        SolenAdmin.acl_load(ep)?
+    }
+    fn bgsave(ep: SolenEndpoint) -> str fails { AdminError } {
+        lease_check_admin_mutation(lease_valid_until_ms, clock_mode, "bgsave")?
+        SolenAdmin.bgsave(ep)?
+    }
+    fn bgsave_s3(ep: SolenEndpoint, target_uri: str) -> str fails { AdminError } {
+        lease_check_admin_mutation(lease_valid_until_ms, clock_mode, "bgsave_s3")?
+        SolenAdmin.bgsave_s3(ep, target_uri)?
+    }
+    fn fetch_pod_metrics(host: str, port: u16) -> str fails { AdminError } {
+        SolenAdmin.fetch_pod_metrics(host, port)?
+    }
+}
+
+priv fn lease_flag_load(flag: Shared<Atomic<u32>>) -> u32 {
+    flag.with { a => a.load(std.sync.Ordering.Acquire) }
+}
+
+priv fn lease_flag_store(flag: Shared<Atomic<u32>>, val: u32) {
+    flag.with { a => a.store(val, std.sync.Ordering.Release) }
+}
+
+/// Runs periodic Kubernetes `Lease` acquisition & renewal in a dedicated background thread (`fork`),
+/// publishing monotonic validity into `lease_valid_until_ms` and setting it to `0` immediately
+/// on 409 conflict, takeover, renewal deadline expiry, or shutdown.
+pub fn run_lease_renewer_loop(
+    lease_cfg: LeaseConfig,
+    retry_period_ms: u64,
+    move lease_valid_until_ms: Shared<Atomic<u64>>,
+    move stop_flag: Shared<Atomic<u32>>,
+    move stepped_down_flag: Shared<Atomic<u32>>,
+    move flags: Shared<Mutex<HttpServerFlags>>,
+) needs { K8sApi, std.sys.Clock, std.sys.Stdio } {
+    defer lease_validity_release(move lease_valid_until_ms)
+    defer Shared.release_atomic(move stop_flag)
+    defer Shared.release_atomic(move stepped_down_flag)
+    defer Shared.release_mutex(move flags)
+
+    let elector = LeaseElector.new(lease_cfg)
+    let api_ready = false
+    let last_standby_holder: str = ""
+    let eff_retry_ms = if retry_period_ms < 20u64 { 20u64 } else { retry_period_ms }
+    let chunk_ms: u64 = if eff_retry_ms < 100u64 { eff_retry_ms } else { 100u64 }
+
+    while lease_flag_load(stop_flag) == 0u32 {
+        let now_mono_ms = std.sys.Clock.now() / 1_000_000u64
+        let now_micro_rfc3339 = format_k8s_microtime(std.sys.Clock.wall())
+        let state = elector.step(now_mono_ms, now_micro_rfc3339)
+
+        if !api_ready && (state is .Leader || !elector.observed_rv.is_empty()) {
+            api_ready = true
+            Shared.with_mutex<HttpServerFlags, ()>(flags, { mut f => f.ready = true })
+        }
+
+        match state {
+            .Leader => {
+                last_standby_holder = ""
+                lease_validity_store(lease_valid_until_ms, elector.valid_until_ms())
+            },
+            .Standby { holder } => {
+                lease_validity_clear(lease_valid_until_ms)
+                let cur_holder = if holder.is_empty() { elector.holder() } else { holder }
+                if !cur_holder.is_empty() && cur_holder != last_standby_holder {
+                    last_standby_holder = cur_holder.clone()
+                    std.sys.Stdio.eprintln("solen-operator: standing by; current leader is $cur_holder")
+                }
+            },
+            .SteppedDown { reason } => {
+                last_standby_holder = ""
+                lease_validity_clear(lease_valid_until_ms)
+                lease_flag_store(stepped_down_flag, 1u32)
+                std.sys.Stdio.eprintln("solen-operator: stepped down from leadership: $reason")
+            },
+        }
+
+        // Sleep in short slices up to `eff_retry_ms` so SIGTERM / cancellation stops promptly.
+        let slept_ms: u64 = 0u64
+        while slept_ms < eff_retry_ms && lease_flag_load(stop_flag) == 0u32 {
+            let rem = eff_retry_ms - slept_ms
+            let slice = if rem < chunk_ms { rem } else { chunk_ms }
+            std.sys.Clock.sleep(std.time.millis(slice.to_i64()))
+            slept_ms += slice
+        }
+    }
+
+    // Fence immediately on shutdown and vacate the Kubernetes Lease cleanly.
+    lease_validity_clear(lease_valid_until_ms)
+    if elector.is_leader() {
+        let release_ts = format_k8s_microtime(std.sys.Clock.wall())
+        elector.release(release_ts)
+    }
 }

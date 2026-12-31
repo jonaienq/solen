@@ -21,6 +21,7 @@ priv struct RxPeerConn {
     last_ping_sent_ms: u64
     last_pong_ms: u64
     synced_admin_epoch: u64
+    last_sent_admin_epoch: u64 = 0u64
     last_admin_sync_ms: u64
     read_buf: std.bytes.Bytes
     write_buf: std.bytes.Bytes
@@ -376,7 +377,7 @@ priv struct RxClusterState {
     extra_core_msgs: Vec<(u64, RxCoreMsg)>
     pending_unwatches: Vec<(u16, u64)>
     sync_lua_ready_replies: Vec<Vec<u8>>
-    pending_multislot_lua: Vec<(u64, u64, u64, u64, bool, RespCommand)>
+    pending_multislot_lua: Vec<(u64, u64, u64, u64, bool, str, RespCommand)>
     next_conn_id: u64
     next_metrics_id: u64
     next_wait_id: u64
@@ -402,6 +403,9 @@ priv struct RxClusterState {
     last_leader_rebalance_ms: u64
     last_gossip_ms: u64
     last_admin_pull_ms: u64 = 0u64
+    g0_recovering_mirror: bool = false
+    g0_learner_sync_active: bool = false
+    g0_learner_sync_since_ms: u64 = 0u64
 }
 
 priv const RX_BUS_AUTH_NONCE_WINDOW: u64 = 64u64
@@ -467,7 +471,7 @@ priv fn rx_cmd_would_enable_auth(node: SolenNode, cmd: RespCommand) -> bool {
     if cmd_eq_ascii(op, "CONFIG") && cmd.args.len() >= 4u64 && cmd_eq_ascii(cmd.args[1u64].view_of(), "SET") {
         let i: u64 = 2u64
         while i + 1u64 < cmd.args.len() {
-            if cmd_eq_ascii(cmd.args[i].view_of(), "requirepass") && !cmd.args[i + 1u64].is_empty() {
+            if cmd_eq_ascii(cmd.args[i].view_of(), "REQUIREPASS") && !cmd.args[i + 1u64].is_empty() {
                 return true
             }
             i += 2u64
@@ -708,26 +712,6 @@ priv fn rx_cluster_has_mtls_inbound(st: RxClusterState) -> bool {
     }
 }
 
-priv fn rx_cluster_mark_inbound_peer_node(mut st: RxClusterState, inbound_id_opt: Option<u64>, nid: u16) {
-    if st.node.acl_is_auth_required()
-        && st.limits.cluster_secret.is_empty()
-        && !rx_cluster_has_mtls_inbound(st)
-    {
-        return
-    }
-    let .Some(inb_id) = inbound_id_opt else { return }
-    if !rx_cluster_is_known_peer_node(st, nid) {
-        return
-    }
-    if st.inbound_peers.remove(inb_id) is .Some(inb_raw) {
-        let inb = move inb_raw
-        if inb.peer_node_id.is_none() {
-            inb.peer_node_id = .Some(nid)
-        }
-        st.inbound_peers.insert(inb_id, move inb)
-    }
-}
-
 priv fn rx_cluster_inbound_peer_identified(st: RxClusterState, inbound_id: u64) -> bool {
     match st.inbound_peers.get_view(inbound_id) {
         .Some(inb) => {
@@ -815,6 +799,7 @@ priv fn rx_peer_disconnect(
     p.last_ping_sent_ms = 0u64
     p.last_pong_ms = 0u64
     p.synced_admin_epoch = 0u64
+    p.last_sent_admin_epoch = 0u64
     p.last_admin_sync_ms = 0u64
     p.read_buf.clear()
     // Reset stale partial-frame bytes so reconnect begins on a clean frame boundary.
@@ -1041,7 +1026,11 @@ priv fn rx_cluster_gossip_mesh_to_peer(
     // or `ACL SETUSER`) while seed pods do not yet have this joiner in `st.peers` until
     // `CLUSTER SCALEUP`. Pull `AdminSync` immediately over our authenticated outbound socket so
     // `CLUSTER READY` converges before the operator issues `CLUSTER SCALEUP`.
-    if st.peer_max_admin_epoch > 0u64 && st.node.admin_epoch < st.peer_max_admin_epoch {
+    if st.core_id == 0u64
+        && !rx_cluster_is_active_group0_voter(st)
+        && st.peer_max_admin_epoch > 0u64
+        && st.node.admin_epoch < st.peer_max_admin_epoch
+    {
         let _ = rx_enqueue_peer_vsr_frame(
             mut st,
             mut poll,
@@ -1123,6 +1112,7 @@ priv fn rx_cluster_maybe_send_admin_sync_to_peer(
     let needs_send = match st.peers.get_view(target_node_id) {
         .Some(pv) => {
             pv.state == RxPeerState.Connected
+                && !rx_cluster_should_skip_admin_sync_for_voter(st, target_node_id)
                 && pv.synced_admin_epoch < ep
                 && (pv.last_admin_sync_ms == 0u64 || now_ms >= pv.last_admin_sync_ms + 1_000u64)
         },
@@ -1141,13 +1131,15 @@ priv fn rx_cluster_maybe_send_admin_sync_to_peer(
         now_ms,
     ) {
         if st.peers.index_of_opt(target_node_id) is .Some(pidx) {
-            st.peers.with_value_mut(pidx) { mut pv => pv.last_admin_sync_ms = now_ms }
+            st.peers.with_value_mut(pidx) { mut pv =>
+                pv.last_admin_sync_ms = now_ms
+                pv.last_sent_admin_epoch = ep
+            }
         }
     }
 }
 
-/// Reverse-gossips our active peer mesh and locally owned group configs directly back over an
-/// inbound peer connection so a restarted pod converges immediately on its first RTT.
+/// Reverse-gossips active peer mesh and owned group configs on a newly identified inbound socket.
 priv fn rx_cluster_gossip_mesh_to_inbound(mut st: RxClusterState, inbound_id: u64) {
     if !rx_cluster_has_active_group(st) {
         return
@@ -1199,7 +1191,16 @@ priv fn rx_cluster_gossip_mesh_to_inbound(mut st: RxClusterState, inbound_id: u6
             rx_enqueue_inbound_frame(mut st, inbound_id, frame)
         }
     }
-    if st.node.admin_epoch > 0u64 {
+    let can_inb_admin = st.core_id == 0u64
+        && st.node.admin_epoch > 0u64
+        && match st.inbound_peers.get_view(inbound_id) {
+            .Some(iv) => match iv.peer_node_id {
+                .Some(pnid) => !rx_cluster_peer_is_group0_voter(st, pnid),
+                .None => false,
+            },
+            .None => false,
+        }
+    if can_inb_admin {
         let payload = st.node.encode_admin_state()
         rx_enqueue_inbound_frame(
             mut st,
@@ -1209,10 +1210,7 @@ priv fn rx_cluster_gossip_mesh_to_inbound(mut st: RxClusterState, inbound_id: u6
     }
 }
 
-/// Handles first identification on a newly accepted inbound peer connection:
-/// 1) Immediately reverse-gossips active `PeerAdd`s and owned `GroupConfig`s on that inbound socket.
-/// 2) When `allow_reset` is true and our outbound socket to `nid` is old (`>= 2s`), tears down and
-///    re-resolves DNS to recover instantaneously when a force-deleted Kubernetes pod gets a new IP.
+/// Handles first identification on an inbound peer socket (reverse-gossip + stale-IP reset).
 priv fn rx_cluster_on_inbound_peer_identified(
     mut st: RxClusterState,
     mut poll: std.sys.Poller,
@@ -1536,6 +1534,8 @@ priv fn rx_cluster_gossip_tick(
     if !st.reached_quorum_once && rx_cluster_is_ready(st, now_ms) {
         st.reached_quorum_once = true
     }
+    rx_cluster_tick_learner_sync_timeout(mut st, now_ms)
+    rx_cluster_sync_g0_recovering(mut st)
     if !st.draining && st.node.admin_epoch > 0u64 {
         let as_pids = st.peers.keys()
         for pi in 0u64..as_pids.len() {
@@ -1543,6 +1543,8 @@ priv fn rx_cluster_gossip_tick(
         }
     }
     if !st.draining
+        && st.core_id == 0u64
+        && !rx_cluster_is_active_group0_voter(st)
         && st.peer_max_admin_epoch > 0u64
         && st.node.admin_epoch < st.peer_max_admin_epoch
         && (st.last_admin_pull_ms == 0u64 || now_ms >= st.last_admin_pull_ms + 250u64)
@@ -1567,10 +1569,7 @@ priv fn rx_cluster_gossip_tick(
             }
         }
     }
-    // Fast 10ms reconciliation of owned `Normal` VSR group primaries against `placement`:
-    // immediately heals silent view rejoins (`maybe_rejoin_live_view`) and optimistic
-    // `on_pod_crash` guesses, propagating truth to sibling cores so `CLUSTER SLOTS` and
-    // `-MOVED` stay strictly consistent across all cores.
+    // Reconcile owned `Normal` VSR group primaries against `placement` and sibling cores.
     let ng = st.node.vsr_node.groups.len()
     for g in 0u64..ng {
         if !st.node.owns_group(g) || g >= st.node.placement.groups.len() {
@@ -1802,6 +1801,9 @@ priv fn rx_enqueue_peer_proxy_frame(
     }
     let enqueued: bool = false
     if p.state == RxPeerState.Connected {
+        if frame is .ProxyReq { .. } {
+            rx_cluster_piggyback_proxy_sync(st, target_node_id, mut p, now_ms)
+        }
         enqueued = rx_peer_enqueue_frame_tiered(mut p, frame)
     }
     st.peers.insert(target_node_id, move p)

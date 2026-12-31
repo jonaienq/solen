@@ -310,7 +310,7 @@ priv fn rx_mc_try_dispatch_cross_block(
     // ---- Cross-core non-blocking LMPOP / ZMPOP ----
     if (cmd_eq_ascii(op, "LMPOP") || cmd_eq_ascii(op, "ZMPOP")) && argc >= 4u64 {
         let .Ok(nk) = try parse_u64_bytes(cmd.args[1u64].view_of()) else { return false }
-        if nk == 0u64 || 2u64 + nk >= argc {
+        if nk == 0u64 || nk >= argc - 2u64 {
             return false
         }
         let first = rx_key_owner(cmd.args[2u64].view_of(), num_groups, nc16)
@@ -391,7 +391,7 @@ priv fn rx_mc_try_dispatch_cross_block(
     // ---- Cross-core BLMPOP / BZMPOP ----
     if (cmd_eq_ascii(op, "BLMPOP") || cmd_eq_ascii(op, "BZMPOP")) && argc >= 5u64 {
         let .Ok(nk) = try parse_u64_bytes(cmd.args[2u64].view_of()) else { return false }
-        if nk == 0u64 || 3u64 + nk >= argc {
+        if nk == 0u64 || nk >= argc - 3u64 {
             return false
         }
         let first = rx_key_owner(cmd.args[3u64].view_of(), num_groups, nc16)
@@ -586,12 +586,6 @@ priv fn rx_mc_handle_key_pushed(
     }
     let woken: u64 = 0u64
     for i in 0u64..xblock_waiters.len() {
-        if woken >= count {
-            break
-        }
-        if xblock_waiters[i].probing {
-            continue
-        }
         let kind_matches: bool = match xblock_waiters[i].kind {
             .BlPop | .BrPop | .BlMove { .. } | .BlMPop { .. } => !is_zset && !is_stream,
             .BzPopMin | .BzPopMax | .BzMPop { .. } => is_zset,
@@ -608,6 +602,13 @@ priv fn rx_mc_handle_key_pushed(
             }
         }
         if found_kidx is .Some(kidx) {
+            if xblock_waiters[i].probing {
+                xblock_waiters[i].dirty_while_probing = true
+                continue
+            }
+            if woken >= count {
+                continue
+            }
             xblock_waiters[i].probing = true
             rx_mc_fire_xblock_probe(
                 core_id,
@@ -637,6 +638,7 @@ priv fn rx_mc_handle_xblock_probe_resp(
     key_idx: u64,
     matched_key: [u8],
     reply_bytes: [u8],
+    move resolved_id: Option<Vec<u8>>,
     now_ms: u64,
     mut xblock_waiters: Vec<RxCrossBlockWaiter>,
     mut extra_core_msgs: Vec<(u64, RxCoreMsg)>,
@@ -652,6 +654,20 @@ priv fn rx_mc_handle_xblock_probe_resp(
     let .Some(widx) = found_idx else { return .None }
     let .Ok(w) = try xblock_waiters.remove(widx) else { return .None }
 
+    if move resolved_id is .Some(rid) {
+        match move w.kind {
+            .XRead { ids, count_opt } => {
+                if key_idx < ids.len() {
+                    ids[key_idx] = move rid
+                }
+                w.kind = RxXBlockKind.XRead { ids: move ids, count_opt }
+            },
+            other_kind => {
+                w.kind = move other_kind
+            },
+        }
+    }
+
     // Error on any probed key immediately completes the blocking command with that error.
     if !reply_bytes.is_empty() && reply_bytes[0u64] == '-' {
         if !w.nonblocking {
@@ -662,6 +678,30 @@ priv fn rx_mc_handle_xblock_probe_resp(
 
     // Check if probe returned a value!
     if !rx_is_null_or_empty_resp(reply_bytes) {
+        if w.nonblocking && (w.kind is .XRead { .. }) {
+            if rx_mc_extract_xread_single_entry(reply_bytes, w.resp3) is .Some(entry_frag) {
+                w.xread_parts.push(move entry_frag)
+            }
+            if key_idx + 1u64 < w.keys.len() {
+                let next_kidx = key_idx + 1u64
+                let next_key = w.keys[next_kidx].clone()
+                rx_mc_fire_xblock_probe(
+                    core_id,
+                    num_cores,
+                    num_groups,
+                    conn_id,
+                    seq,
+                    w.resp3,
+                    w.kind,
+                    next_key.view_of(),
+                    next_kidx,
+                    mut extra_core_msgs,
+                )
+                xblock_waiters.push(move w)
+                return .None
+            }
+            return .Some((conn_id, seq, rx_mc_merge_xread_entries(w.xread_parts.view_of(), w.resp3)))
+        }
         if w.kind is .BlMove { src_left, dst_left, dst_key } {
             if rx_parse_resp_bulk_single(reply_bytes) is .Some(elem) {
                 if !w.nonblocking {
@@ -692,7 +732,7 @@ priv fn rx_mc_handle_xblock_probe_resp(
         }
     }
 
-    // Empty probe: if sweeping initial keys, probe next key; else park (or expire immediately if non-blocking / deadline passed).
+    // Empty probe: if sweeping initial keys, probe next key; else re-probe if dirty or park/expire.
     if key_idx + 1u64 < w.keys.len() && w.probing {
         let next_kidx = key_idx + 1u64
         let next_key = w.keys[next_kidx].clone()
@@ -712,13 +752,40 @@ priv fn rx_mc_handle_xblock_probe_resp(
         return .None
     }
 
-    if w.nonblocking || (w.deadline_ms != 0u64 && now_ms >= w.deadline_ms) {
-        if !w.nonblocking {
-            rx_mc_watch_dec(xblock_active)
+    if w.nonblocking {
+        if !w.xread_parts.is_empty() {
+            return .Some((conn_id, seq, rx_mc_merge_xread_entries(w.xread_parts.view_of(), w.resp3)))
         }
         let nb = std.bytes.Bytes.new()
         resp_write_null_array(mut nb, w.resp3)
         return .Some((conn_id, seq, std.bytes.Bytes.into_vec(move nb)))
+    }
+
+    if w.deadline_ms != 0u64 && now_ms >= w.deadline_ms {
+        rx_mc_watch_dec(xblock_active)
+        let nb = std.bytes.Bytes.new()
+        resp_write_null_array(mut nb, w.resp3)
+        return .Some((conn_id, seq, std.bytes.Bytes.into_vec(move nb)))
+    }
+
+    if w.dirty_while_probing && !w.keys.is_empty() {
+        w.dirty_while_probing = false
+        w.probing = true
+        let first_key = w.keys[0u64].clone()
+        rx_mc_fire_xblock_probe(
+            core_id,
+            num_cores,
+            num_groups,
+            conn_id,
+            seq,
+            w.resp3,
+            w.kind,
+            first_key.view_of(),
+            0u64,
+            mut extra_core_msgs,
+        )
+        xblock_waiters.push(move w)
+        return .None
     }
 
     w.probing = false
@@ -777,138 +844,7 @@ priv fn rx_mc_sync_exec_one(
     }
 }
 
-/// Executes a remote `redis.call(...)` subcommand issued from Core 0's `exec_lua_cross_core`
-/// across worker cores `1..num_cores` via synchronous `SyncExec` RPCs.
-priv fn rx_mc_lua_remote_exec(
-    rcmd: RespCommand,
-    num_groups: u16,
-    num_cores: u64,
-    channels: Vec<std.sync.Channel<RxCoreMsg>>,
-    peer_wakers: Vec<RxWake>,
-    sync_lua_resp_ch: std.sync.Channel<Vec<u8>>,
-    stop_flag: Shared<Atomic<u32>>,
-) -> Vec<u8> {
-    if rcmd.args.is_empty() || num_cores <= 1u64 {
-        return rx_vec_copy(b"-ERR empty lua command\r\n")
-    }
-    let op = rcmd.args[0u64].view_of()
-    let nc16 = num_cores.to_u16()
-    let route = rx_route_mc_cmd(rcmd, num_groups, nc16)
-    match route {
-        .Single { core: target } => {
-            if target > 0u64 && target < num_cores {
-                return rx_mc_sync_exec_one(target, rcmd.clone(), channels, peer_wakers, sync_lua_resp_ch, stop_flag)
-            }
-            rx_vec_copy(b"-ERR cross-core lua target resolved to coordinator core\r\n")
-        },
-        .Broadcast { kind } => {
-            let sum: i64 = 0i64
-            let all_bulks: Vec<Vec<u8>> = []
-            let first_err: Option<Vec<u8>> = .None
-            for t in 1u64..num_cores {
-                let rep = rx_mc_sync_exec_one(t, rcmd.clone(), channels, peer_wakers, sync_lua_resp_ch, stop_flag)
-                if !rep.is_empty() && rep[0u64] == '-' {
-                    if first_err.is_none() {
-                        first_err = .Some(move rep)
-                    }
-                } else if kind == RxFanOutKind.IntSum {
-                    if rx_parse_resp_int_reply(rep.view_of()) is .Some(v) {
-                        sum += v
-                    }
-                } else if kind == RxFanOutKind.ConcatBulkArray {
-                    if rx_parse_resp_bulk_array(rep.view_of()) is .Some(items) {
-                        for it in move items {
-                            all_bulks.push(move it)
-                        }
-                    }
-                }
-            }
-            if first_err is .Some(err_b) {
-                return err_b
-            }
-            if kind == RxFanOutKind.IntSum {
-                let out = std.bytes.Bytes.new()
-                resp_write_int(mut out, sum)
-                return std.bytes.Bytes.into_vec(move out)
-            }
-            if kind == RxFanOutKind.ConcatBulkArray {
-                let out = std.bytes.Bytes.new()
-                resp_write_array_header(mut out, all_bulks.len())
-                for i in 0u64..all_bulks.len() {
-                    resp_write_bulk(mut out, all_bulks[i].view_of())
-                }
-                return std.bytes.Bytes.into_vec(move out)
-            }
-            rx_vec_copy(b"+OK\r\n")
-        },
-        .SplitKeys { kind } => {
-            let key_count = rcmd.args.len() - 1u64
-            if kind == RxFanOutKind.MGet {
-                let out = std.bytes.Bytes.new()
-                resp_write_array_header(mut out, key_count)
-                for ki in 0u64..key_count {
-                    let k = rcmd.args[1u64 + ki].view_of()
-                    let target = rx_key_owner(k, num_groups, nc16)
-                    if target > 0u64 && target < num_cores {
-                        let sub = RespCommand { args: [rx_vec_copy(b"GET"), rcmd.args[1u64 + ki].clone()] }
-                        let rep = rx_mc_sync_exec_one(target, move sub, channels, peer_wakers, sync_lua_resp_ch, stop_flag)
-                        out.push_bytes(rep.view_of())
-                    } else {
-                        out.push_str("$-1\r\n")
-                    }
-                }
-                return std.bytes.Bytes.into_vec(move out)
-            }
-            let sum: i64 = 0i64
-            for ki in 0u64..key_count {
-                let k = rcmd.args[1u64 + ki].view_of()
-                let target = rx_key_owner(k, num_groups, nc16)
-                if target > 0u64 && target < num_cores {
-                    let sub = RespCommand { args: [rx_vec_copy(op), rcmd.args[1u64 + ki].clone()] }
-                    let rep = rx_mc_sync_exec_one(target, move sub, channels, peer_wakers, sync_lua_resp_ch, stop_flag)
-                    if !rep.is_empty() && rep[0u64] == '-' {
-                        return rep
-                    }
-                    if rx_parse_resp_int_reply(rep.view_of()) is .Some(v) {
-                        sum += v
-                    }
-                }
-            }
-            let out = std.bytes.Bytes.new()
-            resp_write_int(mut out, sum)
-            std.bytes.Bytes.into_vec(move out)
-        },
-        .SplitPairs { .. } => {
-            let i: u64 = 1u64
-            while i + 1u64 < rcmd.args.len() {
-                let k = rcmd.args[i].view_of()
-                let target = rx_key_owner(k, num_groups, nc16)
-                if target > 0u64 && target < num_cores {
-                    let sub = RespCommand {
-                        args: [rx_vec_copy(b"SET"), rcmd.args[i].clone(), rcmd.args[i + 1u64].clone()],
-                    }
-                    let rep = rx_mc_sync_exec_one(target, move sub, channels, peer_wakers, sync_lua_resp_ch, stop_flag)
-                    if !rep.is_empty() && rep[0u64] == '-' {
-                        return rep
-                    }
-                }
-                i += 2u64
-            }
-            rx_vec_copy(b"+OK\r\n")
-        },
-        .Local => {
-            if rcmd.args.len() >= 2u64 {
-                let target = rx_key_owner(rcmd.args[1u64].view_of(), num_groups, nc16)
-                if target > 0u64 && target < num_cores {
-                    return rx_mc_sync_exec_one(target, rcmd.clone(), channels, peer_wakers, sync_lua_resp_ch, stop_flag)
-                }
-            }
-            rx_vec_copy(b"-ERR unsupported cross-core lua subcommand\r\n")
-        },
-    }
-}
-
-/// Executes `cmd` via `node.exec_lua_cross_core` when running `EVAL`/`EVALSHA`/`EVAL_RO`/`EVALSHA_RO`
+/// Executes `cmd` via `rx_mc_exec_lua_core0` when running `EVAL`/`EVALSHA`/`EVAL_RO`/`EVALSHA_RO`/`FCALL`/`FCALL_RO`
 /// on Core 0 in multi-core mode (`num_cores > 1`), or via normal `node.exec_command` otherwise.
 priv fn rx_mc_exec_cmd_or_cross_lua(
     core_id: u64,
@@ -927,9 +863,21 @@ priv fn rx_mc_exec_cmd_or_cross_lua(
     stop_flag: Shared<Atomic<u32>>,
 ) -> ExecOutcome {
     if core_id == 0u64 && num_cores > 1u64 && !cmd.args.is_empty() && rx_mc_is_lua_eval_op(cmd.args[0u64].view_of()) {
-        return node.exec_lua_cross_core(conn_id, resp3, cmd, now_ms, mut reply_buf, mut vsr_effects) { rcmd =>
-            rx_mc_lua_remote_exec(rcmd, num_groups, num_cores, channels, peer_wakers, sync_lua_resp_ch, stop_flag)
-        }
+        return rx_mc_exec_lua_core0(
+            num_cores,
+            num_groups,
+            mut node,
+            conn_id,
+            resp3,
+            cmd,
+            now_ms,
+            mut reply_buf,
+            mut vsr_effects,
+            channels,
+            peer_wakers,
+            sync_lua_resp_ch,
+            stop_flag,
+        )
     }
     node.exec_command(conn_id, resp3, cmd, now_ms, mut reply_buf, mut vsr_effects)
 }
@@ -2032,6 +1980,7 @@ priv fn rx_mc_drain_move_deferred(
             let tx_rep = rx_mc_exec_watch_tx(
                 core_id,
                 num_cores,
+                num_groups,
                 mut node,
                 tx.conn_id,
                 tx.resp3,
@@ -2043,6 +1992,7 @@ priv fn rx_mc_drain_move_deferred(
                 watch_active,
                 watch_vers,
                 xblock_active,
+                mut xblock_waiters,
                 mut extra_core_msgs,
             )
             if tx.from_core == core_id {
@@ -2068,7 +2018,12 @@ priv fn rx_mc_drain_move_deferred(
             }
             tmp_reply.clear()
             vsr_effects.clear()
-            let _ = node.exec_command(xp.conn_id, xp.resp3, xp.cmd, now_ms, mut tmp_reply, mut vsr_effects)
+            let resolved_id_opt = rx_mc_resolve_xread_dollar_probe(node, xp.cmd, now_ms)
+            if resolved_id_opt.is_some() {
+                resp_write_null_array(mut tmp_reply, xp.resp3)
+            } else {
+                let _ = node.exec_command(xp.conn_id, xp.resp3, xp.cmd, now_ms, mut tmp_reply, mut vsr_effects)
+            }
             let rep_v = tmp_reply.view_of()
             if !rep_v.is_empty() && rep_v[0u64] != '-' && !rx_is_null_or_empty_resp(rep_v) {
                 rx_mc_watch_touch_key(watch_active, watch_vers, xp.matched_key.view_of())
@@ -2085,6 +2040,7 @@ priv fn rx_mc_drain_move_deferred(
                     key_idx: xp.key_idx,
                     matched_key: move xp.matched_key,
                     reply_bytes: rx_vec_copy(rep_v),
+                    resolved_id: move resolved_id_opt,
                 },
             )
         }
@@ -2141,6 +2097,7 @@ priv fn rx_mc_dispatch_exec_item(
     watch_vers: Shared<Mutex<RxWatchTable>>,
     pubsub_active: Shared<Atomic<u32>>,
     xblock_active: Shared<Atomic<u32>>,
+    mut xblock_waiters: Vec<RxCrossBlockWaiter>,
 ) {
     let cid = cst.conn_id
     let r3 = cst.resp3
@@ -2270,7 +2227,7 @@ priv fn rx_mc_dispatch_exec_item(
                 if cmd.args.len() >= 3u64 && !rep_v.is_empty() && rep_v[0u64] != '-' {
                     let pcnt = rx_mc_cmd_push_count(cmd)
                     if pcnt > 0u64 {
-                        let _ = rx_mc_maybe_emit_key_pushed(
+                        if rx_mc_maybe_emit_key_pushed(
                             core_id,
                             num_cores,
                             op,
@@ -2278,18 +2235,24 @@ priv fn rx_mc_dispatch_exec_item(
                             pcnt,
                             xblock_active,
                             mut extra_core_msgs,
-                        )
+                        ) is .Some((is_z, is_s)) {
+                            rx_mc_handle_key_pushed(
+                                core_id,
+                                num_cores,
+                                num_groups,
+                                cmd.args[1u64].view_of(),
+                                is_z,
+                                is_s,
+                                pcnt,
+                                mut xblock_waiters,
+                                mut extra_core_msgs,
+                            )
+                        }
                     }
                 }
                 rx_apply_mc_reply(mut cst, seq, part_idx, rx_vec_copy(rep_v))
             } else {
-                remote_batches[target].push(RxCrossReq {
-                    conn_id: cid,
-                    seq,
-                    part_idx,
-                    resp3: r3,
-                    cmd: move cmd,
-                })
+                remote_batches[target].push(rx_cross_req(cid, seq, part_idx, r3, cst.authed_user, move cmd))
             }
         },
         .Broadcast { kind } => {

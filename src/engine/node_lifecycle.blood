@@ -133,6 +133,10 @@ pub fn SolenNode.new(cfg: ServerConfig) -> SolenNode fails { PlacementError } {
     hk.set_sample_mask(63u64)
     SolenNode {
         config: cfg.clone(),
+        boot_maxmemory_bytes: cfg.maxmemory_bytes,
+        boot_eviction: cfg.eviction,
+        boot_requirepass: cfg.requirepass.clone(),
+        boot_acl_file_content: .None,
         placement,
         vsr_node,
         stores,
@@ -215,6 +219,7 @@ pub fn SolenNode.new(cfg: ServerConfig) -> SolenNode fails { PlacementError } {
         route_hint_slot: 0u16,
         route_hint_gid: ENG_NO_GID,
         sinter_scratch: std.bytes.Bytes.new(),
+        in_lua: false,
     }
 }
 
@@ -242,6 +247,9 @@ pub fn SolenNode.acl_reload_file(mut node: SolenNode, content: str) -> Result<u6
     let res = node.acl.reload_from_acl_file(content)
     if res.is_ok() {
         node.auth.acl_enabled = node.acl.is_auth_required()
+        if node.admin_epoch == 0u64 && (node.admin_override_mask & ADMIN_OVR_AUTH) == 0u32 {
+            node.boot_acl_file_content = .Some(content.clone())
+        }
     }
     res
 }
@@ -263,6 +271,9 @@ pub fn SolenNode.acl_reload_requirepass(mut node: SolenNode, pass: str) -> Resul
         .Ok(_) => {
             node.auth.requirepass = pass.clone()
             node.auth.acl_enabled = node.acl.is_auth_required()
+            if node.admin_epoch == 0u64 && (node.admin_override_mask & ADMIN_OVR_AUTH) == 0u32 {
+                node.boot_requirepass = pass.clone()
+            }
             .Ok(())
         },
         .Err(msg) => .Err(msg),
@@ -290,7 +301,7 @@ pub fn SolenNode.reseed_tables(mut node: SolenNode, seed: u64) {
 /// Executes a Lua script command (`EVAL`/`EVALSHA`/`EVAL_RO`/`EVALSHA_RO`) with a cross-core
 /// callback `remote_exec` invoked for any `redis.call`/`redis.pcall` touching a group not owned
 /// by `node` (while keeping single-core / local-group subcommands zero-hop on `node`).
-pub fn SolenNode.exec_lua_cross_core(
+priv fn eng_exec_lua_cross_core(
     mut node: SolenNode,
     conn_id: u64,
     resp3: bool,
@@ -420,6 +431,18 @@ pub fn SolenNode.take_multi_for_proxy_exec(mut node: SolenNode, conn_id: u64) ->
     let was_errored = node.multi_errored.remove(conn_id) ?? false
     let queue_opt = node.multi_queues.remove(conn_id)
     (was_errored, move queue_opt)
+}
+
+/// Marks an active `MULTI` transaction on `conn_id` as errored so `EXEC` aborts with `EXECABORT`.
+pub fn SolenNode.mark_multi_errored(mut node: SolenNode, conn_id: u64) {
+    if node.multi_queues.contains(conn_id) {
+        node.multi_errored.insert(conn_id, true)
+    }
+}
+
+/// Returns `true` when `conn_id` currently has an open `MULTI` transaction queue.
+pub fn eng_node_in_multi(node: SolenNode, conn_id: u64) -> bool {
+    node.multi_queues.contains(conn_id)
 }
 
 /// Returns the Unix timestamp in seconds of the last successful save, or boot time if never saved.
@@ -565,6 +588,40 @@ priv fn eng_exec_command_inner(
             eng_ext_unwatch_conn(mut node, conn_id)
             resp_write_error(mut reply_buf, "EXECABORT Transaction discarded because of previous errors.")
             return ExecOutcome.Replied
+        }
+        // Re-validate ACL permissions for every queued command on EXEC so live ACL revocations
+        // between MULTI queuing and EXEC cannot be bypassed.
+        let uname = eng_get_client_user(node, conn_id)
+        if node.acl.epoch() > 1u64 || node.acl.is_auth_required() || uname != "default" {
+            for qi in 0u64..queue.len() {
+                if queue[qi].args.is_empty() {
+                    continue
+                }
+                let qop = queue[qi].args[0u64].view_of()
+                if auth_is_unauthed_exempt(qop) {
+                    continue
+                }
+                let qcmd_u = arg_to_upper_ascii(qop)
+                let qkeys = rx_extract_acl_keys(queue[qi])
+                let geo_write = eng_georadius_is_write(queue[qi])
+                let sort_ext_denied = (cmd_eq_ascii(qop, "SORT") || cmd_eq_ascii(qop, "SORT_RO"))
+                    && compat_inspect_sort_cmd(queue[qi]).0
+                    && !node.acl.user_allows_all_keys(uname)
+                let obs_prefix_denied = cmd_eq_ascii(qop, "OBSERVE")
+                    && queue[qi].args.len() >= 2u64
+                    && cmd_eq_ascii(queue[qi].args[1u64].view_of(), "PREFIX")
+                    && !node.acl.user_allows_all_keys(uname)
+                let geo_denied = geo_write && !node.acl_can_exec(uname, "GEOSEARCHSTORE", qkeys.view_of())
+                let chan_denied = !eng_acl_check_pubsub_cmd(node.acl, uname, queue[qi])
+                if sort_ext_denied || obs_prefix_denied || geo_denied || chan_denied || !node.acl_can_exec(uname, qcmd_u, qkeys.view_of()) {
+                    eng_ext_unwatch_conn(mut node, conn_id)
+                    resp_write_error(
+                        mut reply_buf,
+                        "NOPERM this user has no permissions to run the '$qcmd_u' command or access the requested keys",
+                    )
+                    return ExecOutcome.Replied
+                }
+            }
         }
         if eng_ext_check_and_clear_watch(mut node, conn_id, now_ms) {
             resp_write_null_array(mut reply_buf, resp3)
@@ -805,6 +862,14 @@ priv fn eng_dispatch_fast_op(
     let base = cmd.arg_offset
     let argc = cmd.arg_count
     let is_rf1 = eng_is_rf1_ephemeral(node)
+    if !eng_fast_op_is_readonly(fast_op) && argc >= 2u64 {
+        let sk = spans[base + 1u64]
+        if eng_is_reserved_admin_key(buf[sk.start..sk.end]) {
+            node.total_commands += 1u64
+            resp_write_error(mut reply_buf, "ERR key name is reserved for internal metadata")
+            return .Some(ExecOutcome.Replied)
+        }
+    }
     match fast_op {
         ENG_FAST_GET => {
             node.total_commands += 1u64
@@ -1957,6 +2022,9 @@ priv fn eng_insert_moved_key_inner(
     nx: bool,
     now_ms: u64,
 ) -> i8 {
+    if eng_is_reserved_admin_key(dst_key.view_of()) {
+        return -1i8
+    }
     let slot = vsr.redis_hash_slot(dst_key.view_of())
     let gid = node.placement.group_for_slot(slot)
     let gidx = gid.to_u64()

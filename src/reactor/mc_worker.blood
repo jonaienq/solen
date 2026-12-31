@@ -30,7 +30,7 @@ priv fn rx_mc_expire_xblock_waiters(
 priv fn rx_mc_poll_has_pending_drain(clients: Map<u64, RxMcPollConn>) -> bool {
     let vs = clients.values_view()
     for i in 0u64..vs.len() {
-        if rx_mc_poll_pending_write(vs[i]) > 0u64 || !vs[i].st.pending_slots.is_empty() {
+        if rx_mc_poll_pending_write(vs[i]) > 0u64 || (!vs[i].st.is_blocked && !vs[i].st.pending_slots.is_empty()) {
             return true
         }
     }
@@ -40,7 +40,7 @@ priv fn rx_mc_poll_has_pending_drain(clients: Map<u64, RxMcPollConn>) -> bool {
 priv fn rx_mc_uring_has_pending_drain(clients: Map<u64, RxMcUringConn>) -> bool {
     let vs = clients.values_view()
     for i in 0u64..vs.len() {
-        if vs[i].send_inflight || !vs[i].st.write_buf.is_empty() || !vs[i].st.pending_slots.is_empty() {
+        if !vs[i].oom_closed && (vs[i].send_inflight || !vs[i].st.write_buf.is_empty() || (!vs[i].st.is_blocked && !vs[i].st.pending_slots.is_empty())) {
             return true
         }
     }
@@ -166,9 +166,9 @@ priv fn rx_run_mc_worker(
                 .Some(uw) => {
                     let shared_uw = Shared.new(move uw)
                     let my_sleeping = Shared.new_atomic(0u32)
-                    let armed_accept = rx_uring_push_accept(mut ring, listen_raw, RX_UD_ACCEPT)
-                    let armed_wake = shared_uw.with { w => ring.push_poll_wake(w, RX_UD_WAKE) }
-                    if !armed_accept || !armed_wake {
+                    let accept_armed: bool = rx_uring_push_accept_flush(mut ring, listen_raw, RX_UD_ACCEPT)
+                    let wake_armed: bool = shared_uw.with { w => rx_uring_push_wake_flush(mut ring, w, RX_UD_WAKE) }
+                    if !accept_armed || !wake_armed {
                         rx_flag_set(startup_err)
                         rx_mc_publish_and_wait(core_id, RxWake.None, wakers_slot, ready_barrier)
                         Shared.release_atomic(move my_sleeping)
@@ -178,8 +178,10 @@ priv fn rx_run_mc_worker(
                         rx_close_fd(listen_raw)
                         return 1u8
                     }
+                    let metrics_accept_armed: bool = false
                     if metrics_listen_raw >= 0i32 {
-                        if !rx_uring_push_accept(mut ring, metrics_listen_raw, RX_UD_METRICS_ACCEPT) {
+                        metrics_accept_armed = rx_uring_push_accept_flush(mut ring, metrics_listen_raw, RX_UD_METRICS_ACCEPT)
+                        if !metrics_accept_armed {
                             rx_close_fd(metrics_listen_raw)
                             metrics_listen_raw = -1i32
                         }
@@ -199,7 +201,9 @@ priv fn rx_run_mc_worker(
                         return 1u8
                     }
                     let peer_wakers = rx_snapshot_peer_wakers(num_cores, wakers_slot)
-                    let _ = ring.push_timeout(RX_TICK_NS, RX_UD_TICK)
+                    let tick_armed: bool = rx_uring_push_timeout_flush(mut ring, RX_TICK_NS, RX_UD_TICK)
+                    let accept_resume_at_ms: u64 = 0u64
+                    let metrics_accept_resume_at_ms: u64 = 0u64
 
                     let clk = rx_clock_new()
                     let boot_ms = rx_clock_now_ms(clk)
@@ -240,6 +244,20 @@ priv fn rx_run_mc_worker(
                     }
 
                     loop {
+                        let pre_ms = rx_clock_now_ms(clk)
+                        if !tick_armed {
+                            tick_armed = rx_uring_push_timeout_flush(mut ring, RX_TICK_NS, RX_UD_TICK)
+                        }
+                        if !wake_armed {
+                            wake_armed = shared_uw.with { w => rx_uring_push_wake_flush(mut ring, w, RX_UD_WAKE) }
+                        }
+                        let stop_pre = draining || rx_flag_load(stop_flag)
+                        if !stop_pre && !accept_armed && pre_ms >= accept_resume_at_ms {
+                            accept_armed = rx_uring_push_accept_flush(mut ring, listen_raw, RX_UD_ACCEPT)
+                        }
+                        if !stop_pre && metrics_listen_raw >= 0i32 && !metrics_accept_armed && pre_ms >= metrics_accept_resume_at_ms {
+                            metrics_accept_armed = rx_uring_push_accept_flush(mut ring, metrics_listen_raw, RX_UD_METRICS_ACCEPT)
+                        }
                         let has_inbox_work: bool = !inbox_buf.is_empty()
                         if !has_inbox_work {
                             my_sleeping.with { s => s.store(1u32, std.sync.Ordering.SeqCst) }
@@ -280,8 +298,8 @@ priv fn rx_run_mc_worker(
                                         clients.with_value_mut(cidx) { mut c =>
                                             let cfd = c.fd
                                             c.send_inflight = false
-                                            let keep: bool = true
-                                            if cqe.res > 0i32 {
+                                            let keep: bool = !c.oom_closed
+                                            if keep && cqe.res > 0i32 {
                                                 let tx_buf = std.mem.take(mut tx_slot)
                                                 let next_off = c.send_off + cqe.res.to_u64()
                                                 if next_off < tx_buf.len() {
@@ -329,11 +347,18 @@ priv fn rx_run_mc_worker(
                                                 keep = false
                                             }
                                             let read_cap = rx_effective_read_cap(node.acl_is_auth_required(), c.st.authed)
-                                            if keep && !c.st.closing && !reads_paused && !c.recv_armed && c.read_buf.len() < read_cap {
-                                                c.recv_armed = rx_uring_push_recv(mut ring, cfd, RX_UD_RECV | id)
+                                            if keep && !c.st.closing && !c.oom_closed && !reads_paused && !c.recv_armed && c.read_buf.len() < read_cap && c.st.queued_cmds.len() < RX_CLUSTER_MAX_PENDING_CMDS {
+                                                c.recv_armed = rx_uring_push_recv_flush(mut ring, cfd, RX_UD_RECV | id)
                                             }
-                                            if !keep || (c.st.closing && (c.st.pending_slots.is_empty() || c.st.is_blocked) && !c.send_inflight && c.st.write_buf.is_empty()) {
-                                                should_close = true
+                                            if (!keep && !c.send_inflight) || (c.st.closing && (c.st.pending_slots.is_empty() || c.st.is_blocked || c.oom_closed) && !c.send_inflight && c.st.write_buf.is_empty()) {
+                                                if !c.recv_armed {
+                                                    should_close = true
+                                                } else {
+                                                    c.st.closing = true
+                                                    c.oom_closed = true
+                                                    c.st.write_buf.clear()
+                                                    rx_uring_cancel_fd_ops_submit(mut ring, id, true, false)
+                                                }
                                             }
                                         }
                                         if should_close {
@@ -341,9 +366,6 @@ priv fn rx_run_mc_worker(
                                                 let c = move c_raw
                                                 let had_pending = !c.st.pending_slots.is_empty() || c.st.is_blocked
                                                 rx_mc_watch_clear(mut c.st, watch_active, watch_vers)
-                                                if c.recv_armed {
-                                                    let _ = ring.push_cancel_recv(RX_UD_RECV | id, RX_UD_CANCEL)
-                                                }
                                                 rx_close_fd(c.fd)
                                                 rx_mc_notify_disconnect(
                                                     core_id,
@@ -371,9 +393,12 @@ priv fn rx_run_mc_worker(
                                 wake_fired = true
                                 shared_uw.with { w => w.drain() }
                                 if !has_more {
-                                    let _ = shared_uw.with { w => ring.push_poll_wake(w, RX_UD_WAKE) }
+                                    wake_armed = shared_uw.with { w => rx_uring_push_wake_flush(mut ring, w, RX_UD_WAKE) }
                                 }
                             } else if tag == RX_UD_METRICS_ACCEPT {
+                                if !has_more {
+                                    metrics_accept_armed = false
+                                }
                                 if cqe.res >= 0i32 {
                                     if !draining && !rx_flag_load(stop_flag) {
                                         let cur_active = active_clients.with { a => a.load(std.sync.Ordering.Relaxed) }
@@ -385,7 +410,7 @@ priv fn rx_run_mc_worker(
                                             boot_ms,
                                             cur_active,
                                             false,
-                                            0u64,
+                                            std.u64.MAX,
                                             0u64,
                                             0u64,
                                             pod_extra,
@@ -396,11 +421,19 @@ priv fn rx_run_mc_worker(
                                     } else {
                                         rx_close_fd(cqe.res)
                                     }
+                                } else if rx_uring_accept_is_exhausted(cqe.res) {
+                                    metrics_accept_resume_at_ms = now_ms + RX_ACCEPT_BACKOFF_MS
+                                    if has_more && rx_uring_push_cancel_accept_flush(mut ring, RX_UD_METRICS_ACCEPT) {
+                                        metrics_accept_armed = false
+                                    }
                                 }
-                                if !has_more && !draining && !rx_flag_load(stop_flag) && metrics_listen_raw >= 0i32 {
-                                    let _ = rx_uring_push_accept(mut ring, metrics_listen_raw, RX_UD_METRICS_ACCEPT)
+                                if !metrics_accept_armed && !draining && !rx_flag_load(stop_flag) && metrics_listen_raw >= 0i32 && now_ms >= metrics_accept_resume_at_ms {
+                                    metrics_accept_armed = rx_uring_push_accept_flush(mut ring, metrics_listen_raw, RX_UD_METRICS_ACCEPT)
                                 }
                             } else if tag == RX_UD_ACCEPT {
+                                if !has_more {
+                                    accept_armed = false
+                                }
                                 if cqe.res >= 0i32 && !draining && !rx_flag_load(stop_flag) {
                                     let cfd = cqe.res
                                     if !rx_atomic_try_inc_clients(active_clients, maxclients) {
@@ -410,7 +443,7 @@ priv fn rx_run_mc_worker(
                                         next_conn_id += 1u64
                                         rx_uring_tune_tcp(ring, cfd)
                                         let c = rx_mc_uring_conn_new(cfd, cid, now_ms)
-                                        c.recv_armed = rx_uring_push_recv(mut ring, cfd, RX_UD_RECV | cid)
+                                        c.recv_armed = rx_uring_push_recv_flush(mut ring, cfd, RX_UD_RECV | cid)
                                         if c.recv_armed {
                                             clients.insert(cid, move c)
                                         } else {
@@ -420,9 +453,14 @@ priv fn rx_run_mc_worker(
                                     }
                                 } else if cqe.res >= 0i32 {
                                     rx_close_fd(cqe.res)
+                                } else if rx_uring_accept_is_exhausted(cqe.res) {
+                                    accept_resume_at_ms = now_ms + RX_ACCEPT_BACKOFF_MS
+                                    if has_more && rx_uring_push_cancel_accept_flush(mut ring, RX_UD_ACCEPT) {
+                                        accept_armed = false
+                                    }
                                 }
-                                if !has_more && !draining && !rx_flag_load(stop_flag) {
-                                    let _ = rx_uring_push_accept(mut ring, listen_raw, RX_UD_ACCEPT)
+                                if !accept_armed && !draining && !rx_flag_load(stop_flag) && now_ms >= accept_resume_at_ms {
+                                    accept_armed = rx_uring_push_accept_flush(mut ring, listen_raw, RX_UD_ACCEPT)
                                 }
                             } else if tag == RX_UD_RECV {
                                 if clients.index_of_opt(id) is .Some(cidx) {
@@ -433,7 +471,11 @@ priv fn rx_run_mc_worker(
                                         if !has_more {
                                             c.recv_armed = false
                                         }
-                                        if cqe.res > 0i32 && has_buf {
+                                        if c.oom_closed {
+                                            if has_buf {
+                                                ring.recycle_buf(bid)
+                                            }
+                                        } else if cqe.res > 0i32 && has_buf {
                                             ring.copy_buf_into(bid, cqe.res.to_u32(), mut c.read_buf)
                                             ring.recycle_buf(bid)
                                             c.last_active_ms = now_ms
@@ -539,30 +581,42 @@ priv fn rx_run_mc_worker(
                                                 }
                                                 c.read_buf = move rbuf
                                             }
-                                            if c.st.pending_slots.is_empty() || c.st.closing {
-                                                let _ = rx_mc_uring_kick_send(mut ring, mut c)
-                                            } else if !c.st.write_buf.is_empty() && !c.send_inflight {
-                                                defer_flush = true
-                                            }
-                                            let read_cap = rx_effective_read_cap(node.acl_is_auth_required(), c.st.authed)
-                                            if !c.st.closing && !reads_paused && !c.recv_armed && c.read_buf.len() < read_cap {
-                                                c.recv_armed = rx_uring_push_recv(mut ring, cfd, RX_UD_RECV | id)
+                                            if c.st.write_buf.len() > MAX_CONN_WRITE_BUF {
+                                                c.st.write_buf.clear()
+                                                c.st.closing = true
+                                                c.oom_closed = true
+                                                rx_uring_cancel_fd_ops_submit(mut ring, id, c.recv_armed, c.send_inflight)
+                                            } else {
+                                                if c.st.pending_slots.is_empty() || c.st.closing {
+                                                    let _ = rx_mc_uring_kick_send(mut ring, mut c)
+                                                } else if !c.st.write_buf.is_empty() && !c.send_inflight {
+                                                    defer_flush = true
+                                                }
+                                                let read_cap = rx_effective_read_cap(node.acl_is_auth_required(), c.st.authed)
+                                                if !c.st.closing && !reads_paused && !c.recv_armed && c.read_buf.len() < read_cap && c.st.queued_cmds.len() < RX_CLUSTER_MAX_PENDING_CMDS {
+                                                    c.recv_armed = rx_uring_push_recv_flush(mut ring, cfd, RX_UD_RECV | id)
+                                                }
                                             }
                                         } else {
                                             if has_buf {
                                                 ring.recycle_buf(bid)
                                             }
                                             if cqe.res == (0i32 - std.os.ENOBUFS) && !c.st.closing {
-                                                c.recv_armed = rx_uring_push_recv(mut ring, cfd, RX_UD_RECV | id)
+                                                c.recv_armed = rx_uring_push_recv_flush(mut ring, cfd, RX_UD_RECV | id)
                                             } else {
                                                 c.st.closing = true
                                             }
                                         }
-                                        if c.st.closing && (c.st.pending_slots.is_empty() || c.st.is_blocked) && !c.send_inflight && c.st.write_buf.is_empty() {
+                                        let ready_to_close = (c.oom_closed
+                                            || (c.st.closing && (c.st.pending_slots.is_empty() || c.st.is_blocked) && c.st.write_buf.is_empty()))
+                                            && !c.send_inflight
+                                        if ready_to_close && !c.recv_armed {
                                             should_close = true
+                                        } else if ready_to_close && c.recv_armed {
+                                            rx_uring_cancel_fd_ops_submit(mut ring, id, true, false)
                                         }
                                     }
-                                    if defer_flush && (dirty_cids.is_empty() || dirty_cids[dirty_cids.len() - 1u64] != id) {
+                                    if defer_flush && !should_close && (dirty_cids.is_empty() || dirty_cids[dirty_cids.len() - 1u64] != id) {
                                         dirty_cids.push(id)
                                     }
                                     if should_close {
@@ -570,9 +624,6 @@ priv fn rx_run_mc_worker(
                                             let c = move c_raw
                                             let had_pending = !c.st.pending_slots.is_empty() || c.st.is_blocked
                                             rx_mc_watch_clear(mut c.st, watch_active, watch_vers)
-                                            if c.recv_armed {
-                                                let _ = ring.push_cancel_recv(RX_UD_RECV | id, RX_UD_CANCEL)
-                                            }
                                             rx_close_fd(c.fd)
                                             rx_mc_notify_disconnect(
                                                 core_id,
@@ -593,6 +644,7 @@ priv fn rx_run_mc_worker(
                                 }
                             } else if tag == RX_UD_TICK {
                                 tick_fired = true
+                                tick_armed = false
                             } else {
                                 if has_buf {
                                     ring.recycle_buf(bid)
@@ -716,8 +768,8 @@ priv fn rx_run_mc_worker(
                                 if clients.remove(rcid) is .Some(c_raw) {
                                     let c = move c_raw
                                     let read_cap = rx_effective_read_cap(node.acl_is_auth_required(), c.st.authed)
-                                    if !c.st.closing && !c.recv_armed && c.read_buf.len() < read_cap {
-                                        c.recv_armed = rx_uring_push_recv(mut ring, c.fd, RX_UD_RECV | rcid)
+                                    if !c.st.closing && !c.recv_armed && c.read_buf.len() < read_cap && c.st.queued_cmds.len() < RX_CLUSTER_MAX_PENDING_CMDS {
+                                        c.recv_armed = rx_uring_push_recv_flush(mut ring, c.fd, RX_UD_RECV | rcid)
                                     }
                                     clients.insert(rcid, move c)
                                 }
@@ -733,7 +785,7 @@ priv fn rx_run_mc_worker(
                                 boot_ms,
                                 cur_active,
                                 false,
-                                0u64,
+                                std.u64.MAX,
                                 0u64,
                                 0u64,
                                 pod_extra,
@@ -742,13 +794,13 @@ priv fn rx_run_mc_worker(
                                 now_ms,
                             )
                         }
-                        if tick_fired {
+                        if tick_fired || !tick_armed {
                             let next_ns = if rx_has_pending_retries(retry_queues.view_of()) {
                                 1_000_000u64
                             } else {
                                 RX_TICK_NS
                             }
-                            let _ = ring.push_timeout(next_ns, RX_UD_TICK)
+                            tick_armed = rx_uring_push_timeout_flush(mut ring, next_ns, RX_UD_TICK)
                         }
                         if tick_fired || now_ms >= last_tick_ms + RX_TICK_MS {
                             let tick_lag_ms: u64 = if now_ms > last_tick_ms + RX_TICK_MS {
@@ -921,41 +973,65 @@ priv fn rx_run_mc_worker(
                                     )
                                 }
                             }
-                            if idle_timeout_ms > 0u64 {
-                                let cids = clients.keys()
-                                for ci in 0u64..cids.len() {
-                                    let icid = cids[ci]
-                                    let should_close = match clients.get_view(icid) {
-                                        .Some(c) => {
-                                            !c.st.is_blocked
-                                                && c.st.pending_slots.is_empty()
-                                                && !node.pubsub.is_subscribed(icid)
-                                                && now_ms >= c.last_active_ms + idle_timeout_ms
-                                        },
-                                        .None => false,
-                                    }
-                                    if should_close {
-                                        if clients.remove(icid) is .Some(c_raw) {
-                                            let c = move c_raw
-                                            let had_pending = !c.st.pending_slots.is_empty() || c.st.is_blocked
-                                            rx_mc_watch_clear(mut c.st, watch_active, watch_vers)
-                                            if c.recv_armed {
-                                                let _ = ring.push_cancel_recv(RX_UD_RECV | icid, RX_UD_CANCEL)
-                                            }
-                                            rx_close_fd(c.fd)
-                                            rx_mc_notify_disconnect(
-                                                core_id,
-                                                num_cores,
-                                                icid,
-                                                had_pending,
-                                                mut node,
-                                                mut blocked_waiters,
-                                                mut xblock_waiters,
-                                                mut extra_core_msgs,
-                                                xblock_active,
-                                                active_clients,
-                                            )
+                            if !draining && !rx_flag_load(stop_flag) && !accept_armed && now_ms >= accept_resume_at_ms {
+                                accept_armed = rx_uring_push_accept_flush(mut ring, listen_raw, RX_UD_ACCEPT)
+                            }
+                            if !draining && !rx_flag_load(stop_flag) && metrics_listen_raw >= 0i32 && !metrics_accept_armed && now_ms >= metrics_accept_resume_at_ms {
+                                metrics_accept_armed = rx_uring_push_accept_flush(mut ring, metrics_listen_raw, RX_UD_METRICS_ACCEPT)
+                            }
+                            let tcids = clients.keys()
+                            for ci in 0u64..tcids.len() {
+                                let icid = tcids[ci]
+                                let close_now: bool = false
+                                if clients.index_of_opt(icid) is .Some(cidx) {
+                                    let auth_req_now = node.acl_is_auth_required()
+                                    clients.with_value_mut(cidx) { mut c =>
+                                        if !c.oom_closed
+                                            && idle_timeout_ms > 0u64
+                                            && !c.st.is_blocked
+                                            && c.st.pending_slots.is_empty()
+                                            && !node.pubsub.is_subscribed(icid)
+                                            && now_ms >= c.last_active_ms + idle_timeout_ms
+                                        {
+                                            c.st.closing = true
+                                            c.oom_closed = true
+                                            c.st.write_buf.clear()
                                         }
+                                        if !c.oom_closed && !c.send_inflight && !c.st.write_buf.is_empty() {
+                                            let _ = rx_mc_uring_kick_send(mut ring, mut c)
+                                        }
+                                        let read_cap = rx_effective_read_cap(auth_req_now, c.st.authed)
+                                        if !c.st.closing && !c.oom_closed && !now_backpressured && !c.recv_armed && c.read_buf.len() < read_cap && c.st.queued_cmds.len() < RX_CLUSTER_MAX_PENDING_CMDS {
+                                            c.recv_armed = rx_uring_push_recv_flush(mut ring, c.fd, RX_UD_RECV | icid)
+                                        }
+                                        let ready_close = (c.oom_closed
+                                            || (c.st.closing && (c.st.pending_slots.is_empty() || c.st.is_blocked) && c.st.write_buf.is_empty()))
+                                            && !c.send_inflight
+                                        if ready_close && !c.recv_armed {
+                                            close_now = true
+                                        } else if c.oom_closed || ready_close {
+                                            rx_uring_cancel_fd_ops_submit(mut ring, icid, c.recv_armed, c.send_inflight)
+                                        }
+                                    }
+                                }
+                                if close_now {
+                                    if clients.remove(icid) is .Some(c_raw) {
+                                        let c = move c_raw
+                                        let had_pending = !c.st.pending_slots.is_empty() || c.st.is_blocked
+                                        rx_mc_watch_clear(mut c.st, watch_active, watch_vers)
+                                        rx_close_fd(c.fd)
+                                        rx_mc_notify_disconnect(
+                                            core_id,
+                                            num_cores,
+                                            icid,
+                                            had_pending,
+                                            mut node,
+                                            mut blocked_waiters,
+                                            mut xblock_waiters,
+                                            mut extra_core_msgs,
+                                            xblock_active,
+                                            active_clients,
+                                        )
                                     }
                                 }
                             }
@@ -1136,6 +1212,10 @@ priv fn rx_run_mc_worker(
     let drain_deadline_ms: u64 = 0u64
     let drain_min_ms: u64 = 0u64
     let was_backpressured: bool = false
+    let accept_paused: bool = false
+    let accept_resume_at_ms: u64 = 0u64
+    let metrics_accept_paused: bool = false
+    let metrics_accept_resume_at_ms: u64 = 0u64
     let clients: Map<u64, RxMcPollConn> = Map.new()
     let metrics_conns: Map<u64, RxMetricsConn> = Map.new()
     let blocked_waiters: Map<u64, (u64, u64, u64)> = Map.new()
@@ -1197,7 +1277,7 @@ priv fn rx_run_mc_worker(
                 if !draining && !rx_flag_load(stop_flag) {
                     let cur_active = active_clients.with { a => a.load(std.sync.Ordering.Relaxed) }
                     let (pod_extra, cg_ws, cg_lim) = rx_pod_telemetry_collect_others(pod_tel, core_id)
-                    rx_metrics_poll_accept(
+                    if rx_metrics_poll_accept(
                         mut poll,
                         metrics_listen_raw,
                         mut metrics_conns,
@@ -1206,14 +1286,18 @@ priv fn rx_run_mc_worker(
                         boot_ms,
                         cur_active,
                         false,
-                        0u64,
+                        std.u64.MAX,
                         0u64,
                         0u64,
                         pod_extra,
                         cg_ws,
                         cg_lim,
                         now_ms,
-                    )
+                    ) {
+                        std.sys.Poll.deregister(mut poll, metrics_listen_raw) ?? ()
+                        metrics_accept_paused = true
+                        metrics_accept_resume_at_ms = now_ms + RX_ACCEPT_BACKOFF_MS
+                    }
                 }
             } else if (tok & RX_TOK_MASK) == RX_TOK_METRICS_CONN {
                 let mid = tok & RX_TOK_ID_MASK
@@ -1228,7 +1312,7 @@ priv fn rx_run_mc_worker(
                     boot_ms,
                     cur_active,
                     false,
-                    0u64,
+                    std.u64.MAX,
                     0u64,
                     0u64,
                     pod_extra,
@@ -1238,8 +1322,19 @@ priv fn rx_run_mc_worker(
                 )
             } else if tok == RX_TOK_CLIENT_LISTEN {
                 if !draining && !rx_flag_load(stop_flag) {
-                    loop {
-                        let .Some(cfd) = rx_accept_one(listen_raw) else { break }
+                    let accepted: u64 = 0u64
+                    while accepted < RX_MAX_ACCEPTS_PER_TICK {
+                        let cfd: i32 = match rx_accept_one(listen_raw) {
+                            .Accepted { fd } => fd,
+                            .WouldBlock => break,
+                            .Exhausted => {
+                                std.sys.Poll.deregister(mut poll, listen_raw) ?? ()
+                                accept_paused = true
+                                accept_resume_at_ms = now_ms + RX_ACCEPT_BACKOFF_MS
+                                break
+                            },
+                        }
+                        accepted += 1u64
                         if !rx_atomic_try_inc_clients(active_clients, maxclients) {
                             rx_reject_maxclients_fd(cfd)
                             continue
@@ -1467,7 +1562,7 @@ priv fn rx_run_mc_worker(
                 if alive {
                     let has_w = rx_mc_poll_pending_write(c) > 0u64 || c.tls_want_write
                     let read_cap = rx_effective_read_cap(node.acl_is_auth_required(), c.st.authed)
-                    let can_r = (!c.st.closing && !reads_paused && c.read_buf.len() < read_cap) || c.tls_want_read
+                    let can_r = (!c.st.closing && !reads_paused && c.read_buf.len() < read_cap && c.st.queued_cmds.len() < RX_CLUSTER_MAX_PENDING_CMDS) || c.tls_want_read
                     let cur_wm = c.watched_mask
                     let (ok, wm) = rx_sync_poll_watch(mut poll, cfd, RX_TOK_CLIENT | cid, cur_wm, can_r, has_w)
                     if ok {
@@ -1786,6 +1881,16 @@ priv fn rx_run_mc_worker(
                 node.on_tick(now_ms, mut vsr_effects, mut completed)
             }
             let auth_req_tick = node.acl_is_auth_required()
+            if !draining && !rx_flag_load(stop_flag) && accept_paused && now_ms >= accept_resume_at_ms {
+                if rx_watch_fd(mut poll, listen_raw, RX_TOK_CLIENT_LISTEN, std.sys.Interest.of(.Readable)) {
+                    accept_paused = false
+                }
+            }
+            if !draining && !rx_flag_load(stop_flag) && metrics_listen_raw >= 0i32 && metrics_accept_paused && now_ms >= metrics_accept_resume_at_ms {
+                if rx_watch_fd(mut poll, metrics_listen_raw, RX_TOK_METRICS_LISTEN, std.sys.Interest.of(.Readable)) {
+                    metrics_accept_paused = false
+                }
+            }
             let exp_xb = rx_mc_expire_xblock_waiters(mut xblock_waiters, now_ms, xblock_active)
             for xw in move exp_xb {
                 let (wcid, wseq, wbytes) = move xw
@@ -2130,7 +2235,7 @@ priv struct RxClusterClientConn {
     closing: bool
     in_multi: bool
     remote_watch: Option<RxRemoteWatch>
-    remote_watch_setup_seq: u64
+    remote_watch_pending_seqs: Vec<u64>
     remote_watch_setup_first: bool
     watch_gen: u16
     next_seq: u64
@@ -2160,7 +2265,7 @@ priv fn rx_cluster_client_new(fd: i32, conn_id: u64, now_ms: u64) -> RxClusterCl
         closing: false,
         in_multi: false,
         remote_watch: .None,
-        remote_watch_setup_seq: 0u64,
+        remote_watch_pending_seqs: [],
         remote_watch_setup_first: false,
         watch_gen: 0u16,
         next_seq: 1u64,
@@ -2280,16 +2385,29 @@ priv fn rx_cluster_release_remote_watch(
 /// Clears `remote_watch` if the very first `WATCH` failed while idle so retries work cleanly;
 /// otherwise latches `dirty = true` so any subsequent/pipelined `EXEC` aborts safely.
 priv fn rx_cluster_on_remote_watch_reply(mut c: RxClusterClientConn, seq: u64, reply_failed: bool) {
-    if c.remote_watch_setup_seq == 0u64 || c.remote_watch_setup_seq != seq {
+    let found_idx: Option<u64> = for i in 0u64..c.remote_watch_pending_seqs.len() {
+        if c.remote_watch_pending_seqs[i] == seq {
+            break .Some(i)
+        }
+    } else {
+        .None
+    }
+    let .Some(idx) = found_idx else {
         return
     }
-    let was_first = c.remote_watch_setup_first
-    c.remote_watch_setup_seq = 0u64
+    let next_seqs: Vec<u64> = Vec.with_capacity<u64>(c.remote_watch_pending_seqs.len())
+    for i in 0u64..c.remote_watch_pending_seqs.len() {
+        if i != idx {
+            next_seqs.push(c.remote_watch_pending_seqs[i])
+        }
+    }
+    c.remote_watch_pending_seqs = move next_seqs
+    let was_first_and_only = c.remote_watch_setup_first && c.remote_watch_pending_seqs.is_empty()
     c.remote_watch_setup_first = false
     if !reply_failed {
         return
     }
-    if was_first && !c.in_multi && c.pending_cmds.is_empty() {
+    if was_first_and_only && !c.in_multi && c.pending_cmds.is_empty() {
         c.remote_watch = .None
     } else if c.remote_watch is .Some(rw) {
         c.remote_watch = .Some(RxRemoteWatch {

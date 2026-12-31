@@ -13,7 +13,70 @@ pub const MAX_RESP_ARRAY_LEN: u64 = 65_536u64
 pub const MAX_RESP_DEPTH: u64 = 16u64
 
 /// Default TCP/TLS RESP2 operation timeout in milliseconds when caller passes `0`.
-priv const RESP_DEFAULT_TIMEOUT_MS: u64 = 5_000u64
+pub const RESP_DEFAULT_TIMEOUT_MS: u64 = 5_000u64
+
+/// Dedicated long timeout (5 minutes) for `BGSAVE` / `BGSAVE S3` / `SAVE` snapshot uploads.
+pub const RESP_BGSAVE_TIMEOUT_MS: u64 = 300_000u64
+
+/// Returns the bounded TCP `connect()` timeout in milliseconds (`<= RESP_DEFAULT_TIMEOUT_MS`),
+/// ensuring long-running commands like 300s `BGSAVE`/`BGSAVE S3` fail fast on unreachable pods.
+pub fn resp_connect_timeout_ms(timeout_ms: u64) -> u64 {
+    let eff_ms = if timeout_ms == 0u64 { RESP_DEFAULT_TIMEOUT_MS } else { timeout_ms }
+    if eff_ms > RESP_DEFAULT_TIMEOUT_MS {
+        RESP_DEFAULT_TIMEOUT_MS
+    } else {
+        eff_ms
+    }
+}
+
+/// Returns the effective timeout in milliseconds for `BGSAVE`/`BGSAVE S3` (`>= 300_000 ms`).
+pub fn resp_bgsave_effective_timeout_ms(base_timeout_ms: u64) -> u64 {
+    if base_timeout_ms > RESP_BGSAVE_TIMEOUT_MS {
+        base_timeout_ms
+    } else {
+        RESP_BGSAVE_TIMEOUT_MS
+    }
+}
+
+/// Encodes either 1-arg `AUTH <password>` (when `username` is empty) or 2-arg `AUTH <user> <password>`
+/// (for ACL-authenticated users).
+pub fn resp_encode_auth_command(username: str, password: str) -> Vec<u8> {
+    if username.is_empty() {
+        let auth_args: [str; 2] = ["AUTH", password.clone()]
+        resp_encode_command(auth_args)
+    } else {
+        let auth_args: [str; 3] = ["AUTH", username.clone(), password.clone()]
+        resp_encode_command(auth_args)
+    }
+}
+
+priv fn resp_ascii_lower(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+/// Returns `true` iff a RESP error string indicates `-ERR unknown command` (case-insensitive),
+/// used to narrow `BGSAVE` -> `SAVE` fallback so genuine disk/in-progress/auth errors fail closed.
+pub fn resp_is_unknown_command_error(msg: str) -> bool {
+    let hay = std.bytes.of_str(msg)
+    let needle = b"unknown command"
+    if hay.len() < needle.len() {
+        return false
+    }
+    let last_start = hay.len() - needle.len()
+    for i in 0u64..(last_start + 1u64) {
+        let matched = for j in 0u64..needle.len() {
+            if resp_ascii_lower(hay[i + j]) != needle[j] {
+                break false
+            }
+        } else {
+            true
+        }
+        if matched {
+            return true
+        }
+    }
+    false
+}
 
 /// Read chunk size for non-blocking socket / TLS reads.
 priv const RESP_IO_CHUNK_BYTES: u64 = 16_384u64
@@ -479,11 +542,13 @@ pub fn cluster_pod_endpoint(
     tls_ca_path: Option<str>,
     tls_cert_path: Option<str>,
     tls_key_path: Option<str>,
+    username: str = "",
 ) -> SolenEndpoint {
     let fqdn = cluster_pod_fqdn(cluster, ordinal)
     SolenEndpoint {
         host: fqdn.clone(),
         port: cluster.spec.clientPort,
+        username: username.clone(),
         password: password.clone(),
         tls_ca_path: tls_ca_path.clone(),
         tls_cert_path: tls_cert_path.clone(),
@@ -746,9 +811,10 @@ priv fn resp_exec_command(
     let eff_ms = if timeout_ms == 0u64 { RESP_DEFAULT_TIMEOUT_MS } else { timeout_ms }
     let deadline_ns = std.sys.Clock.now() + eff_ms * 1_000_000u64
     let addr = resp_resolve_socket_addr(ep.host, ep.port)?
+    let connect_ms = resp_connect_timeout_ms(eff_ms)
     let connect_ts = std.os.Timespec {
-        sec: (eff_ms / 1_000u64).to_i64(),
-        nsec: ((eff_ms % 1_000u64) * 1_000_000u64).to_i64(),
+        sec: (connect_ms / 1_000u64).to_i64(),
+        nsec: ((connect_ms % 1_000u64) * 1_000_000u64).to_i64(),
     }
     let fd = try {
         std.sys.Net.connect(addr, .Some(connect_ts))?
@@ -815,8 +881,7 @@ priv fn resp_exec_command(
         let outcome = try {
             resp_tls_handshake_loop(mut tls_conn, raw_fd, mut poller, deadline_ns)?
             if !ep.password.is_empty() {
-                let auth_args: [str; 2] = ["AUTH", ep.password.clone()]
-                let auth_wire = resp_encode_command(auth_args)
+                let auth_wire = resp_encode_auth_command(ep.username, ep.password)
                 resp_tls_write_all(mut tls_conn, raw_fd, mut poller, auth_wire.view_of(), deadline_ns)?
                 let auth_rep = resp_tls_read_value(mut tls_conn, raw_fd, mut poller, mut rx, mut parse_off, deadline_ns)?
                 resp_check_auth_reply(auth_rep)?
@@ -836,8 +901,7 @@ priv fn resp_exec_command(
     } else {
         let outcome = try {
             if !ep.password.is_empty() {
-                let auth_args: [str; 2] = ["AUTH", ep.password.clone()]
-                let auth_wire = resp_encode_command(auth_args)
+                let auth_wire = resp_encode_auth_command(ep.username, ep.password)
                 resp_tcp_write_all(fd, raw_fd, mut poller, move auth_wire, deadline_ns)?
                 let auth_rep = resp_tcp_read_value(fd, raw_fd, mut poller, mut rx, mut parse_off, deadline_ns)?
                 resp_check_auth_reply(auth_rep)?
@@ -975,19 +1039,24 @@ pub layer SolenAdmin.Live(timeout_ms: u64): SolenAdmin needs { OpenSslTls, std.s
     }
 
     fn bgsave(ep: SolenEndpoint) -> str fails { AdminError } {
+        let bgsave_timeout_ms = resp_bgsave_effective_timeout_ms(timeout_ms)
         let cmd: [str; 1] = ["BGSAVE"]
-        let rep = resp_exec_command(ep, cmd, timeout_ms)?
+        let rep = resp_exec_command(ep, cmd, bgsave_timeout_ms)?
         match rep {
             .Simple(s) => s,
             .Bulk(.Some(bs)) => std.text.from_utf8_lossy(bs.view_of()),
-            .Error(_) => {
-                let fallback_cmd: [str; 1] = ["SAVE"]
-                let save_rep = resp_exec_command(ep, fallback_cmd, timeout_ms)?
-                match save_rep {
-                    .Simple(s) => s,
-                    .Bulk(.Some(bs)) => std.text.from_utf8_lossy(bs.view_of()),
-                    .Error(msg) => fail AdminError { message: msg },
-                    _ => fail AdminError { message: "unexpected reply from SAVE fallback" },
+            .Error(msg) => {
+                if resp_is_unknown_command_error(msg) {
+                    let fallback_cmd: [str; 1] = ["SAVE"]
+                    let save_rep = resp_exec_command(ep, fallback_cmd, bgsave_timeout_ms)?
+                    match save_rep {
+                        .Simple(s) => s,
+                        .Bulk(.Some(bs)) => std.text.from_utf8_lossy(bs.view_of()),
+                        .Error(save_msg) => fail AdminError { message: save_msg },
+                        _ => fail AdminError { message: "unexpected reply from SAVE fallback" },
+                    }
+                } else {
+                    fail AdminError { message: msg }
                 }
             },
             _ => fail AdminError { message: "unexpected reply from BGSAVE" },
@@ -995,13 +1064,14 @@ pub layer SolenAdmin.Live(timeout_ms: u64): SolenAdmin needs { OpenSslTls, std.s
     }
 
     fn bgsave_s3(ep: SolenEndpoint, target_uri: str) -> str fails { AdminError } {
+        let bgsave_timeout_ms = resp_bgsave_effective_timeout_ms(timeout_ms)
         let trimmed = target_uri.trim()
         let rep = if trimmed.is_empty() {
             let cmd: [str; 2] = ["BGSAVE", "S3"]
-            resp_exec_command(ep, cmd, timeout_ms)?
+            resp_exec_command(ep, cmd, bgsave_timeout_ms)?
         } else {
             let cmd: [str; 3] = ["BGSAVE", "S3", trimmed]
-            resp_exec_command(ep, cmd, timeout_ms)?
+            resp_exec_command(ep, cmd, bgsave_timeout_ms)?
         }
         match rep {
             .Simple(s) => s,

@@ -38,7 +38,7 @@
 |---|---|---|
 | 🛡️ | **Disruption-Resistant HA** | Active-active **Multi-VSR+** across 12 groups — survives pod `SIGKILL` and live `3 ↔ 5+` scaling with measured sub-300 ms failover pauses, **0 lost acked writes**, &amp; **0 stale reads** |
 | ☸️ | **Kubernetes-Native** | 1.5 MB native Blood [`solen-operator`](operator/) — HPA/KEDA `/scale`, quorum-safe upgrades, zero-restart TLS/ACL reload, online PVC auto-expand |
-| ⚡ | **Blazing Fast** | **#1 or tied #1 on 53 / 56 commands** standalone 4c (**5.88M PING · 5.86M PUBLISH · 4.94M GET · 4.12M SET**) &amp; **21 / 21 unbeaten** on 1 core |
+| ⚡ | **Blazing Fast** | **#1 or tied #1 on 53 / 56 commands** standalone 4c (**5.88M PING · 5.86M PUBLISH · 4.94M GET · 4.12M SET**) &amp; **21 / 21 unbeaten** on 1 core (`c654733`) |
 | 🧰 | **Batteries Included** | Atomic compound ops, per-member TTL (`HEXPIRE`/`SEXPIRE`/`ZEXPIRE`), cross-slot `MGET`/`MSET`/`DEL`, JSON, Bloom, Cuckoo, HNSW Vectors, Geo, Lua — **zero C-module CVEs** |
 | 💾 | **Disaster-Proof Storage** | CRC32C disk WAL, `.solen-ballast` ENOSPC guard, disk-stall watchdog, corrupt-WAL quarantine, & 5-layer fenced S3 cold-start auto-recovery |
 
@@ -249,7 +249,7 @@ python3 scripts/bench_all_cmds.py --solen-bin ./target/solen --server-cpus 2-5 -
 <details>
 <summary>⚖️ <strong>1-Core Standalone vs. 4-Core Standalone vs. 10-Topology Cluster / HA Matrix</strong> (apples-to-apples, 3× repeats)</summary>
 
-**Single-Core Standalone (1 pinned CPU, zero multi-core advantage, `-P 16`):** Solen is **21 / 21 unbeaten** (`18` clear wins, `3` ties within ±0.4%, `0` losses) — e.g. `GET 1.71M` (+19%), `HGET 1.98M` (+42%), `LRANGE (10) 1.83M` (+71%), `LRANGE (100) 341K` (+14%), `HGETALL (10f) 646K` (tied #1), `LPUSH 1.41M` (+84%), `ZRANGE (10) 1.87M` (+89%).
+**Single-Core Standalone (1 pinned CPU, zero multi-core advantage, `-P 16`, measured on `c654733`):** Solen is **21 / 21 unbeaten** (`18` clear wins, `3` ties within ±0.4%, `0` losses) — e.g. `GET 1.71M` (+19%), `HGET 1.98M` (+42%), `LRANGE (10) 1.83M` (+71%), `LRANGE (100) 341K` (+14%), `HGETALL (10f) 646K` (tied #1), `LPUSH 1.41M` (+84%), `ZRANGE (10) 1.87M` (+89%).
 
 **12-Tag Core 6 Standalone (`1c` vs. `4c`, `-P 16`):**
 

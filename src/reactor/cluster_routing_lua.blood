@@ -481,6 +481,7 @@ priv fn rx_cluster_exec_tx_req(
     peer_node_id: u16,
     gid: u16,
     watch_vcid: u64,
+    acl_user: str,
     queue: Vec<RespCommand>,
     now_ms: u64,
     mut vsr_effects: Vec<vsr.Effect>,
@@ -560,6 +561,10 @@ priv fn rx_cluster_exec_tx_req(
             }
         }
         let _ = st.node.take_multi_for_proxy_exec(watch_vcid)
+        let has_acl_u = !acl_user.is_empty() && acl_user != "default"
+        if has_acl_u {
+            eng_set_client_user(mut st.node, watch_vcid, acl_user.clone(), now_ms)
+        }
         let scratch = std.bytes.Bytes.with_capacity(64u64)
         let _ = st.node.exec_command(
             watch_vcid,
@@ -585,6 +590,8 @@ priv fn rx_cluster_exec_tx_req(
         if !(outc is .PendingReplication { .. }) && !(outc is .Blocked) {
             st.node.on_client_disconnect(watch_vcid)
             st.node.on_client_disconnect_state(watch_vcid)
+        } else if has_acl_u {
+            let _ = st.node.client_meta.remove(watch_vcid)
         }
         match outc {
             .PendingReplication { group_id, .. } => {
@@ -660,7 +667,26 @@ priv fn rx_cluster_exec_tx_req(
         )
         return
     }
+    if rx_cluster_acl_needs_proxy_user(st, acl_user) && !rx_cluster_bus_is_authenticated(st) && rx_cmds_contain_lua(queue.view_of()) {
+        rx_send_proxy_unwatch(
+            mut st,
+            mut poll,
+            RxRemoteWatch { peer_node_id, gid, vcid: watch_vcid, dirty: false },
+            now_ms,
+        )
+        rx_cluster_deliver_waiter_reply(
+            mut st,
+            reply_core,
+            conn_id,
+            seq,
+            0u64,
+            rx_vec_copy(b"-NOPERM cannot proxy Lua inside MULTI without authenticated cluster bus\r\n"),
+            mut dirty_clients,
+        )
+        return
+    }
     let raw_buf = std.bytes.Bytes.with_capacity(160u64)
+    rx_encode_proxy_pauth_if_needed(st, acl_user, mut raw_buf)
     encode_resp_command_raw(
         RespCommand {
             args: [
@@ -730,11 +756,13 @@ priv fn rx_cluster_exec_for_slot(
     part_idx: u64,
     resp3: bool,
     force_proxy: bool,
+    acl_user: str,
     cmd: RespCommand,
     now_ms: u64,
     mut vsr_effects: Vec<vsr.Effect>,
     mut dirty_clients: Vec<u64>,
 ) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Stdio, OpenSslTls } {
+    rx_sync_cross_acl_user(mut st.node, conn_id, acl_user, now_ms)
     if !cmd.args.is_empty() {
         let op = cmd.args[0u64].view_of()
         if rx_wal_client_check_io_err(mut st.wal_client, mut st.wal_io_failed) {
@@ -849,8 +877,15 @@ priv fn rx_cluster_exec_for_slot(
                 },
             }
         }
-        if st.core_id == 0u64 && rx_cluster_is_multigroup_lua(st.node, cmd) {
-            st.pending_multislot_lua.push((reply_core, conn_id, seq, part_idx, resp3, cmd.clone()))
+        let eff_acl: str = if rx_is_proxy_conn_id(conn_id) {
+            acl_user.clone()
+        } else if acl_user.is_empty() {
+            "default"
+        } else {
+            acl_user.clone()
+        }
+        if st.core_id == 0u64 && (rx_cluster_is_multigroup_lua(st.node, cmd) || rx_cluster_lua_needs_local_acl_exec(st, cmd, eff_acl)) {
+            st.pending_multislot_lua.push((reply_core, conn_id, seq, part_idx, resp3, move eff_acl, cmd.clone()))
             return
         }
         if rx_cluster_unprotected_bus_blocks_auth(st, cmd) {
@@ -1009,15 +1044,20 @@ priv fn rx_cluster_exec_for_slot(
             }
         }
         if cmd_eq_ascii(op, "FLUSHDB") || cmd_eq_ascii(op, "FLUSHALL") {
-            let conn_pids: Vec<u16> = []
-            let all_pids = st.peers.keys()
-            for pi in 0u64..all_pids.len() {
-                let pid = all_pids[pi]
-                if st.peers.get_view(pid) is .Some(pv) {
-                    if pv.state == RxPeerState.Connected {
-                        conn_pids.push(pid)
-                    }
-                }
+            let conn_pids: Vec<u16> = match rx_cluster_collect_flush_peers(st) {
+                .Ok(pids) => move pids,
+                .Err(err_rep) => {
+                    rx_cluster_deliver_waiter_reply(
+                        mut st,
+                        reply_core,
+                        conn_id,
+                        seq,
+                        part_idx,
+                        move err_rep,
+                        mut dirty_clients,
+                    )
+                    return
+                },
             }
             let cf_id = RX_CROSS_FANOUT_CONN_BIT | st.next_cross_fanout_id
             st.next_cross_fanout_id += 1u64
@@ -1086,8 +1126,9 @@ priv fn rx_cluster_exec_for_slot(
 
     let is_write = !cmd.args.is_empty() && st.node.is_write_command(cmd)
     let use_real_cid = !cmd.args.is_empty()
+        && !st.local_vsr_waiters.contains(conn_id)
         && (rx_needs_real_cid(cmd.args[0u64].view_of())
-            || (st.node.tracking.enabled && (!is_write || !st.local_vsr_waiters.contains(conn_id))))
+            || (st.node.tracking.enabled && !is_write))
     let exec_cid: u64 = if use_real_cid {
         conn_id
     } else {
@@ -1095,8 +1136,16 @@ priv fn rx_cluster_exec_for_slot(
         st.next_wait_id += 1u64
         wid
     }
+    let temp_acl_cid = exec_cid != conn_id && !acl_user.is_empty() && acl_user != "default"
+    if temp_acl_cid {
+        eng_set_client_user(mut st.node, exec_cid, acl_user.clone(), now_ms)
+    }
     let tmp_reply = std.bytes.Bytes.with_capacity(256u64)
     let outc = st.node.exec_command(exec_cid, resp3, cmd, now_ms, mut tmp_reply, mut vsr_effects)
+    if temp_acl_cid {
+        let _ = st.node.client_meta.remove(exec_cid)
+        st.node.on_client_disconnect_state(exec_cid)
+    }
     match outc {
         .Replied | .SwitchProtocol { .. } => {
             rx_cluster_deliver_waiter_reply(
@@ -1141,10 +1190,23 @@ priv fn rx_cluster_exec_for_slot(
             })
         },
         .ProxyTo { node_id, slot: _ } => {
+            if rx_cluster_acl_needs_proxy_user(st, acl_user) && !rx_cluster_bus_is_authenticated(st) && rx_cmd_is_lua(cmd) {
+                rx_cluster_deliver_waiter_reply(
+                    mut st,
+                    reply_core,
+                    conn_id,
+                    seq,
+                    part_idx,
+                    rx_vec_copy(b"-NOPERM cannot proxy Lua inside MULTI without authenticated cluster bus\r\n"),
+                    mut dirty_clients,
+                )
+                return
+            }
             if st.node.tracking.enabled && !is_write && cmd.args.len() >= 2u64 {
                 st.node.tracking.on_key_read(cmd.args[1u64].view_of(), conn_id, mut st.node.out_pushes)
             }
             let raw_buf = std.bytes.Bytes.new()
+            rx_encode_proxy_pauth_if_needed(st, acl_user, mut raw_buf)
             encode_resp_command_raw(cmd, mut raw_buf)
             let req_id = st.next_proxy_req_id
             st.next_proxy_req_id += 1u64
@@ -1401,7 +1463,7 @@ priv fn rx_cluster_is_multigroup_lua(node: SolenNode, cmd: RespCommand) -> bool 
         return false
     }
     let nk = nk_i.to_u64()
-    if cmd.args.len() < 3u64 + nk {
+    if cmd.args.len() < 3u64 || nk > cmd.args.len() - 3u64 {
         return false
     }
     let g0 = node.placement.group_for_slot(vsr.redis_hash_slot(cmd.args[3u64].view_of()))
@@ -1414,13 +1476,18 @@ priv fn rx_cluster_is_multigroup_lua(node: SolenNode, cmd: RespCommand) -> bool 
 }
 
 /// Executes one RESP command synchronously against remote cluster peer `target_node_id`'s client
-/// listener with a bounded 2-second deadline (used by multi-shard cluster Lua fallback).
+/// listener bounded by `budget_deadline_ns` (used by multi-shard cluster Lua fallback).
 priv fn rx_cluster_sync_remote_exec(
     mut st: RxClusterState,
     target_node_id: u16,
     cmd: RespCommand,
     now_ms: u64,
+    budget_deadline_ns: u64,
 ) -> Vec<u8> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let start_ns = std.sys.Clock.now()
+    if start_ns >= budget_deadline_ns {
+        return rx_vec_copy(b"-TRYAGAIN multi-shard Lua exceeded 200ms time budget\r\n")
+    }
     let spec_opt: Option<PeerSpec> = for i in 0u64..st.node.placement.nodes.len() {
         if st.node.placement.nodes[i].spec.node_id == target_node_id {
             break .Some(st.node.placement.nodes[i].spec.clone())
@@ -1443,7 +1510,15 @@ priv fn rx_cluster_sync_remote_exec(
     ) else {
         return rx_vec_copy(b"-TRYAGAIN resolving remote primary for multi-shard Lua\r\n")
     }
-    let conn_ts = std.os.Timespec { sec: 2i64, nsec: 0i64 }
+    let conn_now_ns = std.sys.Clock.now()
+    if conn_now_ns >= budget_deadline_ns {
+        return rx_vec_copy(b"-TRYAGAIN multi-shard Lua exceeded 200ms time budget\r\n")
+    }
+    let conn_rem_ns = budget_deadline_ns - conn_now_ns
+    let conn_ts = std.os.Timespec {
+        sec: (conn_rem_ns / 1_000_000_000u64).to_i64(),
+        nsec: (conn_rem_ns % 1_000_000_000u64).to_i64(),
+    }
     let fd = try {
         std.sys.Net.connect(addr, .Some(conn_ts))?
     } catch {
@@ -1471,17 +1546,18 @@ priv fn rx_cluster_sync_remote_exec(
     }
     let tx = std.bytes.Bytes.with_capacity(128u64)
     let skip_auth: bool = false
-    if !st.node.config.requirepass.is_empty() {
+    let auth_pass: str = st.node.auth.requirepass
+    if !auth_pass.is_empty() {
         skip_auth = true
         let auth_cmd = RespCommand {
-            args: [rx_vec_copy(b"AUTH"), std.bytes.of_str(st.node.config.requirepass)],
+            args: [rx_vec_copy(b"AUTH"), std.bytes.of_str(auth_pass)],
         }
         encode_resp_command_raw(auth_cmd, mut tx)
     }
     encode_resp_command_raw(cmd, mut tx)
     let tx_off: u64 = 0u64
     let rx = std.bytes.Bytes.with_capacity(256u64)
-    let deadline_ns = std.sys.Clock.now() + 2_000_000_000u64
+    let deadline_ns = budget_deadline_ns
     let watched: u8 = RX_WATCH_NONE
     let evs: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(4u64)
 
@@ -1579,7 +1655,7 @@ priv fn rx_cluster_lua_exec_local_primary(
         let _ = eng_exec_read_on_store(mut st.node.stores[gidx], sub_cmd, now_ms, false, mut sub_reply)
         return std.bytes.Bytes.into_vec(move sub_reply)
     }
-    if eng_ext_is_readonly_cmd(name) {
+    if eng_ext_is_readonly_cmd(name) && !eng_georadius_is_write(sub_cmd) && !rx_sort_has_store_opt(sub_cmd) {
         let dummy_fx: Vec<vsr.Effect> = []
         let _ = eng_exec_single(mut st.node, conn_id, false, sub_cmd, now_ms, mut sub_reply, mut dummy_fx)
         return std.bytes.Bytes.into_vec(move sub_reply)
@@ -1626,29 +1702,61 @@ priv fn rx_cluster_exec_multislot_lua_routed(
     seq: u64,
     part_idx: u64,
     resp3: bool,
+    acl_user_opt: Option<str>,
     cmd: RespCommand,
     now_ms: u64,
     mut vsr_effects: Vec<vsr.Effect>,
     remote_core_exec: (u64, RespCommand) -> Vec<u8>,
 ) -> Option<Vec<u8>> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let op = cmd.args[0u64].view_of()
+    let is_fcall = cmd_eq_ascii(op, "FCALL") || cmd_eq_ascii(op, "FCALL_RO")
     let is_sha = cmd_eq_ascii(op, "EVALSHA") || cmd_eq_ascii(op, "EVALSHA_RO")
-    let read_only = cmd_eq_ascii(op, "EVAL_RO") || cmd_eq_ascii(op, "EVALSHA_RO")
+    let read_only = cmd_eq_ascii(op, "EVAL_RO") || cmd_eq_ascii(op, "EVALSHA_RO") || cmd_eq_ascii(op, "FCALL_RO")
     let .Ok(nk_i) = try parse_i64_bytes(cmd.args[2u64].view_of()) else {
         return .Some(rx_vec_copy(b"-ERR value is not an integer or out of range\r\n"))
     }
+    if nk_i < 0i64 {
+        return .Some(rx_vec_copy(b"-ERR Number of keys can't be negative\r\n"))
+    }
     let numkeys = nk_i.to_u64()
+    if cmd.args.len() < 3u64 || numkeys > cmd.args.len() - 3u64 {
+        return .Some(rx_vec_copy(b"-ERR Number of keys can't be greater than number of args\r\n"))
+    }
     let keys: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(numkeys)
     for i in 0u64..numkeys {
         keys.push(cmd.args[3u64 + i].clone())
     }
     let argc_rem = cmd.args.len() - (3u64 + numkeys)
-    let argv: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(argc_rem)
+    let argv: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(argc_rem + if is_fcall { 1u64 } else { 0u64 })
+    if is_fcall {
+        argv.push(cmd.args[1u64].clone())
+    }
     for i in (3u64 + numkeys)..cmd.args.len() {
         argv.push(cmd.args[i].clone())
     }
 
-    let base_prog: LuaProgram = if is_sha {
+    let base_prog: LuaProgram = if is_fcall {
+        let func_name = ext_bytes_to_str_lossy(cmd.args[1u64].view_of())
+        let (lib_name, fn_no_writes): (str, bool) = match st.node.func_index.get_view(func_name) {
+            .Some(entry) => (entry.0.clone(), entry.1),
+            .None => return .Some(rx_vec_copy(b"-ERR Function not found\r\n")),
+        }
+        if fn_no_writes {
+            read_only = true
+        }
+        let lib_code: Vec<u8> = match st.node.functions.get_view(lib_name) {
+            .Some(c) => std.slice.to_vec(c.view_of()),
+            .None => return .Some(rx_vec_copy(b"-ERR Function not found\r\n")),
+        }
+        match rx_compile_fcall_wrapper(lib_code.view_of()) {
+            .Ok(p) => move p,
+            .Err(msg) => {
+                let eb = std.bytes.Bytes.new()
+                resp_write_error(mut eb, eng_sanitize_resp_line(msg))
+                return .Some(std.bytes.Bytes.into_vec(move eb))
+            },
+        }
+    } else if is_sha {
         let sha_str = ext_bytes_to_str_lossy(cmd.args[1u64].view_of())
         match st.node.scripts.get_program(sha_str) {
             .Some(p) => move p,
@@ -1669,9 +1777,21 @@ priv fn rx_cluster_exec_multislot_lua_routed(
     let mutated_gids: Vec<u16> = []
     let cached_replies: Vec<Vec<u8>> = []
     let remote_hops: u64 = 0u64
+    let budget_deadline_ns = std.sys.Clock.now() + 200_000_000u64
+    let (lua_user, proxy_acl_enforced): (str, bool) = match acl_user_opt {
+        .Some(u) => (if u.is_empty() { "default" } else { u.clone() }, true),
+        .None => (eng_get_client_user(st.node, conn_id), false),
+    }
+    let enforce_lua_acl = (!rx_is_proxy_conn_id(conn_id) || proxy_acl_enforced)
+        && (st.node.acl_epoch() > 1u64 || st.node.acl_is_auth_required() || lua_user != "default")
     let final_reply = std.bytes.Bytes.new()
 
     loop {
+        if std.sys.Clock.now() >= budget_deadline_ns {
+            final_reply.clear()
+            resp_write_error(mut final_reply, "TRYAGAIN multi-shard Lua exceeded 200ms time budget")
+            break
+        }
         let call_idx: u64 = 0u64
         let need_remote: Option<(u16, u16, RespCommand)> = .None
         let prog_pass = base_prog.clone()
@@ -1682,6 +1802,11 @@ priv fn rx_cluster_exec_multislot_lua_routed(
                 hit
             } else if need_remote.is_some() {
                 rx_vec_copy(b"-ERR __SOLEN_YIELD_REMOTE__\r\n")
+            } else if std.sys.Clock.now() >= budget_deadline_ns {
+                let r = rx_vec_copy(b"-TRYAGAIN multi-shard Lua exceeded 200ms time budget\r\n")
+                cached_replies.push(r.clone())
+                call_idx += 1u64
+                r
             } else if sub_cmd.args.is_empty() {
                 let r = rx_vec_copy(b"-ERR Please specify at least one argument for this redis lib call\r\n")
                 cached_replies.push(r.clone())
@@ -1689,13 +1814,33 @@ priv fn rx_cluster_exec_multislot_lua_routed(
                 r
             } else {
                 let name = sub_cmd.args[0u64].view_of()
-                if ext_is_lua_disallowed_cmd(name) {
+                let acl_err: Option<str> = if enforce_lua_acl {
+                    match rx_acl_can_exec_cmd(st.node, lua_user, sub_cmd) {
+                        .Ok(_) => .None,
+                        .Err(em) => .Some(em),
+                    }
+                } else {
+                    .None
+                }
+                if ext_is_lua_disallowed_cmd(name)
+                    || cmd_eq_ascii(name, "FUNCTION")
+                    || cmd_eq_ascii(name, "FCALL")
+                    || cmd_eq_ascii(name, "FCALL_RO")
+                    || cmd_eq_ascii(name, "RDBLOAD")
+                {
                     let r = rx_vec_copy(b"-ERR This Redis command is not allowed from script\r\n")
                     cached_replies.push(r.clone())
                     call_idx += 1u64
                     r
-                } else if read_only && !eng_ext_is_readonly_cmd(name) {
+                } else if read_only && (!eng_ext_is_readonly_cmd(name) || eng_georadius_is_write(sub_cmd) || rx_sort_has_store_opt(sub_cmd)) {
                     let r = rx_vec_copy(b"-ERR Write commands are not allowed from read-only scripts.\r\n")
+                    cached_replies.push(r.clone())
+                    call_idx += 1u64
+                    r
+                } else if acl_err is .Some(em) {
+                    let eb = std.bytes.Bytes.new()
+                    resp_write_error(mut eb, em)
+                    let r = std.bytes.Bytes.into_vec(move eb)
                     cached_replies.push(r.clone())
                     call_idx += 1u64
                     r
@@ -1787,6 +1932,11 @@ priv fn rx_cluster_exec_multislot_lua_routed(
 
         if move need_remote is .Some(rem_triple) {
             let (rem_gid, prim_nid, rcmd) = move rem_triple
+            if std.sys.Clock.now() >= budget_deadline_ns {
+                final_reply.clear()
+                resp_write_error(mut final_reply, "TRYAGAIN multi-shard Lua exceeded 200ms time budget")
+                break
+            }
             if remote_hops >= 64u64 {
                 final_reply.clear()
                 resp_write_error(mut final_reply, "ERR multi-shard Lua exceeded max remote calls (64)")
@@ -1794,9 +1944,12 @@ priv fn rx_cluster_exec_multislot_lua_routed(
             }
             remote_hops += 1u64
             let target_nid = prim_nid
-            let remote_rep = rx_cluster_sync_remote_exec(mut st, target_nid, rcmd, now_ms)
+            let remote_rep = rx_cluster_sync_remote_exec(mut st, target_nid, rcmd, now_ms, budget_deadline_ns)
             let retry_local = false
             for _redir in 0u64..2u64 {
+                if std.sys.Clock.now() >= budget_deadline_ns {
+                    break
+                }
                 if rx_resolve_moved_node_id(st.node.placement, remote_rep.view_of()) is .Some(redir_nid) {
                     let rg = rem_gid.to_u64()
                     if !st.node.owns_group(rg) && rg < st.node.placement.groups.len() {
@@ -1810,7 +1963,7 @@ priv fn rx_cluster_exec_multislot_lua_routed(
                     }
                     if redir_nid != target_nid {
                         target_nid = redir_nid
-                        remote_rep = rx_cluster_sync_remote_exec(mut st, target_nid, rcmd, now_ms)
+                        remote_rep = rx_cluster_sync_remote_exec(mut st, target_nid, rcmd, now_ms, budget_deadline_ns)
                         continue
                     }
                 }
@@ -2060,6 +2213,7 @@ priv fn rx_cluster_try_cross_group_multikey(
                 resp3: r3,
                 cmd: move sub_cmd,
                 force_proxy: true,
+                acl_user: c.authed_user.clone(),
             })
             continue
         }

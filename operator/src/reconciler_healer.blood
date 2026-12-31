@@ -47,9 +47,16 @@ pub fn healer_effective_grace_sec(grace_sec: u64, stuck_reason: str) -> u64 {
 
 /// Computes the minimum number of Ready replicas required to guarantee quorum across every
 /// Multi-VSR+ group before the healer or storage reconciler may disrupt a pod.
-pub fn healer_quorum_floor(cluster: SolenCluster) -> u32 {
+/// Uses `max(cluster.spec.replicas, sts_replicas)` so scale-down never drops the quorum floor
+/// prematurely while departing pods are still active members of the StatefulSet.
+pub fn healer_quorum_floor(cluster: SolenCluster, sts_replicas: u32 = 0u32) -> u32 {
     let rf = if cluster.spec.replicationFactor == 0u32 { 1u32 } else { cluster.spec.replicationFactor }
-    let replicas = if cluster.spec.replicas < rf { rf } else { cluster.spec.replicas }
+    let eff_replicas = if sts_replicas > cluster.spec.replicas {
+        sts_replicas
+    } else {
+        cluster.spec.replicas
+    }
+    let replicas = if eff_replicas < rf { rf } else { eff_replicas }
     let rf_quorum = rf / 2u32 + 1u32
     let max_faults = (rf - 1u32) / 2u32
     let cluster_floor = if replicas > max_faults { replicas - max_faults } else { rf_quorum }
@@ -156,9 +163,10 @@ priv fn healer_pod_endpoint(
     tls_ca: Option<str>,
     tls_cert: Option<str>,
     tls_key: Option<str>,
+    username: str = "",
 ) -> Option<SolenEndpoint> {
     if pod_ordinal(pod.metadata.name, cluster.metadata.name) is .Some(ord) {
-        return .Some(cluster_pod_endpoint(cluster, ord, password, tls_ca, tls_cert, tls_key))
+        return .Some(cluster_pod_endpoint(cluster, ord, password, tls_ca, tls_cert, tls_key, username))
     }
     .None
 }
@@ -173,6 +181,8 @@ pub fn HealerTracker.reconcile_health(
     tls_ca: Option<str>,
     tls_cert: Option<str>,
     tls_key: Option<str>,
+    sts_replicas: u32 = 0u32,
+    username: str = "",
 ) -> Vec<HealOutcome> needs { K8sApi, SolenAdmin } {
     let ns = cluster.metadata.r#namespace
     let cname = cluster.metadata.name
@@ -221,7 +231,7 @@ pub fn HealerTracker.reconcile_health(
     }
 
     let rf = if cluster.spec.replicationFactor == 0u32 { 1u32 } else { cluster.spec.replicationFactor }
-    let quorum_floor = healer_quorum_floor(cluster)
+    let quorum_floor = healer_quorum_floor(cluster, sts_replicas)
     let total_ready: u32 = 0u32
     for i in 0u64..pods.len() {
         let p = pods[i]
@@ -245,7 +255,7 @@ pub fn HealerTracker.reconcile_health(
             let _ = tracker.first_not_ready_ms.remove(pname)
             healer_clear_pod_warnings(mut tracker, pname)
             if !tracker.drained_pods.contains(pname) {
-                if healer_pod_endpoint(cluster, pod, password, tls_ca, tls_cert, tls_key) is .Some(ep) {
+                if healer_pod_endpoint(cluster, pod, password, tls_ca, tls_cert, tls_key, username) is .Some(ep) {
                     match try SolenAdmin.cluster_drain(ep) {
                         .Ok(_) => {},
                         .Err(AdminError { .. }) => {},
@@ -353,25 +363,30 @@ pub fn HealerTracker.reconcile_health(
                 grace_sec: eff_grace_sec,
             })
         } else {
-            // Quorum-safe stuck-pod remediation: delete at most 1 stuck pod per tick ONLY if
-            // remaining Ready replicas satisfy the Multi-VSR+ quorum floor (PVC is NEVER deleted).
-            let counted_ready = pod_is_ready(pod)
-                && pod.status.phase != "Failed"
-                && pod.status.reason != "Evicted"
+            // Quorum-safe stuck-pod remediation: delete at most 1 stuck pod per tick (PVC is NEVER deleted).
+            // Already-terminal dead pods (`Failed` / `Evicted`) cannot serve traffic or further reduce quorum,
+            // and Kubernetes StatefulSet will NEVER recreate them until deleted — allow deleting 1 dead pod
+            // per tick even when `total_ready < quorum_floor` so RF=1 and multi-eviction RF=3 clusters recover!
+            let is_already_dead = pod.status.phase == "Failed" || pod.status.reason == "Evicted"
+            let counted_ready = pod_is_ready(pod) && !is_already_dead
             let ready_after = if counted_ready && total_ready > 0u32 {
                 total_ready - 1u32
             } else {
                 total_ready
             }
             let safe_to_delete = !deleted_this_tick
-                && cluster.spec.replicas >= rf
-                && ready_after >= quorum_floor
+                && (is_already_dead || (cluster.spec.replicas >= rf && ready_after >= quorum_floor))
             if safe_to_delete {
                 match try K8sApi.delete_pod(ns, pname) {
                     .Ok(_) => {
                         deleted_this_tick = true
                         let _ = tracker.first_not_ready_ms.remove(pname)
                         healer_clear_pod_warnings(mut tracker, pname)
+                        let heal_msg = if is_already_dead && ready_after < quorum_floor {
+                            "Deleted terminal pod $pname for replacement ($stuck_reason for ${elapsed_sec}s > ${eff_grace_sec}s grace; ready=$ready_after, quorum=$quorum_floor); PVC preserved"
+                        } else {
+                            "Deleted stuck pod $pname ($stuck_reason for ${elapsed_sec}s > ${eff_grace_sec}s grace; ready=$ready_after >= quorum=$quorum_floor); PVC preserved"
+                        }
                         resp_emit_k8s_event(K8sEvent {
                             r#namespace: ns.clone(),
                             involvedKind: "SolenCluster",
@@ -379,7 +394,7 @@ pub fn HealerTracker.reconcile_health(
                             involvedUid: uid.clone(),
                             r#type: "Warning",
                             reason: "HealerRecreatedStuckPod",
-                            message: "Deleted stuck pod $pname ($stuck_reason for ${elapsed_sec}s > ${eff_grace_sec}s grace; ready=$ready_after >= quorum=$quorum_floor); PVC preserved",
+                            message: heal_msg,
                         })
                         outcomes.push(HealOutcome.StuckPodRecreated {
                             pod_name: pname.clone(),
