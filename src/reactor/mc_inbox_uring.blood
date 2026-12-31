@@ -1,8 +1,36 @@
 namespace solen
 
-/// Lock-free inbox check + brief read-only L1 spin (`my_inbox_flag.load(Acquire)`, zero mutex
-/// contention, zero bus traffic) when `spin_budget > 0`, followed by Dekker-safe `sleeping = 1`
-/// + `inbox_flag.load(SeqCst)` before blocking in `ring.submit_and_wait(1)` with 0% idle CPU.
+/// Returns `true` when the periodic 10 ms housekeeping tick is actually due (wall-clock elapsed),
+/// ignoring early `IORING_OP_TIMEOUT` completions (`res == 0` when another CQE arrives).
+@inline
+priv fn rx_uring_tick_due(now_ms: u64, last_tick_ms: u64) -> bool {
+    now_ms >= last_tick_ms + RX_TICK_MS
+}
+
+/// Returns the user-space inbox poll budget for the multi-core `io_uring` reactor:
+/// spins briefly on lock-free `my_inbox_flag` ONLY when cross-core traffic is actively in flight
+/// (`sent_fast_req` or `still_waiting_remote` -> 8,192 iters, `sent_fast_resp` -> 2,048 iters even
+/// on remote shard cores with 0 local TCP clients), and returns `0` for local-shard / ping-pong
+/// / idle traffic so `DEFER_TASKRUN` socket CQEs are never stalled by a blind user-space spin.
+@inline
+priv fn rx_mc_uring_next_spin_budget(
+    sent_fast_req: bool,
+    still_waiting_remote: bool,
+    sent_fast_resp: bool,
+) -> u32 {
+    if sent_fast_req || still_waiting_remote {
+        8_192u32
+    } else if sent_fast_resp {
+        2_048u32
+    } else {
+        0u32
+    }
+}
+
+/// Lock-free inbox check + single hoisted CQ check + brief read-only L1 spin on `my_inbox_flag`
+/// when `spin_budget > 0` (cross-core traffic in flight), followed by Dekker-safe `sleeping = 1`
+/// + `inbox_flag.load(SeqCst)` and on-demand timeout arming right before blocking in `ring.submit_and_wait(1)`.
+/// Returns a prefetched `UringCqe` (with `ok == true`) if one was already ready after `submit_and_wait(0)`.
 priv fn rx_mc_uring_poll_or_sleep(
     core_id: u64,
     channels: Vec<std.sync.Channel<RxCoreMsg>>,
@@ -11,28 +39,35 @@ priv fn rx_mc_uring_poll_or_sleep(
     mut ring: std.sys.Uring,
     mut inbox_buf: Vec<RxCoreMsg>,
     mut spin_budget: u32,
-) {
+    mut tick_armed: bool,
+    retry_pending: bool,
+) -> std.sys.UringCqe {
+    let empty_cqe = std.sys.UringCqe { ok: false, user_data: 0u64, res: 0i32, flags: 0u32, has_send_buf: false }
     if !inbox_buf.is_empty() {
         let _ = ring.submit_and_wait(0u32)
-        return
+        return empty_cqe
     }
     let chs = channels.view_linear()
     if (my_inbox_flag.with { f => f.load(std.sync.Ordering.Acquire) != 0u32 }) {
         my_inbox_flag.with { f => f.store(0u32, std.sync.Ordering.SeqCst) }
         if std.sync.Channel.drain(chs[core_id], mut inbox_buf) > 0u64 {
             let _ = ring.submit_and_wait(0u32)
-            return
+            return empty_cqe
         }
     }
     if spin_budget > 0u32 {
         let _ = ring.submit_and_wait(0u32)
+        let cqe = ring.pop_cqe()
+        if cqe.ok {
+            return cqe
+        }
         let polls: u32 = spin_budget
         spin_budget = 0u32
         for _ in 0u32..polls {
             if (my_inbox_flag.with { f => f.load(std.sync.Ordering.Acquire) != 0u32 }) {
                 my_inbox_flag.with { f => f.store(0u32, std.sync.Ordering.SeqCst) }
                 if std.sync.Channel.drain(chs[core_id], mut inbox_buf) > 0u64 {
-                    return
+                    return empty_cqe
                 }
             }
         }
@@ -44,10 +79,15 @@ priv fn rx_mc_uring_poll_or_sleep(
         my_inbox_flag.with { f => f.store(0u32, std.sync.Ordering.SeqCst) }
         let _ = std.sync.Channel.drain(chs[core_id], mut inbox_buf)
         let _ = ring.submit_and_wait(0u32)
-        return
+        return empty_cqe
+    }
+    if !tick_armed {
+        let next_ns = if retry_pending { 1_000_000u64 } else { RX_TICK_NS }
+        tick_armed = rx_uring_push_timeout_flush(mut ring, next_ns, RX_UD_TICK)
     }
     let _ = ring.submit_and_wait(1u32)
     my_sleeping.with { s => s.store(0u32, std.sync.Ordering.Relaxed) }
+    empty_cqe
 }
 
 priv fn rx_mc_drain_inbox_uring(
@@ -83,7 +123,7 @@ priv fn rx_mc_drain_inbox_uring(
     xblock_active: Shared<Atomic<u32>>,
     active_clients: Shared<Atomic<u64>>,
     mut core_has_subs: bool,
-) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+) -> (bool, bool) needs { std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     let chs = channels.view_linear()
     if (my_inbox_flag.with { f => f.load(std.sync.Ordering.Acquire) != 0u32 }) {
         my_inbox_flag.with { f => f.store(0u32, std.sync.Ordering.SeqCst) }
@@ -110,8 +150,9 @@ priv fn rx_mc_drain_inbox_uring(
             }
             dirty_cids.clear()
         }
-        return false
+        return (false, false)
     }
+    let still_waiting_remote: bool = false
     for mi in 0u64..inbox_buf.len() {
         let msg = std.mem.replace(mut inbox_buf[mi], RxCoreMsg.Empty)
         match move msg {
@@ -265,6 +306,8 @@ priv fn rx_mc_drain_inbox_uring(
                                 }
                                 if rx_mc_uring_should_flush(c) {
                                     needs_flush = true
+                                } else if !c.st.pending_slots.is_empty() && !c.st.is_blocked {
+                                    still_waiting_remote = true
                                 }
                             }
                             if needs_resume {
@@ -1320,5 +1363,5 @@ priv fn rx_mc_drain_inbox_uring(
         }
         dirty_cids.clear()
     }
-    sent_fast_resp
+    (sent_fast_resp, still_waiting_remote)
 }
