@@ -367,6 +367,7 @@ helm install solen oci://ghcr.io/jonaienq/charts/solen \
   --set replicas=3 \
   --set cores=4 \
   --set durability=quorum-ram-wal \
+  --set persistence.enabled=true \
   --set metrics.enabled=true \
   --set operator.enabled=true \
   --set auth.autoGenerateClusterSecret=true
