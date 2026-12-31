@@ -28,7 +28,7 @@
   <a href="#-quick-start">🚀 Quick Start</a>
 </p>
 
-> 🧪 **Early beta:** Build from source or deploy with the included Dockerfiles & Helm chart (prebuilt GHCR releases coming soon).
+> 🧪 **Early beta ([`v0.1.0-beta.1`](https://github.com/jonaienq/solen/releases/tag/v0.1.0-beta.1)):** Prebuilt multi-arch (`amd64` + `arm64`) GHCR images, OCI Helm chart, and native Linux binaries are live.
 
 ---
 
@@ -359,16 +359,25 @@ spec:
 
 ## 🚀 Quick Start
 
-### ☸️ Kubernetes (Helm + `solen-operator`)
+### ☸️ Kubernetes (Helm OCI + `solen-operator`)
 
 ```sh
-helm install solen ./deploy/charts/solen \
+helm install solen oci://ghcr.io/jonaienq/charts/solen \
+  --version 0.1.0-beta.1 \
   --set replicas=3 \
   --set cores=4 \
   --set durability=quorum-ram-wal \
   --set metrics.enabled=true \
   --set operator.enabled=true \
   --set auth.autoGenerateClusterSecret=true
+```
+
+### 🐳 Docker (Standalone)
+
+```sh
+docker run --rm -p 6379:6379 -p 9121:9121 \
+  ghcr.io/jonaienq/solen:v0.1.0-beta.1 \
+  --host 0.0.0.0 --port 6379 --cores 4 --metrics-port 9121
 ```
 
 <details>
